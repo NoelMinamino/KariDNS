@@ -60,7 +60,7 @@ conf
 
 # what the replica should have: a line "NAME. ID" for each zone, sorted
 wanted() { for z in $ZONES; do "$KARICHECK" zone --content-id "$z" "$W/s.conf" 2>/dev/null | sed -n "s/^\[CONTENT-ID\] \([0-9a-f]*\) .*/$z. \1/p"; done | sort; }
-held() { grep -v '^manifest' "$W/rep/zones" 2>/dev/null | sort; }
+held() { grep -v '^manifest' "$W/rep/zones.all" 2>/dev/null | sort; }
 # until the replica has exactly these, at most $1 seconds
 right() {
     wanted > "$W/wanted"; _i=0
@@ -79,7 +79,7 @@ ctrl_start && ups_ready || { fail "the upstream does not start: $(tail -5 "$W/s.
 echo "== A: a key that comes later, changes, new sockets"
 mkdir "$W/cl/rep"; chown nobody "$W/cl/rep"; chmod 700 "$W/cl/rep"
 replica "$CP"
-kari_wait_log "$W/r.out" 'link 0 0 there is no client.key' 20 && pass "without a key: the reason is said" || fail "without a key: $(tail -3 "$W/r.out")"
+kari_wait_log "$W/r.out" '^all link 0 0 there is no client.key' 20 && pass "without a key: the reason is said" || fail "without a key: $(tail -3 "$W/r.out")"
 ctrl_peer rep rep read,bulk-get || { fail "no enrollment"; exit 1; }
 _t=$(date +%s); right 70 && pass "$((N + 1)) zones $(($(date +%s) - _t)) s after the enrollment, each with the id of karicheck, and no new start" || fail "zones: $(why)"
 [ "$(grep -c '^start' "$W/r.out")" = 1 ] || fail "karidns-ctrl was started again: $(grep -A1 '^end' "$W/r.out" | head -3)"
@@ -87,16 +87,16 @@ zone z1.test 2 81 > "$W/z1.test.zone"; zone z2.test 1 82 > "$W/z2.test.zone"; la
 ZONES="$ZONES new.test"; zone new.test 5 > "$W/new.test.zone"; conf; kc reload > /dev/null
 right 30 && pass "changes, one with the same serial, and a new zone" || fail "changes: $(why)"
 ZONES=$(echo "$ZONES" | sed 's/ z3.test//'); conf; kc reconfig > /dev/null
-right 20 && grep -q '^gone 1$' "$W/r.out" && pass "a zone that has left the feed" || fail "a zone that goes: $(why)"
+right 20 && grep -q '^all gone 1$' "$W/r.out" && pass "a zone that has left the feed" || fail "a zone that goes: $(why)"
 kill -USR1 "$(rpid)"; sleep 1; zone z5.test 3 > "$W/z5.test.zone"; kc reload z5.test > /dev/null
 right 20 && pass "over new sockets" || fail "new sockets: $(why)"
 # the upstream takes no zones itself: its karidns-ctrl hears that at the start, and goes on without a word
 [ "$(grep -c 'ready: remote control on' "$W/s.log")" = 1 ] && ! grep -Eq 'has closed its connection|ctrl.link' "$W/s.log" && pass "a server that takes no zones: its karidns-ctrl was started once" || fail "the upstream: $(grep -E 'ready: remote|closed its|ctrl.link' "$W/s.log" | head -4)"
-grep -Eq '^(wrong|broke|cut|end)' "$W/r.out" && fail "$(grep -E '^(wrong|broke|cut|end)' "$W/r.out" | head -3)"
+grep -Eq '^(all (wrong|broke|cut)|end)' "$W/r.out" && fail "$(grep -E '^(all (wrong|broke|cut)|end)' "$W/r.out" | head -3)"
 # the connection to the server here ends, or a rule of it is broken: karidns-ctrl ends (84), and the next one goes on
 for _w in "is closed" "is broken"; do
     _n=$(grep -c '^end 84$' "$W/r.out"); kill -USR2 "$(rpid)"; zone z6.test $((_n + 7)) > "$W/z6.test.zone"; kc reload z6.test > /dev/null
-    kari_wait_log "$W/r.out" '^end 84$' 10 $((_n + 1)) && right 30 && ! grep -q '^gone 4' "$W/r.out" && pass "the connection to the server $_w: a new start, and every zone" || fail "the connection $_w: $(why)"
+    kari_wait_log "$W/r.out" '^end 84$' 10 $((_n + 1)) && right 30 && ! grep -q '^all gone 4' "$W/r.out" && pass "the connection to the server $_w: a new start, and every zone" || fail "the connection $_w: $(why)"
 done
 [ "$(grep -c 'ctrl.link.broken' "$W/r.err")" = 1 ] && pass "... and the reason is said for the broken one" || fail "ctrl.link.broken: $(tail -3 "$W/r.err")"
 alive
@@ -113,7 +113,7 @@ echo "== C: whatever ends, and whenever"
 v=10
 for r in 1 2 3 4 5 6 7 8 9 10 11 12; do
     v=$((v + 1)); for i in 5 6 7 8; do zone z$i.test $v $r > "$W/z$i.test.zone"; done; large $v > "$W/large.test.zone"
-    held > "$W/before"; _k=$(grep -c '^zone' "$W/r.out"); _n=$(grep -c 'has its first complete set' "$W/s.log")
+    held > "$W/before"; _k=$(grep -c '^all zone' "$W/r.out"); _n=$(grep -c 'has its first complete set' "$W/s.log")
     kc reload > /dev/null
     # some of it has begun, or not yet
     sleep "$("$PERL" -e 'printf "%.2f", rand(4)')"
@@ -125,10 +125,10 @@ for r in 1 2 3 4 5 6 7 8 9 10 11 12; do
     esac
     alive; held > "$W/now"
     [ "$(cut -d' ' -f1 "$W/before")" = "$(cut -d' ' -f1 "$W/now")" ] || fail "round $r, $_what: zones are missing: $(diff "$W/before" "$W/now" | cut -c1-60 | head -3)"
-    if right 90; then pass "round $r: $_what ($(($(grep -c '^zone' "$W/r.out") - _k)) zones came)"; else fail "round $r, $_what: $(why)"; fi
+    if right 90; then pass "round $r: $_what ($(($(grep -c '^all zone' "$W/r.out") - _k)) zones came)"; else fail "round $r, $_what: $(why)"; fi
 done
-[ "$(grep -c '^gone' "$W/r.out")" = 0 ] && pass "no zone has gone in all of this" || fail "zones have gone: $(grep '^gone' "$W/r.out")"
-grep -q '^wrong' "$W/r.out" && fail "a zone that is not what its id says: $(grep '^wrong' "$W/r.out" | head -2)"
+[ "$(grep -c '^all gone' "$W/r.out")" = 0 ] && pass "no zone has gone in all of this" || fail "zones have gone: $(grep '^all gone' "$W/r.out")"
+grep -q '^all wrong' "$W/r.out" && fail "a zone that is not what its id says: $(grep '^all wrong' "$W/r.out" | head -2)"
 _e=$(grep -c '^end -9$' "$W/r.out"); [ "$_e" = 3 ] && [ "$(grep -c '^end' "$W/r.out")" = 3 ] && pass "karidns-ctrl has ended three times, by its kills" || fail "ends: $(grep '^end' "$W/r.out" | sort | uniq -c)"
 # a zone that has left while nobody could hear of it does not come back
 kill -STOP "$PATHPID"; ZONES=$(echo "$ZONES" | sed 's/ z9.test//'); conf; kc reconfig > /dev/null; kill -9 "$(rctrl)"; sleep 2; kill -CONT "$PATHPID"

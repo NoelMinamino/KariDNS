@@ -2,11 +2,13 @@
  * ctrl_sub_server.c - in place of the server for `karidns-ctrl serve` that takes zones from other servers (tests/run_replicate_ctrl_test.sh; docs/kdctl1-spec.md 14.11): the manager, which
  * starts it with its descriptors, hands over the sockets and starts it again when it has ended, and the Backend, which holds the zones.  In memory only.
  *
- *   ctrl_sub_server STATE-DIR PROGRAM FILE FEED NAME=ADDRESS#PORT ...
+ *   ctrl_sub_server STATE-DIR PROGRAM FILE FEED[:ORDER][,FEED[:ORDER] ...] NAME=ADDRESS#PORT ...
  *
  * It keeps the rules of KCA1 and ends with status 1 when the other side does not.  Every zone is read to its end and hashed; one that is not what its id says is counted, and never held.
- * FILE is replaced after each change: "manifest ID" and a line "NAME ID" for each zone that is held, sorted.  On standard output, as it happens:
+ * ORDER: the upstreams of this feed, for example 10 for the second one and then the first one; all of them in their order, if it is not there.
+ * FILE.FEED is replaced after each change: "manifest ID" and a line "NAME ID" for each zone that is held, sorted.  On standard output, as it happens:
  *   start PID / end STATUS                  of PROGRAM
+ * and with the name of the feed in front of each line:
  *   manifest ID zones N                     one is in force
  *   same ID                                 every zone of it is held
  *   gone N                                  zones that it does not have are not held any more
@@ -33,6 +35,16 @@
 #include "dns_krm.h"
 #include "dns_zone_krs.h"
 
+/* the parser of the configuration is linked for what dns_zone_krs.c needs, and reads nothing here */
+int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable);
+int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
+    (void)path;
+    (void)flags;
+    (void)mode;
+    (void)writable;
+    return -1;
+}
+
 static void die(const char *what) {
     fprintf(stderr, "ctrl_sub_server: %s (%s)\n", what, strerror(errno));
     exit(1);
@@ -40,11 +52,40 @@ static void die(const char *what) {
 #define MUST(c) do { if (!(c)) die(#c); } while (0)
 
 typedef struct { uint8_t name[255]; uint16_t len; bool listed, present, held, asked; uint8_t want[48], id[48]; } zone_t;
-static zone_t *Z;
-static size_t NZ;
-static const char *FILE_OUT, *FEED;
+static const char *FILE_OUT;
 static ctl_kca_up_t UP[4];
 static unsigned NUP;
+/* a feed that is taken */
+typedef struct {
+    const char *feed;
+    uint32_t number;
+    ctl_kca_up_t up[4];
+    unsigned nup;
+    zone_t *z;
+    size_t nz;
+    struct { bool open; uint8_t object; unsigned bucket; uint32_t number; uint8_t name[255]; uint16_t len; } n[CTL_KCA_NEEDS];
+    unsigned open;
+    /* manifests */
+    bool have, pending, same;
+    krm_root_t root, pend;
+    uint8_t id[48], pend_id[48];
+    struct { uint8_t *p; size_t n; bool got; } k[KRM_BUCKETS], kp[KRM_BUCKETS];
+    uint64_t retry, wait;
+    /* the object that comes */
+    uint8_t object, oid[48];
+    int need;                                    /* in n[]; -1: a manifest */
+    bool begun;
+    uint64_t token;
+    uint8_t name[256];
+    uint16_t name_len;
+    uint8_t *mem;
+    size_t len;
+    krs_reader_t *krs;
+    krs_rc_t rc;
+} feed_t;
+static feed_t F[4];
+static unsigned NF;
+static feed_t *S;                                /* the one that it is about now */
 
 /* the connection */
 static int g_rd = -1, g_wr = -1, g_ups = -1;
@@ -54,22 +95,6 @@ static size_t g_nin, g_nout, g_cap;
 static bool g_first;
 static uint32_t g_need;
 static uint64_t g_token;
-static struct { bool open; uint8_t object; unsigned bucket; uint32_t number; uint8_t name[255]; uint16_t len; } N[CTL_KCA_NEEDS];
-static unsigned g_open;
-/* manifests */
-static bool g_have, g_pending, g_same;
-static krm_root_t g_root, g_pend;
-static uint8_t g_id[48], g_pend_id[48];
-static struct { uint8_t *p; size_t n; bool got; } K[KRM_BUCKETS], KP[KRM_BUCKETS];
-static uint64_t g_retry, g_wait;
-/* the object that comes */
-static uint8_t g_object, g_oid[48];
-static int g_n = -1;
-static bool g_begun;
-static uint8_t *g_mem;
-static size_t g_len;
-static krs_reader_t *g_krs;
-static krs_rc_t g_rc;
 
 static uint64_t now(void) {
     struct timespec t;
@@ -95,18 +120,19 @@ static int by_name(const void *pa, const void *pb) {
 static zone_t *zone_at(const uint8_t *name, size_t len) {
     zone_t k = { .len = (uint16_t)len };
     memcpy(k.name, name, len);
-    return NZ ? bsearch(&k, Z, NZ, sizeof(*Z), by_name) : NULL;
+    return S->nz ? bsearch(&k, S->z, S->nz, sizeof(*S->z), by_name) : NULL;
 }
 
 static void store(void) {
-    char tmp[1100], h[97];
-    snprintf(tmp, sizeof(tmp), "%s.new", FILE_OUT);
+    char to[1000], tmp[1100], h[97];
+    snprintf(to, sizeof(to), "%s.%s", FILE_OUT, S->feed);
+    snprintf(tmp, sizeof(tmp), "%s.new", to);
     FILE *const f = fopen(tmp, "w");
     MUST(f);
-    hex(g_id, h);
-    fprintf(f, "manifest %s\n", g_have ? h : "none");
-    for (size_t i = 0; i < NZ; i++) if (Z[i].held) hex(Z[i].id, h), fprintf(f, "%s %s\n", text(Z[i].name), h);
-    MUST(fclose(f) == 0 && rename(tmp, FILE_OUT) == 0);
+    hex(S->id, h);
+    fprintf(f, "manifest %s\n", S->have ? h : "none");
+    for (size_t i = 0; i < S->nz; i++) if (S->z[i].held) hex(S->z[i].id, h), fprintf(f, "%s %s\n", text(S->z[i].name), h);
+    MUST(fclose(f) == 0 && rename(tmp, to) == 0);
 }
 
 /* === to the other side ==================================================================================================================================== */
@@ -123,54 +149,54 @@ static void flush(void) {
         g_nout -= (size_t)k;
     }
 }
-static void state(void) { g_nout += ctl_kca_put_state(tail(100), 1, g_have ? g_id : NULL); }
+static void state(void) { g_nout += ctl_kca_put_state(tail(100), S->number, S->have ? S->id : NULL); }
 
 /* a bucket, or a zone */
 static void ask(unsigned bucket, const uint8_t *want, const zone_t *z) {
     const uint8_t object = z ? CTL_KCA_ZONE : CTL_KCA_BUCKET;
     unsigned i = 0;
-    while (N[i].open) i++;
-    N[i].open = true;
-    N[i].object = object;
-    N[i].bucket = bucket;
-    if (z) memcpy(N[i].name, z->name, N[i].len = z->len);
-    N[i].number = ++g_need;
-    g_open++;
-    g_nout += ctl_kca_put_need(tail(CTL_KCA_HDR + 400), g_need, 1, object, want, z && z->held ? z->id : NULL, z ? z->name : NULL, z ? z->len : 0);
+    while (S->n[i].open) i++;
+    S->n[i].open = true;
+    S->n[i].object = object;
+    S->n[i].bucket = bucket;
+    if (z) memcpy(S->n[i].name, z->name, S->n[i].len = z->len);
+    S->n[i].number = ++g_need;
+    S->open++;
+    g_nout += ctl_kca_put_need(tail(CTL_KCA_HDR + 400), g_need, S->number, object, want, z && z->held ? z->id : NULL, z ? z->name : NULL, z ? z->len : 0);
 }
 
 static void in_force(void) {
     size_t gone = 0, listed = 0;
     char h[97];
     for (unsigned i = 0; i < KRM_BUCKETS; i++) {
-        const bool there = krm_root_has(&g_pend, i);
-        if (!there || KP[i].got) {
-            free(K[i].p);
-            K[i] = KP[i];
-            KP[i].p = NULL;
-            KP[i].got = false;
+        const bool there = krm_root_has(&S->pend, i);
+        if (!there || S->kp[i].got) {
+            free(S->k[i].p);
+            S->k[i] = S->kp[i];
+            S->kp[i].p = NULL;
+            S->kp[i].got = false;
         }
     }
-    g_root = g_pend;
-    memcpy(g_id, g_pend_id, 48);
-    g_have = true;
-    g_pending = g_same = false;
-    for (size_t i = 0; i < NZ; i++) Z[i].listed = false;
-    const size_t old = NZ;
-    size_t cap = NZ;
+    S->root = S->pend;
+    memcpy(S->id, S->pend_id, 48);
+    S->have = true;
+    S->pending = S->same = false;
+    for (size_t i = 0; i < S->nz; i++) S->z[i].listed = false;
+    const size_t old = S->nz;
+    size_t cap = S->nz;
     for (unsigned i = 0; i < KRM_BUCKETS; i++) {
         krm_bucket_t b;
         krm_entry_t e;
         const char *why;
-        if (!krm_root_has(&g_root, i)) continue;
-        MUST(krm_bucket_open(&b, i, K[i].p, K[i].n, &why));
+        if (!krm_root_has(&S->root, i)) continue;
+        MUST(krm_bucket_open(&b, i, S->k[i].p, S->k[i].n, &why));
         while (krm_bucket_next(&b, &e)) {
             zone_t k = { .len = e.name_len };
             memcpy(k.name, e.name, e.name_len);
-            zone_t *z = old ? bsearch(&k, Z, old, sizeof(*Z), by_name) : NULL;
+            zone_t *z = old ? bsearch(&k, S->z, old, sizeof(*S->z), by_name) : NULL;
             if (!z) {
-                if (NZ == cap) MUST((Z = realloc(Z, (cap = 2 * cap + 64) * sizeof(*Z))) != NULL);
-                z = &Z[NZ++];
+                if (S->nz == cap) MUST((S->z = realloc(S->z, (cap = 2 * cap + 64) * sizeof(*S->z))) != NULL);
+                z = &S->z[S->nz++];
                 *z = k;
             }
             z->listed = true;
@@ -180,157 +206,163 @@ static void in_force(void) {
         }
     }
     size_t n = 0;
-    for (size_t i = 0; i < NZ; i++) {
-        if (Z[i].listed) Z[n++] = Z[i];
-        else gone += Z[i].held;
+    for (size_t i = 0; i < S->nz; i++) {
+        if (S->z[i].listed) S->z[n++] = S->z[i];
+        else gone += S->z[i].held;
     }
-    NZ = n;
-    if (NZ) qsort(Z, NZ, sizeof(*Z), by_name);
-    hex(g_id, h);
-    printf("manifest %s zones %zu\n", h, listed);
-    if (gone) printf("gone %zu\n", gone);
+    S->nz = n;
+    if (S->nz) qsort(S->z, S->nz, sizeof(*S->z), by_name);
+    hex(S->id, h);
+    printf("%s manifest %s zones %zu\n", S->feed, h, listed);
+    if (gone) printf("%s gone %zu\n", S->feed, gone);
     state();
     store();
 }
 /* Everything that is missing and not asked for yet */
 static void want(void) {
-    if (now() < g_retry || g_rd < 0) return;
-    if (g_pending) {
+    if (now() < S->retry || g_rd < 0) return;
+    if (S->pending) {
         bool all = true;
         for (unsigned i = 0; i < KRM_BUCKETS; i++) {
             bool asked = false;
-            if (!krm_root_has(&g_pend, i) || KP[i].got || (g_have && krm_root_has(&g_root, i) && memcmp(g_root.id[i], g_pend.id[i], 48) == 0)) continue;
+            if (!krm_root_has(&S->pend, i) || S->kp[i].got || (S->have && krm_root_has(&S->root, i) && memcmp(S->root.id[i], S->pend.id[i], 48) == 0)) continue;
             all = false;
-            for (unsigned k = 0; k < CTL_KCA_NEEDS && !asked; k++) asked = N[k].open && N[k].object == CTL_KCA_BUCKET && N[k].bucket == i;
-            if (!asked && g_open < CTL_KCA_NEEDS) ask(i, g_pend.id[i], NULL);
+            for (unsigned k = 0; k < CTL_KCA_NEEDS && !asked; k++) asked = S->n[k].open && S->n[k].object == CTL_KCA_BUCKET && S->n[k].bucket == i;
+            if (!asked && S->open < CTL_KCA_NEEDS) ask(i, S->pend.id[i], NULL);
         }
         if (all) in_force();
     }
-    if (!g_have || g_open > CTL_KCA_NEEDS / 2) return;
+    if (!S->have || S->open > CTL_KCA_NEEDS / 2) return;
     size_t missing = 0;
-    for (size_t i = 0; i < NZ; i++) {
-        zone_t *const z = &Z[i];
+    for (size_t i = 0; i < S->nz; i++) {
+        zone_t *const z = &S->z[i];
         if (!z->present || (z->held && memcmp(z->id, z->want, 48) == 0)) continue;
         missing++;
-        if (z->asked || g_open >= CTL_KCA_NEEDS) continue;
+        if (z->asked || S->open >= CTL_KCA_NEEDS) continue;
         z->asked = true;
         ask(0, z->want, z);
     }
-    if (!missing && !g_same) {
+    if (!missing && !S->same) {
         char h[97];
-        hex(g_id, h);
-        printf("same %s\n", h);
+        hex(S->id, h);
+        printf("%s same %s\n", S->feed, h);
     }
-    g_same = !missing;
+    S->same = !missing;
 }
 static void later(void) {
-    g_wait = g_wait == 0 ? 1000 : g_wait * 2 < 60000 ? g_wait * 2 : 60000;
-    g_retry = now() + g_wait;
+    S->wait = S->wait == 0 ? 1000 : S->wait * 2 < 60000 ? S->wait * 2 : 60000;
+    S->retry = now() + S->wait;
 }
 
 /* === from the other side ====================================================================================================================================== */
 
-static uint8_t g_name[256];
-static uint16_t g_name_len;
-
 static uint8_t whole(void) {
     uint8_t id[48];
     const char *why;
-    if (g_object == CTL_KCA_ROOT) {
-        MUST(krm_manifest_id(g_mem, g_len, id) && memcmp(id, g_oid, 48) == 0 && krm_root_decode(&g_pend, g_mem, g_len, &why));
-        memcpy(g_pend_id, id, 48);
-        for (unsigned i = 0; i < KRM_BUCKETS; i++) free(KP[i].p), KP[i].p = NULL, KP[i].got = false;
-        g_pending = true;
-        g_retry = g_wait = 0;
+    if (S->object == CTL_KCA_ROOT) {
+        MUST(krm_manifest_id(S->mem, S->len, id) && memcmp(id, S->oid, 48) == 0 && krm_root_decode(&S->pend, S->mem, S->len, &why));
+        memcpy(S->pend_id, id, 48);
+        for (unsigned i = 0; i < KRM_BUCKETS; i++) free(S->kp[i].p), S->kp[i].p = NULL, S->kp[i].got = false;
+        S->pending = true;
+        S->retry = S->wait = 0;
         return CTL_KCA_TAKEN;
     }
-    if (g_object == CTL_KCA_BUCKET) {
-        const unsigned i = N[g_n].bucket;
-        MUST(krm_bucket_id(g_mem, g_len, id) && memcmp(id, g_oid, 48) == 0);
-        if (!g_pending || memcmp(g_pend.id[i], id, 48) != 0) return CTL_KCA_LATER;
-        free(KP[i].p);
-        KP[i].p = g_mem;
-        KP[i].n = g_len;
-        KP[i].got = true;
-        g_mem = NULL;
-        g_wait = 0;
+    if (S->object == CTL_KCA_BUCKET) {
+        const unsigned i = S->n[S->need].bucket;
+        MUST(krm_bucket_id(S->mem, S->len, id) && memcmp(id, S->oid, 48) == 0);
+        if (!S->pending || memcmp(S->pend.id[i], id, 48) != 0) return CTL_KCA_LATER;
+        free(S->kp[i].p);
+        S->kp[i].p = S->mem;
+        S->kp[i].n = S->len;
+        S->kp[i].got = true;
+        S->mem = NULL;
+        S->wait = 0;
         return CTL_KCA_TAKEN;
     }
-    zone_t *const z = zone_at(g_name, g_name_len);
-    if (g_rc != KRS_MORE || krs_reader_finish(g_krs, id) != KRS_OK || memcmp(id, g_oid, 48) != 0) {
-        printf("wrong %s\n", text(g_name));
+    zone_t *const z = zone_at(S->name, S->name_len);
+    if (S->rc != KRS_MORE || krs_reader_finish(S->krs, id) != KRS_OK || memcmp(id, S->oid, 48) != 0) {
+        printf("%s wrong %s\n", S->feed, text(S->name));
         later();
         return CTL_KCA_WRONG;
     }
     if (!z) return CTL_KCA_LATER;
     z->held = true;
     memcpy(z->id, id, 48);
-    g_wait = 0;
-    printf("zone %s %zu\n", text(g_name), g_len);
+    S->wait = 0;
+    printf("%s zone %s %zu\n", S->feed, text(S->name), S->len);
     store();
     return CTL_KCA_TAKEN;
 }
 static void need_end(int i) {
-    zone_t *const z = N[i].object == CTL_KCA_ZONE ? zone_at(N[i].name, N[i].len) : NULL;
+    zone_t *const z = S->n[i].object == CTL_KCA_ZONE ? zone_at(S->n[i].name, S->n[i].len) : NULL;
     if (z) z->asked = false;
-    N[i].open = false;
-    g_open--;
+    S->n[i].open = false;
+    S->open--;
 }
 static int need_of(uint32_t number) {
     int i = 0;
-    while (i < CTL_KCA_NEEDS && !(N[i].open && N[i].number == number)) i++;
+    while (i < CTL_KCA_NEEDS && !(S->n[i].open && S->n[i].number == number)) i++;
     if (i == CTL_KCA_NEEDS) die("a need that there is not");
     return i;
 }
 static void frame(const ctl_kca_t *f) {
     krs_item_t it;
+    const bool of = f->type == CTL_KCA_DATA || f->type == CTL_KCA_END;                       /* (these have the token only) */
+    unsigned i = 0;
+    if (f->type == CTL_KCA_HELLO) {
+        g_first = false;
+        return;
+    }
+    while (i < NF && !(of ? F[i].begun && F[i].token == f->token : F[i].number == f->sub)) i++;
+    if (i == NF) die("a frame for no feed that is taken");
+    S = &F[i];
     switch (f->type) {
-        case CTL_KCA_HELLO: g_first = false; return;
         case CTL_KCA_BEGIN:
-            if (g_begun || f->sub != 1 || f->token != ++g_token) die("a BEGIN that may not come now");
-            g_begun = true;
-            g_object = f->object;
-            memcpy(g_oid, f->id, 48);
-            g_len = 0;
-            g_n = f->need ? need_of(f->need) : -1;
-            if (f->need && N[g_n].object != f->object) die("another object than the need has");
-            memcpy(g_name, f->zone ? f->zone : (const uint8_t *)"", f->zone ? f->zone_len : 1);
-            g_name_len = f->zone_len;
+            if (S->begun || f->token != ++g_token) die("a BEGIN that may not come now");
+            S->begun = true;
+            S->token = f->token;
+            S->object = f->object;
+            memcpy(S->oid, f->id, 48);
+            S->len = 0;
+            S->need = f->need ? need_of(f->need) : -1;
+            if (f->need && S->n[S->need].object != f->object) die("another object than the need has");
+            memcpy(S->name, f->zone ? f->zone : (const uint8_t *)"", f->zone ? f->zone_len : 1);
+            S->name_len = f->zone_len;
             if (f->object != CTL_KCA_ZONE) return;
-            krs_reader_free(g_krs);
-            MUST((g_krs = krs_reader_new(false)) != NULL);
-            g_rc = KRS_MORE;
+            krs_reader_free(S->krs);
+            MUST((S->krs = krs_reader_new(false)) != NULL);
+            S->rc = KRS_MORE;
             return;
         case CTL_KCA_DATA:
-            if (!g_begun || f->token != g_token) die("DATA that may not come now");
-            if (g_object == CTL_KCA_ZONE) {
-                if (g_rc == KRS_MORE) krs_reader_feed(g_krs, f->data, f->len);
-                while (g_rc == KRS_MORE && (g_rc = krs_reader_next(g_krs, &it)) == KRS_OK) g_rc = KRS_MORE;
+            if (!S->begun) die("DATA that may not come now");
+            if (S->object == CTL_KCA_ZONE) {
+                if (S->rc == KRS_MORE) krs_reader_feed(S->krs, f->data, f->len);
+                while (S->rc == KRS_MORE && (S->rc = krs_reader_next(S->krs, &it)) == KRS_OK) S->rc = KRS_MORE;
             } else {
-                MUST((g_mem = realloc(g_mem, g_len + f->len)) != NULL);
-                memcpy(g_mem + g_len, f->data, f->len);
+                MUST((S->mem = realloc(S->mem, S->len + f->len)) != NULL);
+                memcpy(S->mem + S->len, f->data, f->len);
             }
-            g_len += f->len;
+            S->len += f->len;
             return;
         case CTL_KCA_END:
-            if (!g_begun || f->token != g_token) die("an END that may not come now");
-            g_begun = false;
+            if (!S->begun) die("an END that may not come now");
+            S->begun = false;
             if (f->state == CTL_KCA_OK) {
                 const uint8_t result = whole();
-                g_nout += ctl_kca_put_done(tail(64), g_token, result);
+                g_nout += ctl_kca_put_done(tail(64), S->token, result);
             } else {
-                printf("broke %s\n", g_name_len ? text(g_name) : "-");
+                printf("%s broke %s\n", S->feed, S->name_len ? text(S->name) : "-");
                 later();
             }
-            if (g_n >= 0) need_end(g_n);
-            g_n = -1;
+            if (S->need >= 0) need_end(S->need);
+            S->need = -1;
             return;
         case CTL_KCA_NOT_THERE:
             need_end(need_of(f->need));
             later();
             return;
-        case CTL_KCA_FRESH: printf("fresh\n"); return;
-        default: printf("link %u %u %.*s\n", f->up, f->state, (int)f->len, (const char *)f->data); return;
+        case CTL_KCA_FRESH: printf("%s fresh\n", S->feed); return;
+        default: printf("%s link %u %u %.*s\n", S->feed, f->up, f->state, (int)f->len, (const char *)f->data); return;
     }
 }
 
@@ -420,17 +452,19 @@ static void start(const char *dir, const char *program) {
     g_nin = g_nout = 0;
     g_first = true;
     g_token = 0;
-    g_begun = g_pending = false;
-    g_n = -1;
-    g_open = 0;
-    g_retry = g_wait = 0;
-    memset(N, 0, sizeof(N));
-    for (size_t i = 0; i < NZ; i++) Z[i].asked = false;
-    for (unsigned i = 0; i < KRM_BUCKETS; i++) KP[i].got = false;
     g_nout += ctl_kca_put_hello(tail(100));
-    g_nout += ctl_kca_put_sub(tail(CTL_KCA_SUB_MAX), 1, FEED, UP, NUP);
-    g_nout += ctl_kca_put_subs(tail(100), 1);
-    state();
+    for (S = F; S < F + NF; S++) {
+        S->begun = S->pending = false;
+        S->need = -1;
+        S->open = 0;
+        S->retry = S->wait = 0;
+        memset(S->n, 0, sizeof(S->n));
+        for (size_t i = 0; i < S->nz; i++) S->z[i].asked = false;
+        for (unsigned i = 0; i < KRM_BUCKETS; i++) S->kp[i].got = false;
+        g_nout += ctl_kca_put_sub(tail(CTL_KCA_SUB_MAX), S->number, S->feed, S->up, S->nup);
+    }
+    g_nout += ctl_kca_put_subs(tail(100), NF);
+    for (S = F; S < F + NF; S++) state();
 }
 static void ended(void) {
     int st = 0;
@@ -453,7 +487,6 @@ int main(int argc, char **argv) {
     static uint8_t junk[65536];
     if (argc < 6 || argc > 9) die("usage: ctrl_sub_server STATE-DIR PROGRAM FILE FEED NAME=ADDRESS#PORT ...");
     FILE_OUT = argv[3];
-    FEED = argv[4];
     for (int i = 5; i < argc; i++) {
         char *const eq = strchr(argv[i], '='), *const hash = strchr(argv[i], '#');
         if (!eq || !hash) die("an upstream is NAME=ADDRESS#PORT");
@@ -463,13 +496,28 @@ int main(int argc, char **argv) {
         UP[NUP].addr.port = (uint16_t)atoi(hash + 1);
         MUST(inet_pton(AF_INET, eq + 1, UP[NUP++].addr.addr) == 1);
     }
+    for (char *p = strtok(argv[4], ","); p; p = strtok(NULL, ",")) {
+        char *const order = strchr(p, ':');
+        if (NF == sizeof(F) / sizeof(F[0])) die("too many feeds");
+        S = &F[NF++];
+        S->feed = p;
+        S->number = NF;
+        S->need = -1;
+        for (unsigned i = 0; order ? order[1 + i] : i < NUP; i++) {
+            const unsigned k = order ? (unsigned)(order[1 + i] - '0') : i;
+            if (k >= NUP || S->nup == NUP) die("the order of a feed names an upstream that there is not");
+            S->up[S->nup++] = UP[k];
+        }
+        if (order) *order = '\0';
+    }
+    if (!NF) die("no feed");
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGUSR1, on_signal);
     signal(SIGUSR2, on_signal);
     MUST((g_in = malloc(2 * CTL_KCA_MAX)) != NULL);
-    store();
+    for (S = F; S < F + NF; S++) store();
     start(argv[1], argv[2]);
     const pid_t parent = getppid();
     while (!g_term && getppid() == parent) {     /* (nobody is left who would end it) */
@@ -490,7 +538,7 @@ int main(int argc, char **argv) {
         const ssize_t n = read(g_rd, g_in + g_nin, 2 * CTL_KCA_MAX - g_nin);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
             ended();
-            if (g_begun) printf("cut %s\n", g_name_len ? text(g_name) : "-");
+            for (S = F; S < F + NF; S++) if (S->begun) printf("%s cut %s\n", S->feed, S->name_len ? text(S->name) : "-");
             usleep(300000);
             if (!g_term) start(argv[1], argv[2]);
             continue;
@@ -504,7 +552,7 @@ int main(int argc, char **argv) {
         }
         memmove(g_in, g_in + used, g_nin - used);
         g_nin -= used;
-        want();
+        for (S = F; S < F + NF; S++) want();
         flush();
     }
     kill(g_pid, SIGTERM);
