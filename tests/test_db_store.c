@@ -13094,8 +13094,11 @@ static uint64_t rl_key(void) {                                           /* what
 static void rl_race(void) {
     rl_t l;
     memset(&l, 0, sizeof(l));
-    const int64_t s = kc_new("rl.test.", 1);
+    atomic_store(&g_rf_any, 0);
     zone_published_hook(rf_told);
+    const int64_t s = kc_new("rl.test.", 1);
+    for (int w = 0; w < 1000 && !atomic_load(&g_rf_any); w++) kc_poll(5);      /* (of the first version it is told once, a moment after it is in the store) */
+    CHECK(atomic_load(&g_rf_any) == 1);
     atomic_store(&g_rf_any, 0);
     CHECK(pthread_create(&l.th, NULL, rl_load, &l) == 0);
     for (int w = 0; w < 1000 && atomic_load(&l.came) < 50; w++) kc_poll(10);
