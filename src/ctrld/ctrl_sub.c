@@ -991,7 +991,7 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     }
     for (unsigned i = 0; i < CTL_KCA_NEEDS; i++) if (x->need[i].state == N_OPEN) need_is(x, &x->need[i], N_NOT_THERE);
     x->head_at = x->plan_at = 0;
-    x->head_pause = x->plan_pause = 0;
+    x->head_pause = x->plan_pause = x->root_pause = 0;
     x->quiet = x->lack = 0;
     x->owed = x->refused = false;
     x->trouble[0] = x->lacks[0] = x->late[0] = '\0';

@@ -1610,6 +1610,28 @@ static void refused(void) {
         CHECK(!B.roots_later && x->moves == n - 1 && same(x, &U[n - 1], 0));
         world_end();
     }
+    /* ... and once for that of the second one, and then once for that of the first one, which is used again just then, is not twice */
+    x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].cut = true;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 100);
+    change(1, 2);
+    hostile(REPL_OBJ_ROOT, H_NOT_FOUND, UINT32_MAX, NULL, 0);
+    U[0].cut = false;
+    run(100 * CTL_SEC);
+    CHECK(x->link_up == 1 && ctrl_up_conn(R->peer[0].u));
+    while (R->sub[0]->fronting || R->sub[0]->front_at - g_now.mono > 3 * CTL_SEC) run(CTL_SEC / 10);
+    B.roots_later = 2;
+    u_set(&U[1], 0, 3, 3, 90);
+    u_told(&U[1]);
+    U[0].open = NULL;
+    UNTIL(B.roots_later == 1, 2);
+    UNTIL(B.roots_later == 0, 4);
+    const unsigned moves = x->moves;
+    CHECK(R->sub[0]->cur == 0);
+    run(30 * CTL_SEC);
+    CHECK(x->moves <= moves + 1 && x->link_up == 0 && x->link_state == 1 && same(x, &U[0], 0));
+    world_end();
     x = simple(1, 5, 100);
     CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
     B.refuse = true;
