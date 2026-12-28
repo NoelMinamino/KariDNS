@@ -131,6 +131,7 @@ typedef struct {
   uint64_t token;                          /* repl_set_state() before the first zone was looked at; 0: there was no whole set then */
   bool db;                                 /* it has zones of the database: they come by walks */
   bool walked;                             /* the walk with this token has come to its end */
+  bool again;                              /* names of publications were lost: another walk.  The set is as whole as it was: what makes a change one is the token */
   uint32_t walk;                           /* the number of the last one, never 0 */
   int64_t next;                            /* the next one not before then */
 } pub_view_t;
@@ -144,8 +145,10 @@ typedef struct {
   pub_zone_t *zone;
   uint8_t *said;                           /* the FEED frames of karidns-ctrl, and FEEDS behind them */
   size_t nsaid;
-  uint32_t *slot, *due;                    /* slot: open addressing, index + 1; due: a stack */
-  size_t n, cap, mask, ndue;
+  uint32_t *slot, *due;                    /* slot: open addressing, index + 1; due: a ring of cap + 1 places.  First come, first served: whatever is looked at again and again, each has its turn */
+  size_t n, cap, mask, ndue, due0;         /* due0: the place of the first one */
+  size_t must;                             /* so many of the first ones have to be looked at before a set is whole: those that a walk or a new table has found.  What is published later comes with a later
+                                            * set, or a zone that changes all the time would keep every set from being whole */
 } pub_table_t;
 
 static pub_table_t T;
@@ -232,7 +235,7 @@ static bool table_grow(pub_table_t *t) {
     free(g.slot);
     return false;
   }
-  g.n = g.ndue = 0;
+  g.n = g.ndue = g.due0 = g.must = 0;
   for (size_t i = 0; i < t->n; i++) {
     pub_zone_t *const z = &t->zone[i];
     if (!z->feeds) {
@@ -240,9 +243,14 @@ static bool table_grow(pub_table_t *t) {
       continue;
     }
     if (W.loc && i < W.nloc) W.loc[g.n] = W.loc[i];
-    if (z->due) g.due[g.ndue++] = (uint32_t)g.n;
     g.zone[g.n] = *z;
     *slot_of(&g, z->view, z->name) = (uint32_t)++g.n;
+  }
+  for (size_t i = 0; i < t->ndue; i++) {   /* in their order; their names are still there, but for those that have left */
+    const pub_zone_t *const z = &t->zone[t->due[(t->due0 + i) % (t->cap + 1)]];
+    if (!z->feeds) continue;
+    g.due[g.ndue++] = *slot_of(&g, z->view, z->name) - 1;
+    g.must += i < t->must;
   }
   free(t->zone);
   free(t->due);
@@ -263,7 +271,16 @@ static pub_zone_t *table_add(pub_table_t *t, unsigned vi, const char *name, uint
 static void look_later(pub_zone_t *z) {
   if (z->due) return;
   z->due = true;
-  T.due[T.ndue++] = (uint32_t)(z - T.zone);
+  T.due[(T.due0 + T.ndue++) % (T.cap + 1)] = (uint32_t)(z - T.zone);
+}
+
+static pub_zone_t *look_next(void) {
+  pub_zone_t *const z = &T.zone[T.due[T.due0]];
+  T.due0 = (T.due0 + 1) % (T.cap + 1);
+  T.ndue--;
+  T.must -= T.must != 0;
+  z->due = false;
+  return z;
 }
 
 static int name_cmp(const void *a, const void *b) { return strcmp(a, *(char *const *)b); }
@@ -817,7 +834,7 @@ static const char *feed_state(pub_feed_t *f, unsigned i, int64_t now) {
     else T.gen = 0;                        /* (the table is made again) */
   }
   if (token != v->token || (v->db && !v->walked)) return W.bad ? "a record of the zone store cannot be read" : "its zones are being listed";
-  if (T.ndue) return "zones are still to be read";
+  if (T.must) return "zones are still to be read";
   return data_comes(f, i, now) ? "the data of its zones is still coming from the database" : NULL;
 }
 
@@ -882,7 +899,16 @@ static void walk_zone(void *ud, const char *name, bool there, uint64_t key, uint
 
 static int loc_cmp(const void *a, const void *b) {
   const uint64_t x = W.loc[*(const uint32_t *)a], y = W.loc[*(const uint32_t *)b];
-  return x > y ? -1 : x < y;               /* (T.due is a stack) */
+  return x < y ? -1 : x > y;
+}
+
+/* The zones that are due, in the order in which they are in the store (W.loc has a place for each) */
+static void due_sort(void) {
+  if (T.due0 + T.ndue > T.cap + 1) {       /* (they go over the end of the ring: all of them to its beginning) */
+    for (size_t i = 0, n = 0; i < T.n; i++) if (T.zone[i].due) T.due[n++] = (uint32_t)i;
+    T.due0 = 0;
+  }
+  qsort(T.due + T.due0, T.ndue, sizeof(*T.due), loc_cmp);
 }
 
 static void walk_stop(void) {
@@ -903,7 +929,8 @@ static void walk_end(void) {
     z->order = z->set = 0;
     z->walk = 0;                           /* (else it would count as seen when the numbers come round to this one) */
   }
-  if (W.nloc >= T.n) qsort(T.due, T.ndue, sizeof(*T.due), loc_cmp);
+  if (W.nloc >= T.n) due_sort();
+  T.must = T.ndue;
   v->next = now + WALK_SHARE * (now - W.t0);
   v->walked = !W.bad && !repl_set_state(v->name, &token) && token == v->token;
   const bool bad = W.bad;
@@ -916,13 +943,15 @@ static bool walk_step(int64_t now) {
   if (!W.on) {
     unsigned vi = 0;
     uint64_t token;
-    while (vi < T.nviews && !(T.view[vi].db && !T.view[vi].walked && now >= T.view[vi].next)) vi++;
+    while (vi < T.nviews && !(T.view[vi].db && (!T.view[vi].walked || T.view[vi].again) && now >= T.view[vi].next)) vi++;
     if (vi == T.nviews || repl_set_state(T.view[vi].name, &token)) return false;
     pub_view_t *const v = &T.view[vi];
     walk_stop();
     W.on = true;
     W.vi = vi;
     W.t0 = now;
+    v->again = false;
+    if (v->token != token) v->walked = false;
     v->token = token;
     if (++v->walk == 0) v->walk = 1;
   }
@@ -943,7 +972,9 @@ static void news_read(void) {
   M.len = 0;
   M.lost = false;
   pthread_mutex_unlock(&M.mu);
-  for (size_t i = 0; lost && i < T.n; i++) look_later(&T.zone[i]);
+  /* there was no room for the names: a zone of the configuration is looked at, and of the database a walk finds those that have changed, which is much less than a look at each */
+  for (size_t i = 0; lost && i < T.n; i++) if (T.zone[i].conf) look_later(&T.zone[i]);
+  for (unsigned i = 0; lost && i < T.nviews; i++) T.view[i].again = T.view[i].db;
   for (size_t at = 0; at < len;) {
     char view[256], name[256];
     const size_t vn = b[at], n = b[at + 1 + vn];
@@ -1011,6 +1042,7 @@ static bool table_renew(void) {
   table_free(&old);
   L.fresh = false;
   for (size_t i = 0; i < T.n; i++) look_later(&T.zone[i]);
+  T.must = T.ndue;
   return up;                               /* (false: the connection is over, and the next one hears everything again) */
 }
 
@@ -1050,6 +1082,7 @@ static void step(int64_t *news) {
     *news = now + REPL_NEWS_MS;
     news_read();
     for (size_t i = 0; rebuilt != T.rebuilt && i < T.n; i++) if (!T.zone[i].conf) look_later(&T.zone[i]);
+    if (rebuilt != T.rebuilt) T.must = T.ndue;
     T.rebuilt = rebuilt;
   }
   if (on && L.want) {
@@ -1057,10 +1090,12 @@ static void step(int64_t *news) {
   } else if (on && walk_step(now)) {
     on = true;
   } else if (on && T.ndue) {
-    pub_zone_t *const z = &T.zone[T.due[--T.ndue]];
-    z->due = false;
+    pub_zone_t *const z = look_next();
     on = zone_look(z);
-    if (!on) look_later(z);
+    if (!on) {
+      look_later(z);
+      T.must = T.ndue;
+    }
   } else {
     on = false;
   }

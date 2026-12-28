@@ -753,6 +753,46 @@ static bool member_served(const char *view, const char *name) {
     return e && e->is_catalog_member && e->source == ZONE_SRC_CATALOG;
 }
 
+/* 0.8 B3: the feeds hear of a zone when it is another one than before, and not when it only comes into memory again: queries can bring tens of thousands of them a second */
+static unsigned g_heard;
+static void hear(const char *view, const char *zone) { g_heard += strcmp(view, "default") == 0 && strcmp(zone, "heard.test.") == 0; }
+static void commit_heard(uint8_t version, uint32_t serial) {
+    msg_t m;
+    char why[128];
+    uint8_t dg[32] = { version };
+    bool sh = false;
+    zone_db_entry_t *const e = new_entry("default", "heard.test.");
+    zone_msg(&m, "heard.test.", serial, 1);
+    CHECK(install_msgs(e, "heard.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
+    CHECK(dbreg_commit("default", "heard.test.", e, true, 77, serial, dg, &sh) == 0);
+    (void)snapshot_apply_db_delta();
+}
+static void test_feeds_hear(void) {
+    printf("[TEST] DB registry: the feeds hear of a new version, and not of a zone that comes into memory again...\n");
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    zone_published_hook(hear);
+    commit_heard(1, 1);
+    CHECK(g_heard == 1);
+    for (int i = 0; i < 3; i++) {
+        for (int w = 0; w < 500 && !dbreg_test_evict("default", "heard.test."); w++) {
+            zone_retire_process(true);
+            usleep(1000);
+        }
+        CHECK(dbreg_lookup_entry("default", "heard.test.") == NULL);
+        commit_heard(1, 1);
+        CHECK(dbreg_lookup_entry("default", "heard.test.") != NULL && g_heard == 1);
+    }
+    commit_heard(2, 1);                                             /* (the serial does not matter) */
+    CHECK(g_heard == 2);
+    CHECK(dbreg_delete("default", "heard.test.", 77) == 1);
+    (void)snapshot_apply_db_delta();
+    const unsigned before = g_heard;
+    for (int i = 0; i < 3; i++) CHECK(dbreg_reject("default", "heard.test.", 78, "test"));
+    CHECK(g_heard == before + 1);
+    zone_published_hook(NULL);
+    dbreg_reset();
+}
+
 static void test_own_zone_wins(void) {
     printf("[TEST] DB registry: a DB zone takes the name from a catalog member and gives it back when it leaves...\n");
     char path[300];
@@ -4198,6 +4238,7 @@ int main(void) {
     test_incremental_delta();
     test_shadowing();
     test_own_zone_wins();
+    test_feeds_hear();
     test_view_database_none();
     test_dbcfg();
     test_zcfg_cache();
