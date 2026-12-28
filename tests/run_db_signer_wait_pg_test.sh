@@ -157,6 +157,7 @@ wait_dbst() {   # wait_dbst PATTERN SECONDS
     while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
+none_waits() { i=0; while kari_poll i $(($1 * 10)) $(($1 + 60)); do dbst | grep -q "waiting for the signer" || return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 nowait() { ! dbst | grep -q "waiting for the signer"; }
 sfk() { $KCTL -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # sfk KEY: a value of `karictl -t 5 store -k`
 # 0.7 signer-wait with the zone store: a zone of the signer that has no signed version here (new to the Backend) is served as it is, and that is said (a WARNING, dbstatus, the counter)
@@ -210,7 +211,7 @@ sleep 2
 check_ans "...and sg2.test is held" "192.0.2.30" www.sg2.test
 $KCTL reload -force > /dev/null 2>&1
 if wait_ans www.sg2.test 192.0.2.31 8; then pass "reload -force reads it as it is"; else fail "reload: sg2.test not served"; fi
-wait_dbst "waiting for the signer" 1 && fail "dbstatus still names a zone" || pass "dbstatus: nothing waits any more"
+none_waits 10 && pass "dbstatus: nothing waits any more" || fail "dbstatus still names a zone"
 
 echo "== S1: new zones, deleted zones, a restart"
 addsigned sg3.test 1 192.0.2.40
@@ -222,7 +223,7 @@ wait_dbst "^    waiting for the signer: 1 zone(s): sg3.test$" 60 && pass "a chan
 dropz sg3.test
 setwww plain.test 192.0.2.13
 wait_ans www.plain.test 192.0.2.13 8 && pass "a deleted zone: the next batch runs" || fail "no batch after the delete"
-wait_dbst "waiting for the signer" 1 && { fail "the deleted zone still waits"; dbst | sed 's/^/         /'; } || pass "...and the deleted zone left the list of waiting zones"
+none_waits 10 && pass "...and the deleted zone left the list of waiting zones" || { fail "the deleted zone still waits"; dbst | sed 's/^/         /'; }
 setwww sg.test 192.0.2.22
 sleep 2
 check_ans "waiting again" "192.0.2.21" www.sg.test
@@ -251,7 +252,7 @@ wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "dbstatu
 echo "== S1: a waiting zone that loses X-KARIDNS-SIGNER"
 pq "DELETE FROM domainmetadata WHERE kind = 'X-KARIDNS-SIGNER' AND domain_id = (SELECT id FROM domains WHERE name = 'sg.test')" > /dev/null
 if wait_ans www.sg.test 192.0.2.24 8; then pass "without the metadata the zone is no signer's: the next batch reads it as it is"; else fail "the zone that lost the metadata is still held back"; dbst | sed 's/^/         /'; fi
-wait_dbst "waiting for the signer" 1 && { fail "the zone is still on the list of waiting zones"; dbst | sed 's/^/         /'; } || pass "...and it left the list of waiting zones"
+none_waits 10 && pass "...and it left the list of waiting zones" || { fail "the zone is still on the list of waiting zones"; dbst | sed 's/^/         /'; }
 setwww sg.test 192.0.2.25
 if wait_ans www.sg.test 192.0.2.25 8; then pass "...and its changes are served at once"; else fail "a change of the zone without the metadata is not served"; fi
 

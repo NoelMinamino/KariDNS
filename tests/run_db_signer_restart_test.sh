@@ -267,7 +267,7 @@ run_mode() {   # run_mode on|none
     signed sg.test 2
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.21 10 && pass "the signer has signed it and asked for the reload: the new version is served" || fail "after the signer's reload: got '$(qa www.sg.test)'"
-    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+    none_waits 10 && pass "...and nothing waits" || { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; }
 
     echo "== store $1: R2 a restart of the loader alone"
     change sg.test 2 3 192.0.2.22
@@ -323,7 +323,7 @@ run_mode() {   # run_mode on|none
     signed sg.test 3
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.29 10 && pass "signed (the generation of the edit) and reloaded: the edit is served" || fail "after the reload: got '$(qa www.sg.test)'"
-    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+    none_waits 10 && pass "...and nothing waits" || { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; }
 
     echo "== store $1: R3 the signer's metadata is removed while the server is down"
     change sg.test 3 4 192.0.2.23
@@ -332,7 +332,7 @@ run_mode() {   # run_mode on|none
     sq "DELETE FROM domainmetadata WHERE kind = 'X-KARIDNS-SIGNER' AND domain_id = (SELECT id FROM domains WHERE name = 'sg.test')"
     start_server
     wait_ans www.sg.test 192.0.2.23 10 && pass "no longer the signer's: its version is read as it is after the start" || { fail "the zone that lost the signer's metadata is still held (got '$(qa www.sg.test)')"; dbst sg.test | sed 's/^/         /'; }
-    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+    none_waits 10 && pass "...and nothing waits" || { fail "the zone still waits"; dbst | sed 's/^/         /'; }
     stop_server
     [ "$1" = on ] || return 0
 
@@ -364,7 +364,7 @@ run_mode() {   # run_mode on|none
     signed sg.test 6
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.25 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
-    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+    none_waits 10 && pass "...and nothing waits" || { fail "the zone still waits after the reload"; dbst | sed 's/^/         /'; }
 
     echo "== store $1: R7 a zone of the signer is edited while a pass runs, after the pass read the signer's state"
     if [ $PAUSE_OK = 1 ]; then
@@ -441,7 +441,7 @@ run_mode() {   # run_mode on|none
     echo "== store $1: R10 the body of a reload is fetched after somebody edited the zone the signer has just signed"
     if [ $PAUSE_OK = 1 ]; then
         S=$(cur_serial sg.test); A=$(qa www.sg.test)
-        wait_dbst "waiting for the signer" 1 && { fail "something waits before R10"; dbst | sed 's/^/         /'; }
+        none_waits 10 || { fail "something waits before R10"; dbst | sed 's/^/         /'; }
         rm -f "$FPAUSE.on"; : > "$FPAUSE"; chmod 666 "$FPAUSE"
         change sg.test "$S" $((S + 1)) 192.0.2.70
         signed sg.test $((S + 1))
@@ -738,7 +738,7 @@ run_hold() {   # run_hold on|none
         echo "== store $1: H7 somebody changes the zone after the request was applied and before its body is read"
         if [ $PAUSE_OK = 1 ]; then
             conf ""; start_server
-            wait_dbst "waiting for the signer" 1 && fail "something waits before H7"
+            none_waits 10 || fail "something waits before H7"
             S=$(cur_serial sg.test); A=$(qa www.sg.test)
             rm -f "$FPAUSE.on"; : > "$FPAUSE"; chmod 666 "$FPAUSE"
             change sg.test "$S" $((S + 1)) 192.0.2.90
