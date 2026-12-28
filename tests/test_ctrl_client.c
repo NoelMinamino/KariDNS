@@ -813,6 +813,26 @@ static void beside_serve(void) {
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);                /* what is there now is whole, and the right one */
 }
 
+/* Two `rotate` at once, for two servers: the other one is about to store the next key when this one has read client.key.  Both use the same */
+static void two_rotations(void) {
+    static client_t cl;
+    char args[300];
+    uint8_t next[32];
+    (void)z("quota");
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && flock(cl.dir, LOCK_EX) == 0);
+    snprintf(args, sizeof(args), "rotate --server ns1 --state-dir %s", g_dir);
+    proc_t p = begin(args);
+    usleep(500000);
+    CHECK(ctl_rand(cl.key.next, 32) == CTL_OK);
+    memcpy(next, cl.key.next, 32);
+    cl.key.have_next = true;
+    CHECK(cl_key_save(&cl) == CL_OK && flock(cl.dir, LOCK_UN) == 0);
+    WANT(end(&p) == 0 && strstr(R.out, "Rotated: ns1"));
+    CHECK(cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && memcmp(cl.key.seed, next, 32) == 0);
+    cl_free(&cl);
+    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
+}
+
 static void rotate_own_key(void) {
     static char before[10000], after[10000], key[200];
     read_file("servers/ns1", before, sizeof(before));
@@ -869,6 +889,7 @@ static void rotate_own_key(void) {
     CHECK(strncmp(z("peer web1"), "0 1 ", 4) == 0);
     read_file("client.key", key, sizeof(key));
     CHECK(key[5] == 0);
+    two_rotations();
     /* the server is in the middle of its own rotation */
     (void)z("quota");
     (void)z("rotate");
