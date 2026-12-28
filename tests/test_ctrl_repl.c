@@ -1054,6 +1054,14 @@ static void places(void) {
     fetch_end(&x);
     usleep(1100000);
     CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK && fetch(&y, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+    /* a peer without a free place does not learn that there is a batch of a feed that is not its own: the answer is the one for an id that nobody has */
+    plan_of(0, 0, "two", 9, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(9, 1, 1009);
+    turn();
+    memcpy(b, got(0, CTL_T_BATCH, NULL), 48);
+    CHECK(fetch(&z, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_ERR_BUSY);
+    CHECK(fetch(&z, 1, REPL_OBJ_BATCH, b, CHUNK) == CTL_ERR_NOT_FOUND && fetch(&z, 1, REPL_OBJ_BATCH, root, CHUNK) == CTL_ERR_NOT_FOUND);
     fetch_end(&x);
     fetch_end(&y);
     /* two batches of 1 MB, of 3 in all: one peer does not hold both, and there is room for another one */

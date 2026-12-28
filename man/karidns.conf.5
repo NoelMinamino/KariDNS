@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2217,11 +2217,13 @@ view's source have been read once; a database that is away afterwards changes
 nothing, and the zones of one transaction arrive together. If the loader or the
 server ends in the middle of the changes of a database, there is no whole list
 before the database has been read again, also after a restart. The same holds
-after every restart while a view has the root zone from a database, which the
-zone store cannot keep. The log has a line when a feed has its first whole list
-(\fB[CTRL] feed 'customers' has its first complete set\fR), and a warning when
-there was none for a minute, with the reason (\fBctrl.feed.incomplete\fR, error
-codes).
+after every restart while a view has a zone from a database whose name has more
+than 255 characters when it is written out (an octet that is no letter, digit or
+hyphen can take four, as in \fB\e001\fR), which the zone store cannot keep. The
+root zone is not read from a database, so it is in no such list. The log has a
+line when a feed has its first whole list (\fB[CTRL] feed 'customers' has its
+first complete set\fR), and a warning when there was none for a minute, with the
+reason (\fBctrl.feed.incomplete\fR, error codes).
 .IP \(bu 2
 \fBSpace:\fR \fBkaridns\-ctrl\fR packs the zones that are asked for in the
 directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth

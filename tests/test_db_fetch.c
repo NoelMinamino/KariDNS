@@ -587,9 +587,18 @@ static void batch_over(int fd, kdb_enc_t *e, ch_t *mc, uint64_t id, uint32_t zon
     while (ch_next(mc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {}
     CHECK(m.type == KDB_T_BATCH_RESULT);
 }
+/* The lock of the registry is not held by this thread: whoever hears of a zone can take memory for all of them, and a commit of a zone would wait for that.  (Another thread has it for a moment now and then) */
+static bool registry_free(void) {
+    for (int i = 0; i < 2000; i++) {
+        if (pthread_mutex_trylock(&g_zone_db_rebuild_lock) == 0) return pthread_mutex_unlock(&g_zone_db_rebuild_lock) == 0;
+        usleep(1000);
+    }
+    return false;
+}
 typedef struct { int n, there, never; bool r, s, other; } feed_seen_t;
 static void feed_see(void *ud, const char *zone, bool there, uint64_t key, uint64_t loc) {
     feed_seen_t *const w = ud;
+    CHECK(registry_free());
     w->n++;
     w->there += there;
     w->never += !there && key == DBREG_FEED_NEVER;
