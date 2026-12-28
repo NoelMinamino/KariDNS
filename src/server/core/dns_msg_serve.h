@@ -82,7 +82,8 @@ typedef struct {
   compress_ctx_t *cc;
   bool qlog_enabled;
   uint32_t eff_max_qps;
-  bool blackhole_on;                 /* the configuration in force has options { blackhole } */
+  bool blackhole_on;                 /* cfg has options { blackhole } */
+  const server_config_t *cfg;        /* the configuration that was in force then: only compared */
   _Atomic uint64_t *updates_refused; /* DNS over TLS: counts the updates that were not done because their connection has too many */
   uint16_t tls_version;              /* DNS over TLS: of the connection, 0x0303 or 0x0304 */
   bool tls_dot;                      /* ... whether its client has said ALPN "dot", */
@@ -130,8 +131,7 @@ static inline bool msg_task(async_io_task_t *task, const msg_peer_t *peer, const
 
 /* options { blackhole } for a connection that was there before the list was, or before the client was in it: BIND 9.20 looks at each request as well (lib/ns/client.c ns__client_request()), and closes the
  * connection.  In a read section */
-static inline bool msg_blackholed(const msg_peer_t *peer) {
-  const server_config_t *const c = acquire_config_snapshot();
+static inline bool msg_blackholed(const server_config_t *c, const msg_peer_t *peer) {
   aml_subject_t s;
   aml_subject_from_sockaddr(&s, &peer->client_addr, NULL);
   return c && c->blackhole && aml_allows(c->blackhole, &s);
@@ -201,7 +201,9 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
   bool has_edns = edns.present;
   bool dnssec_ok = edns.dnssec_ok;
   rcu_reader_enter(ctx);
-  if (__builtin_expect(env->blackhole_on, 0) && !resumed && msg_blackholed(peer)) {      /* (as over UDP: nothing is said, logged or counted) */
+  zone_db_snapshot_t *snap = acquire_zone_snapshot();
+  server_config_t *cfg = snapshot_config(snap);          /* (the rules for this request, all of them) */
+  if (__builtin_expect(env->blackhole_on || cfg != env->cfg, 0) && !resumed && msg_blackholed(cfg, peer)) {      /* (as over UDP: nothing is said, logged or counted) */
     rcu_reader_exit(ctx);
     return MSG_CLOSE;
   }
@@ -216,8 +218,6 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                        peer->has_server_addr, tap_proto);
   }
 
-  zone_db_snapshot_t *snap = acquire_zone_snapshot();
-  server_config_t *cfg = acquire_config_snapshot();
   /* the view of the request (a view whose match-clients has a `key` is matched with the TSIG key, select_view_req()); xfr_tsig is the
    * check of the TSIG against that view's key ring when it was made, so the transfer below does not verify the MAC twice */
   tsig_request_t xfr_tsig;
@@ -383,7 +383,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         .entry = entry, .elem = entry ? NULL : xfr_el, .await = db_ingest_xfr_await, .store_zone = of_store ? zref_name(&xfr_zr) : NULL, .await_zone = db_ingest_xfr_await_zone,
         .view_name = entry ? NULL : xfr_zr.hview ? xfr_zr.hview : xfr_view->name, .acl_view = xfr_view->name, .recheck_acl = !entry && xfr_recheck,
         .cert = is_tls ? env->cert : (xfr_cert_t){ 0 },
-        .limit = out_limit, .idle_out_secs = out_eff.xfer_idle_out, .time_out_secs = out_eff.xfer_time_out, .snap = snap,
+        .limit = out_limit, .idle_out_secs = out_eff.xfer_idle_out, .time_out_secs = out_eff.xfer_time_out, .snap = snap, .rules_gen = cfg ? cfg->rules_gen : 0,
       };
       const bool way = !is_tls || env->xfr_channel(env->xfr_arg, &xr.out);
       xfr_deny = way ? xfr_out_start(&xr) : XD_CHANNELS;
@@ -484,7 +484,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     tsig_request_t route_tsig;   /* as in udp_one() */
     bool route_tsig_done;
     (void)client_ip_note(&peer->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
-    route.view = select_view_req(snap, acquire_config_snapshot(), peer->client_ip, &peer->server_addr, msg, msg_len, no_tsig, &route_tsig, &route_tsig_done);
+    route.view = select_view_req(snap, cfg, peer->client_ip, &peer->server_addr, msg, msg_len, no_tsig, &route_tsig, &route_tsig_done);
     route.tsig = route_tsig_done ? &route_tsig : NULL;
     route.pre = &pre;
     route.no_tsig = no_tsig;
@@ -713,7 +713,6 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       submit_unanswered_log(res_len, peer->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
     }
     /* the configuration is read in the read section only (config_standby_reap()) */
-    server_config_t *cfg = acquire_config_snapshot();
     bool reuse = is_tls || (cfg && cfg->tcp_connection_reuse);      /* (RFC 7858 §3.4: a TLS connection is not closed after each answer) */
     release_config_snapshot(cfg);
     /* H2: the answer is in this worker's res_buf and nothing below reads the zone data or the configuration: outside the read section */

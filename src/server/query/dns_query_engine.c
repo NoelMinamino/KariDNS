@@ -599,7 +599,7 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
     }
     if (!sib_entry && !t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target)) t_resolve_sibling_glue = true;
     if (sib_entry) {
-      zone_version_t *sib_arena = atomic_load_explicit(&sib_entry->rcu.active, memory_order_acquire);
+      zone_version_t *sib_arena = zone_version_for(sib_entry, sib_ctx->cfg);
       const zone_image_t *sib = sib_arena ? sib_arena->image : NULL;
       if (sib != img || (!t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target))) t_resolve_sibling_glue = true; /* C1: the answer depends on another zone's version: not cached */
       /* allow-query of the sibling zone: no glue from a zone this client may not query */
@@ -2064,7 +2064,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         }
         if (zx == ZX_STALE) t_resolve_xzone_stale = true;
         *db_entry_ptr = new_db_entry;
-        *current_zone_ptr = atomic_load_explicit(&new_db_entry->rcu.active, memory_order_acquire);
+        *current_zone_ptr = zone_version_for(new_db_entry, cfg);
         t_resolve_crossed_zone = true;
         /* whether the client's ECS counts is said by ecs-trusted-resolvers of the zone that answers, as if it had been asked for by name (RFC 7871 §7.1.3 leaves whom to trust to the operator) */
         const zone_version_t *const nv = *current_zone_ptr;
@@ -5121,7 +5121,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   if (db_entry) {
-    current_zone = atomic_load_explicit(&db_entry->rcu.active, memory_order_acquire);
+    current_zone = zone_version_for(db_entry, cfg);
   }
   compress_ctx_init_packet(comp_ctx);
 
@@ -5737,7 +5737,7 @@ int process_dns_query_cap_routed(const uint8_t *req, size_t req_len, uint8_t *re
                                  const char *client_ip, compress_ctx_t *comp_ctx,
                                  bool is_tcp, const rate_limit_config_t **out_rrl_cfg,
                                  zone_db_snapshot_t *snap, const query_route_t *route) {
-  server_config_t *cfg = acquire_config_snapshot();
+  server_config_t *cfg = snapshot_config(snap);
   zone_db_entry_t *matched_entry = NULL;
   int ret = process_dns_query_impl_cap_routed(req, req_len, res, max_res_len, res_cap, qname, qtype,
                                               client_ip, comp_ctx, is_tcp, out_rrl_cfg, snap, cfg, &matched_entry,
@@ -5759,7 +5759,7 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
                              compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry, bool can_wait) {
   *entry = NULL;
   if (!snap || req_len < DNS_HEADER_SIZE) return 0;
-  server_config_t *cfg = acquire_config_snapshot();
+  server_config_t *cfg = snapshot_config(snap);
   tsig_request_t tsig;
   query_route_t route;
   zref_t pel;
@@ -5769,8 +5769,10 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
     release_config_snapshot(cfg);
     return DNS_UPDATE_NO_ZONE;
   }
+  update_judged_by(cfg);
   const int ret = process_dns_query_impl_cap_routed(req, req_len, res, max_res_len, res_cap, qname, qtype, client_ip, comp_ctx, is_tcp, out_rrl_cfg, snap, cfg, NULL, &route, not_ready);
   release_config_snapshot(cfg);
+  if (update_rules_changed() && can_wait) return DNS_UPDATE_NO_ZONE;      /* (nothing was done: again, by the new rules) */
   *entry = route.entry;
   if (ret >= DNS_HEADER_SIZE) {
     record_observatory_response(route.entry, res[3] & 0x0F, 0);
@@ -5790,7 +5792,7 @@ int process_dns_not_ready_routed(const uint8_t *req, size_t req_len, uint8_t *re
                                  uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp,
                                  const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, const query_route_t *route,
                                  const zref_t *elem, bool probe) {
-  server_config_t *cfg = acquire_config_snapshot();
+  server_config_t *cfg = snapshot_config(snap);
   zone_db_entry_t *matched_entry = NULL;
   t_nr_probe = probe;
   int ret = process_dns_query_impl_cap_routed(req, req_len, res, max_res_len, res_cap, qname, qtype, client_ip, comp_ctx, is_tcp, out_rrl_cfg,
@@ -5822,7 +5824,7 @@ void dnstap_fill_query_zone(dnstap_event_meta_t *meta, const uint8_t *wire, size
      * message (its TSIG is checked against the query's MAC, which is not at hand) */
     tsig_request_t dtsig;
     bool dtsig_done;
-    server_config_t *dcfg = acquire_config_snapshot();
+    server_config_t *dcfg = snapshot_config(snap);
     view_snapshot_t *view = snap ? select_view_req(snap, dcfg, client_ip, meta->has_server_addr ? &meta->server_addr : NULL, (wire[2] & 0x80) ? NULL : wire, wire_len, false, &dtsig, &dtsig_done) : NULL;
     release_config_snapshot(dcfg);
     zone_db_entry_t *entry = view ? find_zone_in_view(view, qname) : NULL;

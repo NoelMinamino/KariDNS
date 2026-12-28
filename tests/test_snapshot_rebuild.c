@@ -66,6 +66,7 @@ void syslog(int priority, const char *format, ...) {
 }
 
 server_config_t *acquire_config_snapshot(void) {
+    if (t_config_next) return t_config_next;
     return atomic_load_explicit(&g_config_db.active, memory_order_acquire);
 }
 void release_config_snapshot(server_config_t *snap) { (void)snap; }
@@ -1617,6 +1618,127 @@ static void test_zone_read_pauses(void) {
     printf("  -> the pauses of a reload passed.\n");
 }
 
+/* 0.8: a reload publishes the zones and the configuration at one moment, with the new versions of the zones that stay; who reads by the configuration before gets the versions before.  When it fails, nothing
+ * has changed.  A catalog zone that lists a member no more loses it before the rules change */
+static zone_db_entry_t *g_rf_stay, *g_rf_same;
+static server_config_t *g_rf_old;
+static zone_version_t *g_rf_v1;
+static int g_rf_calls;
+static void *rf_other_thread(void *arg) {
+    *(server_config_t **)arg = acquire_config_snapshot();
+    return NULL;
+}
+static void *rf_try(void *arg);
+static bool rf_locked(zone_db_entry_t *e) {              /* (by this thread: another one looks) */
+    pthread_t t;
+    assert(pthread_create(&t, NULL, rf_try, e) == 0);
+    void *r;
+    pthread_join(t, &r);
+    return r == NULL;
+}
+static void *rf_try(void *arg) {
+    zone_db_entry_t *const e = arg;
+    if (pthread_mutex_trylock(&e->writer_lock) != 0) return NULL;
+    pthread_mutex_unlock(&e->writer_lock);
+    return e;
+}
+static uint32_t version_serial_of(const zone_version_t *v) {
+    zone_image_soa_t n;
+    const uint32_t rr = v && v->image ? zone_image_apex_soa(v->image) : ZONE_IMAGE_NONE;
+    return rr != ZONE_IMAGE_NONE && zone_image_soa(v->image, rr, NULL, 0, NULL, 0, &n) == 0 ? n.serial : 0;
+}
+static bool rf_has(const zone_db_snapshot_t *s, const char *name) { return snapshot_get_zone((zone_db_snapshot_t *)(uintptr_t)s, name) != NULL; }
+static void rf_read(void) {                              /* the new zones are read, nothing is in force */
+    server_config_t *other = NULL;
+    pthread_t t;
+    assert(pthread_create(&t, NULL, rf_other_thread, &other) == 0);
+    pthread_join(t, NULL);
+    assert(other == g_rf_old && acquire_config_snapshot() != g_rf_old);      /* (this thread builds for the new one) */
+    assert(snapshot_config(acquire_zone_snapshot()) == g_rf_old);
+}
+static void rf_in_force(server_config_t *cfg, bool published) {
+    zone_db_snapshot_t *const s = acquire_zone_snapshot();
+    g_rf_calls++;
+    assert(atomic_load(&g_config_db.active) == g_rf_old);
+    zone_version_t *const v = atomic_load(&g_rf_stay->rcu.active);
+    if (!published) {
+        assert(snapshot_config(s) == g_rf_old && rf_has(s, "rfgone.example.") && !rf_has(s, "rfnew.example."));
+        assert(!rf_has(s, "rfm1.example.") && rf_has(s, "rfm2.example."));      /* (what the catalog lists no more is gone, the rules are the old ones) */
+        assert(v == g_rf_v1 && rf_locked(g_rf_stay) && !rf_locked(g_rf_same));
+        return;
+    }
+    assert(snapshot_config(s) == cfg && !rf_has(s, "rfgone.example.") && nz_serial(s, "rfnew.example.") == 1);
+    assert(v != g_rf_v1 && version_serial_of(v) == 2);
+    assert(zone_version_for(g_rf_stay, g_rf_old) == g_rf_v1 && version_serial_of(g_rf_v1) == 1);
+    assert(zone_version_for(g_rf_stay, cfg) == v && zone_version_for(g_rf_stay, NULL) == v);
+    atomic_store(&g_config_db.active, cfg);
+}
+static void rf_same_text(server_config_t *cfg, bool published) {
+    if (published) atomic_store(&g_config_db.active, cfg);
+    else assert(g_rf_stay->serial == 2 && !rf_locked(g_rf_stay));
+}
+static void test_reload_in_force(void) {
+    printf("[TEST] Snapshot rebuild: a reload puts the zones and the rules in force at one moment...\n");
+    #define RF(n) "zone \"" n ".example\" { type master; file \"%s/" n ".zone\"; };\n"
+    #define RFCAT "zone \"rfcat.example\" { type master; file \"%s/rfcat.zone\"; catalog-zone yes; masters { 192.0.2.9; }; };\n"
+    #define RFCATZ(s, m) "$ORIGIN rfcat.example.\n$TTL 60\n@ IN SOA ns h " s " 7200 3600 1209600 60\n@ IN NS ns\nversion IN TXT \"2\"\n" m "b.zones IN PTR rfm2.example.\n"
+    static const char *const z[] = { "rfstay", "rfsame", "rfgone", "rfnew", "rfbad" };
+    char f[40], d[40];
+    for (size_t i = 0; i < sizeof(z) / sizeof(z[0]); i++) {
+        snprintf(f, sizeof(f), "%s.zone", z[i]);
+        snprintf(d, sizeof(d), "%s.example.", z[i]);
+        zone_with_serial(f, d, 1);
+    }
+    wfile("rfcat.zone", RFCATZ("1", "a.zones IN PTR rfm1.example.\n"));
+    server_config_t *const a = load_conf("view \"v\" { match-clients { any; };\n" RF("rfstay") RF("rfsame") RF("rfgone") RF("rfbad") RFCAT "};\n", g_dir, g_dir, g_dir, g_dir, g_dir);
+    server_config_t *const b = load_conf("view \"v\" { match-clients { any; };\n" RF("rfstay") RF("rfsame") RF("rfnew") RF("rfbad") RFCAT "};\n", g_dir, g_dir, g_dir, g_dir, g_dir);
+    assert(a->text_hash != 0 && a->text_hash != b->text_hash);
+    a->generation = 101; a->rules_gen = 11;
+    b->generation = 102; b->rules_gen = 12;
+    zone_db_snapshot_t *s = build(a, false);
+    assert(s->cfg == a && rf_has(s, "rfm1.example.") && rf_has(s, "rfm2.example."));
+    g_rf_old = a;
+    g_rf_stay = snapshot_get_zone(s, "rfstay.example.");
+    g_rf_same = snapshot_get_zone(s, "rfsame.example.");
+    zone_db_entry_t *const bad = snapshot_get_zone(s, "rfbad.example.");
+    g_rf_v1 = atomic_load(&g_rf_stay->rcu.active);
+    zone_version_t *const bad_v1 = atomic_load(&bad->rcu.active);
+    release_zone_snapshot(s);
+    zone_with_serial("rfstay.zone", "rfstay.example.", 2);
+    wfile("rfbad.zone", "$ORIGIN rfbad.example.\n@ IN SOA ns h 2 2 3 4 5\nwww IN A\n");
+    wfile("rfcat.zone", RFCATZ("2", ""));
+
+    /* the new configuration */
+    char failed[200];
+    atomic_store(&snapshot_test_zones_read_hook, rf_read);
+    assert(rebuild_zone_db_in_force(b, false, failed, sizeof(failed), rf_in_force, true) == 1);
+    atomic_store(&snapshot_test_zones_read_hook, NULL);
+    assert(g_rf_calls == 2 && strstr(failed, "rfbad.example") && !strchr(failed, ','));      /* (each file is read once) */
+    assert(acquire_config_snapshot() == b && g_rf_stay->serial == 2 && g_rf_stay->ixfr_history.count == 1 && atomic_load(&g_rf_stay->notify_now));
+    assert(!rf_locked(g_rf_stay) && !rf_locked(bad) && atomic_load(&bad->rcu.active) == bad_v1);      /* (a file with an error: the zone keeps its data) */
+    s = acquire_retained_zone_snapshot();
+    assert(snapshot_get_zone(s, "rfstay.example.") == g_rf_stay && s->cfg == b && !rf_has(s, "rfm1.example.") && rf_has(s, "rfm2.example."));
+    release_zone_snapshot(s);
+    rb_settle();
+    assert(zone_version_for(g_rf_stay, b) == atomic_load(&g_rf_stay->rcu.active));
+
+    /* the same text: the zones that stay are read when the configuration is in force, one after the other */
+    server_config_t *const c = load_conf("view \"v\" { match-clients { any; };\n" RF("rfstay") RF("rfsame") RF("rfnew") RF("rfbad") RFCAT "};\n", g_dir, g_dir, g_dir, g_dir, g_dir);
+    assert(c->text_hash == b->text_hash);
+    c->generation = 103; c->rules_gen = 12;
+    zone_with_serial("rfstay.zone", "rfstay.example.", 3);
+    zone_with_serial("rfbad.zone", "rfbad.example.", 3);
+    assert(rebuild_zone_db_in_force(c, false, failed, sizeof(failed), rf_same_text, false) == 0);
+    assert(acquire_config_snapshot() == c && g_rf_stay->serial == 3 && bad->serial == 3);
+    s = acquire_retained_zone_snapshot();
+    assert(s->cfg == c);
+    release_zone_snapshot(s);
+    #undef RFCATZ
+    #undef RFCAT
+    #undef RF
+    printf("  -> zones and rules in force together passed.\n");
+}
+
 /* batch 8: zone { in-view "a"; } -- the referencing view holds the entry of the owner view (BIND bin/named/server.c configure_zone() adds the zone
  * object of the other view with dns_view_addzone()).  The snapshot has one zone_db_entry_t, in two views; it ticks and is listed once. */
 static void test_snapshot_in_view(void) {
@@ -2359,6 +2481,7 @@ int main(void) {
     test_ixfr_history_reload();
     test_new_zones_read_before_lock();
     test_zone_read_pauses();
+    test_reload_in_force();
     test_snapshot_rebuild_sibling_glue();
     test_snapshot_retain_release_and_gc();
     test_lookup_across_views_multi();

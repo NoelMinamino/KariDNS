@@ -190,14 +190,16 @@ of them, the server logs a warning that names it, and \fBkarictl\fR shows it as
 \fBOK (restart needed for: ...)\fR.
 .IP \(bu 2
 A reload that cannot be applied (the file cannot be read, a configuration error,
-a log file that cannot be opened) keeps the running configuration. A reload
-whose zone files fail to load applies the configuration; a zone that was loaded
-before goes on answering with its old version, one that was never loaded answers
-SERVFAIL, and the failed zones are logged. If a thread still reads the
-configuration before the last one after the wait for it (1 to 5 seconds, see
-"Reloads and long readers"), the reload is postponed and tried again every
-second until it runs. \fBSIGHUP\fR signals that arrive while a reload is running
-are merged into one reload.
+a log file that cannot be opened) keeps the running configuration. The rules and
+the zones of the new configuration come into force together, when the new zones
+have been read: until then every request is answered from the zones and by the
+rules of before. A reload whose zone files fail to load applies the
+configuration; a zone that was loaded before goes on answering with its old
+version, one that was never loaded answers SERVFAIL, and the failed zones are
+logged. If a thread still reads the configuration before the last one after the
+wait for it (1 to 5 seconds, see "Reloads and long readers"), the reload is
+postponed and tried again every second until it runs. \fBSIGHUP\fR signals that
+arrive while a reload is running are merged into one reload.
 .SS Top-level statements
 .TS
 lbw(35) lbw(36)

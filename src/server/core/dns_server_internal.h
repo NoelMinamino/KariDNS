@@ -426,6 +426,7 @@ typedef struct {
   int active_fd;
   int n_tx;                          /* answers in the batch of datagrams to send */
   bool qlog_enabled, rlog_enabled, blackhole_on;
+  const server_config_t *cfg;    /* what blackhole_on was read from: a request that is judged by another one looks itself */
   uint32_t eff_max_qps;
   /* parking (park == NULL: this worker never parks) */
   struct park_table *park;
@@ -625,6 +626,11 @@ struct zone_x_s {
   _Atomic uint64_t prev_bytes;                  /* 0 = no prev */
   _Atomic(time_t) prev_deadline;                /* when the control thread's tick drops prev */
   _Atomic uint32_t prev_serial, rb_serial, rb_from;
+  /* 0.8: a reload that changed the configuration and the data of the zone (zone_version_for()): who still reads by a configuration with a smaller rules_gen gets gate_old, the version before.  Written
+   * before `gated` of the entry is set; gate_old lives as long as those configurations do */
+  _Atomic(zone_version_t *) gate_old;
+  _Atomic uint64_t gate_gen;                    /* (written after gate_old) */
+  uint64_t read_gen;                            /* (the control thread) server_config_t.generation of the reload that has read the file before it put the configuration in force */
   uint32_t ixfr_tags;                           /* (ixfr_history.lock) the tag definitions of the configuration that count for the zone, as a number (ixfr_tags_now()): 0 = none do, IXFR_TAGS_UNKNOWN = a secondary may have others.  See ixfr_tags_seen() */
 };
 struct zone_db_entry_s {
@@ -659,6 +665,7 @@ struct zone_db_entry_s {
   /* 0.7: the stored copy of this secondary has not been looked at yet: the tick does not refresh it (no serial-0 AXFR before the restore decided, no
    * transfer whose N+1 a later restore would overwrite with N).  Set at creation only when a restore will run (zone_restore_pending_mark()), cleared on every way out of the restore */
   _Atomic bool restore_pending;
+  _Atomic bool gated;             /* 0.8: gate_gen and gate_old of the extension are to be looked at (zone_version_for()) */
   uint8_t xfr_origin;             /* 0.7: where the active version of a secondary came from (XFR_ORIGIN_*), written under writer_lock */
   zone_rcu_t rcu;
   pthread_mutex_t writer_lock;
@@ -736,6 +743,16 @@ static inline uint64_t zone_ctr_get(const zone_db_entry_t *e, int k) {
   if (!x) return c;
   if (((c >> 31) & 1u) != (carry & 1u)) carry++;
   return ((uint64_t)carry << 31) | (c & 0x7FFFFFFFu);
+}
+/* 0.8: the published version of the zone for a request that is judged by cfg (snapshot_config()): the data and the rules of one configuration.  A reload that changes both puts them in force at one moment:
+ * the new version is in place just before the new configuration is, and is not for those who read by the one before. */
+static inline zone_version_t *zone_version_for(const zone_db_entry_t *e, const server_config_t *cfg) {
+  zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+  if (__builtin_expect(atomic_load_explicit(&e->gated, memory_order_relaxed), 0) && cfg) {      /* (set before the version that was read here was) */
+    const zone_x_t *const x = zone_xr(e);
+    if (cfg->rules_gen < atomic_load_explicit(&x->gate_gen, memory_order_acquire)) return atomic_load_explicit(&x->gate_old, memory_order_relaxed);
+  }
+  return v;
 }
 /* the 32-bit counter the cache manager folds into the frequency (low 32 bits of the total) */
 static inline uint32_t zone_queries32(const zone_db_entry_t *e) { return atomic_load_explicit(&e->ctr[ZCTR_QUERIES], memory_order_relaxed); }
@@ -1190,6 +1207,9 @@ typedef struct zone_db_snapshot {
    * generation, so the two together name one configuration (dbreg_config_hides_locked()) */
   const void *built_cfg;
   uint64_t built_gen;
+  /* 0.8: the configuration whose zones these are, read with snapshot_config() by whoever took the snapshot in the same read section: the zones and the rules come into force together.  Set before the
+   * snapshot is published.  NULL: none is known (a test's snapshot) */
+  server_config_t *cfg;
 } zone_db_snapshot_t;
 
 /* A long walk over every zone (a rebuild at a million zones, the glue refresh, the registry walks of the ingest thread)
@@ -1337,6 +1357,11 @@ void server_responses_get(uint64_t resp[16], uint64_t unzoned[16], uint64_t *tcp
 extern _Atomic uint64_t g_xfer_failed_total;
 
 server_config_t *acquire_config_snapshot(void);
+/* the control thread, while it builds the zones of a configuration that is not in force yet: acquire_config_snapshot() is that one for it (dns_snapshot_rcu.c) */
+extern _Thread_local server_config_t *t_config_next;
+/* 0.8: the configuration of the zones of snap: every rule for a request is looked up in it, never in the one in force now, which can be the next one already (a zone that this one does not have any more
+ * would be anybody's).  Only in the read section in which snap was taken from acquire_zone_snapshot(): a snapshot that is retained outlives its configuration */
+static inline server_config_t *snapshot_config(const zone_db_snapshot_t *snap) { return snap && snap->cfg ? snap->cfg : acquire_config_snapshot(); }
 /* 退いた設定 (standby) を、読み手が全員抜けていれば解放する。wait なら最大 10 秒待つ。
  * 解放した (または解放するものが無い) とき true。制御スレッド専用 */
 bool config_standby_reap(bool wait);

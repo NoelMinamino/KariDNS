@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -831,7 +831,12 @@ for the control thread meanwhile; without queries, and at the start, nothing
 pauses. (The queries count as there always while a client of DNS over TLS is
 connected and with \fBudp\-receive frontend;\fR.) A zone that a query waits for
 is built without pauses. \fBkarictl\fR waits 60 seconds for the answer to a
-reload (\fB\-t\fR); the reload goes on when it has given up.
+reload (\fB\-t\fR); the reload goes on when it has given up. When the text of
+the configuration has changed (an include counts), the zone files that differ
+from what is served are read before the new configuration comes into force as
+well, so that new data is never served by old rules, nor old data by new ones:
+until then the server has two versions of those zones in memory, and a dynamic
+update of one of them waits and is judged by the new rules.
 .PP
 \fBReloads and long readers.\fR A reload (\fBkarictl reload\fR, \fBreconfig\fR,
 \fBSIGHUP\fR), a database batch and a dynamic UPDATE replace zone versions and

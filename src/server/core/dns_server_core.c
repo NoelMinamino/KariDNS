@@ -116,6 +116,7 @@ _Static_assert(KARIDNS_LISTEN_MAX == MAX_BIND_ADDRS, "the parser's limit on list
 config_rcu_t g_config_db;
 
 server_config_t *acquire_config_snapshot(void) {
+  if (__builtin_expect(t_config_next != NULL, 0)) return t_config_next;
   return atomic_load_explicit(&g_config_db.active, memory_order_acquire);
 }
 
@@ -3691,7 +3692,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       int res_len = process_dns_query_cap(task.req_buf, task.req_len, res_buf, max_res,
                                           UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t),
                                           task.qname, task.qtype, task.client_ip,
-                                      &thread_compress_ctx, false, &rrl_cfg, task.snap);
+                                      &thread_compress_ctx, false, &rrl_cfg, acquire_zone_snapshot());      /* (not task.snap: a reload may have come since, and its rules are not for the zones of before) */
       free(task.req_buf);
 
       // rrl_cfg は設定の中を指し、submit_response_log() も設定を読むので、応答を組み立てるまで読み取り区間を保つ。
@@ -3715,7 +3716,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
 
       int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
                                       task.qname, task.qtype, task.client_ip,
-                                      &thread_compress_ctx, true, NULL, task.snap);
+                                      &thread_compress_ctx, true, NULL, acquire_zone_snapshot());
 
       if (task.is_tls) edns_resp_transport(false, false);
       free(task.req_buf);
@@ -4006,21 +4007,19 @@ STATIC_TEST void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_con
 
 /* Is the peer sa (sockaddr_in / sockaddr_in6) matched by options { blackhole }?  Reads the list from the current configuration snapshot
  * (a reload that adds or removes it applies at once); the list is a plain aml_t, so there is no allocation. */
-static bool blackhole_drops_in(const void *sa) {         /* (the caller is in a read section: udp_one()) */
+static bool blackhole_drops_in(const server_config_t *cfg, const void *sa) {         /* (the caller is in a read section: udp_one()) */
   bool drop = false;
-  server_config_t *cfg = acquire_config_snapshot();
   if (cfg && cfg->blackhole) {
     aml_subject_t subj;
     aml_subject_from_sockaddr(&subj, sa, NULL);
     drop = aml_allows(cfg->blackhole, &subj);
   }
-  release_config_snapshot(cfg);
   return drop;
 }
 
 static bool blackhole_drops(worker_ctx_t *ctx, const void *sa) {
   rcu_reader_enter(ctx);
-  const bool drop = blackhole_drops_in(sa);
+  const bool drop = blackhole_drops_in(acquire_config_snapshot(), sa);
   rcu_reader_exit(ctx);
   return drop;
 }
@@ -4359,14 +4358,16 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
   worker_ctx_t *ctx = w->ctx;
   udp_batch_ctx_t *batch = w->batch;
   const int active_fd = w->active_fd;
-  const bool qlog_enabled = w->qlog_enabled, rlog_enabled = w->rlog_enabled, blackhole_on = w->blackhole_on;
+  const bool qlog_enabled = w->qlog_enabled, rlog_enabled = w->rlog_enabled;
   const uint32_t eff_max_qps = w->eff_max_qps;
             ipc_sockaddr_t *client_addr = &ipc_msg->client_addr;
 
             /* options { blackhole } (BIND 9.20 lib/ns/client.c: "dropped request: blackholed peer"; the list's first match for the
              * source address is not negated): dropped before anything else looks at the packet, the response cache and the logs included,
              * and a NOTIFY answer from such an address is not passed on either.  No allocation: the subject lives on the stack. */
-            if (__builtin_expect(blackhole_on, 0) && blackhole_drops_in(client_addr)) return;
+            zone_db_snapshot_t *snap = acquire_zone_snapshot();
+            server_config_t *const cfg = snapshot_config(snap);      /* (the rules for this request, all of them) */
+            if (__builtin_expect(w->blackhole_on || cfg != w->cfg, 0) && blackhole_drops_in(cfg, client_addr)) return;
 
             // クエリパケットの検証: QRビットが0(クエリ)であることを期待
             uint8_t flags = req_buf[2];
@@ -4380,7 +4381,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             }
 
             char client_ip[IP_TEXT_SIZE];
-            zone_db_snapshot_t *snap = acquire_zone_snapshot();
             /* audit L19: the text without sprintf (libc inet_ntop6() was a sixth of a worker for IPv6 clients), and the thread remembers it, so
              * the view, ACL, cookie and server lookups below get the address back without inet_pton() (dns_cidr.h ip_text_parse()) */
             (void)client_ip_text(client_addr, client_ip);
@@ -4451,7 +4451,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             query_route_t route;
             tsig_request_t route_tsig;   /* written only when a view with `match-clients { key ...; }` has checked the TSIG (select_view_req()) */
             bool route_tsig_done;
-            route.view = select_view_req(snap, acquire_config_snapshot(), client_ip, &ipc_msg->source_addr, req_buf, (size_t)payload_received, no_tsig, &route_tsig, &route_tsig_done);
+            route.view = select_view_req(snap, cfg, client_ip, &ipc_msg->source_addr, req_buf, (size_t)payload_received, no_tsig, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
             route.pre = &pre;
             route.no_tsig = no_tsig;
@@ -4560,7 +4560,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               task.has_edns = has_edns;
               task.dnssec_ok = dnssec_ok;
               task.question_end = question_end;
-              task.snap = acquire_zone_snapshot();
+              task.snap = snap;
               /* (0.7 #402: the zone's budget from now, the time the worker read it; the queue its reply takes, for the async replies' account) */
               task.deadline_ms = monotonic_ms() + (int64_t)async_zone_budget_ms(route.entry);
               task.rw = (int16_t)w->worker_idx;
@@ -5755,6 +5755,7 @@ worker_startup_success:;
     pass.qlog_enabled = qlog_enabled;
     pass.rlog_enabled = rlog_enabled;
     pass.blackhole_on = blackhole_on;
+    pass.cfg = active;
     pass.eff_max_qps = eff_max_qps;
     /* D-06 / RFC 7766 §6.2.3: 最初のメッセージまでの待ち時間と、メッセージ間の待ち時間 */
     uint32_t tcp_initial_ms = (active && active->tcp_initial_timeout > 0) ? active->tcp_initial_timeout : 10000;
@@ -5948,7 +5949,7 @@ process_tcp_client: ;
         bool client_closed = false;
         bool parked_out = false;        /* D1a: the request is parked: nothing more is read from this connection now */
         const msg_env_t env = { .ctx = ctx, .park = park_on ? &park : NULL, .park_timeout_ms = park_timeout_ms, .res_buf = tcp_res_buf, .cc = &thread_compress_ctx,
-                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .blackhole_on = blackhole_on, .kq = kq, .tcp = ctx_tcp };
+                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .blackhole_on = blackhole_on, .cfg = active, .kq = kq, .tcp = ctx_tcp };
 
         while (processed_queries < 16) {
           uint8_t *msg = NULL;
@@ -8186,6 +8187,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   g_config_db.config_a.generation = 1;
+  g_config_db.config_a.rules_gen = 1;
   /* 共有の応答キャッシュ: 起動時に 1 回だけ確保する (大きさの変更は再起動で反映) */
   if (g_config_db.config_a.response_cache_size > 0 &&
       response_cache_init(g_config_db.config_a.response_cache_size) == 0)

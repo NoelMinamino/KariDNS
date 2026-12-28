@@ -181,6 +181,7 @@ typedef struct {
   /* 0.7 H2: the zone was allowed by the view's and options' allow-transfer alone (its own settings were not known in the dispatch): after the wait the thread checks the zone's own ACL against the entry it
    * got (the client's view is acl_view), and answers REFUSED when it denies.  The client's address and key are the ones above. */
   bool recheck_acl;
+  uint64_t rules_gen;                          /* 0.8: server_config_t.rules_gen of the configuration that allowed the transfer */
   xfr_cert_t cert;          /* TLS: the client's certificate, for that check */
   char acl_view[KARIDNS_VIEW_NAME_MAX];
 } axfr_worker_args_t;
@@ -257,6 +258,7 @@ typedef struct {
   zone_db_entry_t *(*await_zone)(const char *zone, const char *view_name);
   const char *view_name, *acl_view;
   bool recheck_acl;
+  uint64_t rules_gen;                          /* 0.8: server_config_t.rules_gen of the configuration that allowed the transfer */
   xfr_cert_t cert;                             /* TLS */
   uint32_t limit, idle_out_secs, time_out_secs;     /* transfers-out, max-transfer-idle-out, max-transfer-time-out */
   zone_db_snapshot_t *snap;

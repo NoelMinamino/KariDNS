@@ -2322,14 +2322,19 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
  * keep_prev_secs >= 0 (a zone-file reload or a database install): the replaced version becomes the zone's prev for that long, unless the zone is
  * published with the very content it had (then the prev stays what it was: a second `reload` of an unchanged zone must not push the good version out);
  * 0 keeps none and drops the prev of an earlier publication.  < 0 (a dynamic UPDATE, a rollback): prev is not touched. */
+static void zone_published(zone_db_entry_t *entry, zone_version_t *old, zone_version_t *next, uint64_t epoch, int64_t keep_prev_secs, bool keep);
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs) {
   zone_version_t *old = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
-  /* B9a: a version with ALIAS RRs appears, changes or goes: the resolver thread looks for the targets again.  Read before the publish: the old version is retired by it. */
-  bool alias_touch = (next && next->image && (next->image->flags & ZONE_IMAGE_F_ALIAS)) || (old && old->image && (old->image->flags & ZONE_IMAGE_F_ALIAS));
-  bool first = atomic_load_explicit(&entry->publish_order, memory_order_relaxed) == 0;
   /* decided before the publish (the old version is still the active one, so nobody frees it meanwhile) */
   const bool keep = keep_prev_secs > 0 && old != next && old->heap && old->image && old->image->n_rrs > 0 && !version_same_image(old, next);
-  uint64_t epoch = rcu_writer_publish(&entry->rcu.active, next);
+  zone_published(entry, old, next, rcu_writer_publish(&entry->rcu.active, next), keep_prev_secs, keep);
+}
+
+/* next is in place of old, which nobody finds any more who enters a read section after `epoch` */
+static void zone_published(zone_db_entry_t *entry, zone_version_t *old, zone_version_t *next, uint64_t epoch, int64_t keep_prev_secs, bool keep) {
+  /* B9a: a version with ALIAS RRs appears, changes or goes: the resolver thread looks for the targets again.  Read first: the old version is retired below. */
+  bool alias_touch = (next && next->image && (next->image->flags & ZONE_IMAGE_F_ALIAS)) || (old && old->image && (old->image->flags & ZONE_IMAGE_F_ALIAS));
+  bool first = atomic_load_explicit(&entry->publish_order, memory_order_relaxed) == 0;
   atomic_store_explicit(&entry->publish_order,
                         atomic_fetch_add_explicit(&g_publish_counter, 1, memory_order_seq_cst) + 1,
                         memory_order_seq_cst);
@@ -2667,7 +2672,32 @@ static bool view_has_zone(const void *ud, const char *name) {
   return view_cfg_has((const view_config_t *)ud, name);
 }
 
+/* A zone file that was read, and what is left to do to serve it: zone_file_install() */
+typedef struct {
+  zone_db_entry_t *entry;            /* its writer_lock is held */
+  const zone_config_t *zcfg;
+  zone_version_t *old, *next;
+  bool was_loaded, keep;
+  uint32_t serial, refresh, retry, expire;
+  int64_t keep_prev;
+  int count;
+  struct stat st;
+  struct timespec t0;
+} zone_file_read_t;
+static reload_result_t zone_file_read(zone_db_entry_t *entry, zone_config_t *zcfg, zone_file_read_t *out);
+static void zone_file_served(const zone_file_read_t *r, uint64_t epoch);
+
 reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) {
+  zone_file_read_t r;
+  const reload_result_t rc = zone_file_read(entry, zcfg, &r);
+  if (rc != RELOAD_OK) return rc;
+  compute_ixfr_diff(entry, r.old, r.next);
+  zone_file_served(&r, rcu_writer_publish(&entry->rcu.active, r.next));
+  return RELOAD_OK;
+}
+
+/* RELOAD_OK: *out has the next version, nobody sees it yet, and the writer_lock of the entry is held.  Else the entry is as it was, and unlocked */
+static reload_result_t zone_file_read(zone_db_entry_t *entry, zone_config_t *zcfg, zone_file_read_t *out) {
   if (!entry || !zcfg || !zcfg->file) return RELOAD_ERR_FILE_READ;
   const char *file = zcfg->file;
   struct timespec t0;
@@ -2688,7 +2718,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   zone_arena_init(z_standby);
   /* R-21: 読み込み済みのゾーンの版が変わったら NOTIFY を送る (起動時の最初の読み込みでは送らない) */
   bool was_loaded = z_active->image && z_active->image->n_rrs > 0;
-  uint32_t old_serial = entry->serial, old_refresh = entry->refresh, old_retry = entry->retry, old_expire = entry->expire;
+  uint32_t serial = 0, refresh = 0, retry = 0, expire = 0;
 
   /* S4: 小さいゾーンに 64 KiB の最初のプールを持たせない。プールの使用量 (レコードのワイヤー形式の
    * 前処理など) はゾーンファイルの 0.6-1.2 倍ほど。足りなければ半分の大きさで足す (arena_alloc) */
@@ -2883,10 +2913,10 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       const dns_record_t *ref = zone_arena_reference_soa(z_standby, entry->domain);
       if (ref) {
           has_soa = true;
-          entry->serial = strtoul(ref->rdata[2], NULL, 10);
-          entry->refresh = parse_ttl_value(ref->rdata[3]);
-          entry->retry = parse_ttl_value(ref->rdata[4]);
-          entry->expire = parse_ttl_value(ref->rdata[5]);
+          serial = strtoul(ref->rdata[2], NULL, 10);
+          refresh = parse_ttl_value(ref->rdata[3]);
+          retry = parse_ttl_value(ref->rdata[4]);
+          expire = parse_ttl_value(ref->rdata[5]);
       }
   }
   if (!has_soa) {
@@ -2902,7 +2932,6 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       char cds_err[400];
       unsigned cds_dep = 0;
       if (zone_arena_check_cds(z_standby, entry->domain, &cds_dep, cds_err, sizeof(cds_err)) != 0) {
-          entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
           zone_arena_destroy(z_standby);
           pthread_mutex_unlock(&entry->writer_lock);
           syslog(LOG_ERR, "[Zone] (zone.load.parse) zone '%s' not loaded from '%s': %s", entry->domain, file, cds_err);
@@ -2915,8 +2944,6 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   /* S5 B-1: 応答を作る側が読むイメージ。公開の直前に 1 回だけ作る (クエリの経路では作らない) */
   z_standby->image = zone_image_freeze(z_standby, entry->domain);
   if (!z_standby->image) {
-      /* a zone that is not published keeps its serial and timers (the values above were taken from the new file) */
-      entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
       syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after reload for '%s'", entry->domain);
@@ -2929,7 +2956,6 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   zone_version_t *z_next = zone_version_new(z_standby);
   zone_arena_destroy(z_standby);
   if (!z_next) {
-      entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
       pthread_mutex_unlock(&entry->writer_lock);
       syslog(LOG_ERR, "[Zone] (zone.load.memory) Out of memory publishing the reloaded zone '%s'", entry->domain);
       return RELOAD_ERR_PARSE;
@@ -2950,9 +2976,23 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   const int64_t keep_prev = (zcfg->is_catalog || entry->is_secondary) ? -1 : (int64_t)veff.rollback_window;
   release_config_snapshot(active_cfg_prelink);
   rcu_aux_read_unlock();
+  *out = (zone_file_read_t){ .entry = entry, .zcfg = zcfg, .old = z_active, .next = z_next, .was_loaded = was_loaded, .serial = serial, .refresh = refresh, .retry = retry, .expire = expire,
+                             .keep_prev = keep_prev, .count = count, .st = root_st, .t0 = t0,
+                             .keep = keep_prev > 0 && z_active->heap && was_loaded && !version_same_image(z_active, z_next) };
+  return RELOAD_OK;
+}
 
-  compute_ixfr_diff(entry, z_active, z_next);
-  zone_publish_ex(entry, z_next, keep_prev);
+/* r->next is in place of r->old since `epoch`: the rest, and the lock is given back */
+static void zone_file_served(const zone_file_read_t *r, uint64_t epoch) {
+  zone_db_entry_t *const entry = r->entry;
+  const zone_config_t *const zcfg = r->zcfg;
+  const struct stat root_st = r->st;
+  const uint32_t old_serial = entry->serial;
+  entry->serial = r->serial;
+  entry->refresh = r->refresh;
+  entry->retry = r->retry;
+  entry->expire = r->expire;
+  zone_published(entry, r->old, r->next, epoch, r->keep_prev, r->keep);
   /* what skip_unchanged compares with is the mtime and size of the file that was read (root_st, the fstat() of that fd): a stat() of the
    * path now could see a file changed after the read and the change would never be reloaded.  (0 = fstat failed: never skipped.) */
   {
@@ -2974,16 +3014,16 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   {
     /* 0.7 M3, debug 1: what was read, how long it took, and whether the secondaries are told (RFC 1996 §4.5) */
     struct timespec t1;
+    const struct timespec t0 = r->t0;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     logev_post(LOGC_ZONELOAD, 1, NULL, 0, "[Zone] zone '%s' (view '%s') loaded from '%s' (%s format): %d record(s), serial %u (before: %u), %lld ms; %s", entry->domain,
-               zone_vname(entry), file, zext(zcfg)->file_format ? zext(zcfg)->file_format : "zone file", count, entry->serial,
+               zone_vname(entry), zcfg->file, zext(zcfg)->file_format ? zext(zcfg)->file_format : "zone file", r->count, entry->serial,
                old_serial, (long long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
-               !was_loaded ? "first load, no NOTIFY" : entry->is_secondary ? "a secondary's file, no NOTIFY"
+               !r->was_loaded ? "first load, no NOTIFY" : entry->is_secondary ? "a secondary's file, no NOTIFY"
                : entry->serial != old_serial ? "the serial changed: NOTIFY" : "same serial: no NOTIFY");
   }
   // RFC 1996 §4.5: プライマリのゾーンが変わったらセカンダリへ通知する
-  if (was_loaded && !entry->is_secondary && entry->serial != old_serial) notify_request_send(entry);
-  return RELOAD_OK;
+  if (r->was_loaded && !entry->is_secondary && entry->serial != old_serial) notify_request_send(entry);
 }
 
 /* ---- karictl rollback <zone> [<view>] [local] ---- */
@@ -8111,6 +8151,7 @@ static zone_db_snapshot_t *snap_clone_locked(const zone_db_snapshot_t *old) {
     ns->ixfr_history = old->ixfr_history;
     ns->built_cfg = old->built_cfg;
     ns->built_gen = old->built_gen;
+    ns->cfg = old->cfg;
     atomic_init(&ns->reader_count, 0);
     bool ok = true;
     for (size_t v = 0; v < old->view_count; v++) {
@@ -9344,6 +9385,9 @@ typedef struct {
 typedef struct {
     new_zone_t *a;
     size_t n, cap, next;
+    zone_file_read_t *gate;                                   /* the zones that stay and get other data: see below */
+    size_t ngate, capgate;
+    config_in_force_t in_force;                               /* NULL: the configuration is in force already */
 } new_zones_t;
 
 #ifdef KARIDNS_UNIT_TEST
@@ -9386,6 +9430,126 @@ listed:
     void (*hr)(void) = atomic_load_explicit(&snapshot_test_zones_read_hook, memory_order_acquire);
     if (hr) hr();
 #endif
+}
+
+/* ---- 0.8: the zones and the rules of a reload come into force together ----
+ * A request takes the snapshot, and with it the configuration that its zones belong to (snapshot_config()): who may ask, transfer, change or notify a zone is never looked up in another configuration
+ * than the zone itself.  So a reload publishes both at once, when the new zones have been read (seconds, when they are big): until then the old zones are served with the old rules.
+ * The zones that stay have one entry in both snapshots.  When the text of the configuration has changed, their files are read before the publication too, and what differs is kept back as `gate`: the
+ * new versions are put in place just before the snapshot is, and those who still read by the configuration before get the version before (zone_version_for()).  Their writer locks are held from the
+ * read to then: an update of such a zone waits, and is judged again by the new rules (handle_dynamic_update()).  That costs the memory of a second version of the zones whose content changes; with an
+ * unchanged configuration the rules are the same before and after, and the files are read one after the other after the publication, as ever. */
+_Thread_local server_config_t *t_config_next;
+
+static void failed_zone_note(char *failed, size_t failed_sz, const char *domain) {
+    if (!failed || failed_sz == 0) return;
+    size_t used = strlen(failed);
+    int w = snprintf(failed + used, failed_sz - used, "%s%s", used ? ", " : "", domain);
+    if (w < 0 || (size_t)w >= failed_sz - used) {
+        /* 入りきらない: 末尾を "..." にする */
+        if (failed_sz >= 4) memcpy(failed + failed_sz - 4, "...", 4);
+    }
+}
+
+static bool zone_is_primary_file(const zone_config_t *z) { return z->type && (strcmp(z->type, "master") == 0 || strcmp(z->type, "primary") == 0) && z->file; }
+
+static void zone_file_said(const zone_db_entry_t *entry, const zone_config_t *z, bool skip_unchanged);
+
+/* Does the reload read the file of this zone that stays?  (It says why not) */
+static bool zone_file_is_due(const zone_db_entry_t *entry, const zone_config_t *z, bool skip_unchanged) {
+    struct stat st;
+    if (skip_unchanged && stat_via_dir_cache(z->file, &st) == 0 && zone_file_is_loaded(entry, &st)) {
+        /* reconfig only: a full reload reads every zone file again (it also drops dynamic updates, RFC 2136
+         * changes are not written back) */
+        syslog(LOG_INFO, "[Config] zone '%s' file unchanged (mtime match), skipping reload", z->domain);
+        return false;
+    }
+    if (zone_rollback_keeps_file(entry, z->file)) {
+        /* karictl rollback: the file is the one whose data was rolled back; reading it again would bring that data back (reload <zone> force does) */
+        syslog(LOG_INFO, "[Config] zone '%s' was rolled back and its file is unchanged since, keeping the rolled-back version", z->domain);
+        return false;
+    }
+    zone_file_said(entry, z, skip_unchanged);
+    return true;
+}
+
+/* The files of the zones that stay, before the publication; what differs is a gate.  Returns how many could not be read (they keep their data) */
+static int stay_zones_read(server_config_t *cfg, bool skip_unchanged, new_zones_t *nz, char *failed, size_t failed_sz) {
+    int nfailed = 0;
+    size_t since_retire = 0;
+    zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+    for (view_config_t *v = snap ? cfg->views : NULL; v; v = v->next) {
+        const view_snapshot_t *vs = v->name ? snapshot_find_view(snap, v->name) : NULL;
+        for (zone_config_t *z = vs ? v->zones : NULL; z; z = z->next) {
+            if (!z->domain || !zone_is_primary_file(z)) continue;
+            rcu_aux_read_lock();
+            zone_db_entry_t *const entry = static_entry_to_keep(z, zdir_find_exact(vs, z->domain));
+            rcu_aux_read_unlock();                            /* (the snapshot holds the entry) */
+            zone_x_t *const x = entry ? zone_x_need(entry) : NULL;
+            if (!x) continue;
+            if (nz->ngate == nz->capgate) {
+                const size_t nc = nz->capgate ? nz->capgate * 2 : 16;
+                zone_file_read_t *const ng = realloc(nz->gate, nc * sizeof(*ng));
+                if (ng) {
+                    nz->gate = ng;
+                    nz->capgate = nc;
+                }
+            }
+            x->read_gen = cfg->generation;                    /* (one decision for each reload) */
+            if (!zone_file_is_due(entry, z, skip_unchanged)) continue;
+            zone_file_read_t *const r = nz->ngate < nz->capgate ? &nz->gate[nz->ngate] : NULL;
+            if (!r || zone_file_read(entry, z, r) != RELOAD_OK) {
+                if (!r) syslog(LOG_ERR, "[Zone] (zone.load.memory) Out of memory reloading zone '%s'", entry->domain);
+                nfailed++;
+                failed_zone_note(failed, failed_sz, z->domain);
+            } else if (version_same_image(r->old, r->next)) {      /* (nothing changes for anybody) */
+                zone_file_served(r, rcu_writer_publish(&entry->rcu.active, r->next));
+                if (++since_retire >= 1024) {
+                    zone_retire_process(true);
+                    since_retire = 0;
+                }
+            } else {
+                atomic_fetch_add_explicit(&entry->snapshot_refs, 1, memory_order_relaxed);
+                nz->ngate++;
+                /* what a catalog zone does not list any more goes now, while its members are judged by the old rules; what it lists has no data yet */
+                if (z->is_catalog) catalog_process_membership_of(entry, r->next, z, v->name);
+            }
+        }
+    }
+    release_zone_snapshot(snap);
+    return nfailed;
+}
+
+/* The new versions in place, for those who read by the new configuration */
+static void gates_set(new_zones_t *nz, const server_config_t *cfg) {
+    for (size_t i = 0; i < nz->ngate; i++) {
+        zone_file_read_t *const r = &nz->gate[i];
+        zone_x_t *const x = zone_x(r->entry);
+        atomic_store_explicit(&x->gate_old, r->old, memory_order_relaxed);
+        atomic_store_explicit(&x->gate_gen, cfg->rules_gen, memory_order_release);
+        atomic_store_explicit(&r->entry->gated, true, memory_order_release);
+        atomic_store_explicit(&r->entry->rcu.active, r->next, memory_order_release);
+    }
+}
+
+/* in_force: the configuration and the snapshot are published; the versions before are read until nobody has the configuration before any more.  Else nothing happened: the new versions go */
+static void gates_done(new_zones_t *nz, bool in_force) {
+    const uint64_t epoch = in_force && nz->ngate > 0 ? rcu_writer_advance_epoch() : 0;
+    for (size_t i = 0; i < nz->ngate; i++) {
+        zone_file_read_t *const r = &nz->gate[i];
+        zone_db_entry_t *const entry = r->entry;
+        if (in_force) {
+            compute_ixfr_diff(entry, r->old, r->next);        /* (not before: the history is not of one configuration) */
+            zone_file_served(r, epoch);
+        } else {
+            zone_version_free(r->next);
+            pthread_mutex_unlock(&entry->writer_lock);
+        }
+        zone_entry_unref(entry);
+    }
+    free(nz->gate);
+    nz->gate = NULL;
+    nz->ngate = nz->capgate = 0;
 }
 
 /* the rebuild is at this zone { } (it asks in the order of the configuration): its entry, if it was read and is needed */
@@ -10112,9 +10276,17 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
         new_snap->built_cfg = active_config;
         new_snap->built_gen = active_config->generation;
     }
+    const bool applies = nz && nz->in_force;
+    /* (a configuration that is in force, or comes into force now; not one that a test only builds zones from) */
+    new_snap->cfg = !active_config ? (old_snap ? old_snap->cfg : NULL) : applies || acquire_config_snapshot() == active_config ? active_config : NULL;
+    if (applies) {                                            /* (nothing can fail from here on) */
+        nz->in_force(active_config, false);
+        gates_set(nz, active_config);
+    }
     /* (counted before the publish too: the GC of the secondaries' copies that looks at the count before it deletes one must not miss a zone that is served already, gc_delete()) */
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_seq_cst);
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, new_snap);
+    if (applies) nz->in_force(active_config, true);           /* (after the snapshot: who reads the configuration alone has the old one a moment longer) */
     if (active_config)
         for (size_t v = 0; v < g_dbreg_nviews; v++) pin_charge_heap_view_locked(&g_dbreg_views[v], dbreg_active_dir_locked(g_dbreg_views[v].name) == NULL);
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_release);   /* (after the publish: a reader of the generation that sees it count finds this snapshot or a later one) */
@@ -10151,11 +10323,10 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
 }
 
 /* 0.7 M3, debug 1: why a primary zone's file is read again by a reload (the reasons for leaving it alone are INFO lines of the caller) */
-static reload_result_t reload_zone_said(zone_db_entry_t *entry, zone_config_t *z, bool skip_unchanged) {
+static void zone_file_said(const zone_db_entry_t *entry, const zone_config_t *z, bool skip_unchanged) {
     logev_post(LOGC_ZONELOAD, 1, NULL, 0, "[Zone] zone '%s' (view '%s'): reading '%s' again: %s", entry->domain, zone_vname(entry), z->file,
                !skip_unchanged ? "a full reload reads every zone file" : zone_xr(entry)->last_loaded_mtime == 0 ? "it was not loaded from a file before"
                : "the file's mtime or size changed (or stat() failed)");
-    return reload_master_zone(entry, z);
 }
 
 int rebuild_zone_db_from_config(server_config_t *config, bool skip_unchanged) {
@@ -10165,14 +10336,22 @@ int rebuild_zone_db_from_config(server_config_t *config, bool skip_unchanged) {
 /* 戻り値: 読み込みに失敗したプライマリゾーンの数 (D-13)。スナップショットを作れなければ -1。
  * failed が NULL でなければ、失敗したゾーン名を ", " 区切りで入れる (入りきらなければ "..." で終える) */
 int rebuild_zone_db_from_config_ext(server_config_t *config, bool skip_unchanged, char *failed, size_t failed_sz) {
+    return rebuild_zone_db_in_force(config, skip_unchanged, failed, failed_sz, NULL, false);
+}
+
+int rebuild_zone_db_in_force(server_config_t *config, bool skip_unchanged, char *failed, size_t failed_sz, config_in_force_t in_force, bool rules_change) {
     int nfailed = 0;
     if (failed && failed_sz > 0) failed[0] = '\0';
     /* 新しいエントリはスナップショットを作るときに読み込む。読み込めたものを下で 2 度読まない */
     uint64_t first_new_id = atomic_load_explicit(&g_zone_entry_id, memory_order_relaxed);
-    new_zones_t nz = { NULL, 0, 0, 0 };
+    new_zones_t nz = { .in_force = in_force };
+    if (in_force) t_config_next = config;                     /* (what this thread builds is built for the new one) */
     new_zones_read(config, &nz);
+    if (in_force && rules_change) nfailed = stay_zones_read(config, skip_unchanged, &nz, failed, failed_sz);
     zone_db_snapshot_t *new_snap = rebuild_snapshot(config, NULL, NULL, NULL, NULL, 0, &nz);
+    t_config_next = NULL;
     new_zones_free(&nz);
+    gates_done(&nz, new_snap != NULL);
     if (!new_snap) {
         pthread_mutex_lock(&g_zone_db_rebuild_lock);
         g_dbreg_force_full = true;                            /* (a catalog member may have been kept for this configuration, member_waits_for_zone_locked(): the next rebuild makes the views, it does not copy them) */
@@ -10187,27 +10366,15 @@ int rebuild_zone_db_from_config_ext(server_config_t *config, bool skip_unchanged
             zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
             if (snap) {
                 zone_db_entry_t *entry = snapshot_get_zone_in_view(snap, v->name, z->domain);
-                if (entry && z->type && (strcmp(z->type, "master") == 0 || strcmp(z->type, "primary") == 0) && z->file) {
-                    struct stat st;
+                if (entry && zone_is_primary_file(z)) {
                     if (entry->id > first_new_id && atomic_load_explicit(&entry->publish_order, memory_order_seq_cst) != 0) {
                         /* この再構築で作って読み込み済み */
-                    } else if (skip_unchanged && stat_via_dir_cache(z->file, &st) == 0 && zone_file_is_loaded(entry, &st)) {
-                        /* reconfig only: a full reload reads every zone file again (it also drops dynamic updates, RFC 2136
-                         * changes are not written back) */
-                        syslog(LOG_INFO, "[Config] zone '%s' file unchanged (mtime match), skipping reload", z->domain);
-                    } else if (zone_rollback_keeps_file(entry, z->file)) {
-                        /* karictl rollback: the file is the one whose data was rolled back; reading it again would bring that data back (reload <zone> force does) */
-                        syslog(LOG_INFO, "[Config] zone '%s' was rolled back and its file is unchanged since, keeping the rolled-back version", z->domain);
-                    } else if (reload_zone_said(entry, z, skip_unchanged) != RELOAD_OK) {
+                    } else if (in_force && zone_xr(entry)->read_gen == config->generation) {
+                        /* (read before the configuration came into force) */
+                    } else if (!zone_file_is_due(entry, z, skip_unchanged)) {
+                    } else if (reload_master_zone(entry, z) != RELOAD_OK) {
                         nfailed++;
-                        if (failed && failed_sz > 0) {
-                            size_t used = strlen(failed);
-                            int w = snprintf(failed + used, failed_sz - used, "%s%s", used ? ", " : "", z->domain);
-                            if (w < 0 || (size_t)w >= failed_sz - used) {
-                                /* 入りきらない: 末尾を "..." にする */
-                                if (failed_sz >= 4) memcpy(failed + failed_sz - 4, "...", 4);
-                            }
-                        }
+                        failed_zone_note(failed, failed_sz, z->domain);
                     } else if (++since_retire >= 1024) {
                         /* S2: 古い版をまとめて解放する (全ゾーンの 2 版分を同時に持たない) */
                         zone_retire_process(true);

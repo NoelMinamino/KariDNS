@@ -2911,6 +2911,7 @@ static void xfr_log_aborted(const char *client_ip, int client_port, const char *
  *   - no RCU data: dnstap (write_dnstap_event() with no worker: atomics and the shared ring), the xfer-out log lines (logev / kdns_logc), the
  *     statistics counters.
  * The error answers that are decided in the start section (FORMERR, REFUSED, SERVFAIL) are sent after it. */
+static _Thread_local uint64_t t_xfr_rules;      /* axfr_worker_args_t.rules_gen of this thread (0: not known) */
 uint8_t send_axfr_response(const xfr_out_t *out, const char *qname, uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
                         uint8_t *req_mac, size_t req_mac_len,
@@ -2979,7 +2980,19 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     err_text = "This server is not authoritative for the queried zone";
     goto start_done;
   }
-  ver = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
+  {
+    /* 0.8: a reload that changed both the configuration and the data of this zone came between the check of the request and now: the version that the old rules were for may be gone, and the new one was
+     * not judged.  SERVFAIL: the client asks again, or another server */
+    const server_config_t *const now = acquire_config_snapshot();
+    if (t_xfr_rules && now && now->rules_gen != t_xfr_rules && atomic_load_explicit(&entry->gated, memory_order_acquire) &&
+        t_xfr_rules < atomic_load_explicit(&zone_xr(entry)->gate_gen, memory_order_acquire)) {
+      xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: the configuration changed meanwhile (SERVFAIL)");
+      outcome = XS_ERROR;
+      err_rcode = 2;
+      goto start_done;
+    }
+    ver = zone_version_for(entry, now);
+  }
   current_zone = ver->image;
   if (!current_zone || current_zone->n_rrs == 0) {
     /* X-19: まだデータの無いゾーン (未転送のセカンダリなど)。何も送らないとクライアントは
@@ -3606,6 +3619,7 @@ void *axfr_worker_thread(void *arg) {
   args->snap = NULL;
   if (!answered) {
     xfr_arm_out_limits(args);
+    t_xfr_rules = args->rules_gen;
     log_rcode = send_axfr_response_in_view(&args->out, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
                        pkey, entry, args->acl_view[0] ? args->acl_view : NULL, args->tsig_mac, args->tsig_mac_len,
                        &args->client_addr, args->client_len,
@@ -3682,6 +3696,7 @@ int xfr_out_start(const xfr_out_req_t *r) {
   strlcpy(args->store_zone, r->store_zone ? r->store_zone : "", sizeof(args->store_zone));
   args->await_zone = r->store_zone ? r->await_zone : NULL;
   args->recheck_acl = r->recheck_acl;
+  args->rules_gen = r->rules_gen;
   args->cert = r->cert;
   strlcpy(args->acl_view, r->acl_view ? r->acl_view : "", sizeof(args->acl_view));
   strlcpy(args->view_name, r->view_name ? r->view_name : "", sizeof(args->view_name));

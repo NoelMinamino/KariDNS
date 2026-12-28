@@ -36,5 +36,8 @@ void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int
 bool update_is_not_here(void);             /* not UPDATE_HERE */
 bool update_is_handed_over(void);
 bool update_passed(void);
+/* 0.8: the configuration by which this thread judges the update it does next.  When another text is in force by the time the zone is free, the update is not done and update_rules_changed() says so, once */
+void update_judged_by(const server_config_t *cfg);
+bool update_rules_changed(void);
 
 #endif /* DNS_DYNAMIC_UPDATE_H */

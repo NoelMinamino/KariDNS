@@ -131,6 +131,18 @@ void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int
  * design, not of this function.  Dynamic Update is transient in KariDNS (lost on reload), meant for small, infrequent changes. */
 static _Thread_local update_who_t t_update_who;
 static _Thread_local bool t_update_passed;
+static _Thread_local uint64_t t_update_rules;          /* 0.8: rules_gen of the configuration that allowed the update (0: not known) */
+static _Thread_local bool t_update_rules_changed;
+void update_judged_by(const server_config_t *cfg) {
+  t_update_rules = cfg ? cfg->rules_gen : 0;
+  t_update_rules_changed = false;
+}
+bool update_rules_changed(void) {
+  const bool changed = t_update_rules_changed;
+  t_update_rules_changed = false;
+  t_update_rules = 0;
+  return changed;
+}
 void update_who(update_who_t who) { t_update_who = who; }
 bool update_is_not_here(void) { return t_update_who != UPDATE_HERE; }
 bool update_is_handed_over(void) { return t_update_who == UPDATE_HANDED_OVER; }
@@ -174,6 +186,15 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
     return 2;                              /* SERVFAIL: nothing was changed */
   }
   pthread_mutex_lock(&entry->writer_lock);
+  if (t_update_rules) {
+    /* 0.8: a reload came while the update waited for the zone: it was allowed for the zone and by the rules of before.  Nothing is done, and it is judged again (process_dns_update_again()) */
+    const server_config_t *const now = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
+    if (now && now->rules_gen != t_update_rules) {
+      pthread_mutex_unlock(&entry->writer_lock);
+      t_update_rules_changed = true;
+      return 2; // SERVFAIL
+    }
+  }
   if (entry->evicted) {
     /* D1a: the zone was taken out of memory between the lookup of the query and now (the cache manager takes it under this lock): this entry is
      * going to the garbage and a change made to it would be lost while the client was told NOERROR.  Until a later step pins an updated zone, the

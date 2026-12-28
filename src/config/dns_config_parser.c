@@ -2,6 +2,7 @@
 #include <openssl/crypto.h>
 #include "dns_utils.h"
 #include "dns_long_work.h"
+#include "dns_zone_parser.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -408,6 +409,7 @@ conf_token_t get_next_token(token_ctx_t *ctx) {
       /* 0.7 M3, debug 1: which file an include read (its name and size: an include can hold keys, its text is never logged) */
       logev_post(LOGC_CONFIG, 1, NULL, 0, "[Config] include '%s' read (%zu octets, depth %d%s)", resolved, strlen(content), ctx->depth + 1,
                  was_rel ? (ctx->directory ? ", relative to options { directory }" : ", relative to the including file") : "");
+      ctx->text_hash = zone_build_hash_data(content, strlen(content), ctx->text_hash);
       ctx->depth++;
       ctx->stack[ctx->depth].file_path = dup_path;
       ctx->stack[ctx->depth].src = content;
@@ -11202,6 +11204,7 @@ int parse_named_conf_ext(const char *config_str, const char *initial_file_path, 
   ctx.stack[0].owns_src = false;
   ctx.stack[0].pos = 0;
   ctx.stack[0].len = strlen(config_str);
+  ctx.text_hash = zone_build_hash_data(config_str, ctx.stack[0].len, 0);
   if (initial_file_path) {
     int fd = open_via_dir_cache(initial_file_path, O_RDONLY, 0, false);
     if (fd >= 0) {
@@ -11234,6 +11237,7 @@ int parse_named_conf_ext(const char *config_str, const char *initial_file_path, 
   /* 0.7 (NSD gap 5): the zone { } blocks of this parse are new ones: a token no earlier parse had (the entries' remembered pointers of another token are not used) */
   static _Atomic uint64_t zcfg_token_last;
   config->zcfg_token = atomic_fetch_add_explicit(&zcfg_token_last, 1, memory_order_relaxed) + 1;
+  config->text_hash = ctx.text_hash;
   return 0;
 }
 

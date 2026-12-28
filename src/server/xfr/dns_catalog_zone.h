@@ -8,6 +8,7 @@ void free_catalog_member_ids(catalog_member_id_t *arr, int count);
 zone_db_entry_t *find_catalog_parent_in_snapshot(view_snapshot_t *view, const char *catalog_domain);
 void remove_member_from_catalog_bookkeeping(zone_db_entry_t *catalog_entry, const char *unique_id, const char *domain);
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name);
+void catalog_process_membership_of(zone_db_entry_t *catalog_entry, zone_version_t *next, const zone_config_t *catalog_cfg, const char *view_name);
 
 /* 0.8 A10: is the zone image a catalog zone a consumer can use (RFC 9432 4, 5.1)?  The loader makes one from the database (ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED) and the Backend, which treats
  * the loader as hostile, refuses a broken one and keeps the version it has.  The same rules catalog_process_membership() applies to a catalog it consumes: exactly one `version` TXT RR, "2";

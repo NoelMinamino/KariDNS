@@ -634,6 +634,7 @@ static void read_config(srv_t *s) {
   s->env.qlog_enabled = c && c->logging.queries_enabled;
   s->env.eff_max_qps = s->env.qlog_enabled ? get_effective_query_log_max_qps(c) : 0;
   s->blackhole_on = s->env.blackhole_on = c && c->blackhole;
+  s->env.cfg = c;
   release_config_snapshot(c);
   rcu_reader_exit(s->ctx);
 }

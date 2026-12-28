@@ -47,6 +47,7 @@ void syslog(int priority, const char *format, ...) {
 }
 
 server_config_t *acquire_config_snapshot(void) {
+    if (t_config_next) return t_config_next;
     return atomic_load_explicit(&g_config_db.active, memory_order_acquire);
 }
 void release_config_snapshot(server_config_t *snap) { (void)snap; }
@@ -335,8 +336,19 @@ static unsigned g_delta_failed;       /* how many failed deltas were compared */
 static int fi_delta_checked(void) {
     fi_pause();
     uint64_t before = fi_digest(true);
+    /* 0.8: a delta keeps the configuration of the snapshot (snapshot_config(); only compared here) */
+    static server_config_t of_snapshot;
+    zone_db_snapshot_t *const s = acquire_zone_snapshot();
+    server_config_t *const cfg = s ? s->cfg : NULL;
+    if (s) s->cfg = &of_snapshot;
     fi_resume();
     int rc = snapshot_apply_db_delta();
+    fi_pause();
+    if (s) {
+        assert(acquire_zone_snapshot()->cfg == &of_snapshot);
+        acquire_zone_snapshot()->cfg = cfg;
+    }
+    fi_resume();
     if (rc < 0) {
         fi_pause();
         assert(fi_digest(true) == before);
@@ -575,6 +587,73 @@ static void test_fi_member_kept_rebuild_fails(void) {
     tmpdir_remove(g_cdir);
     printf("  -> a member kept for a zone { } whose rebuild fails: %u runs, the rebuild failed in %u\n", runs, failed);
     assert(failed > 1);
+}
+
+/* ---------------------------------------------------------------------------
+ * 0.8: a reload with another configuration, under OOM: when the zones cannot be built nothing has come into force (the snapshot, the configuration and the data of every zone are those of before, and no
+ * zone is left locked); else all of it has, but for a zone whose file could not be read, which keeps its data.
+ * ------------------------------------------------------------------------- */
+static int g_apply_calls;
+static void apply_in_force(server_config_t *cfg, bool published) {
+    g_apply_calls++;
+    if (published) atomic_store_explicit(&g_config_db.active, cfg, memory_order_release);
+}
+static void test_fi_reload_in_force(void) {
+    server_config_t *cfg[2];
+    char conf[1024];
+    snprintf(g_cdir, sizeof(g_cdir), "/tmp/karidns_fi_apply_XXXXXX");
+    assert(mkdtemp(g_cdir));
+    fi_reset();
+    for (int i = 0; i < 2; i++) {
+        snprintf(conf, sizeof(conf), "view \"default\" { match-clients { any; };\n  zone \"stay.test\" { type master; file \"%s/stay.zone\"; allow-query { %s; }; };\n  zone \"%s.test\" { type master; file \"%s/z.zone\"; };\n};\n", g_cdir,
+                 i ? "any" : "none", i ? "new" : "gone", g_cdir);
+        cfg[i] = calloc(1, sizeof(*cfg[i]));
+        assert(cfg[i]);
+        if (parse_named_conf(conf, cfg[i]) != 0) { fprintf(stderr, "config rejected:\n%s", conf); abort(); }
+    }
+    cwrite("z.zone", "$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+    unsigned runs = 0, failed = 0, kept = 0;
+    uint64_t gen = 1;
+    FI_SWEEP({
+        fi_pause();
+        cwrite("stay.zone", "$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+        cfg[0]->generation = gen; cfg[0]->rules_gen = gen++;
+        atomic_store_explicit(&g_config_db.active, cfg[0], memory_order_release);
+        rebuild_zone_db_from_config(cfg[0], false);
+        zone_db_snapshot_t *const s0 = acquire_retained_zone_snapshot();
+        zone_db_entry_t *const e = find_zone_in_view(&s0->views[0], "stay.test.");
+        assert(e && e->serial == 1 && s0->cfg == cfg[0]);
+        zone_version_t *const v = atomic_load(&e->rcu.active);
+        cwrite("stay.zone", "$TTL 300\n@ IN SOA ns h 2 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.2\n");
+        cfg[1]->generation = gen; cfg[1]->rules_gen = gen++;
+        g_apply_calls = 0;
+        fi_resume();
+        const int r = rebuild_zone_db_in_force(cfg[1], false, NULL, 0, apply_in_force, true);
+        fi_pause();
+        zone_db_snapshot_t *const s1 = acquire_retained_zone_snapshot();
+        if (r < 0) {
+            failed++;
+            assert(s1 == s0 && g_apply_calls == 0 && atomic_load(&g_config_db.active) == cfg[0] && atomic_load(&e->rcu.active) == v && e->serial == 1);
+        } else {
+            assert(s1 != s0 && s1->cfg == cfg[1] && g_apply_calls == 2 && atomic_load(&g_config_db.active) == cfg[1]);
+            assert(find_zone_in_view(&s1->views[0], "gone.test.") == NULL);
+            assert(e->serial == 2 ? atomic_load(&e->rcu.active) != v : r > 0 && atomic_load(&e->rcu.active) == v);
+            kept += e->serial == 1;
+        }
+        assert(t_config_next == NULL && pthread_mutex_trylock(&e->writer_lock) == 0);
+        pthread_mutex_unlock(&e->writer_lock);
+        release_zone_snapshot(s1);
+        release_zone_snapshot(s0);
+        gc_snapshot_wait_idle();
+        zone_retire_process(true);
+        fi_resume();
+        runs++;
+    });
+    fi_reset();
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    tmpdir_remove(g_cdir);
+    printf("  -> a reload with other rules: %u runs, not in force in %u, a zone kept its data in %u\n", runs, failed, kept);
+    assert(failed > 1 && kept > 1);
 }
 
 /* ---------------------------------------------------------------------------
@@ -880,6 +959,7 @@ int main(void) {
     test_gc_reclaim_queue();
     test_fi_delta_hide();
     test_fi_member_kept_rebuild_fails();
+    test_fi_reload_in_force();
     test_fi_catalog_membership();
     test_gc_detach_torn_queue();                 /* last: it leaves the process in the Backend's mode */
     tmpdir_remove(g_cdir);
