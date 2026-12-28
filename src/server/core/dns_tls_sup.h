@@ -4,6 +4,11 @@
 /*
  * dns_tls_sup.h - DNS over TLS in the server (0.8 A3): the manager's side of karidns-tls, a helper program of dns_child_sup.h.
  *
+ * There can be two of them, each with a tls_sup_t: --role server for the clients of the listeners (tls_end_t g_tls_srv), and --role client (g_tls_cli) for the connections to primaries and NOTIFY targets
+ * that have a `tls`.  They have nothing in common but the program: a crash of one, or somebody who has taken one over, does not touch the other.  What is said of listeners below is for the first one.
+ * The second one gets the files of the tls statements that such a peer names, and the CAs of the system for one with a remote-hostname and no ca-file.  A file that cannot be used stops the zones of
+ * that peer, not the server (as in BIND 9.20), and is tried again every minute.
+ *
  * Every start gets a link of its own (tls_ring.h): shared memory, two bells and the channel for the clients' sockets.  All of it is made here, karidns-tls inherits its part, and the Backend's
  * comes over the pair that was made at the start of the server (dns_tls_link.h tls_ctl_msg_t).  One that breaks the rules of the link is killed when the Backend says so.
  *
@@ -23,11 +28,12 @@
 #include "tls_msg.h"
 
 typedef struct {
-  tls_ctx_msg_t m;                         /* as it is sent; m.listeners: the listeners that use it */
-  char file[3][KARIDNS_DB_PATH_MAX + 1];   /* cert-file, key-file, ca-file ("" = none) */
+  tls_ctx_msg_t m;                         /* as it is sent; m.listeners: the listeners that use it (client: the bit of the profile); m.files says which of the next ones there are */
+  char file[3][KARIDNS_DB_PATH_MAX + 1];   /* cert-file, key-file, ca-file */
 } tls_sup_profile_t;
 
 typedef struct {
+  tls_end_t *e;                            /* &g_tls_srv or &g_tls_cli */
   child_group_t g;                         /* registered by the caller of tls_sup_setup() */
   child_prog_t prog;                       /* (not a constant: the limit on descriptors follows tls-clients) */
   int nlisten;
@@ -46,7 +52,7 @@ typedef struct {
   struct {                                 /* the link of a start, until both sides have it */
     int mem, bell_b, bell_t;               /* bell_b wakes the Backend, bell_t karidns-tls */
     int chan[2];                           /* 0: the Backend's end */
-    int xbell[TLS_XFER_CHANNELS];          /* each wakes the thread of a transfer channel */
+    int xbell[TLS_PEER_PLACES];            /* each wakes the thread of a transfer channel, or of a place */
   } link;
   int ctl_fd;                              /* to the running karidns-tls */
   int ctl_theirs;                          /* its end, until it has it */
@@ -58,7 +64,7 @@ typedef struct {
   unsigned max_clients;
   char config_path[PATH_MAX];
   child_reread_t reread;                   /* the reloads the Backend asks for */
-  uint32_t down;                           /* listeners without a certificate, as logged */
+  uint32_t down;                           /* listeners without a certificate, as logged; client: profiles that cannot be used */
   int64_t down_ms;                         /* when that was looked at last */
   int64_t retry_ms;                        /* when files were handed over last */
   bool again;                              /* not all of them could be: once more, with these arguments of send_profiles() */
@@ -66,8 +72,8 @@ typedef struct {
   int retry_every_ms;                      /* TLS_SUP_RETRY_MS (a test: less) */
 } tls_sup_t;
 
-/* Fills s; its group is then registered (child_sup_register(&s->g)) and everything else is called through it */
-void tls_sup_setup(tls_sup_t *s);
+/* Fills s for one of the two; its group is then registered (child_sup_register(&s->g)) and everything else is called through it */
+void tls_sup_setup(tls_sup_t *s, tls_end_t *e);
 /* After the group: what init() and open() made is freed */
 void tls_sup_free(tls_sup_t *s);
 

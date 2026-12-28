@@ -151,7 +151,7 @@ done
 
 # ---------------------------------------------------------------- A
 for one in "position:a position in a ring" "noise:a frame that is none\|a position in a ring" "slot:a frame for a connection that does not exist" "early:does not fit the state" \
-           "many:more queries than allowed" "xfer:a frame that is none" "xhead:a position in a ring" "xrel:a zone transfer channel used against its rules" "scribble:."; do
+           "many:more queries than allowed" "xfer:a frame that is none" "xhead:a position in a ring" "xrel:a zone transfer channel, or a place for a peer, used against its rules" "scribble:."; do
     if [ "${one%%:*}" = scribble ]; then   # first the real program, to know the descriptors of a server that is well
         begin scribble "$TLSBIN"
         wait_for 10 dot_ok && sleep 1.5; F0=$(fds)

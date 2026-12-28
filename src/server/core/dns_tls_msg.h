@@ -15,7 +15,7 @@
  *
  * A zone transfer (RFC 9103) has a thread of its own, as over plain TCP (axfr_worker_thread()), and its messages go to karidns-tls through a channel of their own (dns_tls_xfer.h): neither a large
  * zone, nor a page of it that has to come from the disk, nor a client that reads slowly holds up anything else, on the same connection or on another.  TLS_XFER_CHANNELS run at the same time, or fewer when the
- * limit on open files leaves no room (g_tls_channels).
+ * limit on open files leaves no room (g_tls_srv.n).
  */
 
 #include <stddef.h>
