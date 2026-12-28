@@ -19,6 +19,9 @@ check (6). Section 6 also has the roll back.
 - To serve DNS over TLS: a certificate and its key, a `tls` statement, `listen-on ... tls` beside the statements for plain DNS (**not in their place**), TCP port 853 open in the packet filter, `karicheck conf`, and a **restart**.
   Then let the program that renews the certificate run `karictl reload` ([karidns(8)](karidns.md) "DNS over TLS").
 - **The transfers that `allow-transfer` admits are possible over TLS too** as soon as there is a TLS listener. A list without `transport` holds for every transport, as in BIND.
+- **Zones from primaries, and NOTIFY, over TLS**: nothing changes for `primaries` and `also-notify` without `tls`. To use it, write a `tls` statement with `ca-file` and `remote-hostname`, add `tls <name>` to the
+  address (the port is then 853 unless one is written), keep the TSIG key, run `karicheck conf`, and **restart** for the first one; later a reload is enough. The zone stays served meanwhile and is refreshed over TLS at
+  once. Without `ca-file` and `remote-hostname` nothing is verified, as in BIND 9.20 ([karidns(8)](karidns.md) "Primaries and NOTIFY targets over TLS").
 - After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
 - A `named.conf` with `response-padding` gets a warning now.
 - A request for a zone transfer over `transfers-out` is answered SERVFAIL, as by BIND, and so is one for which the server has no thread or memory (0.7.x: REFUSED). A secondary treats both alike: it goes to its next primary or tries again later. A monitoring rule that counts REFUSED for this has to follow.

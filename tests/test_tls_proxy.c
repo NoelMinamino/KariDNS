@@ -39,7 +39,7 @@
 /* karidns_tls.c, whose main() is not in this binary */
 bool tls_warm_up(void);
 int tls_arg_num(const char *s, int min, int max);
-int tls_parse_args(int argc, char **argv, tls_proxy_cfg_t *c);
+int tls_parse_args(int argc, char **argv, tls_proxy_cfg_t *c, uint32_t *places);
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; printf("  [FAIL] %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
@@ -110,6 +110,7 @@ struct rig {
   _Atomic unsigned queries, taken, closed[TLS_WHY_N], waiting;
   _Atomic uint32_t version, flags, set;    /* of the connection of the last query */
   _Atomic unsigned xended[2];              /* transfers whose thread has ended: cut, and complete */
+  _Atomic unsigned xbegun, xlast;          /* transfers whose thread was started, and the channel of the last one */
 };
 
 static void answer(rig_t *r, const tls_query_t *q, uint16_t id) {
@@ -154,6 +155,8 @@ static void backend_xfer(rig_t *r, const tls_query_t *q, uint16_t id) {
   *t = (xfer_t){ .r = r, .x = x, .there = true, .id = id, .n = atomic_load(&r->xmsgs), .size = atomic_load(&r->xsize), .whole = !atomic_load(&r->xcut) };
   if (pthread_create(&t->th, NULL, xfer_thread, t) != 0 || tls_back_xfer(&r->b, q, (uint32_t)i, x->use) != 1) abort();
   tls_xfers_named(&r->x, i);
+  atomic_store(&r->xlast, (unsigned)i);
+  atomic_fetch_add(&r->xbegun, 1);
 }
 
 /* A Backend that has been taken over: it names a channel, with no thread behind it, and puts there what it likes */
@@ -321,7 +324,7 @@ static int text_fd(const char *s) {
 
 static void send_ctx(rig_t *r, tls_ctx_msg_t m, const char *crt, const char *key, const char *ca) {
   const int n = ca ? 3 : 2, fds[3] = { text_fd(crt), text_fd(key), ca ? text_fd(ca) : -1 };
-  m.has_ca = ca != NULL;
+  m.files = (uint8_t)((n > 0 ? TLS_FILE_CERT : 0) | (n > 1 ? TLS_FILE_KEY : 0) | (n > 2 ? TLS_FILE_CA : 0));
   CHECK(send_msg(r, &m, sizeof(m), fds, n));
   for (int i = 0; i < n; i++) close(fds[i]);
 }
@@ -1424,12 +1427,15 @@ static void test_certificates(void) {
   }
   free(big);
   tls_ctx_msg_t m = ctx_msg(2, 4);
+  m.files = TLS_FILE_CERT | TLS_FILE_KEY;
   const int wo = open("/dev/null", O_WRONLY | O_CLOEXEC);
   const int good[3] = { text_fd(g_a.crt), text_fd(g_a.key), text_fd(g_ca.crt) }, unread[2] = { wo, good[1] };
   CHECK(send_msg(r, &m, sizeof(m), unread, 2) && errors_are(r, ++e));
-  m.has_ca = 1;                              /* (the ca-file was lost: never without it) */
+  m.files |= TLS_FILE_CA;                    /* (the ca-file was lost: never without it) */
   CHECK(send_msg(r, &m, sizeof(m), good, 2) && errors_are(r, ++e));
-  m.has_ca = 0;
+  m.files = TLS_FILE_CERT | TLS_FILE_CA;     /* (a listener without a key) */
+  CHECK(send_msg(r, &m, sizeof(m), good, 2) && errors_are(r, ++e));
+  m.files = TLS_FILE_CERT | TLS_FILE_KEY;
   CHECK(send_msg(r, &m, sizeof(m), good, 3) && errors_are(r, ++e));
   /* messages that are none: dropped.  One of another length may have been a certificate: the set is not complete */
   m.magic = 0;
@@ -1681,15 +1687,18 @@ static void test_transfers(void) {
   /* a message that is none while a transfer runs (CLOSE): the transfer is cut; the answers that were on their way arrive, to the last octet, and then the end without a close_notify and no reset */
   s = tls_dial_small(r);
   atomic_store(&r->mode, ECHO);
-  atomic_store(&r->size, 60000);
+  /* (3 * 30000: what the kernel does not take of them, 36 KB at least, stays below TLS_GATE_MAX.  With more waiting for the client its next query is not sent, and how much the kernel takes depends on the
+   * connections that this host has had before) */
+  atomic_store(&r->size, 30000);
+  const unsigned q3 = atomic_load(&r->queries);
   for (int i = 0; i < 3; i++) CHECK(ask(s, (uint16_t)(100 + i), 40));
-  CHECK(WAIT_FOR(atomic_load(&r->queries) >= 3, 5000) && answered(s, 5000));
+  CHECK(WAIT_FOR(atomic_load(&r->queries) == q3 + 3, 5000) && answered(s, 5000));
   usleep(100000);
   atomic_store(&r->mode, XFER);
-  CHECK(ask(s, 8000, 40) && WAIT_FOR(atomic_load(&r->mem->x[0].tail.v) > 0, 5000));
+  CHECK(ask(s, 8000, 40) && WAIT_FOR(atomic_load(&r->xbegun) == 7 && atomic_load(&r->mem->x[atomic_load(&r->xlast)].tail.v) > 0, 5000));
   usleep(100000);
   CHECK(ask(s, 0, 5));
-  CHECK(hear_slowly(s, 100, 60000) && hear_slowly(s, 101, 60000) && hear_slowly(s, 102, 60000));
+  CHECK(hear_slowly(s, 100, 30000) && hear_slowly(s, 101, 30000) && hear_slowly(s, 102, 30000));
   while (hear(s, 0) >= 8000) {
   }
   char x;
@@ -2649,13 +2658,14 @@ static void test_time(void) {
 
 static void test_main_parts(void) {
   tls_proxy_cfg_t c;
+  uint32_t np = 9;
   char num[12];
   snprintf(num, sizeof(num), "%u", TLS_LAYOUT);
   char *const ok[] = { "karidns-tls", "--link", num, "--role", "server", "--listeners", "2", "--max-clients", "50", "--manager-pid", "77", "--channels", "5", NULL };
   memset(&c, 0, sizeof(c));
-  CHECK(tls_parse_args(13, (char **)(uintptr_t)ok, &c) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50 && c.channels == 5);
+  CHECK(tls_parse_args(13, (char **)(uintptr_t)ok, &c, &np) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50 && c.channels == 5);
   static const struct { int at; const char *v; int rc; } bad[] = {
-    { 1, "--role", TLS_EXIT_USAGE }, { 2, "x", TLS_EXIT_USAGE }, { 2, "0", TLS_EXIT_LAYOUT }, { 2, "2", TLS_EXIT_LAYOUT }, { 4, "client", TLS_EXIT_USAGE }, { 6, "0", TLS_EXIT_USAGE },
+    { 1, "--role", TLS_EXIT_USAGE }, { 2, "x", TLS_EXIT_USAGE }, { 2, "0", TLS_EXIT_LAYOUT }, { 2, "1", TLS_EXIT_LAYOUT }, { 4, "client", TLS_EXIT_USAGE }, { 6, "0", TLS_EXIT_USAGE },
     { 6, "33", TLS_EXIT_USAGE }, { 8, "-1", TLS_EXIT_USAGE }, { 8, "", TLS_EXIT_USAGE }, { 8, "9x", TLS_EXIT_USAGE }, { 7, "--other", TLS_EXIT_USAGE }, { 10, "0", TLS_EXIT_USAGE }, { 12, "33", TLS_EXIT_USAGE }, { 12, "-1", TLS_EXIT_USAGE }, { 12, "0", 0 },
   };
   for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -2663,7 +2673,7 @@ static void test_main_parts(void) {
     memcpy(v, ok, sizeof(ok));
     v[bad[i].at] = (char *)(uintptr_t)bad[i].v;
     memset(&c, 0, sizeof(c));
-    CHECK(tls_parse_args(13, v, &c) == bad[i].rc);
+    CHECK(tls_parse_args(13, v, &c, &np) == bad[i].rc);
   }
   /* an argument that nobody knows, and one without its value, behind all that is needed */
   char *more[16];
@@ -2671,21 +2681,38 @@ static void test_main_parts(void) {
   more[13] = (char *)(uintptr_t)"--other";
   more[14] = (char *)(uintptr_t)"1";
   more[15] = NULL;
-  CHECK(tls_parse_args(15, more, &c) == TLS_EXIT_USAGE);
+  CHECK(tls_parse_args(15, more, &c, &np) == TLS_EXIT_USAGE);
   more[13] = (char *)(uintptr_t)"--listeners";
-  CHECK(tls_parse_args(14, more, &c) == TLS_EXIT_USAGE && tls_parse_args(15, more, &c) == 0 && c.nlisten == 1);
+  CHECK(tls_parse_args(14, more, &c, &np) == TLS_EXIT_USAGE && tls_parse_args(15, more, &c, &np) == 0 && c.nlisten == 1);
   /* --role check needs nothing but the manager */
   char *const chk[] = { "karidns-tls", "--link", num, "--role", "check", "--manager-pid", "77", "--channels", "1", NULL };
   memset(&c, 0, sizeof(c));
-  CHECK(tls_parse_args(7, (char **)(uintptr_t)chk, &c) == 0 && c.max_clients == 0 && c.manager == 77 && tls_parse_args(9, (char **)(uintptr_t)chk, &c) == TLS_EXIT_USAGE);
+  CHECK(tls_parse_args(7, (char **)(uintptr_t)chk, &c, &np) == 0 && c.max_clients == 0 && c.manager == 77 && tls_parse_args(9, (char **)(uintptr_t)chk, &c, &np) == TLS_EXIT_USAGE);
+  /* --role client: its places and the manager, and nothing of the other role */
+  char *cli[] = { "karidns-tls", "--link", num, "--role", "client", "--places", "48", "--manager-pid", "77", "--channels", "1", NULL };
+  memset(&c, 0, sizeof(c));
+  CHECK(tls_parse_args(9, cli, &c, &np) == 0 && np == 48 && c.manager == 77 && c.max_clients == 0 && c.channels == 0 && tls_parse_args(11, cli, &c, &np) == TLS_EXIT_USAGE);
+  static const char *const places[] = { "0", "49", "x" };
+  for (int i = 0; i < 3; i++) {
+    cli[6] = (char *)(uintptr_t)places[i];
+    CHECK(tls_parse_args(9, cli, &c, &np) == TLS_EXIT_USAGE);
+  }
+  cli[6] = (char *)(uintptr_t)"1";
+  for (int i = 0; i < 2; i++) {              /* places are for this role only; and it needs them */
+    cli[4] = (char *)(uintptr_t)(i ? "server" : "check");
+    CHECK(tls_parse_args(9, cli, &c, &np) == TLS_EXIT_USAGE);
+  }
+  cli[4] = (char *)(uintptr_t)"client";
+  cli[5] = (char *)(uintptr_t)"--manager-pid";
+  CHECK(tls_parse_args(7, cli, &c, &np) == TLS_EXIT_USAGE);
   /* another layout is said before anything else is looked at: a newer server may have arguments that this program does not know */
   char *const newer[] = { "karidns-tls", "--link", "4000000", "--something", "new", "--role", NULL };
-  CHECK(tls_parse_args(6, (char **)(uintptr_t)newer, &c) == TLS_EXIT_LAYOUT);
+  CHECK(tls_parse_args(6, (char **)(uintptr_t)newer, &c, &np) == TLS_EXIT_LAYOUT);
   for (int n = 1; n < 13; n++) {
     memset(&c, 0, sizeof(c));
-    CHECK(tls_parse_args(n, (char **)(uintptr_t)ok, &c) == TLS_EXIT_USAGE);
+    CHECK(tls_parse_args(n, (char **)(uintptr_t)ok, &c, &np) == TLS_EXIT_USAGE);
   }
-  CHECK(tls_parse_args(11, (char **)(uintptr_t)ok, &c) == TLS_EXIT_USAGE);      /* (without --channels) */
+  CHECK(tls_parse_args(11, (char **)(uintptr_t)ok, &c, &np) == TLS_EXIT_USAGE);      /* (without --channels) */
   CHECK(tls_arg_num("7", 1, 7) == 7 && tls_arg_num("8", 1, 7) == -1 && tls_arg_num("0", 1, 7) == -1 && tls_arg_num("99999999999999999999", 1, 7) == -1);
   CHECK(tls_warm_up());
 

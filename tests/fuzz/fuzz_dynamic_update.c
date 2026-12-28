@@ -19,6 +19,7 @@
 #include "../test_image_helper.h"
 #include "dns_dynamic_update.h"
 #include "dns_notify.h"
+#include "dns_peer.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_epoch_rcu.h"
 #include "dns_server_internal.h"

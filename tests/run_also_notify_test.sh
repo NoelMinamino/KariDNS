@@ -217,7 +217,7 @@ chk "an undefined key" error "c.conf:2: .*key 'nokey' is not defined" "options {
   also-notify { 192.0.2.1 key nokey; }; };"
 chk "a syntax error (missing ';') names the line" error "c.conf:2: options also-notify: expected ';' after '192.0.2.1'" "options { not-ready-answer servfail; also-notify {
   192.0.2.1 }; };"
-chk "tls is refused" error "'tls' is not supported" "options { not-ready-answer servfail; also-notify { 192.0.2.1 tls t; }; };"
+chk "tls: a name that is not defined is refused" error "tls 't' is not defined" "options { not-ready-answer servfail; also-notify { 192.0.2.1 tls t; }; };"
 chk "a list that includes itself" error "nested more than" "options { not-ready-answer servfail; also-notify { l; }; };
 remote-servers l { 192.0.2.1; l; };"
 chk "masters syntax error names the line" error "c.conf:2: zone 'za.test.' masters" "$(zc 'masters {
@@ -231,7 +231,7 @@ chk "an unknown primaries list names the file and line" error "c.conf:2: zone 's
 zone \"s.test\" { type slave; primaries { nolist; }; };"
 chk "an undefined primary key" error "c.conf:2: .*key 'nokey' is not defined" "zone \"s.test\" { type slave;
  masters { 192.0.2.1 key nokey; }; };"
-chk "tls on a primary is refused" error "'tls' is not supported" "zone \"s.test\" { type slave; primaries { 192.0.2.1 tls t; }; };"
+chk "tls on a primary: a name that is not defined is refused" error "tls 't' is not defined" "zone \"s.test\" { type slave; primaries { 192.0.2.1 tls t; }; };"
 chk "a bad notify value names the line" error "c.conf:2: options notify: invalid value 'maybe'" "options { not-ready-answer servfail;
  notify maybe; };"
 chk "notify is no longer reported as a BIND-only option" ok "" "zone \"s.test\" { type slave; masters { 192.0.2.1; }; notify yes; };"

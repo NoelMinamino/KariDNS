@@ -9076,6 +9076,7 @@ zone_ext_shared_t *db_settings_intern(zone_ext_shared_t *fresh) {
             g_dbset_nb = nnb;
         }
     }
+    fresh->ext.num = zone_ext_number();             /* (nobody else has it yet) */
     if (g_dbset_nb) {                               /* (out of memory growing: the object is simply not shared) */
         zone_ext_shared_ref(fresh);                 /* the table's reference */
         fresh->next = g_dbset_tab[fresh->hash & (g_dbset_nb - 1)];
@@ -9997,6 +9998,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 if (mx->catalog_master && has_master) {
                     strncpy(mx->catalog_master->ip, zext(catalog_cfg)->masters[0].ip, sizeof(mx->catalog_master->ip) - 1);
                     mx->catalog_master->port = zext(catalog_cfg)->masters[0].port;
+                    mx->catalog_master->via = zext(catalog_cfg)->masters[0].via;
                 }
                 if (mx->catalog_master && elem_key)
                     strncpy(mx->catalog_master->key, elem_key, sizeof(mx->catalog_master->key) - 1);
