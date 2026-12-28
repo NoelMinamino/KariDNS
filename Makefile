@@ -135,7 +135,7 @@ CTRL_SSL_LIBS != [ -z "$(CTRL_OPENSSL)" ] && echo "-lcrypto" || echo "$(CTRL_OPE
 TLS_TARGET = karidns-tls
 TLS_LIB_SRCS = src/tls/tls_proxy.c src/tls/tls_conn.c src/tls/tls_ring.c src/tls/tls_ctx.c src/tls/tls_msg.c src/tls/tls_share.c src/tls/tls_client.c src/tls/tls_peer.c
 TLS_SRCS = src/tls/karidns_tls.c $(TLS_LIB_SRCS)
-TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_client.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_peer.h src/tls/tls_ctx.h src/tls/tls_msg.h src/tls/tls_share.h src/lib/dns_parent_watch.h
+TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_client.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_peer.h src/tls/tls_ctx.h src/tls/tls_msg.h src/tls/tls_sysca.h src/tls/tls_share.h src/lib/dns_parent_watch.h
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
 DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_xfr_scan.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c

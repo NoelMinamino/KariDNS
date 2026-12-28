@@ -50,6 +50,7 @@
 #include "karidns_tool_linkage.h"
 #include "tls_ctx.h"
 #include "tls_msg.h"
+#include "tls_sysca.h"
 
 /* the klog hook of karicheck (main()): the syslog lines of the shared code are dropped */
 static void karicheck_klog_drop(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
@@ -1464,14 +1465,17 @@ static void kc_xfr_notes(const server_config_t *cfg) {
 
 #define KC_PEM_MAX (1024 * 1024)       /* PEM_MAX of tls_proxy.c */
 
-/* 0.8 A3: the text of a file of a tls statement (NUL terminated); NULL after reporting (`sev`, and `unused` behind the text) */
-static char *kc_tls_text(int sev, const char *unused, const char *name, const char *what, const char *path, size_t *n) {
+/* 0.8 A3: the text of a file of a tls statement (NUL terminated); NULL after reporting (`sev`, and `unused` behind the text).  sys: it is that of the CAs of the system: without it they come from their directory, as in karidns */
+static char *kc_tls_text(int sev, const char *unused, const char *name, const char *what, const char *path, bool sys, size_t *n) {
     struct stat st;
     const char *why = NULL;
     char *txt = NULL;
     FILE *f = NULL;
     *n = 0;
-    if (stat(path, &st) != 0) why = strerror(errno);
+    if (stat(path, &st) != 0) {
+        why = strerror(errno);
+        if (sys && errno == ENOENT && (txt = tls_sysca_read(path = TLS_SYSTEM_CA_DIR, n, &why))) return txt;
+    }
     else if (!S_ISREG(st.st_mode)) why = "not a regular file";
     else if (!(f = fopen(path, "r"))) why = strerror(errno);
     else if (!(txt = malloc(KC_PEM_MAX + 1))) why = "out of memory";
@@ -1500,7 +1504,7 @@ static bool kc_tls_profile(const tls_profile_t *t, bool used, bool peer, tls_ver
     size_t len[3] = { 0, 0, 0 };
     bool ok = true;
     for (int i = 0; i < 3; i++)
-        if (path[i] && !(txt[i] = kc_tls_text(sev, unused, t->name, file[i], path[i], &len[i]))) ok = !used && ok;
+        if (path[i] && !(txt[i] = kc_tls_text(sev, unused, t->name, file[i], path[i], i == 2 && peer && check == TLS_V_SYSTEM_NAME, &len[i]))) ok = !used && ok;
     tls_ctx_msg_t m;
     memset(&m, 0, sizeof(m));
     m.protocols = t->protocols;

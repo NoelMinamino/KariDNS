@@ -2093,9 +2093,9 @@ T}
 write \fBremote\-hostname\fR where you can
 T}
 \&\fBremote\-hostname\fR	T{
-its certificate comes from any CA of the system (\fB/etc/ssl/cert.pem\fR; on
-FreeBSD 14 the package \fBca_root_nss\fR, on 15 \fBcertctl rehash\fR, then
-\fBkarictl reload\fR) and has this name
+its certificate comes from any CA of the system (\fB/etc/ssl/cert.pem\fR, or the
+directory \fB/etc/ssl/certs\fR when that file does not exist, as on FreeBSD 14;
+after a change with certctl(8): \fBkarictl reload\fR) and has this name
 T}
 \&neither, or \fBtls ephemeral\fR	T{
 \fBnothing is verified.\fR Who only listens on the way learns nothing; who can

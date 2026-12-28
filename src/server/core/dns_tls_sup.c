@@ -24,6 +24,16 @@
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "tls_ring.h"
+#include "tls_sysca.h"
+
+#ifdef KARIDNS_UNIT_TEST
+const char *g_tls_test_ca[2] = { TLS_SYSTEM_CA, TLS_SYSTEM_CA_DIR };
+#define SYSTEM_CA g_tls_test_ca[0]
+#define SYSTEM_CA_DIR g_tls_test_ca[1]
+#else
+#define SYSTEM_CA TLS_SYSTEM_CA
+#define SYSTEM_CA_DIR TLS_SYSTEM_CA_DIR
+#endif
 
 #define TLS_SUP_RETRY_MS 60000             /* the files of a listener without a certificate are tried this often */
 #define TLS_SUP_CLOSED_MS 10000            /* ... and a listener that could not be opened after a crash */
@@ -99,7 +109,7 @@ static void peer_profiles_from(tls_sup_t *s, const server_config_t *cfg) {
     const tls_profile_t *const t = &cfg->tls_profiles[p];
     if (!(used & 1u << p)) continue;
     const tls_verify_t v = tls_verify_of(cfg, t->name);
-    tls_ctx_msg_t *const m = profile_add(s, t, 1u << p, v == TLS_V_SYSTEM_NAME ? TLS_SYSTEM_CA : t->ca_file);
+    tls_ctx_msg_t *const m = profile_add(s, t, 1u << p, v == TLS_V_SYSTEM_NAME ? SYSTEM_CA : t->ca_file);
     m->check = (uint8_t)v;
     snprintf(m->host, sizeof(m->host), "%s", t->remote_hostname ? t->remote_hostname : "");
   }
@@ -130,6 +140,21 @@ static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
   }
 }
 
+/* The CAs of the system from their directory, as a file in memory: karidns-tls reads it like the other one.  -1: *bad */
+static int system_cas(const char **bad) {
+  size_t len, done = 0;
+  char *const txt = tls_sysca_read(SYSTEM_CA_DIR, &len, bad);
+  if (!txt) return -1;
+  int fd = memfd_create("the CAs of the system", MFD_CLOEXEC);
+  for (ssize_t n; fd >= 0 && done < len && (n = write(fd, txt + done, len - done)) > 0;) done += (size_t)n;
+  if (done < len || lseek(fd, 0, SEEK_SET) != 0) {
+    *bad = strerror(errno);
+    close_fd(&fd);
+  }
+  free(txt);
+  return fd;
+}
+
 /* The files of a profile, to be read and nothing else.  The number of them, or -1 with err */
 static int profile_open(const tls_sup_profile_t *q, int fds[3], char *err, size_t errlen) {
   int n = 0;
@@ -137,10 +162,14 @@ static int profile_open(const tls_sup_profile_t *q, int fds[3], char *err, size_
     if (!(q->m.files & 1u << i)) continue;
     struct stat st;
     cap_rights_t r;
-    const char *bad = NULL;
+    const char *bad = NULL, *dir = "";
+    const bool sys = i == 2 && q->m.check == TLS_CHECK_SYSTEM_NAME;
     /* (O_NONBLOCK: a FIFO of that name does not stop the manager) */
     fds[n] = open(q->file[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fds[n] < 0 || fstat(fds[n], &st) != 0) bad = strerror(errno);
+    if (fds[n] < 0 && errno == ENOENT && sys) {
+      fds[n] = system_cas(&bad);
+      if (fds[n] < 0) dir = "' does not exist, and '" ;
+    } else if (fds[n] < 0 || fstat(fds[n], &st) != 0) bad = strerror(errno);
     else if (!S_ISREG(st.st_mode)) bad = "not a regular file";
     cap_rights_init(&r, CAP_READ);
     if (!bad && !limit_fd_rights(fds[n], &r, "TLS file")) bad = "its descriptor cannot be limited to reading";
@@ -148,8 +177,8 @@ static int profile_open(const tls_sup_profile_t *q, int fds[3], char *err, size_
       n++;
       continue;
     }
-    snprintf(err, errlen, "tls '%s': %s '%s': %s%s", q->m.name, i == 2 && q->m.check == TLS_CHECK_SYSTEM_NAME ? "the CAs of the system" : k_file_name[i], q->file[i], bad,
-             i == 2 && q->m.check == TLS_CHECK_SYSTEM_NAME ? " (write a ca-file, or install the package ca_root_nss)" : "");
+    snprintf(err, errlen, "tls '%s': %s '%s%s%s': %s%s", q->m.name, sys ? "the CAs of the system" : k_file_name[i], q->file[i], dir, *dir ? SYSTEM_CA_DIR : "", bad,
+             sys ? " (write a ca-file, or see certctl(8))" : "");
     close_fd(&fds[n]);
     while (n > 0) close(fds[--n]);
     return -1;

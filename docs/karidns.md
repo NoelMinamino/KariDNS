@@ -568,7 +568,7 @@ zone "example.net" { type primary; file "example.net.zone"; notify explicit; als
   |---|---|
   | `ca-file` and `remote-hostname` | its certificate comes from a CA of the file and has this name (an address there is compared with the addresses of the certificate) |
   | `ca-file` | ... and has the address that is written in `primaries` or `also-notify`. RFC 9103 §7.5 and RFC 8310 §8.1 want a name: write `remote-hostname` where you can |
-  | `remote-hostname` | its certificate comes from any CA of the system (`/etc/ssl/cert.pem`; on FreeBSD 14 the package `ca_root_nss`, on 15 `certctl rehash`, then `karictl reload`) and has this name |
+  | `remote-hostname` | its certificate comes from any CA of the system (`/etc/ssl/cert.pem`, or the directory `/etc/ssl/certs` when that file does not exist, as on FreeBSD 14; after a change with certctl(8): `karictl reload`) and has this name |
   | neither, or `tls ephemeral` | **nothing is verified.** Who only listens on the way learns nothing; who can stand in the way can read and replace the zone, as without TLS |
 
   Names are looked for in the subjectAltName only, never in the CN. RFC 9103 §7.5 asks a client to authenticate the server; this server says nothing when it does not, as BIND, but shows it in every line of a transfer: `Successfully transferred zone example.com. from 192.0.2.1 over TLS (tls 'upstream', verified: primary.example.com)`, or `not verified`. `karictl zonestatus` says the same. A session is never resumed, so an expired certificate is noticed at the next connection. There are no revocation lists.

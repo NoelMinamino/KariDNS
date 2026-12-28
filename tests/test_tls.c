@@ -43,6 +43,7 @@
 #include "test_fork.h"
 #include "tls_ctx.h"
 #include "tls_msg.h"
+#include "tls_sysca.h"
 #include "tls_test_certs.h"
 
 static int g_checks, g_fails;
@@ -1324,11 +1325,74 @@ static void test_sup_restarted(void) {
   klog_set_hook(NULL);
 }
 
+/* The CAs of the system from their directory: files and links with the names that OpenSSL looks for, the certificates alone, and nothing that stops or floods the manager */
+extern const char *g_tls_test_ca[2];
+static char g_ca_dir[300];
+static void test_system_cas(void) {
+  char p[400], cert[300], text[4200];
+  const char *why;
+  size_t n = 0;
+  snprintf(cert, sizeof(cert), "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+  CHECK(!tls_sysca_read("/nonexistent", &n, &why) && strcmp(why, "No such file or directory") == 0);
+  snprintf(g_ca_dir, sizeof(g_ca_dir), "%s/cas", g_dir);
+  CHECK(mkdir(g_ca_dir, 0755) == 0 && !tls_sysca_read(g_ca_dir, &n, &why) && strcmp(why, "there is no certificate in it") == 0);
+  put_file("cas/README", cert);            /* other names */
+  put_file("cas/0123456.0", cert);
+  put_file("cas/01234567.r0", cert);
+  put_file("cas/01234567.", cert);
+  put_file("cas/ABCDEF01.0", cert);
+  put_file("cas/0123456789.0", cert);
+  put_file("cas/11111111.0", "no certificate\n");
+  put_file("cas/22222222.0", "-----BEGIN CERTIFICATE-----\nAAAA\n");
+  snprintf(p, sizeof(p), "%s/33333333.0", g_ca_dir);
+  CHECK(mkfifo(p, 0600) == 0);
+  snprintf(p, sizeof(p), "%s/44444444.0", g_ca_dir);
+  CHECK(symlink("/nonexistent", p) == 0);
+  snprintf(p, sizeof(p), "%s/55555555.0", g_ca_dir);
+  CHECK(mkdir(p, 0755) == 0);
+  CHECK(!tls_sysca_read(g_ca_dir, &n, &why));
+  snprintf(text, sizeof(text), "Certificate:\n  what is written before it\n%s", cert);
+  put_file("cas/0a1b2c3d.0", text);
+  snprintf(p, sizeof(p), "%s/0a1b2c3d.17", g_ca_dir);
+  CHECK(symlink("../cas/README", p) == 0);
+  char *t = tls_sysca_read(g_ca_dir, &n, &why);
+  snprintf(text, sizeof(text), "%s%s", cert, cert);
+  CHECK(t && n == strlen(text) && strcmp(t, text) == 0);
+  free(t);
+  /* too much: one file, all of them, their number */
+  char *const big = malloc(70001);
+  memset(big, 'A', 70000);
+  big[70000] = '\0';
+  memcpy(big, "-----BEGIN CERTIFICATE-----\n", 28);
+  memcpy(big + 70000 - 26, "\n-----END CERTIFICATE-----", 26);
+  put_file("cas/66666666.0", big);
+  CHECK((t = tls_sysca_read(g_ca_dir, &n, &why)) != NULL && n == strlen(text));
+  free(t);
+  memcpy(big + 60000 - 26, "\n-----END CERTIFICATE-----", 27);
+  for (int i = 0; i < 18; i++) {
+    snprintf(p, sizeof(p), "cas/66666666.%d", i);
+    put_file(p, big);
+  }
+  CHECK(!tls_sysca_read(g_ca_dir, &n, &why) && strcmp(why, "its certificates are more than 1 MB") == 0);
+  free(big);
+  for (int i = 0; i < 1000; i++) {
+    snprintf(p, sizeof(p), "cas/66666666.%d", i);
+    put_file(p, "");
+  }
+  CHECK(!tls_sysca_read(g_ca_dir, &n, &why) && strcmp(why, "there are more than 1000 files in it") == 0);
+  for (int i = 0; i < 1000; i++) {
+    snprintf(p, sizeof(p), "%s/66666666.%d", g_ca_dir, i);
+    unlink(p);
+  }
+}
+
 /* karidns-tls --role client: which statements it gets, with which files and with what is to be checked; it is no reason to refuse a start, and it has its own link, counters and end */
 static void test_sup_client(void) {
   static tls_sup_t s, srv;
   static run_identity_t id;
-  char err[KARIDNS_DB_PATH_MAX + 400], conf[3000], cpath[300], ca2[300], want[200];
+  char err[KARIDNS_DB_PATH_MAX + 400], conf[3000], cpath[300], ca2[300];
+  g_tls_test_ca[0] = "/nonexistent/cert.pem";
+  g_tls_test_ca[1] = "/nonexistent/certs";
   put_file("a.crt", g_a.crt);
   put_file("a.key", g_a.key);
   put_file("ca.crt", g_ca.crt);
@@ -1402,18 +1466,19 @@ static void test_sup_client(void) {
   CHECK(logged("client up, places 48, nofile 160, bells 1") == 1);
   CHECK(logged("peer 'name': bit 1, 1 files for 4, check 2, host 'p.example.test', ca 1, missing 0") == 1);
   CHECK(logged("peer 'addr': bit 4, 1 files for 4, check 3, host '', ca 1, missing 0") == 1);
-  const bool sys = access("/etc/ssl/cert.pem", R_OK) == 0;      /* (FreeBSD 14 has it only with ca_root_nss) */
-  snprintf(want, sizeof(want), "peer 'sys': bit 8, %d files for 4, check 4, host 'p.example.test', ca 0, missing %d", sys, !sys);
-  CHECK(logged(want) == 1 && (sys || logged("the CAs of the system '/etc/ssl/cert.pem': No such file or directory (write a ca-file, or install the package ca_root_nss)") == 1));
+  CHECK(logged("peer 'sys': bit 8, 0 files for 4, check 4, host 'p.example.test', ca 0, missing 1") == 1);
+  CHECK(logged("the CAs of the system '/nonexistent/cert.pem' does not exist, and '/nonexistent/certs': No such file or directory (write a ca-file, or see certctl(8))") == 1);
   CHECK(logged("peer 'mtls': bit 10, 3 files for 7, check 2, host 'p.example.test', ca 1, missing 0") == 1);
   CHECK(logged("peer 'open': bit 20, 2 files for 3, check 1, host '', ca 0, missing 0") == 1);
   CHECK(logged("peer 'later': bit 40, 0 files for 4, check 3, host '', ca 1, missing 1") == 1 && logged("peer 'unused'") == 0 && logged("all peers: fd") == 1);
-  CHECK(logged("3 [TLS] (tls.cert.refused) tls 'later': ca-file '") == 1 && logged("what was loaded before from the same place") == (sys ? 1 : 2));
+  CHECK(logged("3 [TLS] (tls.cert.refused) tls 'later': ca-file '") == 1 && logged("what was loaded before from the same place") == 2);
   /* the two that cannot be used: said once, and tried again */
-  CHECK(SUP_UNTIL(logged("3 [TLS] (tls.cert.none) tls 'later' cannot be used") == 1 && logged("(tls.cert.none) tls 'bad' cannot be used") == 1, 10000) && atomic_load(&g_tls_cli.shm->listeners_down) == (sys ? 0xc0u : 0xc8u));
+  CHECK(SUP_UNTIL(logged("3 [TLS] (tls.cert.none) tls 'later' cannot be used") == 1 && logged("(tls.cert.none) tls 'bad' cannot be used") == 1, 10000) && atomic_load(&g_tls_cli.shm->listeners_down) == 0xc8u);
   put_file("later.crt", g_ca.crt);
+  g_tls_test_ca[1] = g_ca_dir;             /* a system without the bundle, and with the directory */
   s.retry_every_ms = 100;
   CHECK(SUP_UNTIL(logged("5 [TLS] tls 'later' can be used again") == 1, 10000) && logged("peer 'later': bit 40, 1 files for 4, check 3, host '', ca 1, missing 0") >= 1);
+  CHECK(SUP_UNTIL(logged("5 [TLS] tls 'sys' can be used again") == 1, 10000) && logged("peer 'sys': bit 8, 1 files for 4, check 4, host 'p.example.test', ca 0, missing 0") >= 1);
   CHECK(logged("peer 'name'") == 1 && logged("(tls.cert.none) tls 'later'") == 1 && logged("all peers: fd") == logged("all peers:"));      /* (only those that need it are sent again, and nobody is forgotten) */
   s.retry_every_ms = 60000;
 
@@ -2102,7 +2167,7 @@ int main(int argc, char **argv) {
     { "padding by the query engine", test_padding_engine }, { "a message over TLS and over plain TCP (dns_msg_serve.h)", test_msg_serve },
     { "messages with descriptors (tls_msg.c)", test_msg }, { "the certificates before the first start (dns_tls_sup.c)", test_sup_check },
     { "a server that starts again after a crash", test_sup_restarted },
-    { "the process for primaries and NOTIFY targets", test_sup_client },
+    { "the CAs of the system", test_system_cas }, { "the process for primaries and NOTIFY targets", test_sup_client },
     { "start, reload and restart (dns_tls_sup.c)", test_sup },
     { "what karidns-tls is given, and what it cannot give back (dns_tls_sup.c)", test_sup_settings },
   };
