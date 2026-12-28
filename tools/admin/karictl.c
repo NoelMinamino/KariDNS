@@ -2396,6 +2396,12 @@ int main(int argc, char **argv) {
                 close(sock);
                 return 3;
             }
+        } else if (g_timeout_told) {
+            /* the command was given and nobody says how it ended: that is no success */
+            if (strcmp(argv[optind], "reload") == 0 || strcmp(argv[optind], "reconfig") == 0)
+                fprintf(stderr, "karictl: the server goes on with the reload; its log says how it ends\n");
+            close(sock);
+            return 1;
         }
     }
 

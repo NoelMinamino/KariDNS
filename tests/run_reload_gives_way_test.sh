@@ -134,8 +134,9 @@ echo "== 3. karictl does not wait to the end"
 zone 4
 ask
 R=$(ctl -t 1 reload big.test)
+RC=$?
 if echo "$R" | grep -q "no reply from the server within 1 s"; then
-    pass "karictl says so"
+    [ $RC -eq 1 ] && echo "$R" | grep -q "the server goes on with the reload" && pass "karictl says so, and that the server goes on; exit status 1" || fail "karictl: status $RC, $R"
     zone 5
     R=$(ctl -t 300 reload big.test | head -1)
     [ "$R" = "OK reloaded" ] && [ "$(serial)" = 5 ] && pass "a reload that comes meanwhile is done after it, with the file as it is then" || fail "the second reload: $R, serial $(serial)"

@@ -40,9 +40,10 @@ the server sends nothing for that long, \fBkarictl\fR prints \fBno reply from
 the server within N s\fR and fails. A \fBreload\fR of zone files answers when
 the reload is done, and beside many queries it takes longer (docs/karidns.md,
 "Reloads beside queries"), so a server with very many or very large zone files
-may need a larger value; when the time is up the server goes on with the reload
-all the same, and its log says how it ended; database zones answer at once
-(\fBkarictl dbstatus\fR shows the progress).
+may need a larger value; when the time is up \fBkarictl\fR ends with status 1
+and says so, and the server goes on with the reload all the same: its log says
+how it ends; database zones answer at once (\fBkarictl dbstatus\fR shows the
+progress).
 .TP 8
 \fB\-v\fR, \fB\-\-version\fR
 Display version information and exit.

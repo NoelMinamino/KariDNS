@@ -40,7 +40,7 @@ karictl [-c karictl_conf] [-s admin_socket] [-t seconds] remote <command> [argum
 : UNIX domain socket to connect to. Takes precedence over the `socket` setting of the configuration file (default: `/var/run/karidns/control.sock`).
 
 `-t seconds`
-: How long to wait for each part of the server's reply: the challenge, and then each read of the answer (1–86400, default 60, as `rndc -t`). When the server sends nothing for that long, `karictl` prints `no reply from the server within N s` and fails. A `reload` of zone files answers when the reload is done, and beside many queries it takes longer (docs/karidns.md, "Reloads beside queries"), so a server with very many or very large zone files may need a larger value; when the time is up the server goes on with the reload all the same, and its log says how it ended; database zones answer at once (`karictl dbstatus` shows the progress).
+: How long to wait for each part of the server's reply: the challenge, and then each read of the answer (1–86400, default 60, as `rndc -t`). When the server sends nothing for that long, `karictl` prints `no reply from the server within N s` and fails. A `reload` of zone files answers when the reload is done, and beside many queries it takes longer (docs/karidns.md, "Reloads beside queries"), so a server with very many or very large zone files may need a larger value; when the time is up `karictl` ends with status 1 and says so, and the server goes on with the reload all the same: its log says how it ends; database zones answer at once (`karictl dbstatus` shows the progress).
 
 `-v`, `--version`
 : Display version information and exit.
