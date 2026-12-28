@@ -10435,6 +10435,49 @@ static bool kw_stored(const char *zone, uint32_t serial, int ms) {
         kc_poll(10);
     }
 }
+/* a load of a zone (an attach) that has read the record of version 1 stops before it reads the image: another version comes between the two */
+static _Atomic int g_ab_state;                                                    /* 1: stop there; 2: it stands there; 0: on */
+static void ab_hook(uint32_t zid) {
+    (void)zid;
+    int one = 1;
+    if (!atomic_compare_exchange_strong(&g_ab_state, &one, 2)) return;
+    for (int i = 0; i < 20000 && atomic_load(&g_ab_state) == 2; i++) usleep(1000);
+}
+typedef struct { const char *zone; uint32_t zid; } ab_t;
+static void *ab_load(void *arg) {
+    const ab_t *const a = arg;
+    if (a->zid) db_store_test_attach_zid("default", a->zone, a->zid);              /* (as the hot list: nobody waits) */
+    else db_store_attach_zone("default", a->zone);
+    return NULL;
+}
+static void ab_case(const char *zone, bool quiet) {
+    store_zone_t z, z2;
+    db_store_counters_t c0, c1;
+    const int64_t s = kc_new(zone, 1);
+    CHECK(kc_rec(zone, &z));
+    db_store_counters(&c0);
+    atomic_store(&db_store_test_build_hook, ab_hook);
+    atomic_store(&g_ab_state, 1);
+    ab_t a = { zone, quiet ? z.zid : 0 };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, ab_load, &a) == 0);
+    for (int i = 0; i < 10000 && atomic_load(&g_ab_state) != 2; i++) usleep(1000);
+    CHECK(atomic_load(&g_ab_state) == 2);
+    kc_pri(zone, s, 2);
+    kc_req_t *const r = kc_want(zone, 10000);
+    CHECK_MSG(r != NULL, "%s: version 2 was not asked for", zone);
+    kc_send_pri(r, s, 2);
+    CHECK_MSG(kw_stored(zone, 2, 10000), "%s: %s", zone, kc_recstr(zone));
+    if (in_memory(zone)) (void)evict_zone(zone);                                   /* (the load goes on: the registry would answer it otherwise) */
+    atomic_store(&g_ab_state, 0);
+    pthread_join(th, NULL);
+    atomic_store(&db_store_test_build_hook, NULL);
+    db_store_counters(&c1);
+    CHECK_MSG(kc_rec(zone, &z2) && z2.state == STORE_STATE_STORED && z2.serial == 2, "%s: the new version was taken for damaged: %s", zone, kc_recstr(zone));
+    CHECK_MSG(c1.attach_damaged == c0.attach_damaged, "%s: counted as damaged", zone);
+    CHECK_MSG(in_memory(zone) && kc_ask(zone) > 0, "%s: the load did not go on with the new version", zone);
+}
+
 static bool kw_copy_gone(const char *zone, int ms) {
     const int64_t end = mono_ms() + ms;
     while (kc_copy_serial(zone) != 0 && mono_ms() < end) usleep(10000);
@@ -10477,6 +10520,10 @@ static void kw_leftover(const char *zone, int64_t s) {
 static void kt_forget(const char *zone);
 static void kw_review_cases(void) {
     store_zone_t z;
+    if (kc_case("load-changed", "a new version is stored while a load has read the record of the old one: the image does not fit that record, and is not damaged")) {
+        ab_case("ab1.test.", false);
+        ab_case("ab2.test.", true);
+    }
     if (kc_case("same-image", "the database says a zone changed and the body is the one that the store has: the write that says so in the record fails.  It is made again, the record does not stay one whose body is old")) {
         const int64_t s = kc_new("si.test.", 1);
         CHECK(attach_mem("si.test.", 5000));

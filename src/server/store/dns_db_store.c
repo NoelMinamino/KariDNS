@@ -2004,12 +2004,6 @@ static void set_known_by_name_locked(const char *view, const char *zone, int64_t
   if (store_set_known(st, (uint16_t)vid, name, nlen, &m, NULL) == 0) atomic_fetch_add(&G.wt_invalidated, 1);
 }
 
-static void set_known_by_name(const char *view, const char *zone, int64_t source_id, uint32_t serial) {
-  rec_lock();
-  set_known_by_name_locked(view, zone, source_id, serial);
-  rec_unlock();
-}
-
 static void dir_note_flags(uint32_t zid, uint16_t set, uint16_t clear) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (st) (void)store_set_flags(st, zid, set, clear);
@@ -2518,6 +2512,9 @@ static void attach_make_room(void) {
   (void)dbreg_cache_make_room(32, NULL);
 }
 
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic db_store_test_build_hook)(uint32_t zid);
+#endif
 /* what the first half of an attach has made */
 typedef struct {
   zone_db_entry_t *entry;         /* the entry, with the image installed as its version (not registered) */
@@ -2526,7 +2523,8 @@ typedef struct {
   zone_image_soa_t nums;
   int cause;                      /* STORE_ATT_ERR_*, why not */
   const char *why;
-  bool damaged;
+  char detail[96];                /* what the check of the image said */
+  bool damaged;                   /* ... of the image against the record that was read before it: attach_fail() looks whether they belong together */
 } att_built_t;
 enum { ATB_OK = 0, ATB_FAIL = -1, ATB_DECLINE = -2 };
 
@@ -2573,6 +2571,10 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
   static _Thread_local unsigned bld_n;
   const bool btimed = !wview && (bld_n++ % VAL_SAMPLE) == 0;
   const int64_t tb0 = btimed ? dns_mono_ns() : 0;
+#ifdef KARIDNS_UNIT_TEST
+  void (*rh)(uint32_t) = atomic_load_explicit(&db_store_test_build_hook, memory_order_acquire);
+  if (rh && !wview) rh(zid);
+#endif
   if (!wview) store_read_lock();
   int r = store_image_read(st, zid, &img);
   if (!wview) store_read_unlock();
@@ -2628,7 +2630,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
       b->damaged = true;
       b->cause = STORE_ATT_ERR_INVALID;
       b->why = "the image is not valid";
-      if (!wview) syslog(LOG_WARNING, "[Store] (store.damaged) the image of zone '%s' (view '%s') is not valid: %s", zone, view, vw);
+      snprintf(b->detail, sizeof(b->detail), "%s", vw);
       goto fail;
     }
   }
@@ -2726,21 +2728,44 @@ fail:
  * wait for it (a quiet attach has none: nothing is asked of the database) */
 static _Thread_local int t_att_cause;                      /* the last attach of this thread: STORE_ATT_ERR_*, or ATT_NOT_TRIED (another thread is on the zone, its cell is being written); for db_store_bring() */
 #define ATT_NOT_TRIED (-1)
-static void attach_fail(const char *view, const char *zone, uint16_t sview, uint32_t zid, const store_zone_t *sz, unsigned fl, att_built_t *b) {
+static void attach_core(const char *view, const char *zone, uint16_t sview, uint32_t zid, const store_zone_t *sz, int64_t t0, unsigned fl, int tries);
+static bool sz_is_zone(const store_zone_t *sz, uint16_t sview, const char *name, size_t nlen);
+/* The record is read first and the image after it, each whole: a new version that is stored between the two is an image that does not fit the record, and as good as any.  So the record is read again, in one step with its
+ * writers.  The same as before: the image is damaged, and the record loses it.  Another one: nothing is wrong, *again is the record now (true: to be tried with it). */
+static bool attach_damaged(const char *view, const char *zone, uint32_t zid, const store_zone_t *sz, const att_built_t *b, store_zone_t *again) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  bool changed = false, gone = false;
+  rec_lock();
+  store_read_lock();
+  const int r = store_zone_get(st, zid, again);
+  store_read_unlock();
+  if (r == -ENOENT || (r == 0 && !sz_is_zone(again, sz->view, sz->name, sz->klen))) gone = true;      /* (deleted meanwhile, or the zone id is another zone's) */
+  else if (r == 0)
+    changed = again->state != sz->state || again->loc != sz->loc || again->source_id != sz->source_id || again->serial != sz->serial || again->settings != sz->settings ||
+              memcmp(again->digest, sz->digest, sizeof(again->digest)) != 0;
+  if (!changed && !gone) set_known_by_name_locked(view, zone, sz->source_id, sz->serial);      /* (the next look takes the fetch path at once, not an attach that fails again) */
+  rec_unlock();
+  if (changed || gone) return changed;
+  atomic_fetch_add(&G.attach_damaged, 1);
+  if (b->detail[0]) syslog(LOG_WARNING, "[Store] (store.damaged) the image of zone '%s' (view '%s') is not valid: %s", zone, view, b->detail);
+  syslog(LOG_WARNING, "[Store] (store.damaged) the record of zone '%s' (view '%s') cannot be used (%s); the zone is read from the database again", zone, view, b->why);
+  return false;
+}
+static void attach_fail(const char *view, const char *zone, uint16_t sview, uint32_t zid, const store_zone_t *sz, int64_t t0, unsigned fl, int tries, att_built_t *b) {
   t_att_cause = b->cause;
   zone_ext_shared_unref(b->sh);
   free(b->sib);
   if (b->damaged) {
-    atomic_fetch_add(&G.attach_damaged, 1);
-    syslog(LOG_WARNING, "[Store] (store.damaged) the record of zone '%s' (view '%s') cannot be used (%s); the zone is read from the database again", zone, view, b->why);
-    set_known_by_name(view, zone, sz->source_id, sz->serial);   /* (the next look takes the fetch path at once, not an attach that fails again) */
+    store_zone_t again;
+    if (attach_damaged(view, zone, zid, sz, b, &again) && tries < 2) {
+      attach_core(view, zone, sview, zid, &again, t0, fl, tries + 1);
+      return;
+    }
   }
   logev_post(LOGC_DATABASE, 2, NULL, 0, "[Store] zone '%s' (view '%s') not attached from the store: %s%s", zone, view, b->why, (fl & ATTF_QUIET) ? "" : "; fetched from the database");
   store_status_note_attach(0, b->cause);
   if (!(fl & ATTF_QUIET)) attach_fallback(view, zone, sview, zid, (fl & (ATTF_BG | ATTF_QUIET)) != 0);
 }
-
-static void attach_core(const char *view, const char *zone, uint16_t sview, uint32_t zid, const store_zone_t *sz, int64_t t0, unsigned fl, int tries);
 
 /* the record read by a zone id is the zone of this view and name (round 3 db-store#1: a freed cell is reused after the grace period, by any zone; the view and the length of the name were compared,
  * and a zone whose name has the same length was taken for this one: its image failed the apex check, "damaged") */
@@ -2818,7 +2843,7 @@ static void attach_core(const char *view, const char *zone, uint16_t sview, uint
   }
   att_built_t b;
   if (attach_build(view, zone, zid, sz, fl, NULL, &b) != ATB_OK) {
-    attach_fail(view, zone, sview, zid, sz, fl, &b);
+    attach_fail(view, zone, sview, zid, sz, t0, fl, tries, &b);
     return;
   }
   /* The commit checks, under the registry's lock and in the same section that makes the zone's element, that nothing has the zone: a fetch or another attach that is on its way, a zone that is in memory.  The record was read
@@ -3112,7 +3137,7 @@ static bool attach_job_prep(const park_attach_req_t *q, att_job_t *j) {
     }
   }
   if (attach_build(j->view, j->zone, q->zid, &j->sz, j->fl, NULL, &j->b) != ATB_OK) {
-    attach_fail(j->view, j->zone, q->sview, q->zid, &j->sz, j->fl, &j->b);
+    attach_fail(j->view, j->zone, q->sview, q->zid, &j->sz, j->t0, j->fl, 0, &j->b);
     return false;
   }
   return true;
@@ -3337,7 +3362,7 @@ static void hot_attach_batch(store_t *st, const uint32_t *ids, size_t n, att_job
     h->t0 = t0;
     h->fl = ATTF_SIB | ATTF_QUIET;
     if (attach_build(h->view, h->zone, zid, &h->sz, ATTF_SIB, NULL, &h->b) != ATB_OK) {
-      attach_fail(h->view, h->zone, h->sz.view, zid, &h->sz, ATTF_QUIET, &h->b);
+      attach_fail(h->view, h->zone, h->sz.view, zid, &h->sz, t0, ATTF_QUIET, 0, &h->b);
       atomic_fetch_add(&G.hot_skipped, 1);                     /* (it could not be attached: logged, counted as an attach that failed) */
       continue;
     }
