@@ -1462,6 +1462,30 @@ static void slow_packer(void) {
     world_end();
 }
 
+/* Zones that the upstream cannot read, and one that has no room beside them in a batch: that one comes at once, wherever it is in the plan */
+static void unreadable(void) {
+    static const struct { unsigned from, to, large; } T[] = { { 1, 1, 2 }, { 1, 5, 6 }, { 4, 4, 2 }, { 1, 40, 20 } };
+    for (unsigned c = 0; c < sizeof(T) / sizeof(T[0]); c++) {
+        bsub_t *const x = simple(1, 50, 200);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        for (unsigned i = T[c].from; i <= T[c].to; i++) {
+            u_set(&U[0], 0, i, 2, 200);
+            U[0].f[0].z[i].bad = true;
+        }
+        u_set(&U[0], 0, T[c].large, 2, 2u << 20);
+        u_set(&U[0], 0, 45, 2, 300);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        const uint64_t plans = U[0].plans;
+        run(60 * CTL_SEC);                       /* (the stand-in for the server asks again every second) */
+        CHECK(U[0].plans - plans <= 62 * (T[c].to - T[c].from + 1));
+        /* they can be read again */
+        for (unsigned i = T[c].from; i <= T[c].to; i++) U[0].f[0].z[i].bad = false;
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->moves == 0);
+        world_end();
+    }
+}
+
 /* The batch is right, and the zone in it is not: DONE 1, again and again, is no progress */
 static void wrong_zones(void) {
     bsub_t *const x = simple(2, 5, 100);
@@ -1576,6 +1600,16 @@ static void refused(void) {
     change(1, 9);
     CHECK(until_same(x, &U[0], 0, 700 * CTL_SEC) && x->link_up == 0 && x->link_state == 1);
     world_end();
+    /* "not now" once is the trouble of the server here, and no reason to leave; twice for the same one is */
+    for (unsigned n = 1; n <= 2; n++) {
+        x = simple(2, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        B.roots_later = n;
+        change(1, 2);
+        run(60 * CTL_SEC);
+        CHECK(!B.roots_later && x->moves == n - 1 && same(x, &U[n - 1], 0));
+        world_end();
+    }
     x = simple(1, 5, 100);
     CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
     B.refuse = true;
@@ -2040,7 +2074,7 @@ int main(int argc, char **argv) {
 #define T(f) { #f, f }
     static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
-        T(beside_rotate), T(lacking), T(wrong_zones), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
+        T(beside_rotate), T(lacking), T(wrong_zones), T(unreadable), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");
     if (argc == 5 && strcmp(argv[1], "storm") == 0) {
         setvbuf(stdout, NULL, _IOLBF, 0);

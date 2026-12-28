@@ -533,8 +533,8 @@ static void root_over(ctrl_subs_t *s, sub_t *x, int result) {
         x->head_at = 0;
         x->head_pause = 0;
     }
-    x->refused = result > CTL_KCA_TAKEN;
-    if (x->refused) {
+    x->refused = result > CTL_KCA_TAKEN && (result != CTL_KCA_LATER || x->root_pause);        /* ("not now" is the trouble of this server, if it is not so again) */
+    if (result > CTL_KCA_TAKEN) {
         x->root_pause = x->root_pause == 0 ? ROOT_MIN : x->root_pause * 2 < PAUSE_MAX ? x->root_pause * 2 : PAUSE_MAX;
         x->root_at = s->now.mono + x->root_pause;
         x->root_is = R_AGAIN;
@@ -716,9 +716,10 @@ static void plan_go_on(ctrl_subs_t *s, sub_t *x) {
         return plan_end(s, x, false);
     }
     const bool busy = e.status == CTL_ST_BUSY;   /* later, and not gone */
-    const bool some = e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_BATCH, &batch) && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && plan_list(x, zones.val, zones.len);
+    const bool none = e.status == CTL_ST_OK && !ctl_tlv_find(body, e.body_len, CTL_T_BATCH, &batch);
+    const bool some = e.status == CTL_ST_OK && !none && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && plan_list(x, zones.val, zones.len);
     if (some) fetch_start(s, &x->batch, x->plan.at, REPL_OBJ_BATCH, batch.val, BATCH_MAX, &x->zones.in);
-    if (!some) lacks(x, "zones: %s", e.status == CTL_ST_OK ? "it has none of them any more" : ctl_status_name(e.status));
+    if (!some) lacks(x, "zones: %s", e.status == CTL_ST_OK ? "it does not have one, or cannot read it" : ctl_status_name(e.status));
     answer_done(a, &e);
     ask_drop(&x->plan);
     ask_drop(&x->again);
@@ -726,6 +727,11 @@ static void plan_go_on(ctrl_subs_t *s, sub_t *x) {
     x->plan_at = s->now.mono + x->plan_pause;
     x->batch_over = x->batch_gave = false;
     x->batch_at = 0;
+    if (none) {                                  /* nothing of what it took from the plan, and it always takes the first one: the others may only have found no room beside that */
+        need_is(x, x->planned[0], N_NOT_THERE);
+        x->planned[0] = NULL;
+        return plan_end(s, x, true);
+    }
     if (!some || !batch_start(&x->zones, s->c, CHUNK)) plan_end(s, x, busy);
 }
 

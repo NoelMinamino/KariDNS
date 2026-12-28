@@ -26,6 +26,15 @@ static int slow_fsync(int fd) {
     return fsync(fd);
 }
 #define fsync(fd) slow_fsync(fd)
+/* whoever has to wait for a lock says so here */
+static int g_waits = -1;
+static int seen_flock(int fd, int op) {
+    if (g_waits < 0 || op != LOCK_EX) return flock(fd, op);
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    (void)!write(g_waits, "x", 1);
+    return flock(fd, op);
+}
+#define flock(fd, op) seen_flock(fd, op)
 /* a process that is held between its look for a key and the key it makes */
 static unsigned g_rand_ms;
 static int slow_rand(uint8_t *p, size_t n) {
@@ -821,8 +830,13 @@ static void two_rotations(void) {
     (void)z("quota");
     CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && flock(cl.dir, LOCK_EX) == 0);
     snprintf(args, sizeof(args), "rotate --server ns1 --state-dir %s", g_dir);
+    int w[2];
+    char c;
+    CHECK(pipe(w) == 0 && (g_waits = fcntl(w[1], F_DUPFD, 60)) >= 0 && close(w[1]) == 0);
     proc_t p = begin(args);
-    usleep(500000);
+    close(g_waits);
+    g_waits = -1;
+    CHECK(read(w[0], &c, 1) == 1 && close(w[0]) == 0);                   /* it has read client.key, and waits for the lock; 0: it has ended without that */
     CHECK(ctl_rand(cl.key.next, 32) == CTL_OK);
     memcpy(next, cl.key.next, 32);
     cl.key.have_next = true;

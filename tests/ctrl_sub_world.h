@@ -660,6 +660,7 @@ static void b_frame(const ctl_kca_t *f) {
                 x->done = true;
                 b_end(x->need);
                 x->listed[x->need->what] = false;                         /* (it is not asked for again) */
+                x->need = NULL;                  /* (its place can have another need when the END comes) */
                 B.early++;
             }
             return;
