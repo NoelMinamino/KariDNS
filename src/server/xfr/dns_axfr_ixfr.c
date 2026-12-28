@@ -118,11 +118,23 @@ bool xfr_ns_acquire(const struct sockaddr_storage *a, uint32_t limit) {
   return xfr_counter_acquire(n, limit);
 }
 
+bool xfr_ns_full(const char *ip, uint32_t limit) {
+  struct sockaddr_storage a;
+  memset(&a, 0, sizeof(a));
+  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)&a)->sin_addr) == 1) a.ss_family = AF_INET;
+  else if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)&a)->sin6_addr) == 1) a.ss_family = AF_INET6;
+  else return false;
+  const _Atomic int *const n = xfr_ns_slot(xfr_ns_key(&a), false);
+  const int used = n ? atomic_load_explicit(n, memory_order_relaxed) : 0;
+  return used > 0 && (uint32_t)used >= limit;
+}
+
 void xfr_ns_release(const struct sockaddr_storage *a) {
   _Atomic int *n = xfr_ns_slot(xfr_ns_key(a), false);
   if (n) xfr_counter_release(n);
 }
 
+bool xfr_rl_left(const xfr_rl_t *rl, uint32_t rate, time_t now) { return rl->sec != now || rl->used < (rate ? rate : 1); }
 bool xfr_rl_take(xfr_rl_t *rl, uint32_t rate, time_t now) {
   if (rate == 0) rate = 1;
   if (rl->sec != now) {
@@ -162,7 +174,10 @@ void xfr_run_primaries(int n, xfr_try_fn fn, void *arg, xfr_run_t *out) {
       case XFR_R_TRANSFERRED: out->transferred_idx = i; break;
       case XFR_R_UPTODATE: out->uptodate++; break;
       case XFR_R_BEHIND: out->behind++; break;
-      case XFR_R_DEFERRED: out->deferred++; break;
+      case XFR_R_DEFERRED:
+        out->deferred++;
+        out->later |= 1u << i;
+        break;
       default: out->failed++; break;
     }
     if (r == XFR_R_TRANSFERRED) break;
@@ -1515,7 +1530,7 @@ static void xfr_note_uptodate(zone_db_entry_t *entry, const axfr_session_t *sess
   atomic_store_explicit(&entry->last_successful_transfer, now, memory_order_release);
 }
 
-int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
+int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
                       tcp_stream_ctx_t *stream_ctx, axfr_session_t *session,
                       tsig_key_t *tsig_key,
                       const uint8_t *req_mac, size_t req_mac_len) {
@@ -1560,12 +1575,11 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
         return -1;
       }
       if (budget != cur_rcvtimeo && budget > 0) {
-        struct timeval rtv = { .tv_sec = (time_t)budget, .tv_usec = 0 };
-        setsockopt(tcp_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rtv, sizeof rtv);
+        peer_timeout(conn, budget, false);
         cur_rcvtimeo = budget;
       }
     }
-    int ret = read_dns_tcp_message(tcp_fd, stream_ctx, &msg, &msg_len);
+    int ret = peer_read(conn, stream_ctx, &msg, &msg_len);
     if (ret < 0 || ret == 0) {
       if (session->deadline && time(NULL) >= session->deadline)   /* gave up inside a message: the primary was still sending */
         syslog(LOG_ERR, "[AXFR] (xfr.limit) zone '%s': giving up the transfer: it took longer than max-transfer-time-in", entry->domain);
@@ -1699,6 +1713,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
         zone_arena_destroy(&tmp_arena);
         return -1;
       }
+      peer_done(conn);                     /* (the zone may be large, and its write to the store can take minutes) */
       if (unsigned_msgs) { free(unsigned_msgs); unsigned_msgs = NULL; }
       if (tmp_arena.count > 0) {
         uint32_t serial = 0, refresh = 0, retry = 0, expire = 0;
@@ -1936,7 +1951,21 @@ static void xfr_note_failure(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const c
   const ptrdiff_t i = p - ctx->prim;
   ctx->fail_why[i] = why;
   ctx->fail_unreachable[i] = unreachable;
+  ctx->fail_tls[i] = false;
 }
+
+/* The same when it is a matter of TLS: for `zonestatus` of this zone, and one line a minute for all zones of the primary */
+static void xfr_note_tls(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const peer_fail_t *no) {
+  char at[INET6_ADDRSTRLEN + 16];
+  snprintf(at, sizeof(at), "%s port %d", p->ip, xfr_port(p));
+  xfr_note_failure(ctx, p, no->text, false);
+  ctx->fail_tls[p - ctx->prim] = true;
+  zone_x_t *const x = ctx->entry ? zone_x_need(ctx->entry) : NULL;
+  if (x) atomic_store_explicit(&x->tls_why, no->text, memory_order_relaxed);
+  peer_tls_refused(true, ctx->domain, at, p->via.tls, no);
+}
+/* What peer_end_text() says, behind the handshake: it has no more than the text */
+static void xfr_note_tls_end(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const char *text) { xfr_note_tls(ctx, p, &(peer_fail_t){ .why = PEER_NO_TLS, .text = text }); }
 
 /* After the refresh (0.7.1): one error line with every primary when all of them failed.  When another primary answered (or is asked later: the
  * transfer quota), a primary that could not be reached is no fault of the zone: it was said at info.  Another failure of such a primary (a transfer
@@ -1944,6 +1973,9 @@ static void xfr_note_failure(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const c
 #define XFR_FAILURES_NAMED 8
 static void xfr_log_failures(const axfr_bg_ctx_t *ctx, const xfr_run_t *run) {
   if (run->failed == 0) return;
+  int tls = 0;
+  for (int i = 0; i < ctx->nprim; i++) tls += ctx->fail_why[i] != NULL && ctx->fail_tls[i];
+  if (tls == run->failed) return;          /* (said for all zones of the primary together: xfr_note_tls()) */
   if (run->failed == ctx->nprim) {
     char list[700];
     size_t o = 0;
@@ -1958,36 +1990,40 @@ static void xfr_log_failures(const axfr_bg_ctx_t *ctx, const xfr_run_t *run) {
     return;
   }
   for (int i = 0; i < ctx->nprim; i++)
-    if (ctx->fail_why[i] && !ctx->fail_unreachable[i])
+    if (ctx->fail_why[i] && !ctx->fail_unreachable[i] && !ctx->fail_tls[i])
       syslog(LOG_WARNING, "[AXFR] (xfr.failed) Failed to transfer zone %s from %s port %d (%s)", ctx->domain, ctx->prim[i].ip, xfr_port(&ctx->prim[i]), ctx->fail_why[i]);
 }
 
-/* The TCP connection to a primary, from the local address of the primary (primaries source), else of transfer-source: the connect broker binds
- * it (port 0) before connect().  -1 = no connection (logged). */
-static int xfr_connect(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockaddr_storage *master_addr, int family) {
+/* The connection to a primary, from the local address of the primary (primaries source), else of transfer-source: the connect broker binds
+ * it (port 0) before connect().  NULL = no connection (logged); *later: karidns-tls has no place for it now, which is no failure. */
+static peer_conn_t *xfr_connect(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct sockaddr_storage *master_addr, bool *later) {
   tcp_sockopts_t o = ctx->tcp_opts;
   if (p->has_src) {
     o.has_src = 1;
     memcpy(o.src, p->src, sizeof(o.src));
   }
-  size_t addr_len = (family == AF_INET) ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
-  int tcp_fd = broker_connect_opts(family, SOCK_STREAM, (struct sockaddr *)master_addr, addr_len, &o);
-  if (tcp_fd < 0) {
-    syslog(LOG_INFO, "[AXFR] Failed to connect to %s port %d for zone %s%s", p->ip, xfr_port(p), ctx->domain,
-           p->has_src ? " (from the configured transfer source address)" : "");
-    xfr_note_failure(ctx, p, "cannot connect", true);
-    return -1;
+  peer_fail_t no;
+  if (ctx->gen != peer_conf_gen()) {       /* (a reload since: this primary may have a `tls` now, or another key) */
+    ctx->outdated = *later = true;
+    return NULL;
   }
-  if (!limit_client_socket_rights(tcp_fd)) {      /* logged: a socket with wide rights is not used */
-    close(tcp_fd);
-    return -1;
+  peer_conn_t *const conn = peer_open(&p->via, master_addr, &o, PEER_FOR_TRANSFER, &no);
+  *later = false;
+  if (conn) {
+    (void)strlcpy(ctx->over, peer_over(conn, &ctx->over_check), sizeof(ctx->over));
+    peer_timeout(conn, 30, true);
+    return conn;
   }
-  struct timeval tv;
-  tv.tv_sec = 30;
-  tv.tv_usec = 0;
-  setsockopt(tcp_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
-  setsockopt(tcp_fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
-  return tcp_fd;
+  if (no.why == PEER_LATER) {
+    *later = true;
+    logev_post(LOGC_XFER_IN, 1, NULL, 0, "[AXFR] zone %s: primary %s port %d (tls '%s') is asked later: %s", ctx->domain, p->ip, xfr_port(p), p->via.tls, no.text);
+    return NULL;
+  }
+  if (no.why == PEER_UNREACHABLE)
+    syslog(LOG_INFO, "[AXFR] Failed to connect to %s port %d for zone %s%s", p->ip, xfr_port(p), ctx->domain, p->has_src ? " (from the configured transfer source address)" : "");
+  if (no.why == PEER_NO_TLS) xfr_note_tls(ctx, p, &no);
+  else xfr_note_failure(ctx, p, no.text, no.why == PEER_UNREACHABLE);
+  return NULL;
 }
 
 /* The serial of the one apex SOA in the answer section of a SOA response (RFC 1035 §4.1.3).  false = not a usable SOA answer. */
@@ -2036,22 +2072,25 @@ static bool xfr_soa_answer_serial(const uint8_t *m, size_t len, uint16_t id, con
 /* request-ixfr no (BIND 9.20: "IXFR disabled, requesting SOA before AXFR"): ask for the SOA of the zone first, over its own TCP connection,
  * and transfer only when the primary's serial is newer than ours.  Returns XFR_R_UPTODATE (same serial: the timers are restarted, with the
  * EXPIRE option of the answer), XFR_R_BEHIND, XFR_R_TRANSFERRED (= newer: transfer now) or XFR_R_FAILED. */
-static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockaddr_storage *master_addr, int family, tsig_key_t *tsig_key,
+static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct sockaddr_storage *master_addr, tsig_key_t *tsig_key,
                          uint32_t our_serial, axfr_session_t *session) {
-  int fd = xfr_connect(ctx, p, master_addr, family);
-  if (fd < 0) return XFR_R_FAILED;
+  bool later;
+  peer_conn_t *const conn = xfr_connect(ctx, p, master_addr, &later);
+  if (!conn) return later ? XFR_R_DEFERRED : XFR_R_FAILED;
   int result = XFR_R_FAILED;
   tcp_stream_ctx_t *sctx = calloc(1, sizeof(tcp_stream_ctx_t));
   uint8_t req[2048], req_mac[64], *msg = NULL;
   size_t req_mac_len = 0;
   uint16_t id = (uint16_t)(arc4random() & 0xFFFF), msg_len = 0;
   size_t req_len = sctx ? build_xfr_request(req, sizeof(req), ctx->domain, 0, id, 0, ctx_request_expire(ctx, p), true, tsig_key, req_mac, &req_mac_len, p) : 0;
-  if (req_len == 0 || send(fd, req, req_len, 0) != (ssize_t)req_len) {
+  if (req_len == 0 || !peer_send(conn, req, req_len)) {
     syslog(LOG_INFO, "[AXFR] zone %s: cannot send the SOA query to %s port %d", ctx->domain, p->ip, xfr_port(p));
     xfr_note_failure(ctx, p, "cannot send the SOA query", true);
-  } else if (read_dns_tcp_message(fd, sctx, &msg, &msg_len) <= 0) {
+  } else if (peer_read(conn, sctx, &msg, &msg_len) <= 0) {
+    const char *const tls = peer_end_text(conn);
     syslog(LOG_INFO, "[AXFR] zone %s: no answer to the SOA query from %s port %d", ctx->domain, p->ip, xfr_port(p));
-    xfr_note_failure(ctx, p, "no answer to the SOA query", true);
+    if (tls) xfr_note_tls_end(ctx, p, tls);
+    else xfr_note_failure(ctx, p, "no answer to the SOA query", true);
   } else {
     uint32_t theirs = 0;
     bool signed_ok = true;
@@ -2080,13 +2119,13 @@ static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sock
     }
   }
   free(sctx);
-  close(fd);
+  peer_close(conn);
   return result;
 }
 
 /* 1回の転送: 接続し、要求を送り、応答を処理する。戻り値は handle_axfr_event() と同じ
  * (1 = 転送した、2 = 最新、-1 = 失敗。エラー応答なら session->rcode にその RCODE)。 */
-static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockaddr_storage *master_addr, int family, uint8_t ext_ver,
+static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct sockaddr_storage *master_addr, uint8_t ext_ver,
                        bool ext_probe, tsig_key_t *tsig_key, uint32_t ixfr_serial, axfr_session_t *session) {
   uint32_t active_serial = ctx->entry ? ctx->entry->serial : 0;
   memset(session, 0, sizeof(*session));
@@ -2108,11 +2147,11 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockad
   session->idle_secs = ctx->has_eff ? ctx->eff.xfer_idle_in : 0;      /* max-transfer-idle-in (0 = no limit) */
   session->deadline = ctx->has_eff && ctx->eff.xfer_time_in ? time(NULL) + (time_t)ctx->eff.xfer_time_in : 0; /* max-transfer-time-in */
 
-  int tcp_fd = xfr_connect(ctx, p, master_addr, family);
-  if (tcp_fd < 0) return -1;
+  peer_conn_t *const conn = xfr_connect(ctx, p, master_addr, &session->deferred);
+  if (!conn) return -1;
   tcp_stream_ctx_t *stream_ctx = calloc(1, sizeof(tcp_stream_ctx_t));
   if (!stream_ctx) {
-    close(tcp_fd);
+    peer_close(conn);
     syslog(LOG_ERR, "[AXFR] Failed to allocate memory for stream_ctx");
     return -1;
   }
@@ -2125,18 +2164,19 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockad
                                      ctx_request_expire(ctx, p), false, tsig_key, req_mac, &req_mac_len, p);
   if (req_len == 0) {
     syslog(LOG_ERR, "[AXFR] Failed to build%s request for zone %s", tsig_key ? " TSIG-signed" : "", ctx->domain);
-  } else if (send(tcp_fd, axfr_req, req_len, 0) == (ssize_t)req_len) {
+  } else if (peer_send(conn, axfr_req, req_len)) {
     // handle_axfr_event() は writer_lock を持ったまま読み取り区間に入るので、先にスロットを確保する
     rcu_aux_thread_pin();
-    axfr_res = handle_axfr_event(tcp_fd, ctx->entry, stream_ctx, session, tsig_key,
+    axfr_res = handle_axfr_event(conn, ctx->entry, stream_ctx, session, tsig_key,
                                  req_mac_len > 0 ? req_mac : NULL, req_mac_len);
     rcu_aux_thread_unpin();
+    if (axfr_res < 0 && peer_end_text(conn)) xfr_note_tls_end(ctx, p, peer_end_text(conn));      /* (our certificate, say: with TLS 1.3 a primary refuses it behind the handshake) */
   } else {
     syslog(LOG_INFO, "[AXFR] Failed to send request for zone %s to %s port %d", ctx->domain, p->ip, xfr_port(p));
     xfr_note_failure(ctx, p, "cannot send the request", true);
   }
   free(stream_ctx);
-  close(tcp_fd);
+  peer_close(conn);
   return axfr_res;
 }
 
@@ -2173,13 +2213,10 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
   }
   struct sockaddr_storage master_addr;
   memset(&master_addr, 0, sizeof(master_addr));
-  int domain_family = AF_INET;
   if (inet_pton(AF_INET, p->ip, &((struct sockaddr_in *)&master_addr)->sin_addr) == 1) {
-    domain_family = AF_INET;
     master_addr.ss_family = AF_INET;
     ((struct sockaddr_in *)&master_addr)->sin_port = htons(p->port > 0 ? p->port : 53);
   } else if (inet_pton(AF_INET6, p->ip, &((struct sockaddr_in6 *)&master_addr)->sin6_addr) == 1) {
-    domain_family = AF_INET6;
     master_addr.ss_family = AF_INET6;
     ((struct sockaddr_in6 *)&master_addr)->sin6_port = htons(p->port > 0 ? p->port : 53);
   } else {
@@ -2207,9 +2244,9 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
                                         atomic_load_explicit(&zone_xr(ctx->entry)->xfr_take_any_serial, memory_order_relaxed));
   if (!ctx_request_ixfr(ctx, p) && active_serial != 0 && !axfr_once) {
     /* request-ixfr no: SOA first, and the AXFR only when the primary is ahead */
-    int pr = xfr_soa_probe(ctx, p, &master_addr, domain_family, tsig_key_ptr, active_serial, &session);
+    int pr = xfr_soa_probe(ctx, p, &master_addr, tsig_key_ptr, active_serial, &session);
     logev_post(LOGC_XFER_IN, 1, NULL, 0, "[AXFR] zone %s: request-ixfr no: SOA query to primary %s: %s (theirs %u, ours %u)", ctx->domain, p->ip,
-               pr == XFR_R_UPTODATE ? "up to date" : pr == XFR_R_BEHIND ? "the primary is behind" : pr == XFR_R_FAILED ? "failed" : "newer, transferring the whole zone",
+               pr == XFR_R_UPTODATE ? "up to date" : pr == XFR_R_BEHIND ? "the primary is behind" : pr == XFR_R_FAILED ? "failed" : pr == XFR_R_DEFERRED ? "asked later" : "newer, transferring the whole zone",
                session.initial_soa_serial, active_serial);
     if (pr == XFR_R_UPTODATE) {
       pthread_mutex_lock(&ctx->entry->writer_lock);
@@ -2226,9 +2263,9 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
       xfr_ns_release(&master_addr);
       return XFR_R_BEHIND;
     }
-    if (pr == XFR_R_FAILED) {
+    if (pr == XFR_R_FAILED || pr == XFR_R_DEFERRED) {
       xfr_ns_release(&master_addr);
-      return XFR_R_FAILED;
+      return pr;
     }
     probed_newer = true;
   }
@@ -2245,11 +2282,11 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
              ctx->domain, p->ip, p->port > 0 ? p->port : 53, idx + 1, ctx->nprim, ixfr_serial ? "IXFR" : "AXFR", active_serial,
              ixfr_serial ? "" : active_serial ? ", request-ixfr no" : ", no version yet", p->has_tsig ? "TSIG key " : "no TSIG",
              p->has_tsig ? p->tsig_name : "", (unsigned)ext_ver);
-  axfr_res = xfr_attempt(ctx, p, &master_addr, domain_family, ext_ver, ext_ver && xfr_ext_probe(ext_state), tsig_key_ptr, ixfr_serial, &session);
+  axfr_res = xfr_attempt(ctx, p, &master_addr, ext_ver, ext_ver && xfr_ext_probe(ext_state), tsig_key_ptr, ixfr_serial, &session);
   if (axfr_res < 0 && session.no_ext_answer) {
     syslog(LOG_DEBUG, "[AXFR] zone %s: %s answered a version 3 request with a standard transfer; asking with version 2", ctx->domain, p->ip);
     ext_ver = 2;
-    axfr_res = xfr_attempt(ctx, p, &master_addr, domain_family, ext_ver, false, tsig_key_ptr, ixfr_serial, &session);
+    axfr_res = xfr_attempt(ctx, p, &master_addr, ext_ver, false, tsig_key_ptr, ixfr_serial, &session);
   }
   /* R-19, RFC 1995 §2: IXFR を扱えないプライマリ (FORMERR / NOTIMP) からは AXFR で1回だけ取り直す。
    * I1: 差分列が手元の版から始まらない (または連続しない) IXFR も同じ (RFC 1995 §4、parse_xfr_packet())。
@@ -2258,9 +2295,10 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
     syslog(LOG_NOTICE, "[AXFR] zone %s: %s %s, retrying with AXFR", ctx->domain, p->ip,
            !session.ixfr_bad_sequence ? "does not support IXFR" : session.ixfr_missing ? "sent an IXFR that deletes a record we do not have"
            : "sent an IXFR whose difference sequences do not start from our serial");
-    axfr_res = xfr_attempt(ctx, p, &master_addr, domain_family, ext_ver, false, tsig_key_ptr, 0, &session);
+    axfr_res = xfr_attempt(ctx, p, &master_addr, ext_ver, false, tsig_key_ptr, 0, &session);
   }
   xfr_ns_release(&master_addr);
+  if (axfr_res < 0 && session.deferred) return XFR_R_DEFERRED;
   if (axfr_res > 0 && ctx->entry && !p->no_edns) {   /* edns no asked for nothing, so the answer says nothing about the primary */
     uint8_t learned = xfr_ext_learn(session.is_extended_mode, session.ext_version);
     zone_x_t *lx = zone_x_need(ctx->entry);
@@ -2276,7 +2314,7 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
     syslog(LOG_WARNING, "[AXFR] zone %s: ignored %u out-of-zone record(s) sent by %s", ctx->domain, session.out_of_zone_skipped, p->ip);
   }
   if (axfr_res == 1) {
-    syslog(LOG_INFO, "[AXFR] Successfully transferred zone %s from %s", ctx->domain, p->ip);
+    syslog(LOG_INFO, "[AXFR] Successfully transferred zone %s from %s%s", ctx->domain, p->ip, ctx->over);
     return XFR_R_TRANSFERRED;
   }
   if (axfr_res == 2) {
@@ -2300,11 +2338,18 @@ static int xfr_try_primary(void *arg, int idx) {
   tsig_key_t key;
   int r = xfr_try_primary_with(arg, idx, &key);
   axfr_bg_ctx_t *ctx = (axfr_bg_ctx_t *)arg;
+  if ((r == XFR_R_TRANSFERRED || r == XFR_R_UPTODATE) && ctx->entry) {
+    const bool tls = ctx->prim[idx].via.way == PEER_TLS;
+    zone_x_t *const x = tls ? zone_x_need(ctx->entry) : zone_x(ctx->entry);
+    if (x) atomic_store_explicit(&x->tls_checked, tls ? ctx->over_check : 0, memory_order_relaxed);
+  }
   if (r != XFR_R_FAILED) xfr_note_failure(ctx, &ctx->prim[idx], NULL, false);
   else if (!ctx->fail_why[idx]) xfr_note_failure(ctx, &ctx->prim[idx], "the transfer did not complete", false);
   OPENSSL_cleanse(&key, sizeof(key));
   return r;
 }
+
+#define XFR_LATER_S 10        /* a primary that was put off is asked again after this at the earliest, when others have failed (each of these tries asks them too) */
 
 void *axfr_bg_thread_func(void *arg) {
   dns_thread_name("kd-axfrbg");
@@ -2315,6 +2360,7 @@ void *axfr_bg_thread_func(void *arg) {
    * a transfer ends the refresh) */
   xfr_run_t run;
   const time_t attempt_at = time(NULL);
+  if (ctx->entry && zone_x(ctx->entry)) atomic_store_explicit(&zone_x(ctx->entry)->tls_why, NULL, memory_order_relaxed);
   xfr_run_primaries(ctx->nprim, xfr_try_primary, ctx, &run);
   xfr_log_failures(ctx, &run);
   logev_post(LOGC_XFER_IN, 1, NULL, 0, "[AXFR] zone %s: refresh done: %d of %d primary(ies) asked, transferred from #%d (0: none), up to date %d, behind %d, failed %d, deferred by quota %d",
@@ -2325,7 +2371,14 @@ void *axfr_bg_thread_func(void *arg) {
       ZONE_OBS_ADD(ctx->entry, xfer_failed, 1);       /* (the zone has an extension: a refresh is of a secondary) */
       atomic_fetch_add_explicit(&g_xfer_failed_total, 1, memory_order_relaxed);
     }
-    if (run.tried == 0 && run.deferred > 0) {
+    /* The ones that were asked have failed, and others could not be asked yet: those have the zone, perhaps.  The next refresh is at the retry time, or before that when one of them can be asked (the tick) */
+    const uint32_t later = run.tried > 0 && run.transferred_idx < 0 && run.uptodate == 0 && !ctx->outdated ? run.later : 0;
+    zone_x_t *const lx = later ? zone_x_need(ctx->entry) : zone_x(ctx->entry);
+    if (lx) {
+      atomic_store_explicit(&lx->xfr_later_at, time(NULL) + XFR_LATER_S, memory_order_relaxed);
+      atomic_store_explicit(&lx->xfr_later, later, memory_order_relaxed);
+    }
+    if ((run.tried == 0 && run.deferred > 0) || (ctx->outdated && run.transferred_idx < 0 && run.uptodate == 0)) {
       /* every primary was at its transfers-per-ns quota: look again at the next tick instead of waiting for the retry time */
       atomic_store_explicit(&ctx->entry->next_check, time(NULL) + 1, memory_order_release);
     }

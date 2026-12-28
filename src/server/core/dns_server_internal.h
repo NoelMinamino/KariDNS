@@ -308,6 +308,7 @@ typedef struct {
   size_t settings_len;
   bool ext_probe;         /* B8t-2: version 3 was asked for and a standard answer means "try version 2" (xfr_ext_probe()) */
   bool no_ext_answer;     /* set when handle_axfr_event() stopped for that reason */
+  bool deferred;          /* nothing was asked: karidns-tls has no place for the connection now (peer_open()) */
   /* batch 4 (BIND 9.20 zone.c refresh_callback(), zone_xfrdone()) */
   bool serial_behind;     /* the primary's serial is older than ours: "serial number received from primary < ours" -- not a failure, the next primary is asked */
   bool take_same_serial;  /* 0.7 (secondary store R2): an AXFR of our own serial is taken whole (a restored copy asks once for the settings its primary sends), not "up to date" */
@@ -544,6 +545,7 @@ static inline zone_kind_t zone_kind_from_type(const char *type) {
 typedef struct {
   char ip[64];
   int port;
+  peer_via_t via;
   char key[KARIDNS_KEY_NAME_MAX + 1];       /* a key name longer than that is refused when the key is defined (parse_key_block()), so none is cut */
   char zone_key[KARIDNS_KEY_NAME_MAX + 1];
 } catalog_master_t;
@@ -597,6 +599,10 @@ struct zone_x_s {
   uint8_t exp_state;
   time_t exp_since;
   bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
+  _Atomic(const char *) tls_why;                /* 0.8 A3: why TLS kept a primary from being used at the last refresh (a constant text), NULL: nothing */
+  _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
+  _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
+  _Atomic(time_t) xfr_later_at;                 /* from then on */
   _Atomic bool xfr_refreshed;
   _Atomic bool xfr_axfr_once;
   /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):
@@ -2060,6 +2066,7 @@ typedef struct {
    * request's.  The broker refuses an address that was not in the configuration when the server started (config_xfr_source_allowed()). */
   uint8_t has_src;
   uint8_t src[16];
+  uint8_t for_tls;         /* the connection goes on to karidns-tls: TCP_NODELAY is set by the broker (nobody can set an option later), and the socket stays as it is, not blocking */
 } tcp_sockopts_t;
 #define BROKER_CONNECT_TIMEOUT_MS 4000
 
@@ -2075,7 +2082,7 @@ typedef struct {
 bool broker_send_logstate(const uint8_t *rec, size_t n);
 
 /* family は AF_INET / AF_INET6、または AF_UNIX (起動時に設定された dnstap ソケットだけ。
- * dnstap の再接続用)。戻り値は接続済みでブロッキングモードの fd、失敗時 -1。 */
+ * dnstap の再接続用)。戻り値は接続済みでブロッキングモードの fd (for_tls ならノンブロッキングのまま)、失敗時 -1。 */
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len);
 int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len,
                         const tcp_sockopts_t *tcp_opts);

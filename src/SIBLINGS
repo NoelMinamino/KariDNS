@@ -36,6 +36,7 @@ src/server/xfr/dns_notify.h
 src/server/xfr/dns_update_apply.c
 src/server/xfr/dns_update_apply.h
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/xfr/dns_axfr_ixfr.h
 src/server/xfr/dns_catalog_zone.c
 src/server/core/dns_server_core.c
@@ -56,6 +57,7 @@ src/lib/dns_wire.c
 src/lib/dns_wire.h
 src/server/query/dns_query_engine.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/core/dns_server_core.c
 tests/test_wire_helpers.c
 tests/test_asan_overflow.c
@@ -70,6 +72,7 @@ src/lib/dns_utils.c
 src/lib/dns_utils.h
 src/config/dns_tsig_acl.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/xfr/dns_notify.c
 tools/dag/dag.c
 tools/dag/dag_trace_common.c
@@ -86,6 +89,7 @@ src/zone/dns_zone_image.c
 src/zone/dns_zone_lint.c
 src/server/query/dns_cookie_client.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 tools/dag/dag.c
 tests/test_wire_helpers.c
 tests/test_zone_image.c
@@ -99,6 +103,7 @@ src/zone/dns_zone_image.c
 src/zone/dns_zone_lint.c
 src/zone/dns_zone_canon.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/xfr/dns_update_apply.c
 src/db/dns_pdns_reader.c
 tests/test_zone_image.c
@@ -606,10 +611,11 @@ tests/fuzz/fuzz_ctl_hs.c
 tests/fuzz/fuzz_ctl_data.c
 
 [tls-process]
-note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c, dns_tls_msg.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).  The link has a side in each program: a rule for what one side sends (tls_conn.c, dns_tls_conn.c) is a check on the other one, a case of test_tls_link.c, a line of tls_link_mutants.pl and a step of the two fuzz harnesses; a change of what goes over it needs a look at TLS_LAYOUT.  The channels of the zone transfers have their sides in tls_conn.c (tls_front_transfers()) and dns_tls_xfer.c.
+note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c, dns_tls_msg.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).  The link has a side in each program: a rule for what one side sends (tls_conn.c, dns_tls_conn.c) is a check on the other one, a case of test_tls_link.c, a line of tls_link_mutants.pl and a step of the two fuzz harnesses; a change of what goes over it needs a look at TLS_LAYOUT.  The channels of the zone transfers have their sides in tls_conn.c (tls_front_transfers()) and dns_tls_xfer.c, the connections to primaries and NOTIFY targets (--role client) in tls_peer.c and dns_tls_peer.c (test_tls_peer.c, tls_place_model.h).
 src/tls/
 src/server/core/dns_tls_conn.c
 src/server/core/dns_tls_xfer.c
+src/server/core/dns_tls_peer.c
 tests/tls_xfer_cases.h
 src/server/core/dns_tls_sup.c
 src/server/core/dns_tls_link.c
@@ -621,10 +627,18 @@ tests/test_tls.c
 tests/test_tls_link.c
 tests/tls_link_model.h
 tests/test_tls_bell.c
+tests/test_tls_peer.c
+tests/tls_place_model.h
 tests/tls_link_mutants.pl
+tests/peer_mutants.pl
+tests/notify_tls_cases.h
+tests/xot_primary.pl
+tests/run_xot_in_test.sh
+tests/run_xot_in_interop_test.sh
 tests/check_tls_layout.pl
 tests/fuzz/fuzz_tls_frames_backend.c
 tests/fuzz/fuzz_tls_frames_proxy.c
+tests/fuzz/fuzz_tls_peer_frames.c
 tests/test_tls_proxy.c
 tests/test_tls_msg.c
 tests/run_dot_test.sh
