@@ -87,7 +87,7 @@ typedef struct {
   uint16_t tls_version;              /* DNS over TLS: of the connection, 0x0303 or 0x0304 */
   bool tls_dot;                      /* ... whether its client has said ALPN "dot", */
   xfr_cert_t cert;                   /* and its certificate */
-  bool (*xfr_channel)(void *arg, xfr_out_t *out);      /* DNS over TLS: a way for a transfer (out->ops, out->ch); false: all g_tls_channels are in use.  When the transfer is not started after all (any
+  bool (*xfr_channel)(void *arg, xfr_out_t *out);      /* DNS over TLS: a way for a transfer (out->ops, out->ch); false: all g_tls_srv.n are in use.  When the transfer is not started after all (any
                                       * other end than MSG_XFER) the caller of msg_serve() has it back */
   void *xfr_arg;
   int kq;                            /* plain TCP: the worker's kqueue and the connection */
@@ -392,7 +392,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         return MSG_XFER;
       }
       allowed = false;
-      xfr_deny_limit = way ? out_limit : g_tls_channels;      /* ("Zone transfer requests in excess of the limit are refused", ARM transfers-out) */
+      xfr_deny_limit = way ? out_limit : g_tls_srv.n;      /* ("Zone transfer requests in excess of the limit are refused", ARM transfers-out) */
     }
     if (!allowed || (!entry && !xfr_nr)) {
       /* batch 14 (category xfer-out): the reason, first match: a quota or resource failure, a malformed request or EDNS option above, an EDNS version we do not speak (BADVERS), a TSIG

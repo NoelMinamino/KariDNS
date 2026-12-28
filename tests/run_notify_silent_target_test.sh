@@ -5,6 +5,7 @@
 #   A target that answers gets all of them, none is left out: `tcp-only` after 3.5 s, after 200 ms where every 25th exchange fails, or where every 25th zone gets no answer; and one that answers over TCP
 #   but not over UDP, beside four silent ones that fill the lists.
 #   After a reload what waits goes out with the new configuration: a target that says nothing because of a wrong key gets it without a further change.
+#   With `tls`: one that is healthy beside four that are silent and one whose certificate is refused (it hears of nothing); karidns-tls is killed in between (SKIP without FreeBSD, openssl or IO::Socket::SSL).
 #   A target that comes back gets what has waited for it.  What is not sent to a silent one (more than 1024 wait) is counted in the log, not told zone by zone.
 # The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 2 minutes.
 set -u
@@ -21,14 +22,14 @@ for b in "$KARIDNS" "$KARICTL"; do [ -x "$b" ] || { kari_make -C "$ROOT" karidns
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-nsil.XXXXXX")" || exit 1
 SECRET="cDEwLWFjbC10ZXN0LWNvbnRyb2wta2V5LXNlY3JldA=="
-SRV=""; TGT=""; RL=""; FAILS=0
+SRV=""; TGT=""; RL=""; TT=""; FAILS=0
 chmod 755 "$W"; USER_OPT=""
 [ "$(id -u)" -eq 0 ] && USER_OPT='user "nobody"; group "nobody";'
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 stop() { [ -z "$RL" ] || kill "$RL" 2>/dev/null; RL=""; [ -z "$TGT" ] || kill "$TGT" 2>/dev/null; [ -z "$SRV" ] || { kari_kill_tree "$SRV"; wait "$SRV" 2>/dev/null; }; SRV=""; TGT=""
     ! grep -q 'Sanitizer\|runtime error' "$W/s.log" 2>/dev/null || fail "the server: $(grep -m 3 'Sanitizer\|runtime error\|SUMMARY' "$W/s.log")"; }
-cleanup() { set +e; stop; rm -rf "$W"; }
+cleanup() { set +e; stop; [ -z "$TT" ] || kill $TT 2>/dev/null; pkill -f "xot_primary.pl [a-z]* [0-9]* $W/" 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 wait_for() { # SECONDS COMMAND...
     _n=$(($(date +%s) + $1)); shift
@@ -142,5 +143,38 @@ all() { [ "$(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log")" 
 wait_for $((4 * ZONES / RATE + 20)) all && pass "a target that comes back gets what has waited for it: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") of $ZONES zones (the others failed while it was silent)" ||
     fail "comes back: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") NOTIFYs of $ZONES zones answered"
 stop
+
+# NOTIFY over TLS (0.8 A3): karidns-tls has 16 places for it, 12 of them at most for targets that have not answered, 4 for each of these
+TLSBIN="${TLSBIN:-$ROOT/karidns-tls}"
+if [ "$(uname -s)" = FreeBSD ] && command -v openssl >/dev/null 2>&1 && perl -MIO::Socket::SSL -e 1 2>/dev/null; then
+    [ -x "$TLSBIN" ] || kari_make -C "$ROOT" karidns-tls >/dev/null || exit 1
+    cp "$TLSBIN" "$W/karidns-tls" && chmod 755 "$W/karidns-tls"
+    for c in own foreign; do openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=$c" -addext "subjectAltName=DNS:target.example.test" -keyout "$W/$c.key" -out "$W/$c.crt" >/dev/null 2>&1; done
+    TLS="tls-proxy-path \"$W/karidns-tls\"; }; tls x { ca-file \"$W/own.crt\"; remote-hostname \"target.example.test\"; };"
+    G=$(kari_port 9 16309); R=$(kari_port 10 16310)
+    tls_target() { # MODE PORT LOG CERT
+        perl "$DIR/xot_primary.pl" "$1" "$2" "$W/$3" "$W/$4.crt" "$W/$4.key" 2>/dev/null & TT="$TT $!"
+        wait_for 10 grep -q ready "$W/$3" || fail "the target $3 does not run"
+    }
+    heard() { sort -u "$W/t-good" | grep -c '^heard z'; }
+    heard_all() { [ "$(heard)" -ge "$1" ]; }
+    # the lines about it that say no "acknowledged", with their number and without the zone, and what the target has to say
+    lost() { grep "port $G" "$W/s.log" | grep -v acknowledged | sed "s/zone '*[^ ]*//" | sort | uniq -c | sort -nr | head -5; grep -v '^heard' "$W/t-good" | sort | uniq -c | sort -nr | head -3; }
+    ZONES=600; RATE=200
+    tls_target notify "$G" t-good own; tls_target notify "$R" t-foreign foreign
+    sil=""
+    for i in 3 5 6 7; do q=$(kari_port $i $((16300 + i))); tls_target silent "$q" "t-silent$i" own; sil="$sil 127.0.0.1 port $q tls x;"; done
+    begin "$sil 127.0.0.1 port $R tls x; 127.0.0.1 port $G tls x; 127.0.0.1 port $H;" "notify-tcp-timeout 5; $TLS" 90 "h=good:127.0.0.1:$H"
+    healthy "beside four silent targets with tls and one whose certificate is refused" 7 h
+    wait_for 40 heard_all $ZONES && pass "... and the healthy one with tls has heard of $(heard) zones" || fail "the healthy target with tls has heard of $(heard) of $ZONES zones: $(lost)"
+    grep -q heard "$W/t-foreign" && fail "a target whose certificate is refused got a NOTIFY: $(head -2 "$W/t-foreign")" || pass "... the one whose certificate is refused has heard of none"
+    n=$(grep -c "(xfr.tls).*port $R (tls 'x') gets no NOTIFY" "$W/s.log")
+    [ "$n" -ge 1 ] && [ "$n" -le 3 ] && pass "... and the log says it in $n line(s)" || fail "$n lines about the refused one"
+    # karidns-tls is killed: what had not been sent goes out when it runs again; of what was in progress (16 at most) nothing is known
+    : > "$W/t-good"; zones 3; ctl reload > /dev/null; sleep 1
+    kill -9 $(pgrep -P "$SRV" karidns-tls)
+    wait_for 60 heard_all $((ZONES - 16)) && pass "karidns-tls is killed in between: $(heard) of $ZONES zones" || fail "karidns-tls was killed: $(heard) of $ZONES zones; $(lost); $(grep '\[Manager\]\|were not sent' "$W/s.log" | tail -3)"
+    stop; kill $TT 2>/dev/null; pkill -f "xot_primary.pl [a-z]* [0-9]* $W/" 2>/dev/null
+else echo "SKIP: NOTIFY over TLS needs FreeBSD, openssl and IO::Socket::SSL"; fi
 
 [ "$FAILS" -eq 0 ] && echo "run_notify_silent_target_test: all checks passed" || { echo "run_notify_silent_target_test: $FAILS check(s) FAILED"; exit 1; }

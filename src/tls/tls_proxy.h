@@ -42,4 +42,14 @@ int tls_proxy_check(int cert_fd);
 /* A line for the manager: "<prio>[TLS] ..." on stderr, never waiting for it (a full pipe drops the line) */
 void tls_log(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
+/* For the client role too (tls_client.c) */
+typedef struct { char *txt[3]; size_t len[3]; } tls_files_t;      /* cert-file, key-file, ca-file; NULL: it does not come */
+/* The files of a message, whole (1 MB at most).  false: err; they are not those that m->files says, or one cannot be read.  In both cases tls_files_free() */
+bool tls_files_read(tls_files_t *t, const tls_ctx_msg_t *m, const int *fds, int nfd, char err[400]);
+void tls_files_free(tls_files_t *t);
+/* After tls_recv_fds() returned -1: there was a message, and the kernel threw it away, because there is no room for a descriptor of it */
+bool tls_thrown_away(void);
+int64_t tls_now_ms(void);
+void tls_ctx_msg_texts(tls_ctx_msg_t *m);  /* the texts of a message end somewhere */
+
 #endif /* TLS_PROXY_H */

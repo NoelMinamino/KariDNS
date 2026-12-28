@@ -1,6 +1,7 @@
 #ifndef DNS_AXFR_IXFR_H
 #define DNS_AXFR_IXFR_H
 
+#include "dns_peer.h"
 #include "dns_server_internal.h"
 #include "dns_tsig_acl.h"
 
@@ -19,6 +20,7 @@
 typedef struct {
   char ip[64];
   int port;
+  peer_via_t via;
   bool has_tsig;
   char tsig_name[256];
   char tsig_algorithm[64];
@@ -57,6 +59,11 @@ typedef struct {
    * it was only that the primary could not be reached: said at info, and at error only when every primary of the zone failed */
   const char *fail_why[XFR_PRIMARIES_MAX];
   bool fail_unreachable[XFR_PRIMARIES_MAX];
+  uint64_t gen;               /* peer_conf_gen() of the configuration that the primaries come from */
+  bool outdated;              /* another one came into force meanwhile: the primaries that were not asked yet are asked with that one, at the next tick */
+  bool fail_tls[XFR_PRIMARIES_MAX];      /* a matter of TLS: said by peer_tls_refused(), once for all zones */
+  char over[PEER_OVER_MAX];              /* of the last connection: peer_over() */
+  uint8_t over_check;
 } axfr_bg_ctx_t;
 
 static inline bool ctx_request_ixfr(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {
@@ -75,6 +82,8 @@ static inline bool ctx_multi_master(const axfr_bg_ctx_t *c) { return c->has_eff 
  * snapshot that holds the catalog zone of a member (may be NULL: the primary copied into the member is used). */
 void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg,
                          axfr_bg_ctx_t *ctx);
+/* `zonestatus` of a secondary with a primary over TLS: its primaries, how the last transfer was verified, and what is wrong with TLS now.  Lines, or nothing.  Read section held */
+size_t xfr_tls_zonestatus(server_config_t *active, zone_db_snapshot_t *snap, zone_db_entry_t *entry, char *out, size_t cap);
 
 /* ---- batch 4: the policy of the secondary side, kept free of sockets so that it can be tested ---- */
 
@@ -85,12 +94,16 @@ typedef struct {
   int tried;            /* primaries asked */
   int transferred_idx;  /* index of the primary the zone came from, -1 = none */
   int uptodate, behind, failed, deferred;
+  uint32_t later;       /* the deferred ones, a bit for each index */
 } xfr_run_t;
+_Static_assert(XFR_PRIMARIES_MAX <= 32, "xfr_run_t.later");
 /* BIND's order: the primaries are asked one after the other from the first; a failure, an up-to-date answer, a primary that is behind and
  * a primary that cannot be asked now (the per-server quota) all go on to the next; a transfer ends the refresh. */
 void xfr_run_primaries(int n, xfr_try_fn fn, void *arg, xfr_run_t *out);
 /* transfers-per-ns: at most `limit` inbound transfers from one remote address at a time.  false = the quota is full (counts nothing). */
 bool xfr_ns_acquire(const struct sockaddr_storage *a, uint32_t limit);
+/* Is it full now?  ip: a text; not an address: false */
+bool xfr_ns_full(const char *ip, uint32_t limit);
 void xfr_ns_release(const struct sockaddr_storage *a);
 /* transfers-in / transfers-out: a counter taken up to limit */
 bool xfr_counter_acquire(_Atomic int *c, uint32_t limit);
@@ -117,6 +130,10 @@ extern _Atomic int g_xfr_out_active;   /* outbound AXFR / IXFR in progress */
  * second is spent, ask again at the next tick.  The control thread only, one limiter per kind. */
 typedef struct { time_t sec; uint32_t used; } xfr_rl_t;
 bool xfr_rl_take(xfr_rl_t *rl, uint32_t rate, time_t now);
+bool xfr_rl_left(const xfr_rl_t *rl, uint32_t rate, time_t now);      /* would xfr_rl_take() say yes? */
+/* Can one of the primaries of the zone be asked now?  Not one with `tls` that karidns-tls cannot be asked for, nor one that is at its transfers-per-ns.  Looked at before the refresh takes its share of
+ * serial-query-rate: else the zones that have to wait would leave nothing for those that need not.  only: not 0: one of these (zone_x_t.xfr_later).  *tls: -1 at the start of a tick; it is kept that there is no way over TLS.  dns_server_core.c */
+bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg, uint32_t only, int *tls);
 /* max-transfer-time-in / max-transfer-idle-in: the longest the next read may wait, given the start-up deadline: min(idle, deadline - now), 0 when
  * the deadline has passed (idle 0 = no idle limit, deadline 0 = no total limit; the result 0 with no limit at all would mean "forever", so
  * *expired tells the two apart) */
@@ -196,7 +213,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
  * 1 = エラーの RCODE (session->rcode に設定、ログ済み)。 */
 int xfr_check_response_header(const uint8_t *msg, size_t msg_len, axfr_session_t *session, const char *domain);
 
-int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
+int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
                       tcp_stream_ctx_t *stream_ctx, axfr_session_t *session,
                       tsig_key_t *tsig_key,
                       const uint8_t *req_mac, size_t req_mac_len);

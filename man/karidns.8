@@ -170,14 +170,15 @@ own time limit, so one slow server does not hold up other outbound
 connections. It only connects to UNIX sockets for the \fBdnstap\fR socket
 configured at startup.
 .IP \(bu 2
-\fB\fBkaridns\-tls\fB\fR (0.8, only with a \fBlisten\-on ... tls\fR statement):
-the TLS end of DNS over TLS, a program of its own (\fBfork(2)\fR and
-\fBexecve(2)\fR), so that it holds neither zones nor TSIG keys and the other
-processes never hold a TLS key. The Backend accepts the connections and passes
-each socket on; \fBkaridns\-tls\fR does the handshake and gives the DNS
-messages, one at a time and without looking into them, to a thread of the
-Backend (\fBkd\-tls\fR) through a piece of shared memory. Nothing but such
-messages comes back from it: no descriptor. See "DNS over TLS".
+\fB\fBkaridns\-tls\fB\fR (0.8, only with a \fBlisten\-on ... tls\fR statement,
+and once more when a primary or a NOTIFY target has a \fBtls\fR): the TLS end of
+DNS over TLS, a program of its own (\fBfork(2)\fR and \fBexecve(2)\fR), so that
+it holds neither zones nor TSIG keys and the other processes never hold a TLS
+key. The Backend accepts the connections and passes each socket on;
+\fBkaridns\-tls\fR does the handshake and gives the DNS messages, one at a time
+and without looking into them, to a thread of the Backend (\fBkd\-tls\fR)
+through a piece of shared memory. Nothing but such messages comes back from it:
+no descriptor. See "DNS over TLS".
 .IP \(bu 2
 \fB\fBkaridns\-ctrl\fB and \fBkaridns\-ctrl\-tx\fB\fR (0.8, only with a
 \fBremote\-control\fR block): the remote control channel, two programs of a

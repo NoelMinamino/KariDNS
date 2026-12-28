@@ -8,7 +8,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-#define FDS_MAX 40                         /* of the largest message, that of a link (TLS_LINK_FDS), and some more */
+#define FDS_MAX 60                         /* of the largest message, that of a link (TLS_LINK_FDS_MAX), and some more */
 
 int tls_recv_fds(int sock, void *msg, size_t len, int *fds, int maxfd) {
   struct iovec iov = { msg, len };

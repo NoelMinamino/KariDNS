@@ -1900,7 +1900,7 @@ ERROR zone not found (it is not in the database of view __default__)
 < memory:
 <   available = 1
 <   zones = 2
-<   records = 52
+<   records = 53
 <   basis = resident
 <   counted_all_bytes = <n>
 <   avg_zone_bytes = <n>
@@ -2083,7 +2083,7 @@ ERROR zone not found (it is not in the database of view __default__)
 < store.cold.hist.more=0
 < store.memory.available=1
 < store.memory.zones=2
-< store.memory.records=52
+< store.memory.records=53
 < store.memory.basis=resident
 < store.memory.counted_all_bytes=<n>
 < store.memory.avg_zone_bytes=<n>
