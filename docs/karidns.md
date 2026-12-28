@@ -1761,7 +1761,9 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   The first refresh after a restore happens at the first tick (NOTIFYs sent while the server was stopped are lost, RFC 1996), except
   after a recent failed attempt (then at the retry time). Primaries that changed since the copy was stored: the copy is served and the zone
   refreshed at once. A copy of another zone (another view of the same name tag, another kind, a member with a new unique-id, RFC 9432
-  §5.4) is deleted; a copy that is damaged is not used (it is stored again by the next refresh).
+  §5.4) is deleted; a copy that is damaged is not used (it is stored again by the next refresh). A copy that this version of KariDNS cannot
+  read, or that is over a limit of the configuration now (`max-records`), is not served either, but stays on the disk until the zone is
+  stored again: with the version of before, or the limit raised, the zone starts from it (0.8; before, it was destroyed).
   The server lets the queries in after the restore, or after 5 s at the most (the rest goes on in the background); if the restore makes
   no progress for 30 s (plus the time to read and check a large copy at 10 MB/s) the zones that still wait refresh without their copy
   (ERROR, `xfr.restore_timeouts`).
