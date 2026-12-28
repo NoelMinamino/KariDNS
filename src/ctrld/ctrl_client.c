@@ -338,7 +338,13 @@ int cl_profile_save(client_t *cl) {
     cj_out_init(&o, PROFILE_MAX);
     profile_put(&cl->p, &o);
     bool ok = !o.bad;
-    if (ok && cl->on_disk) ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
+    if (ok && cl->on_disk) {                     /* (`serve` can write there too: ctrl_up.c) */
+        while ((ok = flock(cl->servers, LOCK_EX) == 0) == false && errno == EINTR) { }
+        if (ok) {
+            ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
+            (void)flock(cl->servers, LOCK_UN);
+        }
+    }
     if (ok && cl->out_fd >= 0) ok = cl_out(cl, cl->out_fd, o.p, o.len);
     if (ok && !cl->on_disk && cl->out_fd < 0) cl_say("WARNING: the profile of %s has changed, and there is no --profile-out-fd to give it to", cl->p.name);
     if (!ok) cl_say("the profile of %s cannot be written: %s", cl->p.name, strerror(errno));

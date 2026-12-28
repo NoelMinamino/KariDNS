@@ -1288,6 +1288,33 @@ static void rotations(void) {
     world_end();
 }
 
+/* `karidns-ctrl rotate` is about to write the profile: its file is not touched, and nothing takes its place */
+static void beside_rotate(void) {
+    bsub_t *const x = simple(1, 3, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    char path[100];
+    snprintf(path, sizeof(path), "%s/me/servers", g_top);
+    const int d = open(path, O_RDONLY | O_DIRECTORY);
+    CHECK(d >= 0 && flock(d, LOCK_EX) == 0);
+    const int tmp = openat(d, ".ns1.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(tmp >= 0 && close(tmp) == 0);
+    profile_t p, q;
+    unsigned unconfirmed;
+    profile_read("ns1", &p);
+    CHECK(ctl_resp_rotate_server(U[0].r, false) == CTL_OK);
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    CHECK(unlinkat(d, ".ns1.tmp", 0) == 0);
+    profile_read("ns1", &q);
+    CHECK(memcmp(q.pk, p.pk, sizeof(p.pk)) == 0 && !q.have_next && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_ERR_LIMIT);
+    CHECK(flock(d, LOCK_UN) == 0 && close(d) == 0);
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    profile_read("ns1", &q);
+    CHECK(memcmp(q.pk, p.pk, sizeof(p.pk)) != 0 && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_OK);
+    world_end();
+}
+
 /* === an upstream that gives its manifest, and not what is in it ==================================================================================================================== */
 
 static bool plan_status(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
@@ -1952,7 +1979,7 @@ int main(int argc, char **argv) {
 #define T(f) { #f, f }
     static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
-        T(lacking), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
+        T(beside_rotate), T(lacking), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");
     if (argc == 5 && strcmp(argv[1], "storm") == 0) {
         setvbuf(stdout, NULL, _IOLBF, 0);

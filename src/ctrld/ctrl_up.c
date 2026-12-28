@@ -125,8 +125,8 @@ static bool identity(ctrl_up_t *u) {
     return true;
 }
 
-/* The profile has changed.  A command can have changed it too since it was read, for example `rotate`: then this one must not take its place, or the new key would be lost */
-static bool profile_store(ctrl_up_t *u) {
+/* The profile has changed.  A command can have changed it too since it was read, for example `rotate`, or is about to: then this one must not take its place, or the new key would be lost */
+static bool profile_store_locked(ctrl_up_t *u) {
     uint8_t *b;
     size_t n;
     cj_out_t o;
@@ -144,6 +144,12 @@ static bool profile_store(ctrl_up_t *u) {
         if (u->file) memcpy(u->file, o.p, o.len);
     }
     cj_out_free(&o);
+    return ok;
+}
+static bool profile_store(ctrl_up_t *u) {
+    if (flock(u->e->servers, LOCK_EX | LOCK_NB) != 0) return false;
+    const bool ok = profile_store_locked(u);
+    (void)flock(u->e->servers, LOCK_UN);
     return ok;
 }
 

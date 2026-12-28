@@ -786,6 +786,33 @@ static void rotation_cut_off(void) {
     cl_free(&cl);
 }
 
+/* `serve` is writing the same profile: this one waits until it has, and neither takes the file of the other */
+static void beside_serve(void) {
+    static client_t cl;
+    int p[2], st;
+    char c;
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && pipe(p) == 0);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        char dir[200];
+        snprintf(dir, sizeof(dir), "%s/servers", g_dir);
+        const int d = open(dir, O_RDONLY | O_DIRECTORY);
+        if (d < 0 || flock(d, LOCK_EX) != 0) _exit(1);
+        const int f = openat(d, ".ns1.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (f < 0 || write(f, "x", 1) != 1 || write(p[1], "x", 1) != 1) _exit(2);
+        usleep(300000);
+        if (renameat(d, ".ns1.tmp", d, "ns1") != 0) _exit(3);
+        _exit(0);                                /* (the lock goes with it) */
+    }
+    CHECK(read(p[0], &c, 1) == 1 && cl_profile_save(&cl) == CL_OK);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(p[0]);
+    close(p[1]);
+    cl_free(&cl);
+    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);                /* what is there now is whole, and the right one */
+}
+
 static void rotate_own_key(void) {
     static char before[10000], after[10000], key[200];
     read_file("servers/ns1", before, sizeof(before));
@@ -906,6 +933,7 @@ int main(void) {
     RUN(none_is_thrown_away);
     RUN(small_mtu);
     RUN(lock_and_clock);
+    RUN(beside_serve);
     RUN(rotate_own_key);
     RUN(rotate_server_key);
     z_stop();
