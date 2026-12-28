@@ -309,6 +309,8 @@ int cl_profile_disk(client_t *cl, const char *name) {
     }
     rc = profile_take(cl, (const char *)b, n, name);
     st_free(b, n);
+    cl->read = rc == CL_OK;
+    cl->was = cl->p;
     return rc;
 }
 
@@ -333,17 +335,53 @@ bool cl_out(const client_t *cl, int fd, const void *p, size_t n) {
     return st_write_all(fd, p, n, cl->end > least ? cl->end : least);
 }
 
+/* `serve` can have changed the profile since it was read (ctrl_up.c): what this run has changed goes into what is there now.  Only under the lock */
+static void profile_merge(client_t *cl) {
+    profile_t now, *const p = &cl->p;
+    const profile_t *const was = &cl->was;
+    uint8_t *b;
+    size_t n;
+    char err[200];
+    if (!cl->read || st_read(cl->servers, p->name, PROFILE_MAX, &b, &n) != CTL_OK) return;
+    const bool ok = profile_get(&now, (const char *)b, n, err, sizeof(err));
+    st_free(b, n);
+    if (!ok) return;
+    if (memcmp(p->pk, was->pk, sizeof(p->pk)) == 0) memcpy(p->pk, now.pk, sizeof(p->pk));
+    if (memcmp(p->locator, was->locator, sizeof(p->locator)) == 0) memcpy(p->locator, now.locator, sizeof(p->locator));
+    if (memcmp(p->key_fpr, was->key_fpr, sizeof(p->key_fpr)) == 0) memcpy(p->key_fpr, now.key_fpr, sizeof(p->key_fpr));
+    if (p->have_next == was->have_next && memcmp(p->next_locator, was->next_locator, sizeof(p->next_locator)) == 0) {
+        p->have_next = now.have_next;
+        memcpy(p->next_pk, now.next_pk, sizeof(p->next_pk));
+        memcpy(p->next_locator, now.next_locator, sizeof(p->next_locator));
+    }
+    if (p->have_rotate == was->have_rotate && memcmp(p->rot_locator, was->rot_locator, sizeof(p->rot_locator)) == 0) {
+        p->have_rotate = now.have_rotate;
+        memcpy(p->rot_locator, now.rot_locator, sizeof(p->rot_locator));
+        memcpy(p->rot_fpr, now.rot_fpr, sizeof(p->rot_fpr));
+    }
+    p->approved = p->approved || now.approved;
+}
+
 int cl_profile_save(client_t *cl) {
     cj_out_t o;
+    bool ok = true, locked = false;
+    if (cl->on_disk) {                           /* from here to the write nobody else changes it */
+        while (!(locked = flock(cl->servers, LOCK_EX) == 0) && errno == EINTR) { }
+        ok = locked;
+        if (ok) profile_merge(cl);
+    }
     cj_out_init(&o, PROFILE_MAX);
     profile_put(&cl->p, &o);
-    bool ok = !o.bad;
-    if (ok && cl->on_disk) {                     /* (`serve` can write there too: ctrl_up.c) */
-        while ((ok = flock(cl->servers, LOCK_EX) == 0) == false && errno == EINTR) { }
-        if (ok) {
-            ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
-            (void)flock(cl->servers, LOCK_UN);
-        }
+    ok = ok && !o.bad;
+    if (ok && cl->on_disk) ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
+    if (ok && cl->on_disk) {
+        cl->read = true;
+        cl->was = cl->p;
+    }
+    if (locked) {
+        const int e = errno;
+        (void)flock(cl->servers, LOCK_UN);
+        errno = e;
     }
     if (ok && cl->out_fd >= 0) ok = cl_out(cl, cl->out_fd, o.p, o.len);
     if (ok && !cl->on_disk && cl->out_fd < 0) cl_say("WARNING: the profile of %s has changed, and there is no --profile-out-fd to give it to", cl->p.name);

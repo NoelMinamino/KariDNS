@@ -144,8 +144,8 @@ typedef struct {
     uint64_t orders;
     small_t bucket[FETCHES];
     need_t *bucket_need[FETCHES];
-    ask_t plan;
-    uint64_t plan_at, plan_pause;
+    ask_t plan, again;                           /* again: the same one, asked while there is no answer */
+    uint64_t plan_at, plan_pause, again_at, again_pause;
     need_t *planned[CTL_KCA_NEEDS];              /* in the order of KRM1; NULL: it is on its way, or has ended */
     bool listed[CTL_KCA_NEEDS];                  /* the upstream says that it is in the batch, with this id */
     uint8_t planned_id[CTL_KCA_NEEDS][CTL_KCA_ID];
@@ -619,6 +619,7 @@ static int plan_cmp(const void *a, const void *b) {
 /* Nothing more comes of the plan.  there: what is left of it is asked for again; else the server hears that it is not there */
 static void plan_end(ctrl_subs_t *s, sub_t *x, bool there) {
     ask_drop(&x->plan);
+    ask_drop(&x->again);
     fetch_drop(&x->batch);
     batch_free(&x->zones);
     for (unsigned i = 0; i < x->nplanned; i++) if (x->planned[i]) need_is(x, x->planned[i], there ? N_OPEN : N_NOT_THERE);
@@ -626,33 +627,45 @@ static void plan_end(ctrl_subs_t *s, sub_t *x, bool there) {
     s->moved = true;
 }
 
-static void plan_ask(ctrl_subs_t *s, sub_t *x) {
+/* REPL_PLAN with the zones that are planned */
+static bool plan_send(ctrl_subs_t *s, sub_t *x, ask_t *a, unsigned m, uint64_t time) {
     static uint8_t t[CTL_RPC_REQ_MAX];
     size_t n = 0, front;
-    unsigned k = 0, m = 0;
-    for (unsigned i = 0; i < CTL_KCA_NEEDS; i++) if (x->need[i].state == N_OPEN && x->need[i].object == CTL_KCA_ZONE) x->planned[k++] = &x->need[i];
-    qsort(x->planned, k, sizeof(x->planned[0]), plan_cmp);
     (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
     front = n += CTL_TLV_HDR;
-    for (unsigned i = 0; i < k; i++) {
-        need_t *const d = x->planned[i];
-        if (m && zone_cmp(x->planned[m - 1], d) == 0) continue;          /* (another need for the same zone: the next plan) */
-        if (n - front + d->zone_len + 2 * CTL_KCA_ID > PLAN_ENTRIES) break;
+    for (unsigned i = 0; i < m; i++) {
+        const need_t *const d = x->planned[i];
         memcpy(t + n, d->zone, d->zone_len);
         memcpy(t + n + d->zone_len, d->want, CTL_KCA_ID);
         memcpy(t + n + d->zone_len + CTL_KCA_ID, d->has, CTL_KCA_ID);
         n += d->zone_len + 2u * CTL_KCA_ID;
-        x->listed[m] = false;
-        x->planned[m++] = d;
     }
     ctl_put16(t + front - CTL_TLV_HDR, CTL_T_ZONES);
     ctl_put32(t + front - 4, (uint32_t)(n - front));
-    if (!ask(s, &x->plan, x->up[x->cur], CTL_OP_REPL_PLAN, t, n, PLAN_US)) {
+    return ask(s, a, x->up[x->cur], CTL_OP_REPL_PLAN, t, n, time);
+}
+
+static void plan_ask(ctrl_subs_t *s, sub_t *x) {
+    size_t n = 0;
+    unsigned k = 0, m = 0;
+    for (unsigned i = 0; i < CTL_KCA_NEEDS; i++) if (x->need[i].state == N_OPEN && x->need[i].object == CTL_KCA_ZONE) x->planned[k++] = &x->need[i];
+    qsort(x->planned, k, sizeof(x->planned[0]), plan_cmp);
+    for (unsigned i = 0; i < k; i++) {
+        need_t *const d = x->planned[i];
+        if (m && zone_cmp(x->planned[m - 1], d) == 0) continue;          /* (another need for the same zone: the next plan) */
+        if (n + d->zone_len + 2 * CTL_KCA_ID > PLAN_ENTRIES) break;
+        n += d->zone_len + 2u * CTL_KCA_ID;
+        x->listed[m] = false;
+        x->planned[m++] = d;
+    }
+    if (!plan_send(s, x, &x->plan, m, PLAN_US)) {
         x->plan_pause = longer(x->plan_pause);
         x->plan_at = s->now.mono + x->plan_pause;
         return;
     }
     x->nplanned = m;
+    x->again_at = s->now.mono + LACK_US;
+    x->again_pause = 0;
     for (unsigned i = 0; i < m; i++) need_is(x, x->planned[i], N_TAKEN);
 }
 
@@ -675,11 +688,28 @@ static bool plan_list(sub_t *x, const uint8_t *p, size_t len) {
     return len > 0;
 }
 
+/* The answer to the plan: 1, and *a is where it came; 0: not yet; -1: there is none.  After LACK_US it is asked for a second time, beside the first one: an upstream that packs a large zone
+ * throws its work away when nobody waits any more, and says BUSY meanwhile; one that has lost the first one answers the second */
+static int plan_answer(ctrl_subs_t *s, sub_t *x, ask_t **a, ctl_env_t *e, const uint8_t **body) {
+    int r = answer(s, *a = &x->plan, e, body);
+    if (r != 0) return r;
+    if (!x->again.at) {
+        if (!due(s, x->again_at) || plan_send(s, x, &x->again, x->nplanned, LACK_US)) return 0;
+    } else {
+        r = answer(s, *a = &x->again, e, body);
+        if (r == 0 || (r > 0 && e->status != CTL_ST_BUSY)) return r;
+        if (r > 0) answer_done(&x->again, e);
+    }
+    x->again_pause = longer(x->again_pause);
+    x->again_at = s->now.mono + x->again_pause;
+    return 0;
+}
 static void plan_go_on(ctrl_subs_t *s, sub_t *x) {
     ctl_env_t e;
     const uint8_t *body;
     ctl_tlv_t batch, zones;
-    const int r = x->plan.at ? answer(s, &x->plan, &e, &body) : 0;
+    ask_t *a;
+    const int r = x->plan.at ? plan_answer(s, x, &a, &e, &body) : 0;
     if (r == 0) return;
     if (r < 0) {
         lacks(x, "zones: nothing comes");
@@ -689,7 +719,9 @@ static void plan_go_on(ctrl_subs_t *s, sub_t *x) {
     const bool some = e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_BATCH, &batch) && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && plan_list(x, zones.val, zones.len);
     if (some) fetch_start(s, &x->batch, x->plan.at, REPL_OBJ_BATCH, batch.val, BATCH_MAX, &x->zones.in);
     if (!some) lacks(x, "zones: %s", e.status == CTL_ST_OK ? "it has none of them any more" : ctl_status_name(e.status));
-    answer_done(&x->plan, &e);
+    answer_done(a, &e);
+    ask_drop(&x->plan);
+    ask_drop(&x->again);
     x->plan_pause = busy ? longer(x->plan_pause) : 0;
     x->plan_at = s->now.mono + x->plan_pause;
     x->batch_over = x->batch_gave = false;

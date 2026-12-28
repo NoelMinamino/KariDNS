@@ -1308,8 +1308,20 @@ static void beside_rotate(void) {
     profile_read("ns1", &q);
     CHECK(memcmp(q.pk, p.pk, sizeof(p.pk)) == 0 && !q.have_next && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_ERR_LIMIT);
     CHECK(flock(d, LOCK_UN) == 0 && close(d) == 0);
+    /* the other way round: the command has read the profile, and stops; the new key of the server is stored; and then the command writes.  Both are there */
+    static client_t cl;
+    snprintf(path, sizeof(path), "%s/me", g_top);
+    CHECK(cl_open(&cl, path, 10) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK);
     m_socket(&U[0], true);
     run(5 * CTL_SEC);
+    cl.p.have_rotate = true;
+    memset(cl.p.rot_locator, 7, sizeof(cl.p.rot_locator));
+    memset(cl.p.rot_fpr, 8, sizeof(cl.p.rot_fpr));
+    CHECK(cl_profile_save(&cl) == CL_OK);
+    CHECK(cl.p.have_rotate && memcmp(cl.p.pk, p.pk, sizeof(p.pk)) != 0);
+    cl_free(&cl);
+    profile_read("ns1", &q);
+    CHECK(q.have_rotate && q.rot_locator[0] == 7 && q.rot_fpr[0] == 8 && memcmp(q.locator, p.locator, sizeof(p.locator)) != 0);
     profile_read("ns1", &q);
     CHECK(memcmp(q.pk, p.pk, sizeof(p.pk)) != 0 && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_OK);
     world_end();
@@ -1319,7 +1331,13 @@ static void beside_rotate(void) {
 
 static bool plan_status(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     if (k->op->op != CTL_OP_REPL_PLAN) return false;
-    return g_status == CTL_ST_TIMEOUT ? true : all_status(u, k, now, body, len);                    /* (TIMEOUT: no answer at all) */
+    if (g_status != CTL_ST_TIMEOUT) return all_status(u, k, now, body, len);
+    /* no answer at all.  Those that nobody waits for any more are ended, as ctrl_repl.c does: a peer has 8 at most */
+    for (int i = 0; i < CTL_CALLS; i++) {
+        ctl_call_t *const o = &u->r->rpc.call[i];
+        if (o->used && o != k && o->op->op == CTL_OP_REPL_PLAN && (!o->s || o->answered)) ctl_rpc_finish(&u->r->rpc, o, now.mono, CTL_ST_TIMEOUT, NULL, 0);
+    }
+    return true;
 }
 static const struct { const char *what, *says; uint16_t type; int how; uint16_t plan; } LACK[] = {
     { "a bucket: BUSY", "a part of its manifest: busy", REPL_OBJ_BUCKET, H_BUSY, 0 },
@@ -1359,7 +1377,7 @@ static void change(unsigned n, unsigned version) {
 static void lacking(void) {
     for (unsigned c = 0; c < sizeof(LACK) / sizeof(LACK[0]); c++) {
         unsigned v = 1;
-        const uint64_t back = (LACK[c].plan == CTL_ST_TIMEOUT ? PLAN_US : 0) + 125 * CTL_SEC;            /* (a REPL_PLAN has 10 minutes) */
+        const uint64_t back = (LACK[c].plan == CTL_ST_TIMEOUT ? 185 : 125) * CTL_SEC;                    /* (the last REPL_PLAN without an answer has 120 s, and then a pause) */
         /* the second one is used after two minutes, and the reason is said.  The first one is tried again from time to time, and not more often than that */
         bsub_t *x = simple(2, 5, 100);
         CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
@@ -1428,6 +1446,20 @@ static void lacking(void) {
         world_end();
         printf("    %-24s then a change is here after %5.1f s at most, %2u times to another one in %3u min, %u times in an hour when all are so\n", LACK[c].what, (double)most / 1e6, moves, minutes, both);
     }
+}
+
+/* The only upstream needs 7 minutes for a large zone.  It is asked again meanwhile, and does not throw away what it has; so the zone comes as soon as it is there */
+static void slow_packer(void) {
+    bsub_t *const x = simple(1, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].holds = true;
+    change(1, 2);
+    const uint64_t plans = U[0].plans;
+    run(420 * CTL_SEC);
+    CHECK(!same(x, &U[0], 0) && x->link_state == 0 && U[0].plans >= plans + 4 && U[0].plans <= plans + 15);
+    U[0].holds = false;
+    CHECK(until_same(x, &U[0], 0, 2 * CTL_SEC) && U[0].cancels == 0);
+    world_end();
 }
 
 /* The batch is right, and the zone in it is not: DONE 1, again and again, is no progress */
@@ -2008,7 +2040,7 @@ int main(int argc, char **argv) {
 #define T(f) { #f, f }
     static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
-        T(beside_rotate), T(lacking), T(wrong_zones), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
+        T(beside_rotate), T(lacking), T(wrong_zones), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");
     if (argc == 5 && strcmp(argv[1], "storm") == 0) {
         setvbuf(stdout, NULL, _IOLBF, 0);

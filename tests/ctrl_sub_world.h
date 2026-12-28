@@ -110,6 +110,7 @@ typedef struct wup {
     bool greeted;
     bool holds;                                  /* a zone that is asked for has to wait */
     int sock;                                    /* the other end of the socket to it; -1: none */
+    uint64_t cancels;                            /* a zone that was asked for, and that nobody waits for any more */
     uint64_t rpcs, gets, plans, roots, let_go;   /* roots: of the gets; let_go: manifests and buckets whose transfer did not come to its end */
     wfeed_t *f;
     /* hostile, or in trouble: true: the call was answered, or the object is another one */
@@ -342,6 +343,7 @@ static uint64_t u_turn(wup_t *u) {
         CHECK(k >= 0);
         if (k == 0) break;
         if (f.type == CTL_KCR_WANT) u_want(u, &f);
+        u->cancels += f.type == CTL_KCR_CANCEL;
         u->greeted = true;
         memmove(u->in, u->in + k, u->nin - (size_t)k);
         u->nin -= (size_t)k;
