@@ -724,8 +724,9 @@ static void test_leave(cli_t *c) {
   g_quick = c;
   g_quick_fd = connected(silent.port);
   atomic_store(&g_tls_test_turn, quick_leave);
-  tls_bell(&c->k.mem->t_wait.v, TLS_WANT_DATA, &c->k.mem->place[0].rings, c->l->fd[TLS_LINK_PEER_BELL]);
-  CHECK(WAIT_FOR(atomic_load(&g_quick_use) != 0, 5000) && WAIT_FOR(atomic_load(&c->k.mem->place[atomic_load(&g_quick_place)].rel.v) == atomic_load(&g_quick_use), 5000));
+  /* (rung until it has been heard: a bell for a thread that is awake is none, and one that finds no work then sleeps for good) */
+  CHECK(WAIT_FOR((tls_bell(&c->k.mem->t_wait.v, TLS_WANT_DATA, &c->k.mem->place[0].rings, c->l->fd[TLS_LINK_PEER_BELL]), atomic_load(&g_quick_use) != 0), 5000) &&
+        WAIT_FOR(atomic_load(&c->k.mem->place[atomic_load(&g_quick_place)].rel.v) == atomic_load(&g_quick_use), 5000));
   CHECK(!WAIT_FOR(atomic_load(&c->rc) != -1, 200));
   close(g_quick_fd);
   prim_stop(&s);
