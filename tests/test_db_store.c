@@ -49,6 +49,7 @@
 #include "dns_catalog_zone.h"
 #include "dns_config_parser.h"
 #include "dns_db_ingest.h"
+#include "dns_db_repl.h"
 #include "dns_db_recon.h"
 #include "dns_db_store.h"
 #include "dns_db_stream.h"
@@ -12996,12 +12997,74 @@ static void ku_cases(void) {
 }
 
 static _Atomic int g_rf_told;                                            /* the hook of the feeds has heard of a zone whose record is marked as refused */
+static _Atomic int g_rf_any;                                             /* ... of any zone, for whatever reason */
 static void rf_told(const char *view, const char *zone) {
     dbdir_rec_t r;
+    atomic_fetch_add(&g_rf_any, 1);
     if (dbdir() && dbdir()->rec_get(view, zone, &r) && (r.flags & STORE_F_REJECTED_NEW)) atomic_store(&g_rf_told, 1);
 }
+/* 0.8 B3: a zone that queries bring into memory all the time, and that changes meanwhile: the feeds hear of every new version, however the two meet, and of nothing else */
+typedef struct { _Atomic bool stop; _Atomic unsigned came; pthread_t th; } rl_t;
+static void *rl_load(void *arg) {
+    rl_t *const l = arg;
+    for (unsigned k = 0; !atomic_load(&l->stop); k++) {
+        zone_retire_process(true);
+        (void)dbreg_test_evict("default", "rl.test.");
+        const bool out = !in_memory("rl.test.");
+        if (out && k % 2) usleep(k * 53 % 2000);                         /* (a new version comes for a zone that is in memory, for one that is not, and between the two) */
+        db_store_attach_zone("default", "rl.test.");
+        for (int i = 0; out && i < 20 && !in_memory("rl.test."); i++) usleep(100);
+        if (out && in_memory("rl.test.")) atomic_fetch_add(&l->came, 1);
+    }
+    return NULL;
+}
+static uint64_t rl_key(void) {                                           /* what the thread of the feeds sees when it looks */
+    uint64_t key = 0;
+    zone_ext_shared_t *sh = NULL;
+    const int r = g_repl_db_ops.one("default", "rl.test.", &key, &sh);
+    if (sh) zone_ext_shared_unref(sh);
+    return r == 1 ? key : 0;
+}
+static void rl_race(void) {
+    rl_t l;
+    memset(&l, 0, sizeof(l));
+    const int64_t s = kc_new("rl.test.", 1);
+    zone_published_hook(rf_told);
+    atomic_store(&g_rf_any, 0);
+    CHECK(pthread_create(&l.th, NULL, rl_load, &l) == 0);
+    for (int w = 0; w < 1000 && atomic_load(&l.came) < 50; w++) kc_poll(10);
+    const unsigned quiet = atomic_load(&l.came);
+    CHECK_MSG(quiet >= 50 && atomic_load(&g_rf_any) == 0, "came into memory %u times without a change, and the feeds were told %d time(s)", quiet, atomic_load(&g_rf_any));
+    int missed = 0;
+    for (uint32_t v = 2; v <= 120; v++) {
+        const uint64_t was = rl_key();
+        atomic_store(&g_rf_any, 0);
+        kc_pri("rl.test.", s, v);
+        kc_req_t *const r = kc_want("rl.test.", 10000);
+        CHECK_MSG(r != NULL, "version %u: not asked for", v);
+        usleep(v * 37 % 1500);                                           /* (at another moment of the loads each time) */
+        kc_send_pri(r, s, v);
+        bool in = false;
+        for (int w = 0; w < 200 && !in; w++) {
+            in = kw_stored("rl.test.", v, 50);
+            if (!in) kc_send_pri(kc_open("rl.test."), s, v);             /* (it is asked for again, as after an attach that read the record before the change and the image after it) */
+        }
+        CHECK_MSG(in, "version %u: %s", v, kc_recstr("rl.test."));
+        for (int w = 0; w < 400 && !atomic_load(&g_rf_any); w++) kc_poll(5);
+        const uint64_t is = rl_key();
+        CHECK_MSG(was && is && is != was, "version %u: the feeds see no other one (%llx, %llx)", v, (unsigned long long)was, (unsigned long long)is);
+        missed += atomic_load(&g_rf_any) == 0;
+    }
+    atomic_store(&l.stop, true);
+    pthread_join(l.th, NULL);
+    zone_published_hook(NULL);
+    printf("    came into memory %u times, 119 versions, %d of them not heard of\n", atomic_load(&l.came), missed);
+    CHECK_MSG(missed == 0 && atomic_load(&l.came) > quiet + 119, "%d new version(s) that the feeds did not hear of; %u loads meanwhile", missed, atomic_load(&l.came) - quiet);
+}
+
 static void kc_cases(void) {
     store_zone_t z;
+    if (kc_case("load-and-change", "queries bring a zone into memory while the database gives it new versions: the feeds hear of each version, and not of a zone that only came into memory")) rl_race();
     if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
         char zn[64];
         xfr_store_wait_start(20000);                                     /* (until the restore thread has gone through the store once, a copy is looked for) */
@@ -13169,8 +13232,12 @@ static void kc_cases(void) {
         }
         CHECK(kc_scan_over(10000));
         /* 0.8 B3: a zone that a query brings into memory again is no news for the feeds */
-        atomic_store(&g_rf_told, 0);
-        for (int i = 0; i < 3; i++) CHECK_MSG(kc_ask_cold("rr1.test.") > 0 && atomic_load(&g_rf_told) == 0, "rr1.test. came into memory, and the feeds were told (%d)", atomic_load(&g_rf_told));
+        CHECK(!in_memory("rr1.test.") || evict_zone("rr1.test."));
+        atomic_store(&g_rf_any, 0);
+        for (int i = 0; i < 3; i++) {
+            CHECK_MSG(kc_ask_cold("rr1.test.") > 0 && in_memory("rr1.test.") && atomic_load(&g_rf_any) == 0, "rr1.test. came into memory, and the feeds were told (%d)", atomic_load(&g_rf_any));
+            CHECK(evict_zone("rr1.test."));
+        }
         zone_published_hook(NULL);
         /* a version that is not refused and has the stamp of the record is not read again */
         db_reload_result_t rr;
