@@ -12927,6 +12927,41 @@ static void ku_cases(void) {
             for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
         }
     }
+    if (kc_case("reload-noview", "a reload of one zone whose new version cannot be asked for: a configuration without the view came between the request and the loader's entry.  The answer is no `unchanged`")) {
+        static server_config_t ncfg;
+        static view_config_t nview;
+        db_reload_result_t rr;
+        kdb_msg_t m;
+        const int64_t s = kc_new("rn.test.", 1);
+        const uint64_t id = db_ingest_reload(false, "default", "rn.test.", false);
+        bool got = false, cfg = false;
+        while (id && !got && ch_next(&g_kmain, &m, ANSWER_WAIT_MS)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+        CHECK(got);
+        nview = *g_kcfg.views;
+        nview.database_none = true;
+        ncfg = g_kcfg;
+        ncfg.views = &nview;
+        ncfg.generation += 200;
+        atomic_store_explicit(&g_config_db.active, &ncfg, memory_order_release);
+        db_ingest_config_changed();
+        while (!cfg && ch_next(&g_kmain, &m, ANSWER_WAIT_MS)) cfg = m.type == KDB_T_CONFIG;
+        CHECK(cfg);
+        const int n = kc_count("rn.test.");
+        g_kreq = id;
+        g_kforce = true;
+        kc_change("rn.test.", s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 2, false);
+        g_kforce = false;
+        g_kreq = 0;
+        const bool have = kc_reload_result(&rr);
+        CHECK_MSG(have && rr.id == id && !rr.ok && strstr(rr.text, "cannot be read now") != NULL && kc_count("rn.test.") == n, "answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        db_ingest_config_changed();
+        kc_req_t *const r = kc_want("rn.test.", 10000);                  /* (the view is back: the version is read in the background, as the answer says) */
+        CHECK(r != NULL);
+        kc_send_pri(r, s, 2);
+        CHECK_MSG(!r || kw_stored("rn.test.", 2, 10000), "%s", kc_recstr("rn.test."));
+        CHECK(kc_scan_over(10000));
+    }
     if (kc_case("limit-late", "a limit was raised, and the loader still has the old one when the zone is asked for again: it is asked for once more when the loader has the new configuration")) {
         static server_config_t lcfg;
         const int64_t s = kc_new("ll.test.", 1);
