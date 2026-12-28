@@ -10478,6 +10478,40 @@ static void ab_case(const char *zone, bool quiet) {
     CHECK_MSG(in_memory(zone) && kc_ask(zone) > 0, "%s: the load did not go on with the new version", zone);
 }
 
+/* the store has an image that an older version made of the same rows (here: with address records that the new one has not): the version that is read again takes its place, in the store and in memory */
+static uint32_t oi_rrs(const char *zone) {
+    zone_db_entry_t *e = dbreg_pin_entry("default", zone);
+    if (!e) return 0;
+    pthread_mutex_lock(&e->writer_lock);
+    const zone_version_t *v = atomic_load(&e->rcu.active);
+    const uint32_t n = v && v->image ? v->image->n_rrs : 0;
+    pthread_mutex_unlock(&e->writer_lock);
+    xfr_entry_release(e);
+    return n;
+}
+static void oi_case(const char *zone, bool mem) {
+    store_zone_t z, z2;
+    g_zone_nA = 3;
+    const int64_t s = kc_new(zone, 1);
+    CHECK(kc_rec(zone, &z));
+    if (mem) CHECK(kc_ask_cold(zone) > 0 && in_memory(zone));
+    const uint32_t n0 = mem ? oi_rrs(zone) : 0;
+    g_zone_nA = 0;
+    g_kforce = true;
+    kc_change(zone, s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);                   /* (reload <zone> force: the version that is here, read again) */
+    kc_req_t *const r = kc_want(zone, 10000);
+    CHECK_MSG(r != NULL, "%s: not asked for", zone);
+    kc_send_pri(r, s, 1);
+    CHECK_MSG(kw_stored(zone, 1, 10000) && kc_rec(zone, &z2) && z2.img_len < z.img_len, "%s: the store keeps the old image (%u octets, %u before)", zone, (unsigned)z2.img_len, (unsigned)z.img_len);
+    CHECK_MSG(kc_ask_cold(zone) > 0 && in_memory(zone) && (!mem || oi_rrs(zone) + 3 == n0), "%s: %u RRs in memory, %u before", zone, (unsigned)oi_rrs(zone), (unsigned)n0);
+    /* ... and the same image is not written again */
+    CHECK(kc_rec(zone, &z));
+    kc_change(zone, s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+    kc_send_pri(kc_want(zone, 10000), s, 1);
+    CHECK(kw_stored(zone, 1, 10000) && kc_rec(zone, &z2) && z2.loc == z.loc);
+    g_kforce = false;
+}
+
 static bool kw_copy_gone(const char *zone, int ms) {
     const int64_t end = mono_ms() + ms;
     while (kc_copy_serial(zone) != 0 && mono_ms() < end) usleep(10000);
@@ -10523,6 +10557,10 @@ static void kw_review_cases(void) {
     if (kc_case("load-changed", "a new version is stored while a load has read the record of the old one: the image does not fit that record, and is not damaged")) {
         ab_case("ab1.test.", false);
         ab_case("ab2.test.", true);
+    }
+    if (kc_case("old-image", "the store has an image that an older version made of the same rows: a forced reload takes the new one")) {
+        oi_case("oi1.test.", false);
+        oi_case("oi2.test.", true);
     }
     if (kc_case("same-image", "the database says a zone changed and the body is the one that the store has: the write that says so in the record fails.  It is made again, the record does not stay one whose body is old")) {
         const int64_t s = kc_new("si.test.", 1);

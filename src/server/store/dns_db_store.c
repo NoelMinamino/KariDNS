@@ -1790,7 +1790,9 @@ static int dir_put_prepare(store_t *st, const char *view, const char *zone, cons
       m.stamp_time = cur.stamp_time;
       m.flags |= cur.flags & STORE_F_SIGNER_UNSIGNED;       /* (signer-wait: the version is one the signer has not signed yet; the next version that is not held clears it) */
     }
-    if (cur.state == STORE_STATE_STORED && cur.serial == serial && cur.source_id == source_id && cur.settings == settings && memcmp(cur.digest, digest, STORE_DIGEST_LEN) == 0 &&
+    /* (the digest is of what the database has, not of the image: the same rows give another image when a version of KariDNS that makes it otherwise wrote it.  0.7 kept an RR that the zone has twice; it is
+     * written again when the zone is read, `karictl reload <zone> force`) */
+    if (cur.state == STORE_STATE_STORED && cur.img_len == img->total_size && cur.serial == serial && cur.source_id == source_id && cur.settings == settings && memcmp(cur.digest, digest, STORE_DIGEST_LEN) == 0 &&
         cur.stamp_gen == m.stamp_gen && cur.stamp_time == m.stamp_time)
       same = true;
     stored = cur.state == STORE_STATE_STORED && (cur.source_id == source_id || cur.source_id == 0);

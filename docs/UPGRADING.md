@@ -58,6 +58,9 @@ check (6). Section 6 also has the roll back.
 - **Where a zone holds the same record twice, upgrade its secondaries before its primary.** A primary of 0.8 deletes such a record with one deletion in an IXFR, and a
   secondary of 0.7 that holds it twice then removes one of the two: it goes on answering the deleted record, with the serial of the primary. A secondary of 0.8 removes
   both, also from a copy that 0.7 wrote into its zone store.
+- **A zone store of 0.7 keeps such a record twice until the zone is read again**: find the zones with `karicheck db` and run `karictl reload <zone> force` once for each after the upgrade (`karictl reload -force`
+  lists the zones and reads only those that changed); a secondary is in order after its next full transfer
+  (`karictl retransfer <zone>`).
 - If the primary was upgraded first: `karictl retransfer <zone>` at each secondary of 0.7, once, for every such zone.
 
 ## From 0.7 to 0.8 (the signer)
