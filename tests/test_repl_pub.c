@@ -1142,7 +1142,9 @@ static void storm(void) {
     pthread_mutex_unlock(&B.mu);
     size_t at = (size_t)snprintf(text, sizeof(text), "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
                                  "view \"src\" { match-clients { 192.0.2.1; }; database none;\n");
-    for (int i = 0; i < 200; i++) at += (size_t)snprintf(text + at, sizeof(text) - at, "zone \"s%d.test\" { type master; file \"%s/t\"; };\n", i, g_dir);
+    const int cwd = open(".", O_RDONLY | O_DIRECTORY);      /* (the names of the files are short: a statement has a limit, and the directory can be anywhere) */
+    CHECK(cwd >= 0 && chdir(g_dir) == 0);
+    for (int i = 0; i < 200; i++) at += (size_t)snprintf(text + at, sizeof(text) - at, "zone \"s%d.test\" { type master; file \"t\"; };\n", i);
     snprintf(text + at, sizeof(text) - at, "};\nview \"db\" { publish-feed \"storm\" { peers { r1; }; }; };\n");
     for (int i = 0; i < 200; i++) snprintf(n, sizeof(n), "s%d.test.", i), b_set(n, true, 1000 + (uint64_t)i);
     B.slow = true;
@@ -1157,6 +1159,7 @@ static void storm(void) {
     const unsigned said = D.said[0];
     while (D.said[0] == said) CHECK(frame(20000) == 1);
     whole(0, D.whole[0] + 1);
+    CHECK(fchdir(cwd) == 0 && close(cwd) == 0);
     atomic_store(&t_storm, false);
     pthread_join(t, NULL);
     B.slow = false;

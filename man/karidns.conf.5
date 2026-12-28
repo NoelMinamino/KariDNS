@@ -2333,9 +2333,11 @@ the feeds, with one CPU eight times as long, with two four times, so a peer that
 fetches everything does not slow the answers down. On such a server a full fetch
 takes longer for it: 10,000 zones took 22 s instead of 5 s on a slow CPU.
 .IP \(bu 2
-\fBZones of a database\fR come from the zone store and stay out of memory. One
-that has no \fBallow\-transfer\fR of its own travels with \fBallow\-transfer {
-none; }\fR, which is what holds for it here.
+\fBZones of a database\fR come from the zone store and stay out of memory. With
+\fBstore none\fR each one that is not in memory is read from the database, in
+turn with the queries: with many zones have a store. One that has no
+\fBallow\-transfer\fR of its own travels with \fBallow\-transfer { none; }\fR,
+which is what holds for it here.
 .IP \(bu 2
 \fBnamed\fR and \fBnamed\-checkconf\fR do not know the statement.
 .SS ANY and RRSIG queries

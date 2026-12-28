@@ -616,6 +616,7 @@ static feed_seen_t feed_walk(const char *view) {
     CHECK(r == 0);
     return w;
 }
+static bool make_cold(const char *view, const char *zone);
 typedef struct { const char *zone; repl_db_body_t b; int r; } feed_body_t;
 static void *feed_body_thread(void *p) {
     feed_body_t *const t = p;
@@ -653,6 +654,18 @@ static void feed_zones(int fd, ch_t *fc, kdb_enc_t *e) {
     send_zone(fd, e, 0, "s.test.", 6, m.u.fetch_req.request_id, 12);
     pthread_join(th, NULL);
     CHECK(t.r == 1 && t.b.entry && zone_image_find_name(t.b.img, "s.test.") == t.b.img->apex_name);
+    g_repl_db_ops.drop(&t.b);
+    /* queries have every place of fetch-concurrency: a background request is refused then, for as long as that goes on.  The first one was that; then the zone waits for its turn among the queries */
+    CHECK(make_cold("default", "s.test."));
+    int places = 0;
+    while (park_place_take()) places++;
+    CHECK(places > 0 && pthread_create(&th, NULL, feed_body_thread, &t) == 0);
+    CHECK(!req_next(fc, &m, 500));
+    while (places-- > 0) park_place_give();
+    CHECK(req_next(fc, &m, 5000) && strcmp(m.u.fetch_req.name, "s.test.") == 0 && m.u.fetch_req.priority == KDB_FETCH_PRIO_QUERY);
+    send_zone(fd, e, 0, "s.test.", 6, m.u.fetch_req.request_id, 12);
+    pthread_join(th, NULL);
+    CHECK(t.r == 1);
     g_repl_db_ops.drop(&t.b);
     t.zone = "nosuch.test.";
     (void)feed_body_thread(&t);

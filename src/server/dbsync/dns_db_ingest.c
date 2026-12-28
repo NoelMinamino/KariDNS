@@ -7923,6 +7923,8 @@ static zone_db_entry_t *await_zone(const char *zone, const char *view, uint8_t p
         next_ask = now + XFR_REREQUEST_MS;
       } else {
         next_ask = now + (park_fetch_request_any(view, zone, prio, KDB_FETCH_FULL) ? XFR_REREQUEST_MS : XFR_REREQUEST_MS / 5);
+        prio = KDB_FETCH_PRIO_QUERY;                   /* (a background request is not made while queries wait or the zones in memory are over the limit, which can go on for ever: the next one takes its turn among them.  The
+                                                        * thread of the feeds asks for one zone at a time, so that is a few in a second) */
       }
       continue;                                          /* (look again at once: an attach that worked has made the entry) */
     }
