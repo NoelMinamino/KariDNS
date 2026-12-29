@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #if defined(__FreeBSD__)
+#include <malloc_np.h>
 #include <sys/capsicum.h>
 #include <sys/event.h>
 #endif
@@ -301,6 +302,7 @@ static struct {
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
   _Atomic uint64_t wa_max_ns, wa_slow;  /* the longest worker attach, and those of 1 ms or more (a page that had left memory: the worker waited for the disk, #376) */
   /* 0.7 fix 8 (hot.list) */
+  _Atomic unsigned att_arena[DBS_MAX_ATTACH_THREADS];      /* the malloc arena of each attach thread, plus 1 (0: not known): arena_share() */
   pthread_t hthr[HOT_THREADS_MAX];
   int hot_nstarted;
   bool hthr_started;
@@ -3263,8 +3265,10 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
 
 #if defined(__FreeBSD__)
 static void *attach_thread(void *arg) {
-  (void)arg;
   dns_thread_started("kd-attach");
+  unsigned ar = 0;
+  size_t arl = sizeof(ar);
+  if (mallctl("thread.arena", &ar, &arl, NULL, 0) == 0) atomic_store_explicit(&G.att_arena[(uintptr_t)arg], ar + 1, memory_order_release);
   rcu_aux_thread_pin();
   att_job_t jobs[ATT_BATCH];
   dbreg_att_item_t ri[ATT_BATCH];
@@ -3420,9 +3424,34 @@ static void hot_defer(void) {
   }
 }
 
+/* 0.8: a thread of the list allocates in the arena of an attach thread (one each while there are enough).  It ends when the list is done, and jemalloc would give it an arena of its own: the memory of the zones
+ * that leave from there is never allocated from again, a part of it stays dirty for good, because no thread is there to let it decay, and the rest counts in the resident size until the kernel wants it (measured
+ * with 220,000 zones and queries for others: 240 MB more than after a start without a list).  Where this does not work the thread keeps the arena it has. */
+static void arena_share(unsigned k) {
+#if defined(__FreeBSD__)
+  for (int i = 0; i < G.nathr; i++) {
+    unsigned ar = atomic_load_explicit(&G.att_arena[(k + (unsigned)i) % (unsigned)G.nathr], memory_order_acquire);
+    if (ar == 0) continue;
+    ar--;
+    (void)mallctl("thread.arena", NULL, NULL, &ar, sizeof(ar));
+    return;
+  }
+#else
+  (void)k;
+#endif
+}
+#ifdef KARIDNS_UNIT_TEST
+/* is `arena` one of an attach thread? */
+bool db_store_test_att_arena(unsigned arena) {
+  for (int i = 0; i < DBS_MAX_ATTACH_THREADS; i++)
+    if (atomic_load(&G.att_arena[i]) == arena + 1) return true;
+  return false;
+}
+#endif
+
 static void *hot_thread(void *arg) {
-  (void)arg;
   dns_thread_started("kd-hot");
+  arena_share((unsigned)(uintptr_t)arg);                      /* (before its first allocation) */
   rcu_aux_thread_pin();
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   att_job_t *it = malloc(HOT_BATCH * sizeof(*it));
@@ -3468,7 +3497,7 @@ static void hot_start_locked(void) {
   int started = 0;
   for (int i = 0; i < n; i++) {
     atomic_fetch_add(&G.hot_live, 1);
-    if (pthread_create(&G.hthr[started], NULL, hot_thread, NULL) != 0) {
+    if (pthread_create(&G.hthr[started], NULL, hot_thread, (void *)(uintptr_t)started) != 0) {
       atomic_fetch_sub(&G.hot_live, 1);
       break;
     }
@@ -6116,7 +6145,8 @@ static bool store_start(const server_config_t *cfg) {
   atomic_store(&G.astop, false);
   att_prep_stop(false);
   for (int i = 0; i < n; i++) {
-    if (pthread_create(&G.athr[G.nathr], NULL, attach_thread, NULL) != 0) break;
+    atomic_store(&G.att_arena[G.nathr], 0);
+    if (pthread_create(&G.athr[G.nathr], NULL, attach_thread, (void *)(uintptr_t)G.nathr) != 0) break;
     dns_thread_set_namef(G.athr[G.nathr], "kd-attach", (unsigned)G.nathr);
     G.nathr++;
   }
