@@ -1945,7 +1945,10 @@ size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char
       xfr_state_t rs;
       const bool sok = xfr_state_decode(z.digest, sizeof(z.digest), &rs) == 0;
       const char *rx = !sok ? "" : rs.rx_settings ? ", the settings of the primary kept" : (rs.flags & XFR_SF_RX_LOST) ? ", the settings of the primary not kept (a restart asks for the whole zone)" : "";
-      APP("Store: copy serial %u, %u bytes, saved %s%s\n", z.serial, z.img_len, ts, rx);
+      const zone_x_t *const ux = zone_x(e);
+      if (ux && atomic_load_explicit(&ux->xfr_copy_unread, memory_order_relaxed))      /* (restore_do(): never a copy that was stored since) */
+        APP("Store: a copy that could not be used (the log says why), serial %u, %u bytes, saved %s; kept until the zone is stored again\n", z.serial, z.img_len, ts);
+      else APP("Store: copy serial %u, %u bytes, saved %s%s\n", z.serial, z.img_len, ts, rx);
     }
   }
   char a[40], b[40], c[40];

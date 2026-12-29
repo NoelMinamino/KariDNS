@@ -385,6 +385,15 @@ static void zfile(const char *zone, uint32_t serial, time_t mtime) {
 
 static const char *g_extra_zones = "";
 static bool g_lim_raised;                                                  /* life 2d: lim.test may have 9 records */
+static char g_zs[1024];
+static bool zs_of(zone_db_entry_t *e) {                                     /* the lines of zonestatus, in g_zs */
+  rcu_aux_read_lock();
+  server_config_t *c = acquire_config_snapshot();
+  const size_t n = xfr_store_zonestatus(e, c, g_zs, sizeof(g_zs));
+  release_config_snapshot(c);
+  rcu_aux_read_unlock();
+  return n > 0;
+}
 static void conf_text(char *out, size_t cap, const char *store_stmt) {
   snprintf(out, cap,
            "options { %s };\n"
@@ -878,9 +887,12 @@ static int life2(void) {
   {
     zone_db_entry_t *const pe = ent("pol.test."), *const le = ent("lim.test.");
     const uint64_t up0 = ctr().puts_uptodate;
+    CHECK(zs_of(pe) && strstr(g_zs, "Store: a copy that could not be used (the log says why), serial 3, ") && !strstr(g_zs, "Store: copy serial"));
+    CHECK(zs_of(le) && strstr(g_zs, "Store: a copy that could not be used ") && strstr(g_zs, "; kept until the zone is stored again\n"));
     install(pe, 3, XFR_ORIGIN_FILE, now, 0);
     refresh_end(pe, XFR_OUT_UPTODATE, now);
     CHECK_EQ(ctr().puts_uptodate, up0 + 1);
+    CHECK(zs_of(pe) && strstr(g_zs, "Store: copy serial 3, "));      /* (stored again: a good one) */
     refresh_end(pe, XFR_OUT_UPTODATE, now);
     CHECK_EQ(ctr().puts_uptodate, up0 + 1);                                 /* (the copy is a good one now: its state alone) */
     refresh_end(le, XFR_OUT_FAILED, now);
