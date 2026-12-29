@@ -1758,6 +1758,37 @@ static void test_mqtype_wildcard_existing_name(void) {
     printf("  -> MQTYPE wildcard only for a name that does not exist.\n");
 }
 
+/* RFC 1034 §4.3.2 step 3: matching goes down from the apex, so an NS RRset below another delegation is not this zone's any more */
+static void test_nested_cuts(void) {
+    printf("[TEST] Referrals: of two zone cuts the one nearest to the apex...\n");
+    gr_setup("nc.test.",
+             "$ORIGIN nc.test.\n"
+             "$TTL 300\n"
+             "@ SOA ns1 hostmaster 1 3600 600 86400 300\n"
+             "@ NS ns1\n"
+             "ns1 A 192.0.2.1\n"
+             "sub NS ns.sub\n"
+             "ns.sub A 192.0.2.2\n"
+             "x.sub NS ns.x.sub\n"
+             "ns.x.sub A 192.0.2.3\n"
+             "a.x.sub TXT \"hidden\"\n"
+             "b.a.x.sub NS ns.x.sub\n");
+    static const char *const q[] = { "x.sub.nc.test.", "foo.x.sub.nc.test.", "a.x.sub.nc.test.", "b.a.x.sub.nc.test.", "z.b.a.x.sub.nc.test.", "ns.x.sub.nc.test.", "foo.sub.nc.test." };
+    static const uint16_t types[] = { 1, 2, 43, 255 };
+    gr_resp_t r;
+    for (size_t i = 0; i < sizeof(q) / sizeof(q[0]); i++)
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+            gr_query(q[i], types[t], false, &r);
+            CHECK(&r, r.rcode == 0 && !r.aa && r.counts[0] == 0 && gr_count(&r, 2, 2) == 1 && r.counts[1] == 1);
+            CHECK(&r, strcasecmp(gr_first(&r, 2, 2)->name, "sub.nc.test.") == 0);
+        }
+    /* DS of the upper cut itself: this zone's */
+    gr_query("sub.nc.test.", 43, false, &r);
+    CHECK(&r, r.rcode == 0 && r.aa && gr_count(&r, 2, 6) == 1);
+    zone_arena_destroy(&g_gr.arena);
+    printf("  -> the upper cut.\n");
+}
+
 static void test_ds_from_parent_zone(void) {
     printf("[TEST] DNSSEC: DS at a child apex answered from the hosted parent (R-32)...\n");
     gr_resp_t r;
@@ -2253,6 +2284,7 @@ int main(void) {
     test_dnssec_rrsig_size_limits();
     test_ds_from_parent_zone();
     test_mqtype_wildcard_existing_name();
+    test_nested_cuts();
     printf("=== All DNSSEC Negative-Proof Tests PASSED ===\n");
     return 0;
 }

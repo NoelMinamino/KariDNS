@@ -1032,7 +1032,18 @@ static bool attach_nsec3_optout_proof(const zone_image_t *img, const zone_n3_t *
   return true;
 }
 
-/* 委任 (referral) の応答を作る。qname から apex の手前まで順に、NS RRset のある名前 (ゾーンカット) を探し、
+/* Is the name of the image a zone cut for this client: an NS RRset below the apex, of which it sees a record? */
+static bool cut_seen(const zone_image_t *img, uint32_t id, time_t now, const rr_filter_t *f) {
+  if (!(zone_image_name_flags(img, id) & ZONE_IMAGE_NAME_CUT)) return false;
+  if (!(img->flags & (ZONE_IMAGE_F_VIEW | ZONE_IMAGE_F_TINYDNS))) return true;
+  for (uint32_t k = zone_image_name_first_rr(img, id); (k = zone_image_rrset_next(img, id, 2, k)) != ZONE_IMAGE_NONE; k++) {
+    uint32_t ttl;
+    if (rr_valid(img, k, now, f->client_loc, f->client_ecs_tag, f->client_loc_tag, &ttl)) return true;
+  }
+  return false;
+}
+
+/* 委任 (referral) の応答を作る。apex に一番近い、NS RRset のある名前 (ゾーンカット) を qname から探し、
  * あれば Authority に NS、DS または DS の不在の証明、Additional にグルーを書いて true を返す。
  * denial_attached / denial_attached_cnt: the denial records the answer already holds (DENIAL_ATTACHED_MAX entries; NULL: none), so that the
  * proof of an insecure delegation does not write one of them again (RFC 2181 §5). */
@@ -1056,125 +1067,128 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
     return false;
   time_t tinydns_now = (img->flags & ZONE_IMAGE_F_TINYDNS) ? time(NULL) : 0;
   const zone_image_rr_t *rrs = zone_image_rrs(img);
-  const char *name = qname;
-  while (name && *name && !domain_names_match_ci(name, zone_apex)) {
-    // RFC 4035 §3.1.4.1: 委任点そのもの(name == qname)へのDSクエリは、
-    // 参照応答(referral)にせず、権威応答としてフェーズ2の通常検索へ継続させる。
-    uint32_t id = (is_ds_query && name == qname) ? ZONE_IMAGE_NONE : zone_image_find_name(img, name);
-    if (id != ZONE_IMAGE_NONE) {
-      /* the referral NS and DS go in the Authority section, which a resolver does not tie to a network (RFC 7871 §7.3.1, §7.4:
-       * SCOPE 0 on delegations): they are chosen without ECS, as the Additional section (append_glue_records()) */
-      rr_filter_t flt = { client_loc, NULL, client_loc_tag, 0, NULL };
-      // 委任の NS は子ゾーンのデータで署名されない (RFC 4035 §2.2)。入りきらなければ NS を丸ごと外して TC。
-      int ns_written = emit_rrset(img, id, NULL, 2, 255, &flt, RRSIG_NONE, res, max_res_len,
-                                  offset, comp_ctx, nscount, NULL);
-      if (ns_written < 0) {
-        res[2] &= ~0x04;
+  /* the referral NS and DS go in the Authority section, which a resolver does not tie to a network (RFC 7871 §7.3.1, §7.4:
+   * SCOPE 0 on delegations): they are chosen without ECS, as the Additional section (append_glue_records()) */
+  const rr_filter_t flt = { client_loc, NULL, client_loc_tag, 0, NULL };
+  /* RFC 1034 §4.3.2 step 3 matches down from the apex, so the cut nearest to it counts: an NS RRset below another one is no longer this zone's (as BIND 9.20).
+   * RFC 4035 §3.1.4.1: a DS query for the cut itself is answered here (phase 2), so the QNAME is not looked at. */
+  const char *name = NULL;
+  uint32_t id = ZONE_IMAGE_NONE;
+  for (const char *n = qname; n && *n && !domain_names_match_ci(n, zone_apex);) {
+    const uint32_t i = is_ds_query && n == qname ? ZONE_IMAGE_NONE : zone_image_find_name(img, n);
+    if (i != ZONE_IMAGE_NONE && cut_seen(img, i, tinydns_now, &flt)) {
+      name = n;
+      id = i;
+    }
+    n = strchr_unescaped(n, '.');
+    if (n) n++;
+  }
+  if (id == ZONE_IMAGE_NONE) return false;
+  // 委任の NS は子ゾーンのデータで署名されない (RFC 4035 §2.2)。入りきらなければ NS を丸ごと外して TC。
+  int ns_written = emit_rrset(img, id, NULL, 2, 255, &flt, RRSIG_NONE, res, max_res_len,
+                              offset, comp_ctx, nscount, NULL);
+  if (ns_written < 0) {
+    res[2] &= ~0x04;
+    res[2] |= 0x02;
+    return true;
+  }
+  if (ns_written > 0) {
+    res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set; behind a CNAME / DNAME resolve_name_answer() sets it again)
+
+    // DNSSEC delegation handling (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
+    if (dnssec_ok) {
+      int ds_written = emit_rrset(img, id, NULL, 43, 255, &flt, RRSIG_REQUIRED, res,
+                                  max_res_len, offset, comp_ctx, nscount, NULL);
+      if (ds_written < 0) {
         res[2] |= 0x02;
         return true;
       }
-      if (ns_written > 0) {
-        res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set; behind a CNAME / DNAME resolve_name_answer() sets it again)
-
-        // DNSSEC delegation handling (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
-        if (dnssec_ok) {
-          int ds_written = emit_rrset(img, id, NULL, 43, 255, &flt, RRSIG_REQUIRED, res,
-                                      max_res_len, offset, comp_ctx, nscount, NULL);
-          if (ds_written < 0) {
+      if (ds_written == 0) {
+        // Insecure Delegation: Prove non-existence of DS (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
+        const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX];
+        int attached_cnt = 0;
+        /* the caller's list of the denial records already in the answer (the proofs of wildcard CNAMEs on the way): none twice */
+        const zone_image_rr_t **dd = denial_attached ? denial_attached : attached;
+        int *dd_cnt = denial_attached ? denial_attached_cnt : &attached_cnt;
+        zone_n3_t n3;
+        if (!zone_nsec3(img, zone_apex, &n3)) {
+          uint32_t nsec = ZONE_IMAGE_NONE;
+          uint32_t nsec_ttl = 0xFFFFFFFF;
+          uint32_t k = zone_image_name_first_rr(img, id);
+          uint32_t end = k + zone_image_name_rr_count(img, id);
+          for (; k < end; k++) {
+            if (rrs[k].type == 47 /* NSEC */) {
+              if (rrs[k].rdata_len < 1) break;
+              if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &nsec_ttl)) continue;
+              nsec = k;
+              break;
+            }
+          }
+          if (nsec == ZONE_IMAGE_NONE) {
+            /* RFC 4035 3.1.4: the NSEC of the delegation proves that it has no DS; a signed zone without it has a gap */
+            if (zone_image_nsec_count(img) > 0) note_denial_gap(gap_entry, name, "NSEC of the delegation (RFC 4035 3.1.4)");
+            nsec = find_covering_nsec(img, name);
+            nsec_ttl = 0xFFFFFFFF;
+          }
+          if (!attach_denial_record(img, nsec, nsec_ttl, res, max_res_len, offset, comp_ctx, nscount,
+                                    dd, dd_cnt)) {
             res[2] |= 0x02;
             return true;
           }
-          if (ds_written == 0) {
-            // Insecure Delegation: Prove non-existence of DS (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
-            const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX];
-            int attached_cnt = 0;
-            /* the caller's list of the denial records already in the answer (the proofs of wildcard CNAMEs on the way): none twice */
-            const zone_image_rr_t **dd = denial_attached ? denial_attached : attached;
-            int *dd_cnt = denial_attached ? denial_attached_cnt : &attached_cnt;
-            zone_n3_t n3;
-            if (!zone_nsec3(img, zone_apex, &n3)) {
-              uint32_t nsec = ZONE_IMAGE_NONE;
-              uint32_t nsec_ttl = 0xFFFFFFFF;
-              uint32_t k = zone_image_name_first_rr(img, id);
-              uint32_t end = k + zone_image_name_rr_count(img, id);
-              for (; k < end; k++) {
-                if (rrs[k].type == 47 /* NSEC */) {
-                  if (rrs[k].rdata_len < 1) break;
-                  if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &nsec_ttl)) continue;
-                  nsec = k;
-                  break;
+        } else {
+          // NSEC3 Insecure Delegation Proof (RFC 5155 §7.2.3)
+          {
+            char q_hash[64];
+            if (compute_nsec3_hash(name, n3.algorithm, n3.iterations, n3.salt, n3.salt_len, q_hash, sizeof(q_hash))) {
+              uint32_t m_rec = find_matching_nsec3(img, n3.chain, q_hash, zone_apex);
+              if (m_rec != ZONE_IMAGE_NONE) {
+                if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, dd, dd_cnt)) {
+                  res[2] |= 0x02;
+                  return true;
                 }
-              }
-              if (nsec == ZONE_IMAGE_NONE) {
-                /* RFC 4035 3.1.4: the NSEC of the delegation proves that it has no DS; a signed zone without it has a gap */
-                if (zone_image_nsec_count(img) > 0) note_denial_gap(gap_entry, name, "NSEC of the delegation (RFC 4035 3.1.4)");
-                nsec = find_covering_nsec(img, name);
-                nsec_ttl = 0xFFFFFFFF;
-              }
-              if (!attach_denial_record(img, nsec, nsec_ttl, res, max_res_len, offset, comp_ctx, nscount,
-                                        dd, dd_cnt)) {
+              } else if (!attach_nsec3_optout_proof(img, &n3, name, zone_apex, client_loc, client_ecs_tag,
+                                                    client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
+                                                    dd, dd_cnt, gap_entry, "RFC 5155 7.2.7")) {
+                // Opt-Out: Closest Provable Encloser matching NSEC3 and Next Closer covering NSEC3 (RFC 5155 §7.2.3)
                 res[2] |= 0x02;
                 return true;
-              }
-            } else {
-              // NSEC3 Insecure Delegation Proof (RFC 5155 §7.2.3)
-              {
-                char q_hash[64];
-                if (compute_nsec3_hash(name, n3.algorithm, n3.iterations, n3.salt, n3.salt_len, q_hash, sizeof(q_hash))) {
-                  uint32_t m_rec = find_matching_nsec3(img, n3.chain, q_hash, zone_apex);
-                  if (m_rec != ZONE_IMAGE_NONE) {
-                    if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, dd, dd_cnt)) {
-                      res[2] |= 0x02;
-                      return true;
-                    }
-                  } else if (!attach_nsec3_optout_proof(img, &n3, name, zone_apex, client_loc, client_ecs_tag,
-                                                        client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
-                                                        dd, dd_cnt, gap_entry, "RFC 5155 7.2.7")) {
-                    // Opt-Out: Closest Provable Encloser matching NSEC3 and Next Closer covering NSEC3 (RFC 5155 §7.2.3)
-                    res[2] |= 0x02;
-                    return true;
-                  }
-                }
               }
             }
           }
         }
-
-        /* glue for every NS of the delegation that this client sees (chosen as those of the Authority section above).
-         * A1, RFC 9471: the glue of a name server inside the delegated zone (target at or below the cut, "in-domain") is required
-         * (§3.1: MUST include all of it, else set TC=1; §3.3 the same for RFC 1034's algorithm).  The glue of the other name
-         * servers (sibling, §3.2) SHOULD be included, but when it does not fit the server MAY set TC=1 and is not obliged to, and
-         * RFC 2181 §9 says TC is not set merely because extra information did not fit.  So only a missing in-domain glue sets TC;
-         * after the first sibling glue that does not fit no more sibling glue is added (as in the positive-answer path, Phase 10 of
-         * resolve_name_answer(): the Additional section is cut there, without TC) while the in-domain glue of the later name
-         * servers is still tried. */
-        uint32_t k = zone_image_name_first_rr(img, id);
-        uint32_t end = k + zone_image_name_rr_count(img, id);
-        bool optional_full = false;
-        for (; k < end; k++) {
-          char target[DNS_NAME_TEXT_SIZE];
-          uint32_t ns_ttl;
-          if (rrs[k].type == 2 && rr_valid(img, k, tinydns_now, client_loc, NULL, client_loc_tag, &ns_ttl) && rr_target_text(img, k, target, sizeof(target))) {
-            bool in_domain = domain_name_is_at_or_below(target, name);
-            if (!in_domain && optional_full) continue;
-            if (!append_glue_records(img, target, zone_apex, res,
-                                     max_res_len, offset, comp_ctx, arcount, client_loc, client_loc_tag, policy, sib_ctx,
-                                     dnssec_ok)) {
-              if (in_domain) {
-                res[2] |= 0x02;
-                return true;
-              }
-              optional_full = true;
-              t_resolve_additional_cut = true;   /* (a referral is not stored, t_resolve_referral: its Additional section depends on the size all the same) */
-            }
-          }
-        }
-        return true;
       }
     }
-    name = strchr_unescaped(name, '.');
-    if (name)
-      name++;
+
+    /* glue for every NS of the delegation that this client sees (chosen as those of the Authority section above).
+     * A1, RFC 9471: the glue of a name server inside the delegated zone (target at or below the cut, "in-domain") is required
+     * (§3.1: MUST include all of it, else set TC=1; §3.3 the same for RFC 1034's algorithm).  The glue of the other name
+     * servers (sibling, §3.2) SHOULD be included, but when it does not fit the server MAY set TC=1 and is not obliged to, and
+     * RFC 2181 §9 says TC is not set merely because extra information did not fit.  So only a missing in-domain glue sets TC;
+     * after the first sibling glue that does not fit no more sibling glue is added (as in the positive-answer path, Phase 10 of
+     * resolve_name_answer(): the Additional section is cut there, without TC) while the in-domain glue of the later name
+     * servers is still tried. */
+    uint32_t k = zone_image_name_first_rr(img, id);
+    uint32_t end = k + zone_image_name_rr_count(img, id);
+    bool optional_full = false;
+    for (; k < end; k++) {
+      char target[DNS_NAME_TEXT_SIZE];
+      uint32_t ns_ttl;
+      if (rrs[k].type == 2 && rr_valid(img, k, tinydns_now, client_loc, NULL, client_loc_tag, &ns_ttl) && rr_target_text(img, k, target, sizeof(target))) {
+        bool in_domain = domain_name_is_at_or_below(target, name);
+        if (!in_domain && optional_full) continue;
+        if (!append_glue_records(img, target, zone_apex, res,
+                                 max_res_len, offset, comp_ctx, arcount, client_loc, client_loc_tag, policy, sib_ctx,
+                                 dnssec_ok)) {
+          if (in_domain) {
+            res[2] |= 0x02;
+            return true;
+          }
+          optional_full = true;
+          t_resolve_additional_cut = true;   /* (a referral is not stored, t_resolve_referral: its Additional section depends on the size all the same) */
+        }
+      }
+    }
+    return true;
   }
   return false;
 }
