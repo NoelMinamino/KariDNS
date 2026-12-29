@@ -1476,7 +1476,7 @@ static int64_t is_old(const char *zone) {        /* so many seconds ago it was t
     CHECK(ok > 0);
     return (int64_t)t_time() - ok;
 }
-static bool about(int64_t is, int64_t age) { return is >= age && is <= age + 30; }      /* (the test takes its time too, on a busy host) */
+static bool about(int64_t is, int64_t age) { return is >= age - 1 && is <= age + 30; }      /* (whole seconds of two clocks; and the test takes its time too, on a busy host) */
 #define OLD(zone, age) about(is_old(zone), age)
 static void aged(csub_t *s, uint32_t age) {      /* g1 gets a version that is so old */
     static uint32_t serial = 100;
@@ -1725,7 +1725,7 @@ static void never_younger(void) {
     memcpy(old, n->state, 48);
     manifest(&U[0]);
     root(n);
-    UNTIL(atomic_load(&t_waited) > waited);
+    UNTIL(atomic_load(&t_waited) > waited && !n->token && !n->nwant);
     const uint64_t token = ++D.token;
     n->token = token;
     FRAME(ctl_kca_put_begin(f_, token, n->num, 0, CTL_KCA_TIMES, NULL, old, NULL, 0));
@@ -1989,6 +1989,15 @@ static void status(void) {
     UNTIL(status_is("one", REPL_ST_REFUSED, "for example own") && g_st.expires > time(NULL) + 86400 - 60);
     CHECK(g_st.refused == 1 && g_st.missing == 0);
     has_not(&U[0], "own.test.");
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    fresh(s);
+    STATUS(REPL_ST_OK, "");
+    const time_t first = g_st.expires;           /* (nothing but the time is another one) */
+    go(2500);
+    fresh(s);
+    UNTIL(status_is("one", REPL_ST_OK, "") && g_st.expires > first + 1);
     /* a rule is against it, which is more than one that has not come */
     conf("options { max-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
     has(&U[0], "s2.test.", 2, 40, NULL);
@@ -2082,12 +2091,14 @@ static void status(void) {
 
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
 static void names(void) {
+    #define OWN_SAID logged("are not taken, because something else has the name here: 1, for example own.test. of feed 'one' (view '" VIEW "'), which the configuration has")
+    const int said = OWN_SAID;                   /* (other tests have it too) */
     const unsigned lists = D.lists;
     has(&U[0], "own.test.", 7, 1, NULL);
     manifest(&U[0]);
     csub_t *s = sub_named("one");
     root(s);
-    UNTIL(in_force(s) && logged("are not taken, because something else has the name here: 1, for example own.test. of feed 'one' (view '" VIEW "'), which the configuration has") == 1);
+    UNTIL(in_force(s) && OWN_SAID == said + 1);
     CHECK(zone_is(VIEW, "own.test.").source == ZONE_SRC_CONFIG);
     /* it goes from the configuration: the feed has it.  a.test comes into it: it is gone from the feed's zones at once */
     conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\nzone \"a.test\" { type master; };");
