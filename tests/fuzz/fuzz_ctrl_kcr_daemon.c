@@ -237,10 +237,18 @@ static void fetch(ctrl_bulk_reg_t *G) {
     if (!id) return;
     const int rc = G->type[type]->get_open(G->type[type]->arg, P->peer[peer].name, id, &d, &io, &o);
     if (rc != CTL_OK) return;
-    bool may = false;
-    for (unsigned i = 0; i < R->nfeeds; i++) may = may || feed_serves(&R->feed[i], P->peer[peer].name);
-    MUST(may);
-    for (unsigned i = 0; k && i < f->npeers; i++) if (strcmp(f->peers[i].name, P->peer[peer].name) == 0) MUST(f->peers[i].fills && k->born <= f->peers[i].fills && f->peers[i].fills < k->gone);
+    /* a feed that it has, and in which it is now (a zone can be again as it was before); or it fetches a manifest that had it */
+    bool may = false, now = false, had = false;
+    for (unsigned i = 0; i < R->nfeeds; i++) {
+        const ctrl_feed_t *const s = &R->feed[i];
+        if (!feed_serves(s, P->peer[peer].name)) continue;
+        may = true;
+        now = now || (type == 0 && memcmp(s->id, id, 48) == 0);
+        for (unsigned n = 0; type == 1 && n < KRM_BUCKETS; n++) now = now || (krm_root_has(s->work, n) && memcmp(s->work->id[n], id, 48) == 0);
+        for (const feed_kept_t *q = s->kept; q; q = q->next) for (unsigned n = 0; n < s->npeers; n++)
+            had = had || (q->root == !type && memcmp(q->id, id, 48) == 0 && strcmp(s->peers[n].name, P->peer[peer].name) == 0 && s->peers[n].fills && q->born <= s->peers[n].fills && s->peers[n].fills < q->gone);
+    }
+    MUST(may && (type == 2 || now || had));
     is = (ctl_bulk_desc_t){ .chunk_size = d.chunk_size, .total_len = d.total_len };
     MUST(ctl_bulk_describe(C, &io, &is) == CTL_OK && memcmp(is.object_hash, d.object_hash, 48) == 0 && memcmp(is.chunk_root, d.chunk_root, 48) == 0);
     MUST(io.read(io.arg, 0, b, OBJ_HDR) == CTL_OK && memcmp(b, "KRO1", 4) == 0 && ctl_get16(b + 4) == type + 1 && b[6] <= 1 && b[7] == 0);
