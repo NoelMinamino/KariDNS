@@ -384,6 +384,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         .view_name = entry ? NULL : xfr_zr.hview ? xfr_zr.hview : xfr_view->name, .acl_view = xfr_view->name, .recheck_acl = !entry && xfr_recheck,
         .cert = is_tls ? env->cert : (xfr_cert_t){ 0 },
         .limit = out_limit, .idle_out_secs = out_eff.xfer_idle_out, .time_out_secs = out_eff.xfer_time_out, .snap = snap, .rules_gen = cfg ? cfg->rules_gen : 0,
+        .zone_rules = entry && (entry->source == ZONE_SRC_DB || entry->is_secondary) ? zone_transfer_rules(cfg, zcfg, entry->domain, zone_vname(entry)) : 0,
       };
       const bool way = !is_tls || env->xfr_channel(env->xfr_arg, &xr.out);
       xfr_deny = way ? xfr_out_start(&xr) : XD_CHANNELS;

@@ -2782,11 +2782,11 @@ static void xfr_copies_free(xfr_copies_t *c) {
 /* B8t-2 (v3): the settings of the zone as this server applies them to a client of the view, as a TYPE 65408 record; nothing when there are none.  A zone whose data
  * carries its own trusted resolvers does not repeat them.  Of a text that does not fit the record only `allow-transfer { none; }` is sent (logged).  Read section held.
  * -1: out of memory. */
-static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_db_entry_t *entry, const char *view_name, bool omit_trusted) {
+static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_db_entry_t *entry, const zone_config_t *set, const char *view_name, bool omit_trusted) {
   if (!cfg) return 0;
   char *text = malloc(KARIDNS_SETTINGS_MAX + 1);
   if (!text) return -1;
-  size_t len = zone_settings_render_in_view(cfg, zone_entry_config(cfg, entry), view_name, omit_trusted, text, KARIDNS_SETTINGS_MAX + 1);
+  size_t len = zone_settings_render_in_view(cfg, set, view_name, omit_trusted, text, KARIDNS_SETTINGS_MAX + 1);
   if (len == (size_t)-1) {
     kdns_logc(LOGC_XFER_OUT, LOG_WARNING, "[AXFR] zone '%s': the settings of the zone are longer than %u octets and are not sent%s", entry->domain, KARIDNS_SETTINGS_MAX,
               text[0] ? ", the secondary is told allow-transfer { none; }" : "");
@@ -3001,7 +3001,7 @@ static void xfr_log_aborted(const char *client_ip, int client_port, const char *
  *   - no RCU data: dnstap (write_dnstap_event() with no worker: atomics and the shared ring), the xfer-out log lines (logev / kdns_logc), the
  *     statistics counters.
  * The error answers that are decided in the start section (FORMERR, REFUSED, SERVFAIL) are sent after it. */
-static _Thread_local uint64_t t_xfr_rules;      /* axfr_worker_args_t.rules_gen of this thread (0: not known) */
+static _Thread_local uint64_t t_xfr_rules, t_xfr_zone_rules;      /* axfr_worker_args_t.rules_gen, .zone_rules of this thread (0: not known) */
 static bool xfr_rules_changed(const server_config_t *cfg) { return t_xfr_rules && cfg && cfg->rules_gen != t_xfr_rules; }
 uint8_t send_axfr_response(const xfr_out_t *out, const char *qname, uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
@@ -3073,6 +3073,15 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
    * client asks again, or another server */
   if (xfr_rules_changed(cfg)) {
     xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: the configuration changed meanwhile (SERVFAIL)");
+    outcome = XS_ERROR;
+    err_rcode = 2;
+    goto start_done;
+  }
+  /* ... and so can those of one zone, with its next version: a zone of the database, or a secondary with the settings of its primary.  One reading of its settings (`set`) counts for all that is decided and
+   * copied here, and at the end it has to be the one in force still: then the version that is read behind it is the one that it belongs to, or the one before (`ahead`) */
+  const zone_config_t *const set = cfg ? zone_entry_config(cfg, entry) : NULL;
+  if (t_xfr_zone_rules && t_xfr_zone_rules != ixfr_rules_of(cfg, entry)) {
+    xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: the settings of the zone changed meanwhile (SERVFAIL)");
     outcome = XS_ERROR;
     err_rcode = 2;
     goto start_done;
@@ -3204,7 +3213,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   if (!is_extended_axfr && (current_zone->flags & ZONE_IMAGE_F_VIEW)) {
     char vip[IP_TEXT_SIZE];
     (void)client_ip_text(client_addr, vip);      /* ("" for no address; zone_client_view() gets it back without inet_pton: dns_cidr.h) */
-    zone_client_view(current_zone, cfg, cfg ? zone_entry_config(cfg, entry) : NULL, vip, false, NULL, 0, &xview, NULL);
+    zone_client_view(current_zone, cfg, set, vip, false, NULL, 0, &xview, NULL);
     /* R11: the tag can point into the configuration (resolve_bind_location_tag()): the stream uses a copy */
     if (xview.loc_tag && !(cp.loc_tag = strdup(xview.loc_tag))) start_why = "out of memory copying the requester's location tag";
     xview.loc_tag = cp.loc_tag;
@@ -3233,7 +3242,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     one_answer = srv && (srv->set & SV_TRANSFER_FORMAT) && (srv->bools & SV_B_ONE_ANSWER);
     if (is_ixfr) {
       xfr_eff_t pe;
-      xfr_opts_effective_peer(cfg, cfg ? zone_entry_config(cfg, entry) : NULL, zone_vname(entry), srv, &pe);
+      xfr_opts_effective_peer(cfg, set, zone_vname(entry), srv, &pe);
       provide_ixfr = pe.provide_ixfr;
     }
   }
@@ -3363,12 +3372,17 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   /* the copies of the configuration that the extension records of the stream need (R11: the stream reads no configuration) */
   if (!start_why && !send_ixfr && is_extended_axfr && zone_image_zattr_load(current_zone, &zattr) != 0) start_why = "the extended data of the zone could not be read";
   if (!start_why && v3 && ((send_ixfr && txn_count > 0) || !send_ixfr)) {
-    if (xfr_copy_settings(&cp, cfg, entry, view_name, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
+    if (xfr_copy_settings(&cp, cfg, entry, set, view_name, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
         (!send_ixfr && xfr_copy_config_tags(&cp, current_zone, entry, cfg) != 0))
       start_why = "out of memory copying the settings of the zone for the transfer";
   }
   if (!start_why && !send_ixfr && is_extended_axfr && !v3 && zattr.bind_ecs_trusted_resolver_count == 0) {
-    if (cfg && xfr_copy_trusted(&cp, cfg, zone_entry_config(cfg, entry)) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
+    if (cfg && xfr_copy_trusted(&cp, cfg, set) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
+  }
+  if (cfg && zone_entry_config(cfg, entry) != set) {
+    xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "%s aborted: another version with other settings came meanwhile (SERVFAIL)", mn);
+    outcome = XS_ERROR;
+    err_rcode = 2;
   }
 start_done:
   rcu_aux_read_unlock();
@@ -3622,13 +3636,14 @@ static void xfr_arm_out_limits(const axfr_worker_args_t *a) {
   g_tcp_send_deadline_ms = until;
 }
 
-/* 0.7 H2: the zone was judged by acl-ceiling alone because its own settings were not known when the request was taken (axfr_worker_args_t.recheck_acl).  Its entry is here now: the zone's
- * own allow-transfer, tsig-key and acl-ceiling (zone_transfer_config(), the settings the dispatch reads for a zone in memory) decide as they would have, with the client's view, address and key of the request. */
+/* 0.7 H2: the zone was judged by acl-ceiling alone because its own settings were not known when the request was taken (axfr_worker_args_t.recheck_acl), or (0.8) by those of a version that need not be the
+ * one that has come into memory.  Its entry is here now: the zone's own allow-transfer, tsig-key and acl-ceiling (zone_transfer_config(), the settings the dispatch reads for a zone in memory) decide as they would have, with the client's view, address and key of the request. */
 static bool xfr_recheck_acl(const axfr_worker_args_t *a, zone_db_entry_t *entry) {
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   zone_config_t member;
   const zone_config_t *zc = cfg ? zone_transfer_config(cfg, entry, &member) : NULL;
+  t_xfr_zone_rules = zc ? zone_transfer_rules(cfg, zc, entry->domain, zone_vname(entry)) : 0;
   const xfr_via_t via = { .transport = a->out.transport, .port = xfr_local_port(cfg, a->has_server_addr ? &a->server_addr : NULL, false), .client_cert = xfr_cert_counts(cfg, &a->cert) };
   const bool ok = zc && zone_transfer_acl_allows_in_view(cfg, zc, a->acl_view[0] ? a->acl_view : NULL, a->client_ip, a->has_tsig ? a->tsig_name : NULL, &via);
   release_config_snapshot(cfg);
@@ -3643,6 +3658,7 @@ void *axfr_worker_thread(void *arg) {
   g_out_place = true;
   axfr_worker_args_t *args = (axfr_worker_args_t *)arg;
   t_xfr_rules = args->rules_gen;
+  t_xfr_zone_rules = args->zone_rules;
 #ifdef KARIDNS_TEST_EVICT
   {
     /* TEST ONLY (karidns-evict, and ./karidns of `make coverage`): the time between the check of the request and the beginning of the transfer (tests/run_reload_transfer_rules_test.sh) */
@@ -3701,7 +3717,7 @@ void *axfr_worker_thread(void *arg) {
       log_rcode = 2;
     }
   }
-  if (!answered && entry && args->recheck_acl && !xfr_recheck_acl(args, entry)) {
+  if (!answered && entry && (args->recheck_acl || (!args->entry && args->rules_gen)) && !xfr_recheck_acl(args, entry)) {
     xfr_log(LOG_LVL_WARNING, args->client_ip, args->client_port, args->qname, "%s request refused: the zone's own allow-transfer does not allow the client", args->qtype == 251 ? "IXFR" : "AXFR");
     release_zone_snapshot(args->snap);
     args->snap = NULL;
@@ -3796,6 +3812,7 @@ int xfr_out_start(const xfr_out_req_t *r) {
   args->await_zone = r->store_zone ? r->await_zone : NULL;
   args->recheck_acl = r->recheck_acl;
   args->rules_gen = r->rules_gen;
+  args->zone_rules = r->zone_rules;
   args->cert = r->cert;
   strlcpy(args->acl_view, r->acl_view ? r->acl_view : "", sizeof(args->acl_view));
   strlcpy(args->view_name, r->view_name ? r->view_name : "", sizeof(args->view_name));

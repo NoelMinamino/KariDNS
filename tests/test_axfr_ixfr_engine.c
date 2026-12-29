@@ -1716,6 +1716,7 @@ static void test_axfr_worker_recheck_acl(void) {
     nr_reply_t rep;
     zone_db_entry_t entry;
     vcfg.tls_listen[0].ca_since = 5;
+    vcfg.rules_gen = 1;
     server_config_t one_cfg;                                                        /* the same, and every message has one RR */
     memset(&one_cfg, 0, sizeof(one_cfg));
     assert(parse_named_conf("server 127.0.0.1 { transfer-format one-answer; };\n"
@@ -1777,6 +1778,25 @@ static void test_axfr_worker_recheck_acl(void) {
              * the client comes as soon as he has it.  An error answer is a last message too */
             assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 2 && g_nr_way.place_last == 1 && g_nr_way.place_end == 1);
             assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 2 : got.nmsgs == 1);
+            for (int k = pass == 4 ? 0 : 2; (pass == 4 || pass == 2) && k < 3; k++) {       /* 0.8: in memory when it was asked for; k = 1: another version with other settings has come since then, and nobody has judged the client by those */
+                xfr_out_req_t in = start;                                                   /* 2: not in memory, and allowed by the settings that were known: those that came into memory with it count */
+                in.recheck_acl = false;
+                in.rules_gen = vcfg.rules_gen;
+                if (k < 2) {
+                    in.entry = &entry;
+                    in.elem = NULL;
+                    in.await = NULL;
+                    rcu_aux_read_lock();
+                    in.zone_rules = ixfr_rules_of(&vcfg, &entry) + (uint64_t)k;
+                    rcu_aux_read_unlock();
+                }
+                atomic_init(&none.reader_count, 1);
+                memset(&got, 0, sizeof(got));
+                g_nr_way.gone = 0;
+                assert(xfr_out_start(&in) == 0);
+                for (int i = 0; i < 10000 && !(g_nr_way.gone && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);
+                assert(g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (k == 1 ? 2 : pass == 2 ? 5 : 0) && (got.msg[7] == 0) == (k == 1 || pass == 2));
+            }
             atomic_store(&g_xfr_out_active, 0);
             g_nr_way.out = &rep;
             g_nr_way.complete = complete;
@@ -8928,6 +8948,80 @@ static void test_b8t2_ext_version_fallback_decision(void) {
     printf("  -> version fallback decision passed.\n");
 }
 
+/* 0.8: versions of a zone of the database come with other settings, again and again, while it is transferred: nobody gets the settings of the one with the data of the other.  Data that only one address may
+ * have went out with the settings that let in everybody, and the secondary gave it on */
+static struct { zone_db_entry_t e; zone_ext_shared_t *sh[2]; zone_config_t *c[40000]; atomic_int n; atomic_bool stop; } g_sw;
+static void *swap_thread(void *arg) {
+    (void)arg;
+    for (int i = 1; i < 40000 && !atomic_load(&g_sw.stop); i++) {
+        zone_version_t *const v = &test_zone_slot(&g_sw.e, i & 1)->ver;
+        uint64_t epoch;
+        assert((g_sw.c[i] = db_zone_config_new("sw.example.", g_sw.sh[i & 1])));
+        atomic_store(&zone_x(&g_sw.e)->data_follows, true);
+        (void)db_entry_swap_config(&g_sw.e, g_sw.c[i], &epoch);
+        for (int k = i % 7 * 200; k > 0; k--) atomic_signal_fence(memory_order_seq_cst);
+        atomic_store(&v->rules_before, 0);
+        atomic_store_explicit(&g_sw.e.rcu.active, v, memory_order_release);
+        atomic_store(&zone_x(&g_sw.e)->data_follows, false);
+        atomic_store(&g_sw.n, i);
+        for (int k = i % 5 * 5000; k > 0; k--) atomic_signal_fence(memory_order_seq_cst);
+    }
+    return NULL;
+}
+static void test_settings_belong_to_version(void) {
+    printf("[TEST] AXFR/IXFR: the settings and the data that are sent are of one version...\n");
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    assert(parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
+                            "view \"default\" { match-clients { any; }; };\n", &cfg) == 0);
+    server_config_t *const cfg0 = atomic_load(&g_config_db.active);
+    atomic_store(&g_config_db.active, &cfg);
+    zone_db_entry_t *const e = &g_sw.e;
+    e->domain = "sw.example.";
+    e->view_name = "default";
+    e->source = ZONE_SRC_DB;
+    pthread_mutex_init(&e->writer_lock, NULL);
+    pthread_mutex_init(&e->ixfr_history.lock, NULL);
+    static const char *const SET[] = { "allow-transfer { 192.0.2.77; };", "allow-transfer { any; };" };
+    for (int i = 0; i < 2; i++) {
+        char err[200];
+        p10_init_zone(test_zone_slot(e, i), "sw.example.", "100", i ? "www IN TXT \"everybody\"\n" : "www IN TXT \"nobody\"\n");
+        assert((g_sw.sh[i] = db_settings_parse(SET[i], strlen(SET[i]), err, sizeof(err))));
+    }
+    assert(zone_x_need(e) && (g_sw.c[0] = db_zone_config_new("sw.example.", g_sw.sh[0])));
+    atomic_store(&e->dbcfg, g_sw.c[0]);
+    atomic_store(&e->rcu.active, &test_zone_slot(e, 0)->ver);
+    pthread_t t;
+    assert(pthread_create(&t, NULL, swap_thread, NULL) == 0);
+    unsigned given = 0, refused = 0, wrong = 0, mixed = 0;
+    uint8_t q[512];
+    const size_t ql = b8_query(q, sizeof(q), "sw.example.", 3);
+    for (int i = 0; i < 20000 || (atomic_load(&g_sw.n) < 5000 && i < 200000); i++) {
+        g_tcp_out_len = 0;
+        p10_send(e, q, ql);
+        if ((g_tcp_out[2 + 3] & 15) == 2) {
+            refused++;
+            continue;
+        }
+        const bool open = memmem(g_tcp_out, g_tcp_out_len, "192.0.2.77", 10) == NULL, all = memmem(g_tcp_out, g_tcp_out_len, "everybody", 9) != NULL;
+        given++;
+        wrong += open && !all;
+        mixed += !open && all;
+    }
+    atomic_store(&g_sw.stop, true);
+    pthread_join(t, NULL);
+    printf("  %u transfers, %u refused while a version came (%d did); the settings of another version: %u and %u\n", given, refused, atomic_load(&g_sw.n), wrong, mixed);
+    assert(given > 1000 && wrong == 0 && mixed == 0);
+    atomic_store(&e->dbcfg, NULL);
+    atomic_store(&g_config_db.active, cfg0);
+    for (int i = 0; i < 40000; i++) if (g_sw.c[i]) free_zone_config(g_sw.c[i]);
+    for (int i = 0; i < 2; i++) zone_arena_destroy(test_zone_slot(e, i)), zone_ext_shared_unref(g_sw.sh[i]);
+    ixfr_history_clear(&e->ixfr_history);
+    pthread_mutex_destroy(&e->writer_lock);
+    pthread_mutex_destroy(&e->ixfr_history.lock);
+    printf("  -> the settings belong to the version.\n");
+}
+
 static void test_b8t2_sender_versions(void) {
     printf("[TEST] B8t-2: the sender answers version 2 and 3, refuses a SOA set to version 2, v2 and v3 of a plain zone agree...\n");
     zone_db_entry_t e;
@@ -11022,6 +11116,7 @@ int main(void) {
     test_b8t2_ixfr_settings_survive_thaw();
     test_b8t2_ext_version_fallback_decision();
     test_b8t2_sender_versions();
+    test_settings_belong_to_version();
     test_b8t2_settings();
     test_b8t2_same_visibility_ttl();
     test_sr_i1_ixfr_sequence_chain();

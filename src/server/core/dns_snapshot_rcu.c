@@ -10087,10 +10087,17 @@ static void catalogs_leave(const new_zones_t *nz, bool undo) {
     }
 }
 
-/* The settings that the primaries sent, for the new configuration (zone_entry_config()): they are in force with it, not at the next tick of the control thread.  The writer locks are held until then */
+static int rx_next_cmp(const void *a, const void *b) {
+    const uint64_t x = ((const rx_next_t *)a)->entry->id, y = ((const rx_next_t *)b)->entry->id;
+    return x < y ? -1 : x > y;
+}
+
+/* The settings that the primaries sent, for the new configuration (zone_entry_config()): they are in force with it, not at the next tick of the control thread.  The writer locks are held until then, all of
+ * them together and taken in one order, that of the numbers of the entries (nobody else holds two) */
 static void rx_zones_make(server_config_t *cfg, new_zones_t *nz) {
     zone_db_snapshot_t *const snap = acquire_retained_zone_snapshot();
-    for (size_t v = 0; snap && v < snap->view_count; v++) {
+    bool room = true;
+    for (size_t v = 0; room && snap && v < snap->view_count; v++) {
         size_t n = 0;
         zdir_elem_t *const *const tick = zdir_tick_list(&snap->views[v], &n);
         for (size_t i = 0; i < n; i++) {
@@ -10101,34 +10108,38 @@ static void rx_zones_make(server_config_t *cfg, new_zones_t *nz) {
                 rx_next_t *const nr = realloc(nz->rx, nc * sizeof(*nr));
                 if (!nr) {
                     syslog(LOG_ERR, "[AXFR] zone '%s': out of memory for the settings received from the primaries: they follow the new configuration a second later", entry->domain);
-                    release_zone_snapshot(snap);
-                    return;
+                    room = false;
+                    break;
                 }
                 nz->rx = nr;
                 nz->caprx = nc;
             }
-            pthread_mutex_lock(&entry->writer_lock);
-            if (!zone_x(entry) || !zone_x(entry)->rx_sh) {
-                pthread_mutex_unlock(&entry->writer_lock);
-                continue;
-            }
-            rcu_aux_read_lock();
-            const bool made = rx_make_locked(entry, cfg, &nz->rx[nz->nrx]);
-            rcu_aux_read_unlock();
-            if (!made) {
-                pthread_mutex_unlock(&entry->writer_lock);
-                continue;
-            }
-            if (!nz->rx[nz->nrx].next) {               /* (there are none any more: who reads by the new configuration has to see that at the same moment) */
-                rx_config_t *const none = calloc(1, sizeof(*none));
-                if (none) none->none = true;
-                nz->rx[nz->nrx].next = none;
-            }
             atomic_fetch_add_explicit(&entry->snapshot_refs, 1, memory_order_relaxed);
-            nz->nrx++;
+            nz->rx[nz->nrx++] = (rx_next_t){ .entry = entry };
         }
     }
     release_zone_snapshot(snap);
+    if (nz->nrx > 1) qsort(nz->rx, nz->nrx, sizeof(*nz->rx), rx_next_cmp);
+    const size_t all = nz->nrx;
+    nz->nrx = 0;
+    for (size_t i = 0; i < all; i++) {
+        zone_db_entry_t *const entry = nz->rx[i].entry;
+        rx_next_t r = { 0 };
+        pthread_mutex_lock(&entry->writer_lock);
+        rcu_aux_read_lock();
+        const bool made = zone_x(entry) && zone_x(entry)->rx_sh && rx_make_locked(entry, cfg, &r);
+        rcu_aux_read_unlock();
+        if (!made) {
+            pthread_mutex_unlock(&entry->writer_lock);
+            zone_entry_unref(entry);
+            continue;
+        }
+        if (!r.next) {                                 /* (there are none any more: who reads by the new configuration has to see that at the same moment) */
+            r.next = calloc(1, sizeof(*r.next));
+            if (r.next) r.next->none = true;
+        }
+        nz->rx[nz->nrx++] = r;
+    }
 }
 
 /* The new versions in place, for those who read by the new configuration */

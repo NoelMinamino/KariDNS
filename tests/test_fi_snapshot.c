@@ -682,29 +682,45 @@ static void test_fi_held_over(void) {
         cfg[i] = calloc(1, sizeof(*cfg[i]));
         assert(cfg[i] && parse_named_conf(conf, cfg[i]) == 0);
     }
-    unsigned runs = 0, failed = 0;
+    unsigned runs = 0, failed = 0, late = 0;
     uint64_t gen = 1000;
     FI_SWEEP({
         fi_pause();
-        cfg[0]->generation = gen++;
+        cfg[0]->generation = gen; cfg[0]->rules_gen = gen++;
         atomic_store_explicit(&g_config_db.active, cfg[0], memory_order_release);
         assert(rebuild_zone_db_from_config(cfg[0], false) >= 0);
         zone_db_entry_t *re = replica_entry_new(cfg[0], "default", "feed.test.", "one");
-        uint8_t held = 0;
-        const replica_change_t come = { .view = "default", .add = &re, .nadd = 1, .held = &held };
-        assert(re && snapshot_apply_replicas(&come) == 0);
-        if (held != REPLICA_NAME_FREE) free_zone_db_entry(re);
+        assert(re);
+        for (int i = 0; i < 2; i++) {                    /* (two zones with settings that came with them: a reload makes them anew, and holds both locks meanwhile) */
+            static const char *const NAME[] = { "feed.test.", "food.test." };
+            zone_db_entry_t *n = i ? replica_entry_new(cfg[0], "default", NAME[i], "one") : re;
+            uint8_t h = 0;
+            const replica_change_t c = { .view = "default", .add = &n, .nadd = 1, .held = &h };
+            zone_ext_shared_t *const sh = zone_rx_settings_parse("feed.test.", "allow-transfer { none; };\n", 26);
+            assert(n && sh);
+            pthread_mutex_lock(&n->writer_lock);
+            (void)zone_rx_settings_apply_locked(n, sh);
+            pthread_mutex_unlock(&n->writer_lock);
+            assert(zone_rx_on(n) && snapshot_apply_replicas(&c) == 0);
+            if (h != REPLICA_NAME_FREE) free_zone_db_entry(n);
+        }
         atomic_store(&cfg[1]->acl_query_active, false);
-        cfg[1]->generation = gen++;
-        atomic_store_explicit(&g_config_db.active, cfg[1], memory_order_release);
+        cfg[1]->generation = gen; cfg[1]->rules_gen = gen++;
         fi_resume();
-        const int r = rebuild_zone_db_from_config(cfg[1], false);
+        const int r = rebuild_zone_db_in_force(cfg[1], false, NULL, 0, apply_in_force, true);
         fi_pause();
         zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
         zone_db_entry_t *goes = find_zone_exact_in_view(&s->views[0], "goes.test.");
         zone_db_entry_t *stays = find_zone_exact_in_view(&s->views[0], "stays.test.");
         zone_db_entry_t *feed = find_zone_exact_in_view(&s->views[0], "feed.test.");
-        assert(goes && stays && feed && feed->source == ZONE_SRC_REPLICA && stays->source == ZONE_SRC_CONFIG);
+        zone_db_entry_t *food = find_zone_exact_in_view(&s->views[0], "food.test.");
+        assert(goes && stays && feed && food && feed->source == ZONE_SRC_REPLICA && stays->source == ZONE_SRC_CONFIG);
+        zone_db_entry_t *const two[] = { feed, food };
+        for (int i = 0; i < 2; i++) {
+            assert(pthread_mutex_trylock(&two[i]->writer_lock) == 0 && zone_rx_on(two[i]) && zone_x(two[i])->rx_sh);      /* (never without them) */
+            if (r >= 0) late += zone_x(two[i])->rx_gen != cfg[1]->generation;
+            pthread_mutex_unlock(&two[i]->writer_lock);
+        }
         const zone_version_t *v = atomic_load(&goes->rcu.active);
         assert(v && v->image && v->image->n_rrs == 3 && goes->source == (r < 0 ? ZONE_SRC_CONFIG : ZONE_SRC_REPLICA));
         if (r < 0) failed++;
@@ -718,8 +734,8 @@ static void test_fi_held_over(void) {
     fi_reset();
     atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
     tmpdir_remove(g_cdir);
-    printf("  -> a zone { } that is held over: %u runs, the rebuild failed in %u\n", runs, failed);
-    assert(failed > 1 && failed < runs);
+    printf("  -> a zone { } that is held over: %u runs, the rebuild failed in %u; settings that wait for the next tick: %u\n", runs, failed, late);
+    assert(failed > 1 && failed < runs && late > 1);
 }
 
 /* ---------------------------------------------------------------------------
