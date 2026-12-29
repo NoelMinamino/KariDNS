@@ -957,7 +957,8 @@ struct zdir_elem {
   uint32_t zid;                /* ZDIR_K_STORED: the zone id in the store (dns_store.h) */
   uint16_t sview;              /* ... and the id of its view in the store */
   uint8_t sig_hold;            /* 0.7 signer-wait, ZDIR_SIG_* (under g_zone_db_rebuild_lock; in the padding after sview): MEM, a newer version waits for karidns-signer and this one keeps serving (dbreg_signer_hold()): not taken out of memory, as a pinned zone; all cleared when a version is registered */
-  bool loose;                  /* with the store: a primary of the heap directory with data in memory that may leave it (counted in g_heap_loose; set with pin_charge; under g_zone_db_rebuild_lock; in the last octet of the padding) */
+  bool rec_newer : 1;          /* 0.8 B3: the store's record has a newer version than the one in memory, and the install of that one follows.  When the zone leaves memory before it, what a feed sees is another version (under g_zone_db_rebuild_lock) */
+  bool loose : 1;              /* with the store: a primary of the heap directory with data in memory that may leave it (counted in g_heap_loose; set with pin_charge; under g_zone_db_rebuild_lock; in the last octet of the padding) */
   _Atomic uint32_t freq;     /* D1a step 5: how often the zone is asked for (GDSF, cache admission).  Non-resident zone: +1 per query that parks; the cache manager folds the queries of a resident zone in (observatory counter) and halves it at each round */
   uint32_t qseen;              /* D1a step 5: the zone entry's query counter (low 32 bits) when the cache manager last folded it into freq */
   uint32_t t_load;             /* D1a step 5: when the data came into memory (ms of a monotonic clock, 32 bits): a zone is not taken out again before its queries are answered */
@@ -1487,7 +1488,7 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
 /* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
- * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
+ * brings a zone, a body or a rejection (when a zone leaves memory with the lock of the registry held); the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
  * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
 /* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
