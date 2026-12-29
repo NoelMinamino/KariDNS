@@ -585,6 +585,7 @@ struct zone_x_s {
   _Atomic int64_t xfr_ok_ms;                    /* 0.8 B3, a secondary: dns_mono_ms() of its last refresh that succeeded; 0: none has since the start */
   _Atomic bool xfr_failed;                      /* ... the last one that was tried did not */
   _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
+  _Atomic uint8_t replica_is;                   /* ... what the feed says of the version that is served: REPLICA_IS_*, for karictl zonestatus */
   int catalog_member_count;
   int group_count;
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR v3).  rxcfg is the zone configuration in force: a copy of the zone's own block (karidns.conf zone {}, or dbcfg) in which the
@@ -610,6 +611,7 @@ struct zone_x_s {
   _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
   _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
   _Atomic(time_t) xfr_later_at;                 /* from then on */
+  _Atomic bool xfr_copy_unread;                 /* 0.8: the stored copy of the zone is one that the restore could not use, kept until the zone is stored again (dns_xfr_store.c restore_do()) */
   _Atomic bool xfr_refreshed;
   _Atomic bool xfr_axfr_once;
   /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):
@@ -824,6 +826,7 @@ static inline uint32_t zone_expire_option_value(zone_db_entry_t *e, time_t now) 
  * when the store core runs (NULL: no copies).  g_xfr_store_mode says whether a restore will run: XFRM_WANTED while the supervisor loads the configuration (a store is
  * configured; the core start clears the bits when it does not open), XFRM_ACTIVE once the restore thread runs with the reserved view, XFRM_OFF otherwise. */
 enum { XFRM_OFF = 0, XFRM_WANTED = 1, XFRM_ACTIVE = 2 };
+enum { REPLICA_IS_UNKNOWN = 0, REPLICA_IS_ITS, REPLICA_IS_OLD };      /* zone_x_t.replica_is: no list of the feed has come since the start; it is the one that the list names; it is another one */
 enum { XFR_ORIGIN_NONE = 0, XFR_ORIGIN_FILE, XFR_ORIGIN_XFR, XFR_ORIGIN_STORE, XFR_ORIGIN_STORE_FILE };
 enum { XFR_OUT_NONE = 0, XFR_OUT_TRANSFERRED, XFR_OUT_UPTODATE, XFR_OUT_FAILED };
 typedef struct {
@@ -960,7 +963,8 @@ struct zdir_elem {
   uint32_t zid;                /* ZDIR_K_STORED: the zone id in the store (dns_store.h) */
   uint16_t sview;              /* ... and the id of its view in the store */
   uint8_t sig_hold;            /* 0.7 signer-wait, ZDIR_SIG_* (under g_zone_db_rebuild_lock; in the padding after sview): MEM, a newer version waits for karidns-signer and this one keeps serving (dbreg_signer_hold()): not taken out of memory, as a pinned zone; all cleared when a version is registered */
-  bool loose;                  /* with the store: a primary of the heap directory with data in memory that may leave it (counted in g_heap_loose; set with pin_charge; under g_zone_db_rebuild_lock; in the last octet of the padding) */
+  bool rec_newer : 1;          /* 0.8 B3: the store's record has a newer version than the one in memory, and the install of that one follows.  When the zone leaves memory before it, what a feed sees is another version (under g_zone_db_rebuild_lock) */
+  bool loose : 1;              /* with the store: a primary of the heap directory with data in memory that may leave it (counted in g_heap_loose; set with pin_charge; under g_zone_db_rebuild_lock; in the last octet of the padding) */
   _Atomic uint32_t freq;     /* D1a step 5: how often the zone is asked for (GDSF, cache admission).  Non-resident zone: +1 per query that parks; the cache manager folds the queries of a resident zone in (observatory counter) and halves it at each round */
   uint32_t qseen;              /* D1a step 5: the zone entry's query counter (low 32 bits) when the cache manager last folded it into freq */
   uint32_t t_load;             /* D1a step 5: when the data came into memory (ms of a monotonic clock, 32 bits): a zone is not taken out again before its queries are answered */
@@ -1490,7 +1494,7 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
 /* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
- * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
+ * brings a zone, a body or a rejection (when a zone leaves memory with the lock of the registry held); the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
  * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
 /* From now on f is called by zone_publish_ex() with a version that has data and is about to be replaced.  It can hold it (xfr_entry_hold() and xfr_refs); it cannot let go of an entry.  NULL: nobody */

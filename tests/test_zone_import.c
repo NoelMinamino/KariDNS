@@ -3006,6 +3006,69 @@ static const zi_change_t *item_of(const zi_result_t *r, const char *owner, const
     return NULL;
 }
 
+/* A disabled row is no record of the zone: the server does not serve it.  A replace (and an apply that deletes) takes it out of the database like any
+ * other row, but the RRset that held disabled rows only was not there before and is not there after: the diff names it with no records on either side,
+ * and the version has no row for it (karidns_zone_version_rrsets refuses one with neither side).  0.6.0 to 0.7.2 wrote that row and the whole change
+ * failed with "CHECK constraint failed". */
+static void add_disabled(const char *name, const char *type, const char *content) {
+    char sql[512];
+    snprintf(sql, sizeof(sql), "INSERT INTO records (domain_id, name, type, content, ttl, disabled, auth) SELECT id, '%s', '%s', '%s', 300, true, true FROM domains "
+             "WHERE name = 'example.test'", name, type, content);
+    be_exec(sql);
+}
+
+static void t_disabled_rows(void) {
+    printf("  disabled rows\n");
+    be_fresh(true);
+    zi_opts_t o = base_opts();
+    zi_result_t r;
+    CHECK(imp_zone(&o, "example.test", 10, K_BODY, NULL) == ZI_OK);
+    add_disabled("off.example.test", "A", "192.0.2.200");               /* a name the file does not have */
+    add_disabled("www.example.test", "AAAA", "2001:db8::1");            /* a type the file does not have at a name it has */
+
+    /* replace, a dry run first: it lists them and writes nothing */
+    zi_opts_t od = o;
+    od.dry_run = true;
+    CHECK(imp_zone(&od, "example.test", 11, K_BODY, &r) == ZI_OK);
+    CHECK_MSG(r.rrsets_deleted == 2 && r.records_deleted >= 2, "%zu RRsets, %zu records deleted", r.rrsets_deleted, r.records_deleted);
+    CHECK(qn("SELECT count(*) FROM records WHERE disabled") == 2 && serial_of("example.test") == 10);
+
+    CHECK(imp_zone(&o, "example.test", 11, K_BODY, &r) == ZI_OK);
+    CHECK(r.committed && r.rrsets_deleted == 2 && r.has_version && r.version == 2);
+    CHECK(qn("SELECT count(*) FROM records WHERE disabled") == 0 && serial_of("example.test") == 11);
+    CHECK(qn("SELECT count(*) FROM karidns_zone_versions WHERE version = 2 AND kind = 'import'") == 1);
+    CHECK(qn("SELECT count(*) FROM karidns_zone_version_rrsets s JOIN karidns_zone_versions v ON v.id = s.version_id WHERE v.version = 2") == 0);
+
+    /* merge: the disabled rows of an RRset the file does not have stay; of one it has they are replaced */
+    add_disabled("off.example.test", "A", "192.0.2.200");
+    add_disabled("new.example.test", "A", "192.0.2.201");
+    zi_opts_t om = o;
+    om.mode = ZI_MERGE;
+    CHECK(imp(&om, "new 300 IN A 192.0.2.7\n", "example.test.", &r) == ZI_OK);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'off.example.test' AND disabled") == 1);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'new.example.test' AND disabled") == 0 &&
+          qn("SELECT count(*) FROM records WHERE name = 'new.example.test'") == 1);
+
+    /* apply: delete of an RRset of disabled rows only */
+    o.serial = ZI_SERIAL_INCREMENT;
+    o.snapshot = true;
+    const char *chg = "delete off.example.test. A\n";
+    long vers = qn("SELECT count(*) FROM karidns_zone_versions"), serial = serial_of("example.test");
+    od = o;
+    od.dry_run = true;
+    CHECK(app(&od, "example.test.", chg, NULL, &r) == ZI_OK);
+    CHECK(r.n_items == 1 && r.items[0].what == '-' && r.items[0].before == NULL && r.items[0].after == NULL);
+    zi_result_free(&r);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'off.example.test'") == 1);
+    CHECK(app(&o, "example.test.", chg, NULL, &r) == ZI_OK);
+    CHECK(r.committed && r.has_version && r.serial_bumped && serial_of("example.test") == serial + 1);
+    zi_result_free(&r);
+    CHECK(qn("SELECT count(*) FROM records WHERE name = 'off.example.test'") == 0);
+    CHECK(qn("SELECT count(*) FROM karidns_zone_versions") == vers + 1);
+    CHECK(qn("SELECT count(*) FROM karidns_zone_version_rrsets s JOIN karidns_zone_versions v ON v.id = s.version_id WHERE v.version = (SELECT max(version) FROM "
+             "karidns_zone_versions)") == 0);
+}
+
 static void t_apply(void) {
     printf("  apply\n");
     be_fresh(true);
@@ -3567,6 +3630,7 @@ static void run_scenarios(void) {
     t_signer_zone_import();
     t_signer_driver();
     t_apply();
+    t_disabled_rows();
     t_apply_text();
     t_apply_driver();
     t_analyze();

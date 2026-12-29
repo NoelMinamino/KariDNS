@@ -147,7 +147,7 @@ static void y_manifest(unsigned age) {
     repl_pending_t *p;
     manifest(&U[0]);
     CHECK(repl_pending_new(U[0].id, U[0].root, U[0].root_len, NULL, NULL, &p, &why) == REPL_OK);
-    for (int k; (k = repl_pending_missing(p, 0, &id)) >= 0;) CHECK(repl_pending_bucket(p, (unsigned)k, U[0].bucket[k].p, U[0].bucket[k].n, 1000, &why) == REPL_OK);
+    for (int k; (k = repl_pending_missing(p, 0, &id)) >= 0;) CHECK(repl_pending_bucket(p, (unsigned)k, U[0].bucket[k].p, U[0].bucket[k].n, 1000, 2000, &why) == REPL_OK);
     repl_manifest_t *const m = repl_pending_done(p);
     CHECK(m && y_nold < 64);
     y_old[y_nold++] = m;                         /* (freed at the end) */

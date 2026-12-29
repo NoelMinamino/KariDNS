@@ -10614,6 +10614,83 @@ static bool kw_stored(const char *zone, uint32_t serial, int ms) {
         kc_poll(10);
     }
 }
+/* a load of a zone (an attach) that has read the record of version 1 stops before it reads the image: another version comes between the two */
+static _Atomic int g_ab_state;                                                    /* 1: stop there; 2: it stands there; 0: on */
+static void ab_hook(uint32_t zid) {
+    (void)zid;
+    int one = 1;
+    if (!atomic_compare_exchange_strong(&g_ab_state, &one, 2)) return;
+    for (int i = 0; i < 20000 && atomic_load(&g_ab_state) == 2; i++) usleep(1000);
+}
+typedef struct { const char *zone; uint32_t zid; } ab_t;
+static void *ab_load(void *arg) {
+    const ab_t *const a = arg;
+    if (a->zid) db_store_test_attach_zid("default", a->zone, a->zid);              /* (as the hot list: nobody waits) */
+    else db_store_attach_zone("default", a->zone);
+    return NULL;
+}
+static void ab_case(const char *zone, bool quiet) {
+    store_zone_t z, z2;
+    db_store_counters_t c0, c1;
+    const int64_t s = kc_new(zone, 1);
+    CHECK(kc_rec(zone, &z));
+    db_store_counters(&c0);
+    atomic_store(&db_store_test_build_hook, ab_hook);
+    atomic_store(&g_ab_state, 1);
+    ab_t a = { zone, quiet ? z.zid : 0 };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, ab_load, &a) == 0);
+    for (int i = 0; i < 10000 && atomic_load(&g_ab_state) != 2; i++) usleep(1000);
+    CHECK(atomic_load(&g_ab_state) == 2);
+    kc_pri(zone, s, 2);
+    kc_req_t *const r = kc_want(zone, 10000);
+    CHECK_MSG(r != NULL, "%s: version 2 was not asked for", zone);
+    kc_send_pri(r, s, 2);
+    CHECK_MSG(kw_stored(zone, 2, 10000), "%s: %s", zone, kc_recstr(zone));
+    if (in_memory(zone)) (void)evict_zone(zone);                                   /* (the load goes on: the registry would answer it otherwise) */
+    atomic_store(&g_ab_state, 0);
+    pthread_join(th, NULL);
+    atomic_store(&db_store_test_build_hook, NULL);
+    db_store_counters(&c1);
+    CHECK_MSG(kc_rec(zone, &z2) && z2.state == STORE_STATE_STORED && z2.serial == 2, "%s: the new version was taken for damaged: %s", zone, kc_recstr(zone));
+    CHECK_MSG(c1.attach_damaged == c0.attach_damaged, "%s: counted as damaged", zone);
+    CHECK_MSG(in_memory(zone) && kc_ask(zone) > 0, "%s: the load did not go on with the new version", zone);
+}
+
+/* the store has an image that an older version made of the same rows (here: with address records that the new one has not): the version that is read again takes its place, in the store and in memory */
+static uint32_t oi_rrs(const char *zone) {
+    zone_db_entry_t *e = dbreg_pin_entry("default", zone);
+    if (!e) return 0;
+    pthread_mutex_lock(&e->writer_lock);
+    const zone_version_t *v = atomic_load(&e->rcu.active);
+    const uint32_t n = v && v->image ? v->image->n_rrs : 0;
+    pthread_mutex_unlock(&e->writer_lock);
+    xfr_entry_release(e);
+    return n;
+}
+static void oi_case(const char *zone, bool mem) {
+    store_zone_t z, z2;
+    g_zone_nA = 3;
+    const int64_t s = kc_new(zone, 1);
+    CHECK(kc_rec(zone, &z));
+    if (mem) CHECK(kc_ask_cold(zone) > 0 && in_memory(zone));
+    const uint32_t n0 = mem ? oi_rrs(zone) : 0;
+    g_zone_nA = 0;
+    g_kforce = true;
+    kc_change(zone, s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);                   /* (reload <zone> force: the version that is here, read again) */
+    kc_req_t *const r = kc_want(zone, 10000);
+    CHECK_MSG(r != NULL, "%s: not asked for", zone);
+    kc_send_pri(r, s, 1);
+    CHECK_MSG(kw_stored(zone, 1, 10000) && kc_rec(zone, &z2) && z2.img_len < z.img_len, "%s: the store keeps the old image (%u octets, %u before)", zone, (unsigned)z2.img_len, (unsigned)z.img_len);
+    CHECK_MSG(kc_ask_cold(zone) > 0 && in_memory(zone) && (!mem || oi_rrs(zone) + 3 == n0), "%s: %u RRs in memory, %u before", zone, (unsigned)oi_rrs(zone), (unsigned)n0);
+    /* ... and the same image is not written again */
+    CHECK(kc_rec(zone, &z));
+    kc_change(zone, s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+    kc_send_pri(kc_want(zone, 10000), s, 1);
+    CHECK(kw_stored(zone, 1, 10000) && kc_rec(zone, &z2) && z2.loc == z.loc);
+    g_kforce = false;
+}
+
 static bool kw_copy_gone(const char *zone, int ms) {
     const int64_t end = mono_ms() + ms;
     while (kc_copy_serial(zone) != 0 && mono_ms() < end) usleep(10000);
@@ -10656,6 +10733,14 @@ static void kw_leftover(const char *zone, int64_t s) {
 static void kt_forget(const char *zone);
 static void kw_review_cases(void) {
     store_zone_t z;
+    if (kc_case("load-changed", "a new version is stored while a load has read the record of the old one: the image does not fit that record, and is not damaged")) {
+        ab_case("ab1.test.", false);
+        ab_case("ab2.test.", true);
+    }
+    if (kc_case("old-image", "the store has an image that an older version made of the same rows: a forced reload takes the new one")) {
+        oi_case("oi1.test.", false);
+        oi_case("oi2.test.", true);
+    }
     if (kc_case("same-image", "the database says a zone changed and the body is the one that the store has: the write that says so in the record fails.  It is made again, the record does not stay one whose body is old")) {
         const int64_t s = kc_new("si.test.", 1);
         CHECK(attach_mem("si.test.", 5000));
@@ -13224,9 +13309,15 @@ static uint64_t rl_key(void) {
     }
     return key;
 }
+/* (the moment between the write of the record and the install into the entry is made longer, or the loads hit it once in some 100,000 versions) */
+static void rl_window(int where, const char *view, const char *name) {
+    (void)view;
+    if (where == 3 && strcmp(name, "rl.test.") == 0) usleep((useconds_t)(mono_ms() * 7919 % 3000));
+}
 static void rl_race(void) {
     rl_t l;
     memset(&l, 0, sizeof(l));
+    atomic_store(&dbreg_test_commit_window_hook, rl_window);
     atomic_store(&g_rf_any, 0);
     zone_published_hook(rf_told);
     const int64_t s = kc_new("rl.test.", 1);
@@ -13254,23 +13345,94 @@ static void rl_race(void) {
         CHECK_MSG(in, "version %u: %s", v, kc_recstr("rl.test."));
         /* as the thread of the feeds does it: it looks after each notice, and not without one.  A notice can come before the registry has the new key; then another one follows */
         uint64_t seen = was;
+        unsigned told = 0;
+        const int64_t t0 = mono_ms();
         for (int w = 0; w < 400 && seen == was; w++) {
-            if (atomic_exchange(&g_rf_any, 0)) seen = rl_key();
+            const int n = atomic_exchange(&g_rf_any, 0);
+            told += (unsigned)n;
+            if (n) seen = rl_key();
             else kc_poll(5);
         }
+        const int64_t t1 = mono_ms();
         const uint64_t is = rl_key();
         CHECK_MSG(was && is && is != was, "version %u: the feeds see no other one (%llx, %llx)", v, (unsigned long long)was, (unsigned long long)is);
-        missed += seen != is;
+        if (seen != is) {                                                /* which of the two is it: no notice after the change, or a look between two versions? */
+            const uint64_t first = seen;
+            const unsigned before = told;
+            int64_t late = -1;
+            for (int w = 0; w < 1000 && seen != is; w++) {
+                const int n = atomic_exchange(&g_rf_any, 0);
+                told += (unsigned)n;
+                if (n) seen = rl_key();
+                else kc_poll(5);
+                if (seen == is) late = mono_ms() - t1;
+            }
+            printf("    version %u: was %llx, after %u notice(s) and %lld ms seen %llx, is %llx; then %u more notice(s), %s after %lld ms\n", v, (unsigned long long)was, before, (long long)(t1 - t0),
+                   (unsigned long long)first, (unsigned long long)is, told - before, seen == is ? "heard" : "NOT HEARD", (long long)(late < 0 ? mono_ms() - t1 : late));
+            missed += seen != is;
+        }
     }
     atomic_store(&l.stop, true);
     pthread_join(l.th, NULL);
     zone_published_hook(NULL);
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
     printf("    came into memory %u times, 119 versions, %d of them not heard of\n", atomic_load(&l.came), missed);
     CHECK_MSG(missed == 0 && atomic_load(&l.came) > quiet + 119, "%d new version(s) that the feeds did not hear of; %u loads meanwhile", missed, atomic_load(&l.came) - quiet);
 }
 
+/* The same moment by moment: the body goes to the store alone, because the zone is not in memory; a query has brought the old version in by then, so the entry has to get the new one too; and the zone leaves memory
+ * again before that.  What the entry gets is no other version any more than what the record says already, and the feeds hear of it all the same */
+static _Atomic int g_rw_step;
+static void rw_window(int where, const char *view, const char *name) {
+    if (strcmp(name, "rw.test.") != 0) return;
+    if (where == 2 && atomic_load(&g_rw_step) == 0) {                      /* directly before the write */
+        db_store_attach_zone(view, name);
+        for (int i = 0; i < 20000 && !in_memory(name); i++) usleep(1000);
+        if (in_memory(name)) atomic_store(&g_rw_step, 1);
+    } else if (where == 3 && atomic_load(&g_rw_step) == 1) {               /* the record is written, and the old version was seen in memory */
+        for (int i = 0; i < 20000 && in_memory(name); i++) {
+            zone_retire_process(true);
+            if (!dbreg_test_evict(view, name)) usleep(1000);
+        }
+        if (!in_memory(name)) atomic_store(&g_rw_step, 2);
+    }
+}
+static void rw_case(void) {
+    zone_ext_shared_t *sh = NULL;
+    uint64_t was = 0, is = 0, seen;
+    zone_published_hook(rf_told);
+    const int64_t s = kc_new("rw.test.", 1);
+    for (int w = 0; w < 200; w++) kc_poll(5);                              /* (the notice of the first version) */
+    CHECK(g_repl_db_ops.one("default", "rw.test.", &was, &sh) == 1);
+    if (sh) zone_ext_shared_unref(sh);
+    seen = was;
+    atomic_store(&g_rf_any, 0);
+    atomic_store(&g_rw_step, 0);
+    atomic_store(&dbreg_test_commit_window_hook, rw_window);
+    kc_pri("rw.test.", s, 2);
+    kc_req_t *const r = kc_want("rw.test.", 10000);
+    CHECK(r != NULL);
+    kc_send_pri(r, s, 2);
+    CHECK_MSG(kw_stored("rw.test.", 2, 10000), "%s", kc_recstr("rw.test."));
+    for (int w = 0; w < 600 && seen == was; w++) {                         /* as the thread of the feeds: it looks after each notice */
+        kc_poll(5);
+        if (!atomic_exchange(&g_rf_any, 0)) continue;
+        sh = NULL;
+        if (g_repl_db_ops.one("default", "rw.test.", &is, &sh) == 1) seen = is;
+        if (sh) zone_ext_shared_unref(sh);
+    }
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
+    zone_published_hook(NULL);
+    sh = NULL;
+    CHECK(g_repl_db_ops.one("default", "rw.test.", &is, &sh) == 1);
+    if (sh) zone_ext_shared_unref(sh);
+    CHECK_MSG(atomic_load(&g_rw_step) == 2, "the moments did not come: %d", atomic_load(&g_rw_step));
+    CHECK_MSG(is != was && seen == is, "a new version that the feeds did not hear of: was %llx, seen %llx, is %llx", (unsigned long long)was, (unsigned long long)seen, (unsigned long long)is);
+}
+
 static void kc_cases(void) {
     store_zone_t z;
+    if (kc_case("change-between", "a zone comes into memory before the write of its new version and leaves it after that: the feeds hear of the version")) rw_case();
     if (kc_case("load-and-change", "queries bring a zone into memory while the database gives it new versions: the feeds hear of each version, and not of a zone that only came into memory")) rl_race();
     if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
         char zn[64];

@@ -3887,15 +3887,45 @@ static void test_signer_waiting_set(void) {
         CHECK(st_pend_add(&x, 1, "w1.test", "w1.test.", 0, true, 1, 1, false, false) == 0);       /* signed and not changed since: goes out unheld */
         CHECK(st_pend_add(&x, 4, "w4.test", "w4.test.", 0, true, 1, 1, false, false) == 0);       /* written after the signature: waits, held and listed */
         CHECK(st_pend_add(&x, 7, "w7.test", "w7.test.", 0, true, 1, 1, true, false) == 0);        /* listed, the signer's, no state row: held */
-        CHECK(sigw_add(io, pv, 1, "w1.test") == 0);
+        CHECK(sigw_add(io, pv, 1, "w1.test", 1, 1) == 0);
         CHECK(st_pend_add(&x, 1, "w1.test", "w1.test.", 0, true, 1, 1, true, false) == 0);        /* listed, signed, a row: released (taken off the list) */
         CHECK(x.st.npend == 4);
         CHECK(st_pend_flush(&x) == 0 && x.st.npend == 0);
         CHECK(sigw_has(pv, 4) && sigw_has(pv, 7) && !sigw_has(pv, 1));
         x.batch_kind = KDB_BATCH_AUTO;                                 /* (an auto batch: a listed zone of the signer stays held, row or not) */
-        CHECK(sigw_add(io, pv, 1, "w1.test") == 0);
+        CHECK(sigw_add(io, pv, 1, "w1.test", 1, 1) == 0);
         CHECK(st_pend_add(&x, 1, "w1.test", "w1.test.", 0, true, 1, 1, true, false) == 0);
         CHECK(st_pend_flush(&x) == 0 && sigw_has(pv, 1));
+        {   /* 0.8 (db.signer.stuck): how long the server has had an old version is kept while a zone is let go and waits again; not when its generation went back, nor when the zone was deleted (SQLite3 gives
+             * its id out again) */
+            const bool sp0 = io->cfg.store_proto, sv0 = io->cfg.served;
+            io->cfg.store_proto = io->cfg.served = true;
+            const int64_t id = 900;
+            const struct { uint64_t gen; bool del, kept; const char *what; } c900[] = { { 2000, false, true, "changed again" }, { 3, false, false, "a lower generation" }, { 2000, true, false, "deleted" } };
+            for (size_t k = 0; k < sizeof(c900) / sizeof(c900[0]); k++) {
+                CHECK(sigw_add(io, pv, id, "gone.test", 1000, 1) == 0);
+                for (size_t i = 0; i < pv->nsigw; i++)
+                    if (pv->sigw[i].id == id) pv->sigw[i].old_since = 12345;
+                sigw_del(io, pv, id);
+                const struct sigwas *w = was_find(pv, id, NULL);
+                CHECK(w && w->left && w->since == 12345 && w->gen == 1000);
+                if (c900[k].del) {
+                    CHECK(st_ch_add(&x, id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0) == 0);
+                    w = was_find(pv, id, NULL);
+                    CHECK_MSG(!w || !w->left, "a deleted zone is remembered");
+                }
+                CHECK(sigw_add(io, pv, id, "heir.test", c900[k].gen, 1) == 0);
+                for (size_t i = 0; i < pv->nsigw; i++)
+                    if (pv->sigw[i].id == id)
+                        CHECK_MSG((pv->sigw[i].old_since == 12345) == c900[k].kept && pv->sigw[i].old_gen == (c900[k].kept ? 1000 : c900[k].gen), "%s: since %lld, generation %llu", c900[k].what,
+                                  (long long)pv->sigw[i].old_since, (unsigned long long)pv->sigw[i].old_gen);
+                sigw_del(io, pv, id);
+                was_gone(pv, id);
+                sigw_clean(pv);
+            }
+            io->cfg.store_proto = sp0;
+            io->cfg.served = sv0;
+        }
         CHECK(st_pend_add(&x, 4, "w4.test", "w4.test.", 0, true, 1, 1, false, false) == 0);
         ut_realloc_fail = 1;                                           /* (out of memory in the read of the state: an error, the entry is dropped with the load) */
         CHECK(st_pend_flush(&x) == -1 && x.st.npend == 0);
@@ -5096,7 +5126,7 @@ static double sigw_release_cpu_ms(int n) {
     CHECK(io != NULL && vs.sigw != NULL);
     if (!io || !vs.sigw) exit(1);
     for (int64_t i = 1; i <= n; i++) {
-        vs.sigw[i - 1] = (struct sigw){ i, strdup("w.test."), 0, 0 };
+        vs.sigw[i - 1] = (struct sigw){ .id = i, .name = strdup("w.test.") };
         vs.nsigw++;
     }
     CHECK(sigw_count(&vs) == (size_t)n && sigw_has(&vs, 1) && sigw_has(&vs, n));
@@ -5438,7 +5468,7 @@ static void test_store_loader(void) {
         struct lio *io2 = calloc(1, sizeof(*io2));
         vstate_t v2;
         memset(&v2, 0, sizeof(v2));
-        CHECK(sigw_add(io2, &v2, 5, "e.test.") == 0 && sigw_add(io2, &v2, 2, "b.test.") == 0 && sigw_add(io2, &v2, 5, "e.test.") == 0 && sigw_add(io2, &v2, 9, NULL) == 0);
+        CHECK(sigw_add(io2, &v2, 5, "e.test.", 0, 0) == 0 && sigw_add(io2, &v2, 2, "b.test.", 0, 0) == 0 && sigw_add(io2, &v2, 5, "e.test.", 0, 0) == 0 && sigw_add(io2, &v2, 9, NULL, 0, 0) == 0);
         CHECK(sigw_count(&v2) == 3 && v2.sigw[0].id == 2 && v2.sigw[1].id == 5 && v2.sigw[2].id == 9 && strcmp(v2.sigw[2].name, "?") == 0);
         sigw_del(io2, &v2, 7);
         sigw_del(io2, &v2, 5);
@@ -5463,6 +5493,7 @@ static void test_store_loader(void) {
         struct lio *io4 = calloc(1, sizeof(*io4));
         vstate_t v4;
         memset(&v4, 0, sizeof(v4));
+        io4->cfg.store_proto = io4->cfg.served = true;                /* (with the list of those that were let go, vstate_t.was) */
         enum { NM = 600 };
         bool model[NM + 1];
         memset(model, 0, sizeof(model));
@@ -5474,7 +5505,7 @@ static void test_store_loader(void) {
             switch ((r >> 4) % 4) {
             case 0:
             case 1:
-                same = sigw_add(io4, &v4, id, "m.test.") == 0;
+                same = sigw_add(io4, &v4, id, "m.test.", (uint64_t)step + 1, 1) == 0;
                 model[id] = true;
                 break;
             case 2:
@@ -5482,7 +5513,7 @@ static void test_store_loader(void) {
                 model[id] = false;
                 break;
             default:
-                same = sigw_hold(io4, &v4, id, "m.test.") == 0;
+                same = sigw_hold(io4, &v4, id, "m.test.", (uint64_t)step + 1, 1) == 0;
                 model[id] = true;
                 break;
             }

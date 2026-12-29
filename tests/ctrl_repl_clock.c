@@ -6,6 +6,7 @@
 #include <sys/mount.h>
 #include <time.h>
 
+#define REPL_PAGE 900                            /* octets: a list of times has many pages */
 #include "../src/ctrld/ctrl_repl.h"
 #include "../src/ctrld/ctrl_up.h"
 
@@ -22,6 +23,10 @@ static int w_fstatfs(int fd, struct statfs *b);
 #define fstatfs w_fstatfs
 #include "../src/ctrld/ctrl_repl.c"
 #undef fstatfs
+
+/* what REPL_CHANGES of the first feed says */
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]) { return feed_changes(&r->feed[0], "me", from, out, cap, len, to); }
 
 static int w_fstatfs(int fd, struct statfs *b) {
     const int rc = fstatfs(fd, b);

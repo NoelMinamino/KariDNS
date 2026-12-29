@@ -279,6 +279,8 @@ static uint8_t whole(void) {
         S->wait = 0;
         return CTL_KCA_TAKEN;
     }
+    if (S->object == CTL_KCA_CHANGES) return CTL_KCA_LATER;              /* (this one cannot make a manifest of them: the root comes) */
+    if (S->object == CTL_KCA_TIMES) return CTL_KCA_TAKEN;
     zone_t *const z = zone_at(S->name, S->name_len);
     if (S->rc != KRS_MORE || krs_reader_finish(S->krs, id) != KRS_OK || memcmp(id, S->oid, 48) != 0) {
         printf("%s wrong %s\n", S->feed, text(S->name));
