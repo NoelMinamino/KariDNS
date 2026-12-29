@@ -1431,11 +1431,14 @@ static void test_certificates(void) {
   const int wo = open("/dev/null", O_WRONLY | O_CLOEXEC);
   const int good[3] = { text_fd(g_a.crt), text_fd(g_a.key), text_fd(g_ca.crt) }, unread[2] = { wo, good[1] };
   CHECK(send_msg(r, &m, sizeof(m), unread, 2) && errors_are(r, ++e));
+#define FROM_THE_START() do { for (int i_ = 0; i_ < 3; i_++) CHECK(lseek(good[i_], 0, SEEK_SET) == 0); } while (0)      /* (what was sent shares the position: else they would be refused as empty) */
+  FROM_THE_START();
   m.files |= TLS_FILE_CA;                    /* (the ca-file was lost: never without it) */
   CHECK(send_msg(r, &m, sizeof(m), good, 2) && errors_are(r, ++e));
   m.files = TLS_FILE_CERT | TLS_FILE_CA;     /* (a listener without a key) */
   CHECK(send_msg(r, &m, sizeof(m), good, 2) && errors_are(r, ++e));
   m.files = TLS_FILE_CERT | TLS_FILE_KEY;
+  FROM_THE_START();
   CHECK(send_msg(r, &m, sizeof(m), good, 3) && errors_are(r, ++e));
   /* messages that are none: dropped.  One of another length may have been a certificate: the set is not complete */
   m.magic = 0;

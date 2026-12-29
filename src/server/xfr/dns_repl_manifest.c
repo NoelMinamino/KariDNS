@@ -119,7 +119,7 @@ int repl_pending_missing(const repl_pending_t *p, unsigned from, const uint8_t *
   return -1;
 }
 
-repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t *buf, size_t len, uint64_t most, const char **why) {
+repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t *buf, size_t len, uint64_t most, uint64_t all, const char **why) {
   uint8_t is[KRM_ID_LEN];
   krm_bucket_t open;
   if (bucket >= KRM_BUCKETS || !krm_root_has(&p->root, bucket) || p->m.b[bucket]) {
@@ -132,10 +132,9 @@ repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t 
     return REPL_WRONG;
   }
   if (!krm_bucket_open(&open, bucket, buf, len, why)) return REPL_WRONG;
-  if (p->m.count + open.left > most || g_named + open.left > 2 * most) {
-    *why = "too many zones";
-    return REPL_MANY;
-  }
+  *why = "too many zones";
+  if (p->m.count + open.left > most) return REPL_MANY;
+  if (g_named + open.left > all) return REPL_NO_ROOM;
   p->m.b[bucket] = bucket_new(&open, buf, len, is);
   if (!p->m.b[bucket]) return no_memory(why);
   p->m.count += open.left;

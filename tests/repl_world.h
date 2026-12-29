@@ -73,7 +73,7 @@ static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, c
     z->serial = serial;
     return z;
 }
-static void has_not(up_t *u, const char *name) { uz(u, name)->in = false; }
+static inline void has_not(up_t *u, const char *name) { uz(u, name)->in = false; }
 static size_t wire(const char *name, uint8_t *w) {
     const long n = write_uncompressed_name_ext(w, 0, 255, name, true);
     CHECK(n > 0);

@@ -1048,7 +1048,7 @@ esac
         done
         [ "$(ls -l $name.b/$bs.key | cut -c1-10)" = "$(ls -l $name.o/$os.key | cut -c1-10)" ] && [ "$(ls -l $name.b/$bs.private | cut -c1-10)" = "$(ls -l $name.o/$os.private | cut -c1-10)" ] || { cmpfail "$name: the file modes differ"; return 1; }
         # the key of the .key file has the tag the stem says, and the .private file is that key
-        [ "$(echo $os | sed 's/.*+0*//')" = "$(sed -n 's/^; This is a .* keyid \([0-9]*\),.*/\1/p' $name.o/$os.key)" ] || cmpfail "$name: the key id in the .key file is not the one of the stem"
+        [ "$(echo $os | sed 's/.*+0*\([0-9]\)/\1/')" = "$(sed -n 's/^; This is a .* keyid \([0-9]*\),.*/\1/p' $name.o/$os.key)" ] || cmpfail "$name: the key id in the .key file is not the one of the stem"
     }
     kg g1 -a ED25519
     kg g2 -a ED25519 -f KSK -L 300 -P +1d -A +2d -R now -I +30d -D +40d -P sync +5d -D sync +6d
@@ -1076,7 +1076,7 @@ esac
     nc=$((nc + 1))
     if [ $rc0 -ne 0 ]; then cmpfail "-S: ours exit $rc0"
     else
-        grep -q "^Successor: $(echo $s0 | sed 's/.*+0*//')\$" sk/$p0.private && grep -q "^Predecessor: $(echo $p0 | sed 's/.*+0*//')\$" sk/$s0.private && pass_s=1 || cmpfail "-S: the Predecessor and Successor lines"
+        grep -q "^Successor: $(echo $s0 | sed 's/.*+0*\([0-9]\)/\1/')\$" sk/$p0.private && grep -q "^Predecessor: $(echo $p0 | sed 's/.*+0*\([0-9]\)/\1/')\$" sk/$s0.private && pass_s=1 || cmpfail "-S: the Predecessor and Successor lines"
         # BIND reads the files of ours and the other way round
         dnssec-settime -K sk -P -1h -A -1h $s0 >/dev/null 2>&1 || cmpfail "-S: BIND cannot read the successor"
     fi

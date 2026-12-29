@@ -28,3 +28,6 @@ tests/run_rcu_tsan_test.sh	^SKIP: part [EF]: no server with the test hooks
 # djbdns 1.05 as the oracle of the tinydns location SOA rules (DJBDNS_DIR, built by hand; no package): the rules are checked against RFC 2308 and the
 # expected answers of the test itself
 tests/run_tinydns_soa_location_test.sh	^SKIP djbdns reference \(set DJBDNS_DIR
+# the upgrade checks run the previous release beside this tree (KARI_OLD_TREE, a built tree of it): no CI job builds one, run them by hand before a release
+tests/run_upgrade_files_test.sh	SKIP: set KARI_OLD_TREE
+tests/run_upgrade_db_test.sh	SKIP: set KARI_OLD_TREE
