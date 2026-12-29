@@ -70,6 +70,7 @@ Differences from 0.7.2.
 - After a view was changed to `database none;`, `karictl reload <zone>` and the other commands for a zone of the database (also those of `karidns-signer`) no longer ask for a view when only one view still serves it (0.7.x, with a zone store: `zone exists in multiple views`).
 - `karictl observatory <zone>` and `dbstatus <zone>` look the zone up (0.7.x: they walked every zone, 0.1 s with a million, while the control thread did nothing else).
 - `karictl dbstatus <zone>` lists every view that knows the zone, or says how many more there are (0.7.x, with a zone store: the views that had it in memory, or else the first 8), and calls a hidden zone `shadowed` when it is not in memory too (0.7.x: `applied`).
+  Of a zone that the store holds without a body it says why it was refused (`last error:`; 0.7.x: only that it was).
 - `karicheck db` and `karidns-zone` no longer warn that no interface has the addresses of a right `listen-on`, or that the server would listen nowhere (0.7.x: for every list but `any`).
 - A second `allow-transfer` or `allow-update` in one `zone` is a configuration error, as in BIND (0.7.x: the later one silently replaced the first).
 - `transfers-out 0;` means no limit, as in BIND (0.7.x: refused every transfer; to forbid transfers write `allow-transfer { none; };`).

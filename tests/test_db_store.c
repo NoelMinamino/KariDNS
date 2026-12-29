@@ -12774,7 +12774,35 @@ static void ku_cases(void) {
         CHECK(kc_scan_over(10000));
         kc_change("lm.test.", s, KDB_CH_DELETE, 0, 0, false);
     }
-    if (kc_case("late-failed", "a query's request and the fill's are late, the zone changes, and both fail: the newer version is asked for, and the query waits for that one and is not told that it failed")) {
+    if (kc_case("refused-reason", "a body is refused, by the loader and by the Backend: karictl dbstatus says why the zone has none, and no longer once a newer version is in")) {
+        char sbuf[4096];
+        const char *const zn[2] = { "rr.test.", "rs.test." };
+        const int64_t first = ++g_ksid, second = ++g_ksid, s[2] = { first, second };
+        CHECK(kc_scan_over(10000));
+        for (int i = 0; i < 2; i++) {
+            kc_pri(zn[i], s[i], 1);
+            kc_req_t *const r = kc_want(zn[i], 10000);
+            CHECK(r != NULL);
+            if (i == 0) kc_send_failed(r, false);                     /* (the loader cannot read it) */
+            else kc_send_pri_bad(r, s[i], 1);                          /* (the Backend refuses it) */
+            /* (what the loader refuses is marked in the record; what the Backend refuses is held without a mark) */
+            const char *const want = i == 0 ? ", last error: test: the zone has no SOA" : ", last error: ";
+            bool got = false;
+            for (const int64_t t = mono_ms(); mono_ms() - t < 10000 && !(got && strstr(sbuf, want));) {
+                kc_poll(20);
+                got = db_ingest_status(zn[i], "default", sbuf, sizeof(sbuf)) > 0;
+            }
+            if (i == 0) CHECK_MSG(ku_marked(zn[i]), "%s was not refused: %s", zn[i], kc_recstr(zn[i]));
+            CHECK_MSG(got && strstr(sbuf, "without a body yet") && strstr(sbuf, want), "dbstatus of %s: %s", zn[i], got ? sbuf : "(nothing)");
+        }
+        kc_pri(zn[0], s[0], 2);
+        kc_send_pri(kc_want(zn[0], 10000), s[0], 2);
+        CHECK_MSG(kw_stored(zn[0], 2, 10000), "the newer version came: %s", kc_recstr(zn[0]));
+        CHECK_MSG(db_ingest_status(zn[0], "default", sbuf, sizeof(sbuf)) > 0 && !strstr(sbuf, "last error"), "dbstatus after the newer version: %s", sbuf);
+        for (int i = 0; i < 2; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+        CHECK(kc_scan_over(10000));
+    }
+    if (kc_case("late-failed","a query's request and the fill's are late, the zone changes, and both fail: the newer version is asked for, and the query waits for that one and is not told that it failed")) {
         const int64_t s = ++g_ksid, was = g_ing_fetch_timeout_ms;
         CHECK(kc_scan_over(10000));
         kc_pri("lf.test.", s, 1);
