@@ -1734,6 +1734,21 @@ static void mq_query(const char *qname, uint16_t qtype, uint16_t mqtype, gr_resp
     g_gr.cfg.rfc10029_mqtype_enable = false;
 }
 
+/* the types that MQTYPE-Response (option 21) lists, -1: no such option */
+static int mq_listed(const gr_resp_t *r) {
+    for (size_t i = r->len; i-- > 0;) {                                 /* (the OPT RR is the last record: its options are found from the first one) */
+        size_t o = i + 11;
+        if (r->msg[i] != 0 || o > r->len || r->msg[i + 1] != 0 || r->msg[i + 2] != 41 || o + ((size_t)r->msg[i + 9] << 8 | r->msg[i + 10]) != r->len) continue;
+        while (o + 4 <= r->len) {
+            const size_t code = (size_t)r->msg[o] << 8 | r->msg[o + 1], len = (size_t)r->msg[o + 2] << 8 | r->msg[o + 3];
+            if (code == 21) return (int)(len / 2);
+            o += 4 + len;
+        }
+        return -1;
+    }
+    return -1;
+}
+
 static void test_mqtype_wildcard_existing_name(void) {
     printf("[TEST] DNSSEC: MQTYPE extra types use a wildcard only for a name that does not exist (RFC 4592)...\n");
     gr_setup("mq.test.",
@@ -1756,6 +1771,42 @@ static void test_mqtype_wildcard_existing_name(void) {
     CHECK(&r, strcasecmp(gr_first(&r, 1, 16)->name, "other.mq.test.") == 0 && t_query_rrl_info.wildcard);
     zone_arena_destroy(&g_gr.arena);
     printf("  -> MQTYPE wildcard only for a name that does not exist.\n");
+}
+
+/* RFC 10029 §3.4, §A.3: beside a DS question at a zone cut the other types have AA=0 when they are asked alone, so they are neither answered (they are the parent's side of a delegation: glue,
+ * occluded data) nor listed.  The same in a zone where the cut has no DS. */
+static void test_mqtype_ds_at_cut(void) {
+    printf("[TEST] MQTYPE: other types beside DS at a zone cut (RFC 10029 A.3)...\n");
+    gr_setup("mc.test.",
+             "$ORIGIN mc.test.\n"
+             "$TTL 300\n"
+             "@ SOA ns1 hostmaster 1 3600 600 86400 300\n"
+             "@ NS ns1\n"
+             "ns1 A 192.0.2.1\n"
+             "del NS del\n"
+             "del A 192.0.2.5\n"
+             "del TXT \"hidden\"\n"
+             "del DS 1 13 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+             "nods NS nods\n"
+             "nods A 192.0.2.6\n"
+             "host A 192.0.2.7\n"
+             "host DS 1 13 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    static const uint16_t others[] = { 1, 2, 16, 28, 47 };
+    gr_resp_t r;
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        mq_query("del.mc.test.", 43, others[i], &r);
+        CHECK(&r, r.rcode == 0 && r.aa && r.counts[0] == 1 && gr_count(&r, 1, 43) == 1);
+        CHECK(&r, mq_listed(&r) == 0);
+        mq_query("nods.mc.test.", 43, others[i], &r);
+        CHECK(&r, r.rcode == 0 && r.aa && r.counts[0] == 0 && gr_count(&r, 2, 6) == 1);
+        CHECK(&r, mq_listed(&r) == 0);
+    }
+    /* at a name that is no cut both are answered */
+    mq_query("host.mc.test.", 43, 1, &r);
+    CHECK(&r, r.rcode == 0 && r.aa && gr_count(&r, 1, 43) == 1 && gr_count(&r, 1, 1) == 1);
+    CHECK(&r, mq_listed(&r) == 1);
+    zone_arena_destroy(&g_gr.arena);
+    printf("  -> only DS is answered at the cut.\n");
 }
 
 /* RFC 1034 §4.3.2 step 3: matching goes down from the apex, so an NS RRset below another delegation is not this zone's any more */
@@ -2284,6 +2335,7 @@ int main(void) {
     test_dnssec_rrsig_size_limits();
     test_ds_from_parent_zone();
     test_mqtype_wildcard_existing_name();
+    test_mqtype_ds_at_cut();
     test_nested_cuts();
     printf("=== All DNSSEC Negative-Proof Tests PASSED ===\n");
     return 0;

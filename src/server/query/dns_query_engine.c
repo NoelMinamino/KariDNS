@@ -2095,8 +2095,12 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     uint32_t included_mask = 0;
     if (found && num_qtypes > 1) {
       uint32_t final_id = zone_image_find_name(img, current_qname);
+      /* a DS question at a zone cut: every other type there is a referral (AA=0) when it is asked alone, so it is not answered here and not listed (RFC 10029 §3.4, §A.3): it is asked again by itself */
+      const rr_filter_t cut_flt = { client_loc, NULL, client_loc_tag, 0, NULL };
+      const bool at_cut = (img->flags & ZONE_IMAGE_F_CUT) && final_id != ZONE_IMAGE_NONE && cut_seen(img, final_id, tinydns_now, &cut_flt);
       for (int j = 1; j < num_qtypes; j++) {
         uint16_t qtx = qtypes[j];
+        if (at_cut && qtx != 43) continue;
         bool this_qtx_failed = false;
         bool qtx_matched = false;
         int saved_glue_count = glue.count;
