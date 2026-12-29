@@ -163,13 +163,13 @@ typedef struct {
   /* R11: the outbound transfers (AXFR / IXFR) that send this version.  A transfer takes it inside a read section and gives  \
    * it back when the stream is over; the retire stack does not free a version while it is above 0 (zone_retire_process()) */ \
   _Atomic int xfr_refs;                                                                                \
+  /* 0.8: settings of the zone have come into force while this version was served, maybe those that belong to the next one: the rules for its transfers until then (zone_transfer_rules(), as rules_mark() \
+   * makes them short: there is one of these for each zone in memory); 0: none have.  Set once, under the writer lock or by the one thread that installs the zone (zone_rules_note()) */ \
+  _Atomic uint32_t rules_before;                                                                       \
   /* 0.7 (store S2): an image that is not a malloc block of this version (it points into a mapped store segment, or is the copy the store \
    * read): image_free(image_ref) gives it back instead of free(image) (zone_version_new_ext()).  NULL: the image is a malloc block */ \
   void (*image_free)(void *ref);                                                                       \
-  void *image_ref;                                                                                     \
-  /* 0.8: settings of the zone have come into force while this version was served, maybe those that belong to the next one: the rules for its transfers until then (zone_transfer_rules()); 0: none have.  \
-   * Set once, under the writer lock or by the one thread that installs the zone (zone_rules_note()) */ \
-  _Atomic uint64_t rules_before;
+  void *image_ref;
 typedef struct zone_version_s {
   ZONE_VERSION_FIELDS
 } zone_version_t;

@@ -341,12 +341,12 @@ static void test_handle_dynamic_update_pipeline(void) {
     clock_gettime(CLOCK_MONOTONIC, &u0);
     /* 0.8: the settings of a version that is still being installed are in force: what an update makes of the one before is of before, too (zone_version_t.rules_before) */
     assert(zone_x_need(&entry));
-    atomic_store(&zone_x(&entry)->data_follows, true);
+    atomic_store(&entry.data_follows, true);
     atomic_store(&z_sent->rules_before, 77);
     int r_success = handle_dynamic_update(pkt, off, &entry, "127.0.0.1", "key-admin");
     clock_gettime(CLOCK_MONOTONIC, &u1);
     assert(atomic_load(&atomic_load(&entry.rcu.active)->rules_before) == 77);
-    atomic_store(&zone_x(&entry)->data_follows, false);
+    atomic_store(&entry.data_follows, false);
     assert(r_success == 0); // NOERROR
     assert(u1.tv_sec - u0.tv_sec < 5);                                     /* (it waited 5 s for the transfer before R11) */
     assert(atomic_load_explicit(&entry.rcu.active, memory_order_acquire) != z_sent && z_sent->image != NULL && atomic_load(&z_sent->xfr_refs) == 1);

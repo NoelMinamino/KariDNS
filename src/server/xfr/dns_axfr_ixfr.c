@@ -586,17 +586,13 @@ void zone_rules_note(zone_db_entry_t *entry) {
   zone_version_t *const v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
   /* (the first ones: two changes in a row can belong to one installation, and nobody was served under what was between them) */
   if (v && v->image && v->image->n_rrs > 0 && atomic_load_explicit(&v->rules_before, memory_order_relaxed) == 0)
-    atomic_store_explicit(&v->rules_before, ixfr_rules_of(acquire_config_snapshot(), entry), memory_order_release);
+    atomic_store_explicit(&v->rules_before, rules_mark(ixfr_rules_of(acquire_config_snapshot(), entry)), memory_order_release);
   rcu_aux_read_unlock();
 }
-/* With the lock of the history.  false: no memory to note them, nothing is kept */
-static bool ixfr_rules_publish(zone_db_entry_t *entry, uint64_t rules) {
-  ixfr_history_t *const h = &entry->ixfr_history;
-  zone_x_t *const x = zone_x_need(entry);
-  if (x && x->ixfr_rules == rules) return true;
-  if (h->entries) (void)ixfr_ring_resize(h, 0);
-  if (x) x->ixfr_rules = rules;
-  return x != NULL;
+/* With the lock of the history: differences that were made under other rules than these go.  The rules are kept in the differences: a zone that has none has nothing to throw away, and needs no memory to
+ * know that (a million zones of the database that change have no more than their entry) */
+static void ixfr_rules_keep(ixfr_history_t *h, uint64_t rules) {
+  if (h->count > 0 && h->entries[(h->head + h->cap - 1) % h->cap]->rules != rules) (void)ixfr_ring_resize(h, 0);
 }
 
 void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, const zone_version_t *new_ver) {
@@ -655,9 +651,9 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   pthread_mutex_lock(&h->lock);
   depth = ixfr_history_depth(h); /* may have changed while the diff was computed */
   if (!ixfr_tags_publish(entry, tags)) depth = 0;
-  if (!ixfr_rules_publish(entry, rules)) depth = 0;
-  const uint64_t was = atomic_load_explicit(&old_ver->rules_before, memory_order_acquire);
-  if (was && was != rules) {                /* other settings came with the new version, or since the old one was published: the old one can have records that are not for who is let in now (zone_rules_note()) */
+  ixfr_rules_keep(h, rules);
+  const uint32_t was = atomic_load_explicit(&old_ver->rules_before, memory_order_acquire);
+  if (was && was != rules_mark(rules)) {                /* other settings came with the new version, or since the old one was published: the old one can have records that are not for who is let in now (zone_rules_note()) */
     if (h->entries) (void)ixfr_ring_resize(h, 0);
     depth = 0;
   }
@@ -674,6 +670,7 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   } else {
     h->count++;
   }
+  txn->rules = rules;
   h->entries[h->head] = txn;
   h->head = (uint8_t)((h->head + 1) % h->cap);
   /* D1a (8.1): what the history holds counts as resident while the difference is in it (free_ixfr_txn() gives it back) */
@@ -1837,11 +1834,11 @@ int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
         /* the settings are in force while the data is installed (the glue and the response cache of the new version read them); when the
          * data is refused the previous settings are put back */
         zone_ext_shared_t *rx_prev = NULL;
-        if (rx_apply && zone_x(entry)) atomic_store_explicit(&zone_x(entry)->data_follows, true, memory_order_seq_cst);
+        if (rx_apply) atomic_store_explicit(&entry->data_follows, true, memory_order_seq_cst);
         if (rx_apply) rx_prev = zone_rx_settings_apply_locked(entry, zone_rx_settings_parse(entry->domain, rx_text, rx_len));
         if (zone_install_builder(entry, &tmp_arena, "XFR", false) != 0) {
           if (rx_apply) zone_ext_shared_unref(zone_rx_settings_apply_locked(entry, rx_prev));
-          if (zone_x(entry)) atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
+          atomic_store_explicit(&entry->data_follows, false, memory_order_release);
           entry->serial = old_serial;
           entry->refresh = old_refresh;
           entry->retry = old_retry;
@@ -1855,7 +1852,7 @@ int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
           free(rx_text);
           return -1;
         }
-        if (zone_x(entry)) atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
+        atomic_store_explicit(&entry->data_follows, false, memory_order_release);
         entry->xfr_origin = XFR_ORIGIN_XFR;            /* 0.7: a transferred version; a restore never replaces it */
         pthread_mutex_unlock(&entry->writer_lock);
         zone_ext_shared_unref(rx_prev);
@@ -3086,7 +3083,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     err_rcode = 2;
     goto start_done;
   }
-  const bool ahead = atomic_load_explicit(&zone_xr(entry)->data_follows, memory_order_acquire);      /* (before the version: when it is over, the new one is there) */
+  const bool ahead = atomic_load_explicit(&entry->data_follows, memory_order_acquire);      /* (before the version: when it is over, the new one is there) */
   ver = zone_version_for(entry, cfg);
   current_zone = ver->image;
   if (!current_zone || current_zone->n_rrs == 0) {
@@ -3100,8 +3097,8 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     err_text = "Zone not loaded";
     goto start_done;
   }
-  const uint64_t was = ahead ? atomic_load_explicit(&ver->rules_before, memory_order_acquire) : 0;
-  if (was && was != ixfr_rules_of(cfg, entry)) {
+  const uint32_t was = ahead ? atomic_load_explicit(&ver->rules_before, memory_order_acquire) : 0;
+  if (was && was != rules_mark(ixfr_rules_of(cfg, entry))) {
     /* 0.8: the settings that came with the next version are in force already, and that is still being installed: who may transfer the zone now need not have been allowed to see this one */
     xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: another version with other settings is being installed (SERVFAIL)");
     ver = NULL;
@@ -3281,7 +3278,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
      * serial is older than the oldest kept diff) the whole zone is sent, AXFR style */
     const uint64_t rules = ixfr_rules_of(cfg, entry);
     pthread_mutex_lock(&entry->ixfr_history.lock);
-    (void)ixfr_rules_publish(entry, rules);              /* (differences of other rules go) */
+    ixfr_rules_keep(&entry->ixfr_history, rules);        /* (differences of other rules go) */
     if (entry->ixfr_history.count > 0) {
     int start_idx = (entry->ixfr_history.head + entry->ixfr_history.cap - entry->ixfr_history.count) % entry->ixfr_history.cap;
     int found_idx = -1;

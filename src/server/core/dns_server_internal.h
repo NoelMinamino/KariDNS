@@ -464,6 +464,7 @@ typedef struct {
   int added_count;
   _Atomic int ref_count;
   size_t bytes;       /* D1a (8.1): what the difference holds; counted in the zone memory totals while it is in a history (acct) */
+  uint64_t rules;     /* 0.8: the rules for the transfers of the zone when it was made (zone_transfer_rules()): those of all that are kept (ixfr_rules_keep()) */
   int8_t acct;        /* 0 = not counted, else 1 + the ZBYTES_* class it was counted in (zone_resident_class()) */
   zone_arena_t arena;
 } ixfr_txn_t;
@@ -628,6 +629,7 @@ struct zone_x_s {
    * the first refresh asks for the whole zone and takes it whatever its serial, smaller or equal too (the masters' serials are not the primary's lineage); cleared by that transfer */
   _Atomic bool xfr_take_any_serial;
   _Atomic bool xfr_retransfer;                  /* karictl retransfer: the next refresh starts from serial 0 (zone_retransfer_ask(); taken by the tick) */
+  _Atomic bool read_hold;                       /* a reload holds the writer_lock of the zone for as long as it reads files: an update goes aside (dns_update_queue.c) */
   /* 0.7 (the unlogged first fill of the store): the store write of the last refresh was put off while the fill ended (XFR_OUT_* of it, 0: none) and the time of that attempt; the restore
    * thread's next pass writes it once the end is on disk (dns_xfr_store.c) */
   _Atomic int xfr_store_retry;
@@ -647,19 +649,20 @@ struct zone_x_s {
   uint64_t prev_epoch;                          /* the RCU epoch at which prev left rcu.active (its retirement waits for it) */
   struct zone_db_entry_s *prev_next, *prev_prev;
   bool prev_linked;
+  uint32_t read_gen;                            /* (the control thread) server_config_t.generation of the reload that has read the file before it put the configuration in force */
   _Atomic uint64_t prev_bytes;                  /* 0 = no prev */
   _Atomic(time_t) prev_deadline;                /* when the control thread's tick drops prev */
   _Atomic uint32_t prev_serial, rb_serial, rb_from;
+  uint32_t ixfr_tags;                           /* (ixfr_history.lock) the tag definitions of the configuration that count for the zone, as a number (ixfr_tags_now()): 0 = none do, IXFR_TAGS_UNKNOWN = a secondary may have others.  See ixfr_tags_seen() */
   /* 0.8: a reload that changed the configuration and the data of the zone (zone_version_for()): who still reads by a configuration with a smaller rules_gen gets gate_old, the version before.  Written
    * before `gated` of the entry is set; gate_old lives as long as those configurations do */
   _Atomic(zone_version_t *) gate_old;
   _Atomic uint64_t gate_gen;                    /* (written after gate_old) */
-  _Atomic bool data_follows;                    /* 0.8: settings are in force that came with a version which is still being installed: with other rules the one before is given to nobody (zone_version_t.rules_before) */
-  _Atomic bool read_hold;                       /* a reload holds the writer_lock of the zone for as long as it reads files: an update goes aside (dns_update_queue.c) */
-  uint64_t read_gen;                            /* (the control thread) server_config_t.generation of the reload that has read the file before it put the configuration in force */
-  uint64_t ixfr_rules;                          /* (ixfr_history.lock) 0.8: the rules for the transfers of the zone when the kept differences were made (zone_transfer_rules()); 0: none yet.  See ixfr_rules_now() */
-  uint32_t ixfr_tags;                           /* (ixfr_history.lock) the tag definitions of the configuration that count for the zone, as a number (ixfr_tags_now()): 0 = none do, IXFR_TAGS_UNKNOWN = a secondary may have others.  See ixfr_tags_seen() */
 };
+/* (512 is a size of the allocator, and the next one is 640: a zone of karidns.conf has one of these) */
+#if UINTPTR_MAX > 0xffffffffu
+_Static_assert(sizeof(zone_x_t) <= 512, "the extension of an entry has the size that it had in 0.7");
+#endif
 struct zone_db_entry_s {
   /* The apex, FQDN with the trailing dot.  0.7 (B2): not an array of 256 octets in every entry (a database zone's name is about 20): create_new_zone_entry()
    * puts the text behind the struct in the same block (the name never changes), and a test that keeps an entry on its stack points it at a string of its own. */
@@ -704,6 +707,7 @@ struct zone_db_entry_s {
   _Atomic int snapshot_refs;
   _Atomic uint32_t fixed_charged; /* 0.7 (B1): what the entry itself costs (zone_entry_fixed_now()), counted in the zone memory totals with the first version that is resident (zone_publish_ex()) and given back when the entry is freed, or, evicted, moved to the retired total with the version (the writer's: the cache manager reads it) */
   _Atomic uint32_t ctr[ZCTR_N];   /* 0.7 S5: queries, the rcode classes, TCP, DO (zone_ctr_inc(), zone_ctr_get()) */
+  _Atomic bool data_follows;      /* 0.8: settings are in force that came with a version which is still being installed: with other rules the one before is given to nobody (zone_version_t.rules_before).  Not in the extension: a light entry whose settings change needs none */
   _Atomic(time_t) next_check;
   size_t evicted_bytes;           /* D1a step 5: the bytes of the version served that were moved to the retired total when the zone was evicted (0: not evicted) */
   ixfr_history_t ixfr_history;
@@ -1512,6 +1516,11 @@ void zone_arena_clear_data_pools(zone_arena_t *arena);
 void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, const zone_version_t *new_ver);
 /* 0.8: zone_transfer_rules() of the zone in cfg (read section) */
 uint64_t ixfr_rules_of(server_config_t *cfg, const zone_db_entry_t *entry);
+/* ... as a version has them (zone_version_t.rules_before): never 0 */
+static inline uint32_t rules_mark(uint64_t rules) {
+  const uint32_t m = (uint32_t)(rules ^ rules >> 32);
+  return m ? m : 1;
+}
 /* Before other settings of one zone come into force (those of a zone of the database, or that its primary sent): what the version that is served now was given out under.  The next version has no difference
  * from it for IXFR when the rules are others then: who may transfer the zone now need not have been allowed to see the records that are deleted in it */
 void zone_rules_note(zone_db_entry_t *entry);

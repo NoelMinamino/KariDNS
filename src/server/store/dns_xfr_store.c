@@ -1004,18 +1004,17 @@ static int restore_do(zone_db_entry_t *e, bool own) {
    * D7 case: a retransfer to a lower serial) it would put a reversed difference into the history.  The first IXFR a downstream secondary asks of this serial gets the whole zone.
    * (No NOTIFY: the downstream secondaries have this serial, or ask for it at their refresh.)
    * The settings of the primary are in force before the data is installed, as a transfer puts them (handle_axfr_event(): the glue and the response cache of the version read them). */
-  zone_x_t *const fx = rxsh ? zone_x_need(e) : NULL;
-  if (fx) atomic_store_explicit(&fx->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get that of the `file`) */
+  if (rxsh) atomic_store_explicit(&e->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get that of the `file`) */
   zone_ext_shared_t *rxold = rxsh ? zone_rx_settings_apply_locked(e, rxsh) : NULL;
   if (feed && !rx_slot_get(&zone_xr(e)->rxcfg)) {      /* (no memory: never without its settings, who may transfer it is in them) */
     zone_ext_shared_unref(zone_rx_settings_apply_locked(e, rxold));
-    if (fx) atomic_store_explicit(&fx->data_follows, false, memory_order_release);
+    atomic_store_explicit(&e->data_follows, false, memory_order_release);
     pthread_mutex_unlock(&e->writer_lock);
     zone_version_free(ver);
     return RS_MEMORY;
   }
   zone_install_version(e, ver, NULL, false);
-  if (fx) atomic_store_explicit(&fx->data_follows, false, memory_order_release);
+  atomic_store_explicit(&e->data_follows, false, memory_order_release);
   const time_t deadline = zone_expire_deadline(e);
   atomic_store_explicit(&e->next_check, xfr_restore_next_check(&s, rt, deadline, now), memory_order_release);
   pthread_mutex_unlock(&e->writer_lock);

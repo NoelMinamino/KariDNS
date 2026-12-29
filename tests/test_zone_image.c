@@ -42,6 +42,14 @@
 #include "colliding_names.h"
 #include "dns_config_parser.h"
 #include "long_work_probe.h"
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#define T_ASAN 1
+#else
+#define T_ASAN 0
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 
@@ -3586,7 +3594,9 @@ static void run_long_work_helpers(void) {
         }
         CHECK(same);
         CHECK(dns_records_grow(r, cap, SIZE_MAX / sizeof(*r) + 1) == NULL);
+#if !T_ASAN                                                        /* (AddressSanitizer ends the program for such a size, it does not say that there is no memory) */
         CHECK(dns_records_grow(r, cap, SIZE_MAX / 4 / sizeof(*r)) == NULL && ((uint8_t *)r)[cap * sizeof(*r) - 1] == 0xa7);
+#endif
         free(r);
         t_long_work = NULL;
     }

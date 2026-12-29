@@ -1885,15 +1885,9 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       job_oom(j, "out of memory");
       goto rejected;
     }
-    zone_x_t *const zx = zone_x_need(entry);
-    if (!zx) {
-      free_zone_config(nc);
-      job_oom(j, "out of memory");
-      goto rejected;
-    }
     new_cfg = nc;
     pthread_mutex_lock(&entry->writer_lock);               /* (both at once for an UPDATE, which looks at the mark and publishes under it) */
-    atomic_store_explicit(&zx->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get the version before) */
+    atomic_store_explicit(&entry->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get the version before) */
     old_cfg = db_entry_swap_config(entry, nc, &cfg_epoch);
     pthread_mutex_unlock(&entry->writer_lock);
     apply_ixfr_depth(entry, nc);
@@ -1907,7 +1901,7 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       uint64_t e2;
       pthread_mutex_lock(&entry->writer_lock);
       (void)db_entry_swap_config(entry, old_cfg, &e2);   /* take the previous settings back ... */
-      atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
+      atomic_store_explicit(&entry->data_follows, false, memory_order_release);
       pthread_mutex_unlock(&entry->writer_lock);
       db_entry_retire_config(entry, new_cfg, e2);        /* ... and retire the ones that were refused */
       if (old_cfg) apply_ixfr_depth(entry, old_cfg);
@@ -1916,7 +1910,7 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
     goto rejected;
   }
   if (new_cfg) {
-    atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
+    atomic_store_explicit(&entry->data_follows, false, memory_order_release);
     db_entry_retire_config(entry, old_cfg, cfg_epoch);
   }
   if (j->zflags & KDB_ZF_CATALOG_PRODUCED) {             /* 0.8 A10: dbstatus says what the zone is */

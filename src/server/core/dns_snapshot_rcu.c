@@ -10050,7 +10050,7 @@ static int stay_zones_read(server_config_t *cfg, bool skip_unchanged, new_zones_
                     nz->capgate = nc;
                 }
             }
-            x->read_gen = cfg->generation;                    /* (one decision for each reload) */
+            x->read_gen = (uint32_t)cfg->generation;                    /* (one decision for each reload) */
             if (!zone_file_is_due(entry, z, skip_unchanged)) continue;
             zone_file_read_t *const r = nz->ngate < nz->capgate ? &nz->gate[nz->ngate] : NULL;
             atomic_store_explicit(&x->read_hold, true, memory_order_relaxed);
@@ -11049,7 +11049,7 @@ int rebuild_zone_db_in_force(server_config_t *config, bool skip_unchanged, char 
                 if (entry && zone_is_primary_file(z)) {
                     if (entry->id > first_new_id && atomic_load_explicit(&entry->publish_order, memory_order_seq_cst) != 0) {
                         /* この再構築で作って読み込み済み */
-                    } else if (in_force && zone_xr(entry)->read_gen == config->generation) {
+                    } else if (in_force && zone_xr(entry)->read_gen == (uint32_t)config->generation) {
                         /* (read before the configuration came into force) */
                     } else if (!zone_file_is_due(entry, z, skip_unchanged)) {
                     } else if (reload_master_zone(entry, z) != RELOAD_OK) {

@@ -338,7 +338,7 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
   atomic_store_explicit(&entry->serial, new_serial, memory_order_release);
 
   /* (the settings of a version that is still being installed are in force: this one is of before, too) */
-  if (atomic_load_explicit(&zone_xr(entry)->data_follows, memory_order_acquire))
+  if (atomic_load_explicit(&entry->data_follows, memory_order_acquire))
     atomic_store_explicit(&z_next->rules_before, atomic_load_explicit(&z_active->rules_before, memory_order_relaxed), memory_order_release);
   zone_publish(entry, z_next);
   if (entry->source == ZONE_SRC_DB) atomic_store_explicit(&entry->updated, true, memory_order_release);      /* D1a: the cache manager does not take the zone out of memory: the UPDATE lives only there */

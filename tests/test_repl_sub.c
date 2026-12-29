@@ -101,7 +101,7 @@ static zone_ext_shared_t *t_parse(const char *text, size_t len, char *err, size_
 }
 static _Atomic unsigned t_ahead, t_not_ahead;    /* so many versions came into force while the zone was said to have the settings of a version that is still to come; and not */
 static void t_install(zone_db_entry_t *e, zone_version_t *v, const zone_version_t *cur, bool keep) {
-    atomic_fetch_add(atomic_load(&zone_xr(e)->data_follows) ? &t_ahead : &t_not_ahead, 1);
+    atomic_fetch_add(atomic_load(&e->data_follows) ? &t_ahead : &t_not_ahead, 1);
     zone_install_version(e, v, cur, keep);
 }
 static _Atomic time_t t_now;                     /* 0: the real one */
@@ -461,7 +461,7 @@ static is_t zone_is(const char *view, const char *zone) {
 static bool ahead(const char *zone) {
     rcu_aux_read_lock();
     const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
-    const bool is = e && atomic_load(&zone_xr(e)->data_follows);
+    const bool is = e && atomic_load(&e->data_follows);
     rcu_aux_read_unlock();
     return is;
 }
@@ -505,7 +505,8 @@ static void one_zone(void) {
     CHECK(memcmp(s->want[0].has, was, 48) == 0 && memcmp(s->want[0].id, uz(&U[0], "a.test.")->id, 48) == 0 && served("a.test.", 5));
     UNTIL(served("a.test.", 6));
     CHECK(zone_is(VIEW, "a.test.").id == a.id && logged("without a greater serial") == 0);
-    CHECK(atomic_load(&t_ahead) == 2 && atomic_load(&t_not_ahead) == 0 && !ahead("a.test."));      /* (who may transfer the zone by the new settings does not get the version before) */
+    CHECK(atomic_load(&t_ahead) == 2 && atomic_load(&t_not_ahead) == 0);      /* (who may transfer the zone by the new settings does not get the version before) */
+    UNTIL(!ahead("a.test."));                    /* (it ends a moment after the version is served) */
     /* a lower serial is taken too, and said */
     has(&U[0], "a.test.", 2, 3, NULL);
     manifest(&U[0]);

@@ -4049,6 +4049,7 @@ static void test_entry_core_ext(void) {
     /* the size: the core and a name of 31 characters fit a slot of 256 octets (it was 584 octets of entry in a block of the 640 class) */
     CHECK(sizeof(zone_db_entry_t) <= 224);
     CHECK(sizeof(zone_db_entry_t) + 32 <= 256);
+    CHECK_MSG(sizeof(zone_version_t) <= 64 && sizeof(zone_x_t) <= 512, "a version has %zu octets, an extension %zu: there is one version for each zone in memory", sizeof(zone_version_t), sizeof(zone_x_t));
     CHECK(sizeof(zone_x_t) > sizeof(zone_db_entry_t) / 2);                    /* (what moved out is a good part of the old entry) */
 
     zone_entry_pool_stats_t p0, p1, p2;

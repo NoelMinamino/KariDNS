@@ -937,16 +937,16 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
     assert(zone_x_need(&entry));
     for (int k = 0; k < 4; k++) {
         rcu_aux_read_lock();
-        const uint64_t now = ixfr_rules_of(acquire_config_snapshot(), &entry);
+        const uint32_t now = rules_mark(ixfr_rules_of(acquire_config_snapshot(), &entry));
         rcu_aux_read_unlock();
-        atomic_store(&zone_x(&entry)->data_follows, k > 0);
-        atomic_store(&served->rules_before, k == 3 ? 0 : k == 2 ? now : now + 1);
+        atomic_store(&entry.data_follows, k > 0);
+        atomic_store(&served->rules_before, k == 3 ? 0 : k == 2 ? now : now + 2);
         g_tcp_out_len = 0;
         g_tcp_send_count = 0;
         send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_std, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
         assert((g_tcp_out[2 + 3] & 15) == (k == 1 ? 2 : 0) && (g_tcp_out[2 + 7] > 0) == (k != 1));
     }
-    atomic_store(&zone_x(&entry)->data_follows, false);
+    atomic_store(&entry.data_follows, false);
 
     // 4. Null entry error response
     g_tcp_out_len = 0;
@@ -8948,6 +8948,38 @@ static void test_b8t2_ext_version_fallback_decision(void) {
     printf("  -> version fallback decision passed.\n");
 }
 
+/* The rules that differences were made under are kept in them: neither a difference nor a request for one makes an extension for an entry that has none (a million zones of the database), and those of other
+ * rules go */
+static void test_ixfr_light_entry(void) {
+    printf("[TEST] AXFR/IXFR: a difference, and an IXFR request, make no extension for the entry...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "le.example.";
+    e.view_name = "default";
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    p10_init_zone(test_zone_slot(&e, 0), "le.example.", "100", "www IN A 192.0.2.80\n");
+    p10_init_zone(test_zone_slot(&e, 1), "le.example.", "101", "www IN A 192.0.2.81\n");
+    atomic_store(&e.rcu.active, &test_zone_slot(&e, 1)->ver);
+    uint8_t q[512];
+    const size_t ql = p10_query(q, sizeof(q), "le.example.", 251, 99, false, false);
+    p10_send(&e, q, ql);                                            /* (nothing is kept yet) */
+    assert(p10_first_msg().rcode == 0 && zone_x(&e) == NULL);
+    compute_ixfr_diff(&e, test_zone_slot(&e, 0), test_zone_slot(&e, 1));
+    assert(e.ixfr_history.count == 1 && zone_x(&e) == NULL);
+    const size_t q2 = p10_query(q, sizeof(q), "le.example.", 251, 100, false, false);
+    p10_send(&e, q, q2);
+    assert(p10_first_msg().soa_count == 4 && e.ixfr_history.count == 1 && zone_x(&e) == NULL);      /* (the difference) */
+    e.ixfr_history.entries[0]->rules++;                             /* (the rules are others now) */
+    p10_send(&e, q, q2);
+    assert(p10_first_msg().soa_count == 2 && e.ixfr_history.count == 0 && zone_x(&e) == NULL);
+    ixfr_history_clear(&e.ixfr_history);
+    for (int i = 0; i < 2; i++) zone_arena_destroy(test_zone_slot(&e, i));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    printf("  -> no extension.\n");
+}
+
 /* 0.8: versions of a zone of the database come with other settings, again and again, while it is transferred: nobody gets the settings of the one with the data of the other.  Data that only one address may
  * have went out with the settings that let in everybody, and the secondary gave it on */
 static struct { zone_db_entry_t e; zone_ext_shared_t *sh[2]; zone_config_t *c[40000]; atomic_int n; atomic_bool stop; } g_sw;
@@ -8957,12 +8989,12 @@ static void *swap_thread(void *arg) {
         zone_version_t *const v = &test_zone_slot(&g_sw.e, i & 1)->ver;
         uint64_t epoch;
         assert((g_sw.c[i] = db_zone_config_new("sw.example.", g_sw.sh[i & 1])));
-        atomic_store(&zone_x(&g_sw.e)->data_follows, true);
+        atomic_store(&g_sw.e.data_follows, true);
         (void)db_entry_swap_config(&g_sw.e, g_sw.c[i], &epoch);
         for (int k = i % 7 * 200; k > 0; k--) atomic_signal_fence(memory_order_seq_cst);
         atomic_store(&v->rules_before, 0);
         atomic_store_explicit(&g_sw.e.rcu.active, v, memory_order_release);
-        atomic_store(&zone_x(&g_sw.e)->data_follows, false);
+        atomic_store(&g_sw.e.data_follows, false);
         atomic_store(&g_sw.n, i);
         for (int k = i % 5 * 5000; k > 0; k--) atomic_signal_fence(memory_order_seq_cst);
     }
@@ -11117,6 +11149,7 @@ int main(void) {
     test_b8t2_ext_version_fallback_decision();
     test_b8t2_sender_versions();
     test_settings_belong_to_version();
+    test_ixfr_light_entry();
     test_b8t2_settings();
     test_b8t2_same_visibility_ttl();
     test_sr_i1_ixfr_sequence_chain();

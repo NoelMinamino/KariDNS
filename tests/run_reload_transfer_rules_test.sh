@@ -9,8 +9,8 @@
 #      And a client that was let in before is let in all the time.
 #      The settings can come with other data in one transfer: who may transfer the zone at S by the new ones gets the whole zone from S too, and not what was deleted; also when S has just started, from
 #      its stored copy, and has no differences yet.  Another setting keeps the differences.
-#   3. (karidns-evict: 1.5 s between the check of a transfer and its beginning) a reload comes in between that takes the zone out, or shuts it: SERVFAIL, nothing of the zone.
-# SKIP without dag, karictl or perl; part 3 needs `make evict`.
+#   3. (a server with the test hooks: 1.5 s between the check of a transfer and its beginning) a reload comes in between that takes the zone out, or shuts it: SERVFAIL, nothing of the zone.
+# SKIP without dag, karictl or perl; part 3 needs `make evict`, or the build of `make coverage`.
 # ==============================================================================
 
 set -u
@@ -239,7 +239,10 @@ out=$(s_ixfr sec 3)
 echo "$out" | grep -q "^r3\.sec\.test" && echo "$out" | grep -q "^r4\.sec\.test" && ! echo "$out" | grep -q "^ns1\." && pass "sec.test: a change after that is a difference again" || fail "sec.test: no difference under the new rules: $(echo "$out" | tail -4)"
 
 echo "== 3. a reload between the check of a transfer and its beginning"
-if [ -x ./karidns-evict ] && grep -q KARIDNS_TEST_XFR_START_MS ./karidns-evict 2>/dev/null; then
+# (./karidns of `make coverage` has the hook itself)
+HOOKED=""
+for b in ./karidns ./karidns-evict; do [ -z "$HOOKED" ] && [ -x "$b" ] && grep -q KARIDNS_TEST_XFR_START_MS "$b" 2>/dev/null && HOOKED=$b; done
+if [ -n "$HOOKED" ]; then
     for how in gone shut; do
         for p in $SRV; do kari_kill_tree "$p"; done
         SRV=""
@@ -247,7 +250,7 @@ if [ -x ./karidns-evict ] && grep -q KARIDNS_TEST_XFR_START_MS ./karidns-evict 2
         zone late 1 with
         rules none none "$SECRET" "key v" none "    zone \"late.test\" { type master; file \"$T/late.zone\"; allow-transfer { any; }; };"
         export KARIDNS_TEST_XFR_START_MS=1500
-        start P ./karidns-evict
+        start P "$HOOKED"
         unset KARIDNS_TEST_XFR_START_MS
         ./dag @127.0.0.1 -p "$P" late.test AXFR +nohexdump +time=10 +tries=1 > "$T/late.out" 2>&1 &
         D=$!
@@ -260,7 +263,7 @@ if [ -x ./karidns-evict ] && grep -q KARIDNS_TEST_XFR_START_MS ./karidns-evict 2
         else fail "$how: $(tail -4 "$T/late.out")"; fi
     done
 else
-    echo "  SKIP: part 3: karidns-evict is not built (make evict)"
+    echo "  SKIP: part 3: no server with the test hooks (make evict, or the build of make coverage)"
 fi
 
 for l in P S; do if grep -q "ERROR: AddressSanitizer\|runtime error:\|ERROR: ThreadSanitizer" "$T/$l.log"; then fail "$l: a sanitizer report: $(grep -m1 'Sanitizer\|runtime error:' "$T/$l.log")"; fi; done
