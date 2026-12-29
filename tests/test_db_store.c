@@ -13142,12 +13142,21 @@ static void *rl_load(void *arg) {
     }
     return NULL;
 }
-static uint64_t rl_key(void) {                                           /* what the thread of the feeds sees when it looks */
+static uint64_t rl_look(void) {                                           /* what the thread of the feeds sees when it looks; 0: nothing at this moment */
     uint64_t key = 0;
     zone_ext_shared_t *sh = NULL;
     const int r = g_repl_db_ops.one("default", "rl.test.", &key, &sh);
     if (sh) zone_ext_shared_unref(sh);
     return r == 1 ? key : 0;
+}
+/* a zone on its way into memory or out of it is not there for a moment (dbreg_feed_look()): the thread of the feeds looks again then, and so does this */
+static uint64_t rl_key(void) {
+    uint64_t key = rl_look();
+    for (int w = 0; w < 2000 && !key; w++) {
+        usleep(1000);
+        key = rl_look();
+    }
+    return key;
 }
 static void rl_race(void) {
     rl_t l;
