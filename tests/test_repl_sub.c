@@ -48,6 +48,8 @@ static atomic_int t_say = 1;
 #define REPL_SUB_SAY_MS atomic_load(&t_say)
 static atomic_int t_pass = 300;
 #define REPL_SUB_PASS_MS atomic_load(&t_pass)
+static atomic_int t_moved = 2000000000;          /* (most tests set a clock of the wall that stands still) */
+#define REPL_SUB_MOVED_MS atomic_load(&t_moved)
 static _Atomic size_t t_most = 1000000;
 #define REPL_SUB_ZONES_MAX atomic_load(&t_most)
 static atomic_int t_young = 600000;
@@ -158,6 +160,7 @@ typedef struct {
     unsigned nup;
     ctl_kca_up_t up[4];
     uint8_t state[48];
+    uint32_t state_age;
     unsigned states;
     up_t *from;                                  /* whose zones it has; NULL: nobody answers */
     want_t want[CTL_KCA_NEEDS];
@@ -217,6 +220,8 @@ static csub_t *sub_named(const char *feed) {
     return NULL;
 }
 
+static void fresh_age(const csub_t *s, uint32_t age);
+static uint32_t g_age;                           /* what the upstreams say of the age of their feeds; CTL_AGE_NONE: nothing, unless a test does it */
 static bool g_loose;                             /* it breaks the rules, and does not know its own objects */
 static void take(void) {
     const ctl_kca_t *const f = &D.f;
@@ -251,7 +256,9 @@ static void take(void) {
         case CTL_KCA_STATE:
             CHECK(s);
             memcpy(s->state, f->id, 48);
+            s->state_age = f->age;
             s->states++;
+            if (s->from && memcmp(s->state, s->from->id, 48) == 0 && g_age != CTL_AGE_NONE) fresh_age(s, g_age);      /* (as karidns-ctrl does it: it has the answer already) */
             break;
         case CTL_KCA_NEED: {
             CHECK(s && s->nwant < CTL_KCA_NEEDS);
@@ -309,15 +316,17 @@ static void ended(void) {
     while ((r = frame(20000)) == 1) { }
     CHECK(r == -1);
 }
+static ctl_kca_zone_t g_zone;                    /* what the BEGIN of a zone says: its age, and whether it is in the list */
 static void begin(csub_t *s, const want_t *w, uint8_t object, const uint8_t *id) {
     s->token = ++D.token;
     s->object = object;
-    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, object == CTL_KCA_ZONE ? &(ctl_kca_zone_t){ .age = 0 } : NULL, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
+    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, object == CTL_KCA_ZONE ? &g_zone : NULL, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
 }
+static size_t g_piece = CTL_KCA_DATA_MAX;
 static void data(uint64_t token, const uint8_t *p, size_t n) {
     static uint8_t b[CTL_KCA_MAX];
     while (n) {
-        const size_t k = n < CTL_KCA_DATA_MAX ? n : CTL_KCA_DATA_MAX;
+        const size_t k = n < g_piece ? n : g_piece;
         const size_t l = ctl_kca_put_data(b, token, k);
         memcpy(b + CTL_KCA_HDR + 8, p, k);
         put_out(b, l);
@@ -333,7 +342,8 @@ static void root(csub_t *s) {
     data(s->token, s->from->root, s->from->root_len);
     end(s->token, CTL_KCA_OK);
 }
-static void fresh(const csub_t *s) { FRAME(ctl_kca_put_fresh(f_, s->num, s->from->id, 0)); }
+static void fresh_age(const csub_t *s, uint32_t age) { FRAME(ctl_kca_put_fresh(f_, s->num, s->from->id, age)); }
+static void fresh(const csub_t *s) { fresh_age(s, 0); }
 
 /* The next object that the sub needs, when none is on its way */
 static bool serve_one(csub_t *s) {
@@ -1092,6 +1102,12 @@ static void set_ok(const char *zone, time_t t) {
     atomic_store(&snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone)->last_successful_transfer, t);
     rcu_aux_read_unlock();
 }
+static bool expired(const char *zone) {
+    rcu_aux_read_lock();
+    const time_t end = zone_expire_deadline(snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone));
+    rcu_aux_read_unlock();
+    return end > 0 && t_time() > end;
+}
 static void times(void) {
     csub_t *const s = sub_named("one");
     has(&U[0], "c.test.", 1, 1, NULL);
@@ -1137,8 +1153,232 @@ static void times(void) {
     rcu_aux_read_unlock();
 }
 
+static bool zone_feed_is(const char *zone, const char *feed);
+/* The list of the zones that are older than their feed: name, age, in the order of KRM1 */
+static uint8_t g_list[4000];
+static size_t g_nlist;
+static void older(const char *zone, uint32_t age) {
+    g_nlist += wire(zone, g_list + g_nlist);
+    ctl_put32(g_list + g_nlist, age);
+    g_nlist += 4;
+}
+static int list_send(csub_t *s, uint8_t status) {
+    while (s->token) CHECK(frame(20000) == 1);
+    const uint64_t token = ++D.token;
+    s->token = status == CTL_KCA_OK ? token : 0;
+    FRAME(ctl_kca_put_begin(f_, token, s->num, 0, CTL_KCA_TIMES, NULL, s->from->id, NULL, 0));
+    D.last = -1;
+    if (g_nlist) data(token, g_list, g_nlist);
+    end(token, status);
+    if (status != CTL_KCA_OK) return -1;
+    UNTIL(!s->token);
+    return D.last;
+}
+static int64_t is_old(const char *zone) {        /* so many seconds ago it was the present one */
+    const time_t ok = zone_is(VIEW, zone).ok;
+    CHECK(ok > 0);
+    return (int64_t)t_time() - ok;
+}
+static bool about(int64_t is, int64_t age) { return is >= age && is <= age + 30; }      /* (the test takes its time too, on a busy host) */
+#define OLD(zone, age) about(is_old(zone), age)
+static void aged(csub_t *s, uint32_t age) {      /* g1 gets a version that is so old */
+    static uint32_t serial = 100;
+    g_zone = (ctl_kca_zone_t){ .age = age };
+    has(&U[0], "g1.test.", ++serial, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("g1.test.", serial) && in_force(s));
+}
+/* Only FRESH confirms, as far back as it says, and not the zones that are older than their feed */
+static void ages(void) {
+    csub_t *s = sub_named("one");
+    g_age = CTL_AGE_NONE;
+    /* neither a manifest nor a zone that arrives is "now": a zone brings its age, and the others stay as old as they are */
+    fresh_age(s, 200);
+    go(60);
+    const int64_t a0 = is_old("a.test.");
+    CHECK(a0 < 100);                             /* (it was confirmed later than that) */
+    g_zone.age = 500;
+    has(&U[0], "g1.test.", 1, 1, NULL);
+    has(&U[0], "g2.test.", 1, 1, NULL);
+    has(&U[0], "g3.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    unsigned states = s->states;
+    root(s);
+    UNTIL(served("g1.test.", 1) && served("g2.test.", 1) && served("g3.test.", 1) && s->states > states);
+    go(60);
+    CHECK(OLD("g1.test.", 500) && OLD("a.test.", a0) && in_force(s) && s->state_age <= a0 + 30);
+    /* FRESH: nobody gets older by it, and an answer about another manifest is none */
+    fresh_age(s, 300);
+    UNTIL(OLD("g1.test.", 300));
+    CHECK(OLD("a.test.", a0));
+    fresh_age(s, 400);
+    uint8_t other[48] = { 7 };
+    FRAME(ctl_kca_put_fresh(f_, s->num, other, 0));
+    go(100);
+    CHECK(OLD("g1.test.", 300));
+    /* the list: its zones have their own age, count from its beginning, and FRESH goes past them until the next list.  It comes in pieces of any size */
+    g_nlist = 0;
+    older("g1.test.", 250);
+    older("g2.test.", 700);
+    older("nobody.test.", 1);                    /* (a zone that is not here) */
+    g_piece = 1;
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    g_piece = CTL_KCA_DATA_MAX;
+    fresh_age(s, 0);
+    UNTIL(OLD("g3.test.", 0));
+    CHECK(OLD("g1.test.", 250) && OLD("g2.test.", 300));
+    /* a new version of one of them, which is in the list still, and a manifest that comes into force: the marks stay */
+    g_zone = (ctl_kca_zone_t){ .age = 600, .listed = true };
+    has(&U[0], "g1.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("g1.test.", 2) && in_force(s));
+    fresh_age(s, 0);
+    go(100);
+    CHECK(OLD("g1.test.", 600) && OLD("g2.test.", 300) && OLD("g3.test.", 0));
+    /* a list that breaks off: whoever one of the two names stands still.  A list that is wrong changes nothing for the better either */
+    g_nlist = 0;
+    older("g3.test.", 50);
+    CHECK(list_send(s, CTL_KCA_BROKEN) == -1);
+    go(60);
+    const int64_t g3 = is_old("g3.test.");
+    set_ok("a.test.", t_time() - 90);            /* (so that it can be seen when FRESH is through) */
+    fresh_age(s, 0);
+    UNTIL(OLD("a.test.", 0));
+    CHECK(OLD("g1.test.", 600) && OLD("g2.test.", 300) && about(is_old("g3.test."), g3));
+    for (int i = 0; i < 6; i++) {
+        g_nlist = 0;
+        older("g2.test.", 5);
+        const size_t one = g_nlist;
+        if (i == 0) older("g1.test.", 5);        /* the wrong order */
+        if (i == 1) older("g2.test.", 5);        /* twice */
+        if (i == 2) g_list[1] = 'G';
+        if (i == 3) g_nlist--;                   /* cut off */
+        if (i == 4) g_list[0] = 64;              /* no label */
+        if (i == 5) {                            /* a name without an end */
+            memset(g_list + one, 1, 600);
+            g_nlist = one + 600;
+        }
+        CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_WRONG);
+    }
+    fresh_age(s, 0);
+    go(100);
+    CHECK(OLD("g1.test.", 600));
+    up_t *const from = s->from;                  /* of another manifest: not now */
+    s->from = &U[1];
+    manifest(&U[1]);
+    g_nlist = 0;
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_LATER);
+    s->from = from;
+    /* the next list has other names; one without any; and a new connection knows of no list */
+    older("g3.test.", 60);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh_age(s, 0);
+    UNTIL(OLD("g1.test.", 0) && OLD("g2.test.", 0));
+    g_nlist = 0;
+    older("g1.test.", 0);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    g_nlist = 0;
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    aged(s, 1000);
+    fresh_age(s, 20);
+    UNTIL(OLD("g1.test.", 20));
+    older("g1.test.", 900);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    aged(s, 1000);
+    fresh_age(s, 700);                           /* (a manifest that is another one has its own time, also an earlier one) */
+    go(60);
+    hello();
+    UNTIL(D.lists == 1 && (s = sub_named("one"))->states == 1);
+    s->from = from;
+    CHECK(in_force(s) && about(s->state_age, 700));
+    fresh_age(s, 30);
+    UNTIL(OLD("g1.test.", 30));
+    /* the end: O + expire, whenever the zone came, and whatever arrives after that */
+    g_zone = (ctl_kca_zone_t){ .age = 86400 + 100 };
+    has(&U[0], "g4.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("g4.test.", 1));
+    fresh_age(s, 86400 + 50);
+    go(100);
+    CHECK(OLD("g4.test.", 86400 + 50) && expired("g4.test.") && !expired("g3.test."));
+    fresh_age(s, 0);
+    UNTIL(!expired("g4.test."));
+    /* the clock of the wall goes a month forward, and back: nobody expires, and nobody gets younger */
+    g_zone.age = 0;
+    aged(s, 1000);
+    atomic_store(&t_moved, 2000);
+    const time_t right = time(NULL);
+    for (int i = 0; i < 3; i++) {
+        atomic_store(&t_now, i == 1 ? right + 30 * 86400 : i == 2 ? right - 30 * 86400 : right);
+        UNTIL(OLD("g1.test.", 1000));
+        CHECK(!expired("g1.test.") && !expired("g4.test.") && OLD("g4.test.", 0));
+    }
+    atomic_store(&t_now, 0);
+    UNTIL(OLD("g1.test.", 1000));
+    atomic_store(&t_moved, 2000000000);
+    for (int i = 1; i <= 4; i++) {
+        char n[20];
+        snprintf(n, sizeof(n), "g%d.test.", i);
+        has_not(&U[0], n);
+    }
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "g1.test.").in);
+    /* a zone goes over to a feed whose list was here before that: nobody knows whether the list names it, so it is not confirmed before the list has come again, which a STATE asks for */
+    const unsigned lists = D.lists;
+    conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.lists > lists);
+    s = sub_named("one");
+    csub_t *const t = sub_named("two");
+    t->from = &U[1];
+    g_zone.age = 40;
+    has(&U[0], "both.test.", 1, 1, NULL);
+    has(&U[1], "other.test.", 1, 1, NULL);
+    *uz(&U[1], "both.test.") = *uz(&U[0], "both.test.");
+    manifest(&U[0]);
+    manifest(&U[1]);
+    root(s);
+    UNTIL(served("both.test.", 1));
+    root(t);
+    UNTIL(in_force(t) && served("other.test.", 1));
+    g_nlist = 0;
+    older("both.test.", 5000);
+    CHECK(list_send(t, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh_age(s, 0);
+    UNTIL(OLD("both.test.", 0));
+    has_not(&U[0], "both.test.");
+    uz(&U[0], "both.test.")->s = (buf_t){ 0 };
+    manifest(&U[0]);
+    states = t->states;
+    root(s);
+    UNTIL(in_force(s) && zone_feed_is("both.test.", "two") && t->states > states);
+    set_ok("both.test.", t_time() - 800);
+    set_ok("other.test.", t_time() - 800);
+    fresh_age(t, 0);
+    UNTIL(OLD("other.test.", 0));
+    CHECK(OLD("both.test.", 800));
+    g_nlist = 0;
+    CHECK(list_send(t, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh_age(t, 0);
+    UNTIL(OLD("both.test.", 0));
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.nsub == 1);
+    has_not(&U[1], "both.test.");
+    has_not(&U[1], "other.test.");
+    g_zone.age = 0;
+    g_age = 0;
+    s = sub_named("one");
+    fresh(s);
+    UNTIL(!zone_is(VIEW, "both.test.").in && !zone_is(VIEW, "other.test.").in);
+    go(60);
+}
+
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
 static void names(void) {
+    const unsigned lists = D.lists;
     has(&U[0], "own.test.", 7, 1, NULL);
     manifest(&U[0]);
     csub_t *s = sub_named("one");
@@ -1147,9 +1387,9 @@ static void names(void) {
     CHECK(zone_is(VIEW, "own.test.").source == ZONE_SRC_CONFIG);
     /* it goes from the configuration: the feed has it.  a.test comes into it: it is gone from the feed's zones at once */
     conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\nzone \"a.test\" { type master; };");
-    UNTIL(D.lists == 3 && served("own.test.", 7) && zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
+    UNTIL(D.lists == lists + 1 && served("own.test.", 7) && zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
     csub_t *t = sub_named("two");
-    CHECK(t && t->num == 2);
+    CHECK(t && t->num > s->num);
     /* the second feed has the same b, another c and one of its own.  Nothing changes hands */
     has(&U[1], "c.test.", 50, 1, NULL);
     has(&U[1], "d.test.", 51, 1, NULL);
@@ -1182,7 +1422,7 @@ static void names(void) {
     go(60);
     const uint64_t b = zone_is(VIEW, "b.test.").id;
     conf(RC "replicate \"two\" { " UP " };\nzone \"a.test\" { type master; };");
-    UNTIL(D.lists == 4);
+    UNTIL(D.lists == lists + 2);
     t = sub_named("two");
     go(200);
     CHECK(D.nsub == 1 && zone_is(VIEW, "b.test.").id == b && served("own.test.", 7) && served("d.test.", 51));
@@ -1193,7 +1433,7 @@ static void names(void) {
     /* no feed in the view: its zones go with the reload */
     conf(RC "zone \"a.test\" { type master; };");
     CHECK(!zone_is(VIEW, "b.test.").in && !zone_is(VIEW, "d.test.").in && zone_is(VIEW, "a.test.").in);
-    UNTIL(D.lists == 5 && D.nsub == 0);
+    UNTIL(D.lists == lists + 3 && D.nsub == 0);
 }
 
 /* Two views, and a karidns-ctrl that ends and is started again: everything is said to the new one, and nothing goes meanwhile */
@@ -1209,7 +1449,8 @@ static void restarts(void) {
     conf(RC TWO);
     UNTIL(D.nsub == 2);
     csub_t *s = sub_named("one"), *t = sub_named("two");
-    CHECK(s->num == 3 && t->num == 4);
+    CHECK(t->num == s->num + 1);
+    const uint32_t num = s->num;
     s->from = &U[0];
     t->from = &U[1];
     has(&U[0], "b.test.", 3, 20000, NULL);       /* (it takes more than one DATA) */
@@ -1228,7 +1469,7 @@ static void restarts(void) {
         new_ctrl();
         CHECK(zone_is("in", "b.test.").data && zone_is("out", "c.test.").data);
         s = sub_named("one");
-        CHECK(D.nsub == 2 && s->num == 3);
+        CHECK(D.nsub == 2 && s->num == num);
     }
     UNTIL(s->states == 1);
     root(s);
@@ -1691,6 +1932,8 @@ static unsigned records(char kind) {             /* of the store: 'r' copies, 's
     store_read_unlock();
     return n;
 }
+/* a time that went through a moment and back: seconds are rounded so that nothing gets younger */
+static bool at_time(time_t is, time_t t) { return is <= t && is >= t - 4; }
 static time_t sub_time(const char *feed) {
     xfr_state_t s = { 0 };
     char k[XFR_KEY_MAX + 1];
@@ -1720,7 +1963,7 @@ static void life_first(void) {                   /* three zones come, are stored
     xfr_repl_copy_t c;
     CHECK(copy_of("b.test.", &c) && c.last_ok == 5000);
     const time_t t = sub_time("one");
-    usleep(1100000);                             /* (the record has seconds) */
+    usleep(2200000);                             /* (the record has seconds, rounded) */
     fresh(s);
     UNTIL(sub_time("one") > t);
     /* a zone that goes, and the delete fails: it is gone here, and its copy with the next pass */
@@ -1838,7 +2081,7 @@ static void life_not_held(void) {
         has(&U[0], "w1.test.", 2 + (uint32_t)i, 1, NULL);
         manifest(&U[0]);
         root(s);                                 /* (which asks for a pass) */
-        UNTIL(sub_time("two") == atomic_load(&t_now));
+        UNTIL(at_time(sub_time("two"), atomic_load(&t_now)));
     }
 }
 static void life_local(void) {                   /* the configuration has one of the names now: its copy goes */
@@ -1898,7 +2141,7 @@ static void life_useful(void) {
     has(&U[0], "big.test.", 7, 50, NULL);
     manifest(&U[0]);
     root(s);
-    UNTIL(stored("big.test.", 7, false) && sub_time("one") == 10000 && records('r') == 1);
+    UNTIL(stored("big.test.", 7, false) && at_time(sub_time("one"), 10000) && records('r') == 1);
     CHECK(status_has("big.test.", "Store: copy serial 7") && !status_has("big.test.", "the feed has"));
 }
 static void life_useless(void) {
@@ -1914,15 +2157,17 @@ static void life_useless(void) {
     root(s);
     UNTIL(in_force(s) && D.done[CTL_KCA_REFUSED] == 1);
     fresh(s);
-    UNTIL(sub_time("one") == 10100);
+    UNTIL(at_time(sub_time("one"), 10100));
     xfr_repl_copy_t c;
-    CHECK(copy_of("big.test.", &c) && c.image && c.useless && c.still && c.serial == 7 && c.last_ok == 10000);
+    CHECK(copy_of("big.test.", &c) && c.image && c.useless && c.still && c.serial == 7 && at_time(c.last_ok, 10000));
 }
 static void life_useful_again(void) {
     atomic_store(&t_now, 10200);
     life_limit(1000, ONE);
-    CHECK(served("big.test.", 7) && zone_is(VIEW, "big.test.").ok == 10000 && status_has("big.test.", "the feed has not said yet since the start whether this is its version"));
+    CHECK(served("big.test.", 7) && at_time(zone_is(VIEW, "big.test.").ok, 10000) && status_has("big.test.", "the feed has not said yet since the start whether this is its version"));
     csub_t *const s = upstream();
+    UNTIL(s->states && about(s->state_age, 100));      /* (no manifest is in force, and what is here is so old) */
+    CHECK(ctl_is_zero(s->state, 48));
     U[0].n = 0;
     has(&U[0], "big.test.", 9, 70, NULL);
     manifest(&U[0]);
@@ -1941,13 +2186,13 @@ static void life_replaced(void) {
     has(&U[0], "big.test.", 7, 5, NULL);         /* (the serial of the copy, another content) */
     manifest(&U[0]);
     root(s);
-    UNTIL(served("big.test.", 7) && stored("big.test.", 7, false) && sub_time("one") == 10300);
+    UNTIL(served("big.test.", 7) && stored("big.test.", 7, false) && at_time(sub_time("one"), 10300));
     CHECK(status_has("big.test.", "Store: copy serial 7") && !status_has("big.test.", "the feed has"));
 }
 static void life_replaced_after(void) {
     atomic_store(&t_now, 10400);
     life_limit(20, ONE);
-    CHECK(served("big.test.", 7) && zone_is(VIEW, "big.test.").ok == 10300 && logged("store.damaged") == 0);
+    CHECK(served("big.test.", 7) && at_time(zone_is(VIEW, "big.test.").ok, 10300) && logged("store.damaged") == 0);
 }
 static void life_useless_goes(void) {            /* the copy cannot be used, and the feed goes from the configuration: with another feed that does not have the zone, and at once when there is none */
     life_limit(4, "replicate \"two\" { " UP " };\n");
@@ -1958,6 +2203,45 @@ static void life_useless_goes(void) {            /* the copy cannot be used, and
     root(s);
     UNTIL(in_force(s) && !zone_is(VIEW, "big.test.").in && records('r') == 0);
 }
+/* A zone that is older than its feed: its copy has its own time, not that of the feed.  And the times of a clock that was a month too far go away with it, also those on the disk */
+static void life_listed(void) {
+    life_limit(1000, ONE);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    g_zone.age = 7000;
+    has(&U[0], "l1.test.", 1, 1, NULL);
+    has(&U[0], "l2.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    g_age = CTL_AGE_NONE;
+    root(s);
+    UNTIL(in_force(s) && served("l1.test.", 1) && served("l2.test.", 1));
+    older("l1.test.", 6000);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh(s);
+    xfr_repl_copy_t c;
+    UNTIL(stored("l1.test.", 1, true) && stored("l2.test.", 1, false) && about(time(NULL) - sub_time("one"), 0) && copy_of("l1.test.", &c) && about(time(NULL) - c.last_ok, 6000));
+    const time_t right = time(NULL);
+    atomic_store(&t_moved, 2000);
+    atomic_store(&t_now, right + 30 * 86400);
+    has(&U[0], "l3.test.", 1, 1, NULL);          /* (stored by the wrong clock) */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("l3.test.", 1) && stored("l3.test.", 1, false));
+    UNTIL(sub_time("one") > right + 86400);
+    atomic_store(&t_now, 0);
+    UNTIL(sub_time("one") <= time(NULL) && copy_of("l3.test.", &c) && c.last_ok <= time(NULL) && copy_of("l1.test.", &c) && about(time(NULL) - c.last_ok, 6000));
+    CHECK(about(is_old("l1.test."), 6000) && about(is_old("l3.test."), 7000));
+}
+static void life_listed_after(void) {
+    life_limit(1000, ONE);
+    CHECK(served("l1.test.", 1) && about(is_old("l1.test."), 6000) && about(is_old("l2.test."), 0) && !expired("l3.test."));
+    csub_t *const s = upstream();
+    U[0].n = 0;                                  /* (the store is as the next life wants it) */
+    has(&U[0], "big.test.", 7, 5, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && records('r') == 1 && stored("big.test.", 7, false));
+}
 static void life_none(void) {                    /* no feed is taken any more: nothing of them stays in the store */
     life(RS "zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n");
     UNTIL(records('r') == 0 && records('s') == 0);
@@ -1966,7 +2250,7 @@ static void life_none(void) {                    /* no feed is taken any more: n
 static void stores(void) {
     static const struct { const char *name; void (*fn)(void); } LIFE[] = { { "first", life_first }, { "second", life_second }, { "third", life_third }, { "local", life_local }, { "damaged", life_damaged },
                                                                               { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
-                                                                              { "none", life_none }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
+                                                                              { "none", life_none }, { "listed", life_listed }, { "listed, after that", life_listed_after }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
                                                                               { "after that", life_replaced_after }, { "useless and gone", life_useless_goes } };
     t_template(t_dir, sizeof(t_dir), "repl_sub_store");
     CHECK(mkdtemp(t_dir));
@@ -2010,11 +2294,11 @@ static void crash_scene(void) {
     manifest(&U[1]);
     root(one);
     root(two);
-    UNTIL(stored("a.test.", 1, false) && stored("b.test.", 1, false) && stored("c.test.", 1, false) && stored("d.test.", 1, false) && sub_time("one") == 1000);
+    UNTIL(stored("a.test.", 1, false) && stored("b.test.", 1, false) && stored("c.test.", 1, false) && stored("d.test.", 1, false) && at_time(sub_time("one"), 1000));
     atomic_store(&t_now, 2000);
     fresh(one);
     fresh(two);
-    UNTIL(sub_time("one") == 2000 && sub_time("two") == 2000);
+    UNTIL(at_time(sub_time("one"), 2000) && at_time(sub_time("two"), 2000));
     *uz(&U[1], "b.test.") = *uz(&U[0], "b.test.");
     manifest(&U[1]);
     has_not(&U[0], "b.test.");
@@ -2026,13 +2310,13 @@ static void crash_scene(void) {
     UNTIL(in_force(two));
     root(one);
     UNTIL(in_force(one) && served("a.test.", 2) && !zone_is(VIEW, "c.test.").in);
-    UNTIL(stored("a.test.", 2, false) && stored("b.test.", 1, false) && sub_time("one") == 3000 && sub_time("two") == 3000);
+    UNTIL(stored("a.test.", 2, false) && stored("b.test.", 1, false) && at_time(sub_time("one"), 3000) && at_time(sub_time("two"), 3000));
     atomic_store(&t_now, 4000);
     fresh(one);
     fresh(two);
-    UNTIL(sub_time("one") == 4000 && sub_time("two") == 4000 && records('r') == 3 && records('s') == 2);
+    UNTIL(at_time(sub_time("one"), 4000) && at_time(sub_time("two"), 4000) && records('r') == 3 && records('s') == 2);
 }
-static bool between(const is_t *z, uint32_t serial, time_t from, time_t to) { return z->in && z->data && z->serial == serial && z->ok >= from && z->ok <= to; }
+static bool between(const is_t *z, uint32_t serial, time_t from, time_t to) { return z->in && z->data && z->serial == serial && z->ok >= from - 4 && z->ok <= to; }
 static void crash_after(void) {
     life(BOTH);
     const is_t a = zone_is(VIEW, "a.test."), b = zone_is(VIEW, "b.test."), c = zone_is(VIEW, "c.test.");
@@ -2040,10 +2324,10 @@ static void crash_after(void) {
     CHECK(!b.in || between(&b, 1, 1000, 4000));
     CHECK(!c.in || between(&c, 1, 1000, 2000));
     /* how far the last life was: what was there once is there, and what has come later is not gone.  The feeds have their time last */
-    if (sub_time("one") >= 2000) CHECK(a.in && b.in);
-    if (sub_time("one") >= 3000) CHECK(!c.in);
-    if (sub_time("one") >= 3000 && sub_time("two") >= 3000) CHECK(b.ok >= 3000);
-    if (sub_time("one") == 4000) CHECK(a.serial == 2 && a.ok == 4000);
+    if (sub_time("one") >= 2000 - 4) CHECK(a.in && b.in);
+    if (sub_time("one") >= 3000 - 4) CHECK(!c.in);
+    if (sub_time("one") >= 3000 - 4 && sub_time("two") >= 3000 - 4) CHECK(b.ok >= 3000 - 4);
+    if (at_time(sub_time("one"), 4000)) CHECK(a.serial == 2 && at_time(a.ok, 4000));
 }
 static int in_child(void (*fn)(void), int stop) {
     int st;
@@ -2098,6 +2382,7 @@ int main(void) {
     RUN(long_name);
     RUN(changes);
     RUN(times);
+    RUN(ages);
     RUN(names);
     RUN(restarts);
     RUN(hostile);
