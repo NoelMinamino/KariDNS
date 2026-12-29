@@ -2415,6 +2415,11 @@ first. What is not taken for that reason is in the log
 (\fBctrl.feed.refused\fR), and comes when the name is free. A zone whose name
 has more than 255 characters when it is written out (an octet that is no letter,
 digit or hyphen can take four, as in \fB\e001\fR) is not taken either.
+.IP \(bu 2
+\fBThe whole zone, or the difference.\fR When this server holds the version
+before, the upstream sends only what has changed, as long as that is less than
+half of the zone and than 1 MiB; else the whole zone. The result is the same: it
+is taken only when it has the content id that the list of the feed names.
 .PP
 \fBWhen a zone goes.\fR Only when the feed says so: a whole list of its zones
 has come, every part of it has the right hash, and the zone is not in it. There
@@ -2424,13 +2429,39 @@ come back the same way when the feed has them again (10,000 small ones in a few
 seconds, and up to 30 s more when the upstream was started again). Nothing else
 takes a zone away: not an upstream that is down or does not know this server any
 more, not a transfer that breaks off, not a restart of anything. Then a zone
-stays until it \fBexpires\fR, which is the time in its SOA after the upstream
-has last said that this version is the present one; it says so twice a
-minute. All upstreams of a feed have to give the same zones: when the next one
-is used, its list holds. A zone that is to go from one feed into another has to
-be in both for a minute: taken out of the one and put into the other by one
-reload, it is missing here for a moment, because the lists come one after the
-other.
+stays until it \fBexpires\fR, which is the time in its SOA after this version
+was last known to be the present one \fBwhere the zone begins\fR; a healthy
+upstream says so twice a minute. All upstreams of a feed have to give the same
+zones: when the next one is used, its list holds. A zone that is to go from one
+feed into another has to be in both for a minute: taken out of the one and put
+into the other by one reload, it is missing here for a moment, because the lists
+come one after the other.
+.PP
+\fBThe age of a zone\fR is that of the primary, however many servers are in
+between. An upstream that takes the feed itself says how long ago it has heard
+of the server where the zones begin, and this server counts on from there. So
+when the primary is gone, every server on the way lets the zones expire at the
+same time, not one after the other, and a server that has lost the primary
+cannot keep them alive by asking others that have lost it too. A new list, a
+zone that arrives, and a restart make no zone younger. \fBkarictl zonestatus\fR
+has the time (\fBLast\-refresh\fR, \fBExpires\fR).
+.PP
+\fBAn upstream names a zone and has no version of it\fR (its file is broken
+there, it has expired there, or something else has the name on that server): the
+zone stays here with the version that it has, nobody confirms it, and it
+expires. The log says that (\fBctrl.feed.unavailable\fR), \fBkarictl
+replstatus\fR has the number of these zones and the first one that expires. A
+second upstream does not help, because a feed comes from one upstream at a time.
+.PP
+\fBA wrong clock.\fR While the server runs, the age is counted by a clock that
+nobody can set: when the time of the host is set forward or back, by a month
+too, no zone expires for that reason, and none lives longer. Only a start needs
+the right time, because the age of the stored copies is the time of the host
+when they were last confirmed. A host that starts with a clock that is behind
+takes them for younger than they are, at most for just confirmed; with one that
+is ahead they are older, or expired, until the upstream answers, as a rule
+within seconds. So let the time be set before \fBkaridns\fR starts (\fBntpd
+\-g\fR, or \fBntpd_sync_on_start=YES\fR on FreeBSD).
 .PP
 \fBA \fBzone\fB block that goes, and a \fBreplicate\fB that goes,\fR while the
 view still takes a feed: the zones are \fBheld over\fR. They answer as before,

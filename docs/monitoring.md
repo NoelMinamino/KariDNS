@@ -97,6 +97,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `ctrl.feed.refused` | W | today | a zone of a feed is over a limit here, or something else has its name. Raise the limit, or take one of the two out | - |
 | `ctrl.feed.room` | E | today | the zones of a feed stay as they are: no memory, or more than 1,000,000 zones. Memory, a smaller feed | - |
 | `ctrl.feed.serial` | W | today | a zone changed at the upstream without a greater serial: the secondaries of this server do not see it. Raise the serial there | - |
+| `ctrl.feed.unavailable` | W | today | zones of a feed are answered here, and the upstream has no version of them any more: they end when they expire. `karictl replstatus` has the first one. Repair the zone at the upstream | - |
 | `ctrl.feed.wrong` | W | today | what came for a feed was not what its id says, and was not used. If it repeats, take the upstream out and look at it | - |
 | `ctrl.flood` | W | repeat | the remote control port is flooded. Packet filter | - |
 | `ctrl.selftest` | C | today | OpenSSL too old or damaged: no remote control | - |

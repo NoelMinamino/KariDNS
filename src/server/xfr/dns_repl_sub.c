@@ -59,6 +59,34 @@ static struct {
   link_said_t l[CTL_KCA_SUBS];             /* in the places of S; view NULL: nothing */
 } UP = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
+/* What karictl replstatus says of the feeds: the thread writes it down once a second */
+static struct {
+  pthread_mutex_t mu;
+  size_t n;
+  repl_status_t s[CTL_KCA_SUBS];           /* in the order of the configuration */
+} ST = { .mu = PTHREAD_MUTEX_INITIALIZER };
+_Static_assert(REPL_STATUS_MAX == CTL_KCA_SUBS, "every feed has room in the status");
+
+size_t repl_sub_status(repl_status_t out[REPL_STATUS_MAX]) {
+  pthread_mutex_lock(&ST.mu);
+  const size_t n = ST.n;
+  memcpy(out, ST.s, n * sizeof(*out));
+  pthread_mutex_unlock(&ST.mu);
+  return n;
+}
+
+/* Does the list of its feed name the zone without a version? */
+static bool zone_away(const zone_db_entry_t *e, const char *view, const char *feed) {
+  uint8_t w[CTL_KCA_NAME_MAX];
+  repl_relay_t r;
+  krm_entry_t m;
+  if (!repl_relay_get(view, feed, &r)) return false;
+  const long n = write_uncompressed_name_ext(w, 0, sizeof(w), e->domain, true);
+  const bool away = n > 0 && repl_manifest_find(r.manifest, w, (size_t)n, &m) == 1 && m.state == KRM_UNAVAILABLE;
+  repl_relay_drop(&r);
+  return away;
+}
+
 size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   const char *const feed = atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire), *const view = zone_vname(e);
   link_said_t l = { 0 };
@@ -70,6 +98,8 @@ size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   else if (!l.view) n = snprintf(out, cap, "Feed: '%s'\n", feed);
   else if (l.in_use) n = snprintf(out, cap, "Feed: '%s', from upstream '%s'%s%s\n", feed, l.up, strcmp(l.text, "in use") == 0 ? "" : "; ", strcmp(l.text, "in use") == 0 ? "" : l.text);
   else n = snprintf(out, cap, "Feed: '%s', nothing comes from upstream '%s' now: %s\n", feed, l.up, l.text);
+  if (feed && zone_away(e, view, feed) && n > 0 && (size_t)n < cap)
+    n += snprintf(out + n, cap - (size_t)n, "Upstream: it names the zone and has no version of it now, so nobody confirms this one\n");
   if (dbreg_own_zone(view, e->domain, false) == DBREG_OWN_KNOWN && n > 0 && (size_t)n < cap)
     n += snprintf(out + n, cap - (size_t)n, "Database: it has a zone of this name too, and no version yet that can be served\n");
   return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
@@ -98,11 +128,6 @@ void repl_relay_drop(repl_relay_t *r) {
   repl_manifest_free((repl_manifest_t *)(uintptr_t)r->manifest);
   memset(r, 0, sizeof(*r));
 }
-size_t repl_sub_status(repl_status_t out[REPL_STATUS_MAX]) {
-  (void)out;
-  return 0;
-}
-
 static void ends_close(int in, int out) {
   if (in >= 0) close(in);
   if (out >= 0) close(out);
@@ -158,6 +183,7 @@ typedef struct zone {
   uint8_t owner;                           /* its place in S */
   uint8_t to;                              /* view_look(): the place that has it next */
   uint8_t wait, tries;
+  bool away;                               /* the manifest in force of its owner names it without a version */
   bool hashed;                             /* it is in the slots of Z */
   bool dead;                               /* it is not served any more, and only here because it waits or because of its need */
   const know_t k;                          /* (const: the compiler lets nothing but know_put() write it) */
@@ -176,6 +202,16 @@ typedef struct {
   bool has;                                /* it has named the version that is held: a difference may come */
   uint8_t id[CTL_KCA_ID];
 } need_t;
+
+/* What a walk over the zones of a feed has found, for its status.  Not made again before something of it can be another one (turn), nor before 20 times as long as it took */
+typedef struct {
+  uint64_t turn, nobody;                   /* sub_t.turn of the feed, and of those that are held over, that it is of */
+  int64_t at;                              /* the next one is not before then */
+  size_t missing, ruled, away, held;       /* ruled: of the missing ones, those that a rule of this server refuses */
+  time_t expires, away_expires;            /* the first one of all, and of those that are away; 0: none does */
+  char first[256], miss[256], gone[256];   /* the names of the first one that expires, of one that is missing (one that a rule refuses, when there is one), and of the first of those that are away */
+} walk_t;
+#define WALK_AGAIN UINT64_MAX              /* walk_t.turn: something is another one that `turn` does not say */
 
 #define TIME_FIX 4                         /* an entry of TIMES: the name, and its age */
 /* What karidns-ctrl sends of a sub at the moment */
@@ -227,6 +263,8 @@ typedef struct {
   time_t said;                             /* `when` by the clock of the wall: the time in the stored record of the feed.  0: no FRESH has come since the start */
   time_t pass_said, written;               /* when the pass began; what the record has */
   size_t clash, odd;                       /* names of it that something else has here, and that no zone can have here */
+  char clash_is[300];                      /* the first of them, and what has it */
+  walk_t walk;
   zone_t *zones;
   size_t nzones;
   zone_t *due, **due_end, *later;
@@ -305,7 +343,7 @@ static int64_t again(unsigned *tries) {
 
 /* ---- the log: one line for each kind, with their number and the first one as an example ---- */
 
-enum { N_GONE, N_WRONG, N_REFUSED, N_SERIAL, N_CLASH, N_MANY, N_MEMORY, N_DOWN, N_UP, NOTES };
+enum { N_GONE, N_WRONG, N_REFUSED, N_SERIAL, N_CLASH, N_MANY, N_MEMORY, N_DOWN, N_UP, N_AWAY, NOTES };
 static struct {
   uint64_t n;
   int64_t said;
@@ -334,6 +372,9 @@ static void note_say(int kind, unsigned long long n, const char *example) {
     case N_CLASH: syslog(LOG_WARNING, "[CTRL] (ctrl.feed.refused) zones of feeds of other servers are not taken, because something else has the name here: %llu, for example %s", n, example); break;
     case N_SERIAL:
       syslog(LOG_WARNING, "[CTRL] (ctrl.feed.serial) zones of other servers changed without a greater serial: the secondaries of this server do not see that: %llu, for example %s", n, example);
+      break;
+    case N_AWAY:
+      syslog(LOG_WARNING, "[CTRL] (ctrl.feed.unavailable) zones that are served from feeds of other servers have no version at the upstream any more; they stay until they expire: %llu, for example %s", n, example);
       break;
     case N_MANY:
       syslog(LOG_ERR, "[CTRL] (ctrl.feed.room) feeds of other servers stay as they are, because the server would have more than 1000000 of their zones: %llu, for example %s", n, example);
@@ -466,8 +507,9 @@ static void zone_link(zone_t *z, unsigned owner) {
   if (s->zones) s->zones->prev = z;
   s->zones = z;
   s->nzones++;
+  s->turn = moment();
   Z.live++;
-  z->dead = false;
+  z->dead = z->away = false;
   if (owner == NOBODY) z->over = moment();
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
@@ -987,6 +1029,7 @@ static void zone_refused(sub_t *s, const uint8_t *id, const char *why) {
   note(N_REFUSED, 1, "%s of feed '%s': %s", z->name, s->feed, why);
   z->refused = ctl_get64(id);
   z->refused_gen = T.gen;
+  s->walk.turn = WALK_AGAIN;
   object_done(s, CTL_KCA_REFUSED, AFTER_OK);
 }
 
@@ -1642,6 +1685,7 @@ static void look_done(look_t *k) {
   for (unsigned i = 0; i < T.n; i++) {
     const unsigned p = T.order[i];
     if (S[p].view != k->view) continue;
+    if (k->clash[p].n) snprintf(S[p].clash_is, sizeof(S[p].clash_is), "%.255s, which %s has", k->clash[p].name, HOLDER[k->clash[p].holder]);
     if (k->clash[p].n > S[p].clash) note(N_CLASH, k->clash[p].n, "%s of feed '%s' (view '%s'), which %s has", k->clash[p].name, S[p].feed, k->view, HOLDER[k->clash[p].holder]);
     S[p].clash = k->clash[p].n;
     if (k->odd[p] > S[p].odd) note(N_REFUSED, k->odd[p], "%s of feed '%s' (view '%s'): the name has more than 255 characters when it is written out", k->odd_name, S[p].feed, k->view);
@@ -1677,9 +1721,12 @@ static void look_done(look_t *k) {
 static void sub_match(sub_t *s) {
   krm_entry_t e;
   for (zone_t *z = s->zones; z; z = z->next) {
-    const bool there = zone_listed(z, s, &e) && e.state == KRM_PRESENT;
+    const bool listed = zone_listed(z, s, &e), there = listed && e.state == KRM_PRESENT, away = listed && !there;
     rcu_aux_read_lock();
     zone_db_entry_t *const en = zone_entry(z);
+    const zone_version_t *const v = en && away && !z->away ? atomic_load_explicit(&en->rcu.active, memory_order_acquire) : NULL;
+    if (v && v->image && v->image->n_rrs > 0) note(N_AWAY, 1, "%s of feed '%s' (view '%s')", z->name, s->feed, s->view);
+    z->away = away;
     const know_t k = know(z, en);
     const bool ok = there && k.known && memcmp(k.held, e.id, KRS_ID_LEN) == 0;
     if (en) entry_is(en, ok ? REPLICA_IS_ITS : REPLICA_IS_OLD);
@@ -1774,7 +1821,11 @@ static void clock_look(void) {
       know_set(z, k);
     }
   }
-  for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].said) S[T.order[i]].said = ctl_when_wall(dns_mono_ms(), S[T.order[i]].when, time(NULL));
+  for (unsigned i = 0; i < T.n; i++) {
+    sub_t *const s = &S[T.order[i]];
+    if (s->said) s->said = ctl_when_wall(dns_mono_ms(), s->when, time(NULL));
+    s->walk.turn = WALK_AGAIN;
+  }
   P.want = true;
 }
 
@@ -1815,6 +1866,107 @@ static void sub_apply(sub_t *s, int64_t now) {
   s->heard = false;                        /* (it confirms nothing: FRESH does, which comes directly after the STATE) */
   spoke(s);
   P.want = true;
+}
+
+/* ---- the status ---- */
+
+/* The one that expires first */
+static void walk_first(time_t *first, char name[256], time_t end, const zone_t *z) {
+  if (!end || (*first && *first <= end)) return;
+  *first = end;
+  snprintf(name, 256, "%s", z->name);
+}
+
+static void status_walk(sub_t *s) {
+  walk_t *const w = &s->walk;
+  const int64_t t0 = dns_mono_ms();
+  const uint64_t nobody = S[NOBODY].turn;
+  if (t0 < w->at || (w->turn == s->turn && w->nobody == nobody)) return;
+  *w = (walk_t){ .turn = s->turn, .nobody = nobody };
+  for (const zone_t *z = s->zones; z; z = z->next) {
+    const bool ruled = z->refused && z->refused_gen == T.gen, missing = s->now && !z->k.ok && !z->away;
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = zone_entry(z);
+    const time_t end = e ? zone_expire_deadline(e) : 0;
+    rcu_aux_read_unlock();
+    walk_first(&w->expires, w->first, end, z);
+    if (z->away) walk_first(&w->away_expires, w->gone, end, z);
+    if (z->away && !w->gone[0]) snprintf(w->gone, sizeof(w->gone), "%s", z->name);
+    if (missing && (!w->missing || (ruled && !w->ruled))) snprintf(w->miss, sizeof(w->miss), "%s", z->name);
+    w->away += z->away;
+    w->missing += missing;
+    w->ruled += missing && ruled;
+  }
+  for (const zone_t *z = S[NOBODY].zones; z; z = z->next) w->held += z->view == s->view;
+  const int64_t t1 = dns_mono_ms();
+  w->at = t1 + 20 * (t1 - t0);
+}
+
+__attribute__((format(printf, 2, 3))) static void why_add(repl_status_t *o, const char *fmt, ...) {
+  const size_t n = strlen(o->why);
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(o->why + n, sizeof(o->why) - n, fmt, ap);
+  va_end(ap);
+}
+static const char *utc(time_t t, char out[32]) {
+  struct tm tm;
+  if (!gmtime_r(&t, &tm) || !strftime(out, 32, "%Y-%m-%d %H:%M:%S UTC", &tm)) snprintf(out, 32, "?");
+  return out;
+}
+
+static void status_of(const sub_t *s, repl_status_t *o) {
+  const link_said_t *const l = &UP.l[s - S];      /* (nobody else writes it) */
+  const walk_t *const w = &s->walk;
+  const bool link = l->view != NULL, off = link && !l->in_use;
+  char t[32];
+  *o = (repl_status_t){ .zones = s->now ? repl_manifest_count(s->now) : 0, .missing = w->missing, .unavailable = w->away, .refused = s->clash + s->odd, .held = w->held, .age = sub_age(s),
+                        .nup = (uint8_t)s->nup, .expires = w->expires };
+  snprintf(o->view, sizeof(o->view), "%s", s->view);
+  snprintf(o->feed, sizeof(o->feed), "%s", s->feed);
+  snprintf(o->first, sizeof(o->first), "%s", w->first);
+  for (int i = 0; i < s->nup && link; i++) if (strcmp(s->up[i], l->up) == 0) o->up = (uint8_t)(i + 1);
+  if (o->up) snprintf(o->upstream, sizeof(o->upstream), "%s", l->up);
+  if (!s->now) {
+    o->state = REPL_ST_NO_LIST;
+    if (off) why_add(o, "nothing comes from '%s': %s", l->up, l->text);
+    else why_add(o, link ? "it is being fetched" : "no upstream has answered since the start");
+  } else if (s->when == CTL_WHEN_NEVER) {
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "it has come and is not confirmed yet");
+  } else if (o->age > (off ? REPL_SUB_OFF_S : REPL_SUB_STALE_S)) {
+    o->state = REPL_ST_STALE;
+    why_add(o, "not confirmed since %s", utc(ctl_when_wall(dns_mono_ms(), s->when, time(NULL)), t));
+    if (off) why_add(o, ", nothing comes from '%s': %s", l->up, l->text);
+    else if (L.in < 0 || !link) why_add(o, ", karidns-ctrl does not run");
+    else why_add(o, ", '%s' does not reach the server where the zones begin", l->up);
+  } else if (w->missing || w->away) {
+    o->state = REPL_ST_BEHIND;
+    if (w->missing) why_add(o, w->ruled ? "a rule of this server refuses %s" : "%s has not come yet", w->miss);
+    if (w->missing && off) why_add(o, ", '%s': %s", l->up, l->text);      /* (it can lack a zone and be there all the same) */
+  } else if (s->pend || s->cand) {
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "a newer list is being fetched");
+  } else if (s->clash || s->odd) {
+    o->state = REPL_ST_REFUSED;
+    if (s->clash) why_add(o, "for example %s", s->clash_is);
+    else why_add(o, "a name has more than 255 characters when it is written out");
+  }
+  if (w->away) why_add(o, "%s%s has no version at the upstream", o->why[0] ? "; " : "", w->gone);
+  if (w->away_expires) why_add(o, " and expires %s", utc(w->away_expires, t));
+  for (char *p = o->why; *p; p++) if (*p < 0x20 || *p > 0x7e) *p = '?';      /* (the text of LINK is what karidns-ctrl says) */
+}
+
+static void status_look(void) {
+  static repl_status_t st[CTL_KCA_SUBS];
+  for (unsigned i = 0; i < T.n; i++) {
+    status_walk(&S[T.order[i]]);
+    status_of(&S[T.order[i]], &st[i]);
+  }
+  pthread_mutex_lock(&ST.mu);
+  memcpy(ST.s, st, T.n * sizeof(*st));
+  ST.n = T.n;
+  pthread_mutex_unlock(&ST.mu);
 }
 
 /* ---- what is asked for ---- */
@@ -2031,11 +2183,13 @@ static void work(int64_t *tick) {
   if (now >= *tick) {
     clock_look();
     unread_look(now);
+    status_look();
     notes_say(now);
     *tick = now + REPL_SUB_TICK_MS;
   }
   for (unsigned i = 0; i < T.n; i++) {
     sub_t *const s = &S[T.order[i]];
+    if (!s->fresh && s->when < s->shown) s->turn = moment();      /* (a manifest that is new here can be one that was confirmed earlier) */
     if (!s->fresh) s->shown = s->when;
     relay_show(s);
   }

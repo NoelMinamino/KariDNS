@@ -50,6 +50,8 @@ static atomic_int t_pass = 300;
 #define REPL_SUB_PASS_MS atomic_load(&t_pass)
 static atomic_int t_moved = 2000000000;          /* (most tests set a clock of the wall that stands still) */
 #define REPL_SUB_MOVED_MS atomic_load(&t_moved)
+#define REPL_SUB_STALE_S 300
+#define REPL_SUB_OFF_S 3
 static _Atomic size_t t_most = 1000000;
 #define REPL_SUB_ZONES_MAX atomic_load(&t_most)
 static atomic_int t_young = 600000;
@@ -586,12 +588,23 @@ static void one_zone(void) {
     UNTIL(s->states == 1);
     repl_relay_t r;
     CHECK(ctl_is_zero(s->state, 48) && !zone_is(VIEW, "a.test.").in && !repl_relay_get(VIEW, "one", &r) && !r.manifest);      /* (no manifest: nobody may be told anything) */
+    static repl_status_t st[REPL_STATUS_MAX];
+    UNTIL(repl_sub_status(st) == 1 && st[0].state == REPL_ST_NO_LIST && strcmp(st[0].why, "no upstream has answered since the start") == 0);
+    CHECK(strcmp(st[0].feed, "one") == 0 && st[0].age == CTL_AGE_NONE && st[0].zones == 0 && st[0].up == 0 && st[0].nup == 2);
+    FRAME(ctl_kca_put_link(f_, s->num, 1, 0, "no session"));
+    UNTIL(repl_sub_status(st) == 1 && strcmp(st[0].why, "nothing comes from 'ns2': no session") == 0 && st[0].state == REPL_ST_NO_LIST && st[0].up == 2);
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
+    UNTIL(repl_sub_status(st) == 1 && strcmp(st[0].why, "it is being fetched") == 0 && strcmp(st[0].upstream, "ns1") == 0);
     s->from = &U[0];
     has(&U[0], "a.test.", 5, 3, NULL);
     uz(&U[0], "lost.test.")->in = true;          /* (without data) */
     manifest(&U[0]);
+    g_age = CTL_AGE_NONE;
     root(s);
     UNTIL(in_force(s) && served("a.test.", 5));
+    UNTIL(repl_sub_status(st) == 1 && st[0].state == REPL_ST_BEHIND && strncmp(st[0].why, "it has come and is not confirmed yet", 36) == 0 && st[0].age == CTL_AGE_NONE);
+    g_age = 0;
+    fresh(s);
     const is_t a = zone_is(VIEW, "a.test."), l = zone_is(VIEW, "lost.test.");
     CHECK(a.none && a.expire == 86400 && time(NULL) - a.ok <= 5 && l.in && !l.data && l.source == ZONE_SRC_REPLICA);
     go(100);
@@ -1754,6 +1767,144 @@ static void relay(void) {
     CHECK(g_relay.same > 5 && g_relay.news > 5);
 }
 
+/* What karictl replstatus says */
+static repl_status_t g_st;
+static bool status_is(const char *feed, repl_status_state_t state, const char *why) {
+    static repl_status_t all[REPL_STATUS_MAX];
+    const size_t n = repl_sub_status(all);
+    for (size_t i = 0; i < n; i++) if (strcmp(all[i].feed, feed) == 0 && strcmp(all[i].view, VIEW) == 0) g_st = all[i];
+    return strcmp(g_st.feed, feed) == 0 && g_st.state == state && strstr(g_st.why, why) && (why[0] || !g_st.why[0]);
+}
+#define STATUS(state_, why_) do { \
+        const int64_t end_ = dns_mono_ms() + 20000; \
+        while (!status_is("one", state_, why_) && dns_mono_ms() < end_) go(20); \
+        if (!status_is("one", state_, why_)) printf("state %d: %s\n", (int)g_st.state, g_st.why); \
+        CHECK(status_is("one", state_, why_)); \
+    } while (0)
+static bool zonestatus_has(const char *zone, const char *what) {
+    char t[1000] = "";
+    rcu_aux_read_lock();
+    (void)repl_sub_zonestatus(snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone), t, sizeof(t));
+    rcu_aux_read_unlock();
+    return strstr(t, what) != NULL;
+}
+static void status(void) {
+    csub_t *const s = sub_named("one");
+    char t[40];
+    g_age = 0;
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
+    has(&U[0], "s1.test.", 1, 1, NULL);
+    g_zone.age = 5000;                           /* (the first one that expires) */
+    has(&U[0], "s2.test.", 1, 1, NULL);
+    bool away[ZONES];                            /* (the names without a version that other tests have left there) */
+    for (int i = 0; i < U[0].n; i++) if ((away[i] = U[0].z[i].in && !U[0].z[i].there)) U[0].z[i].in = false;
+    const int naway = U[0].n;
+    uz(&U[0], "lost.test.")->in = true;
+    manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "s2.test.";
+    root(s);
+    UNTIL(in_force(s) && served("s1.test.", 1));
+    STATUS(REPL_ST_BEHIND, "s2.test. has not come yet");
+    CHECK(g_st.missing == 1 && g_st.zones >= 3 && g_st.up == 1 && g_st.nup == 1 && strcmp(g_st.upstream, "ns1") == 0 && g_st.age < 60 && g_st.unavailable == 1 && g_st.held == 0);
+    CHECK(strstr(g_st.why, "; lost.test. has no version at the upstream") && !strstr(g_st.why, "expires"));      /* (it never had data here) */
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 0, "it does not give a zone"));
+    fresh(s);
+    STATUS(REPL_ST_BEHIND, "s2.test. has not come yet, 'ns1': it does not give a zone; lost.test. has");
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("s2.test.", 1));
+    uz(&U[0], "lost.test.")->in = false;
+    manifest(&U[0]);
+    root(s);
+    STATUS(REPL_ST_OK, "");
+    CHECK(g_st.missing == 0 && g_st.unavailable == 0 && g_st.refused == 0);
+    /* s1 gets old: a new version that was the present one so long ago */
+    g_age = CTL_AGE_NONE;
+    has(&U[0], "s1.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("s1.test.", 2));
+    UNTIL(status_is("one", REPL_ST_OK, "") && strcmp(g_st.first, "s1.test.") == 0 && about(g_st.expires, time(NULL) - 5000 + 86400 - 30));
+    /* the clock of the wall goes on by a day */
+    atomic_store(&t_moved, 2000);
+    atomic_store(&t_now, time(NULL) + 86400);
+    UNTIL(status_is("one", REPL_ST_OK, "") && about(g_st.expires, t_time() - 5000 + 86400 - 30));
+    atomic_store(&t_now, 0);
+    UNTIL(status_is("one", REPL_ST_OK, "") && about(g_st.expires, time(NULL) - 5000 + 86400 - 30));
+    atomic_store(&t_moved, 2000000000);
+    g_zone.age = 0;
+    /* the upstream has no version of s1 any more */
+    const int said = logged("have no version at the upstream any more; they stay until they expire: 1, for example s1.test. of feed 'one' (view '" VIEW "')");
+    CHECK(said == 0 && zonestatus_has("s1.test.", "Feed: 'one'") && !zonestatus_has("s1.test.", "Upstream:"));
+    uz(&U[0], "s1.test.")->there = false;
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    const time_t end = time(NULL) - 5000 + 86400;
+    STATUS(REPL_ST_BEHIND, "s1.test. has no version at the upstream and expires ");
+    bool date = false;                           /* (the date of that) */
+    for (time_t at = end - 30; at < end + 60; at++) date = date || strstr(g_st.why, utc(at, t));
+    CHECK(date && g_st.unavailable == 1 && served("s1.test.", 2) && zonestatus_has("s1.test.", "Upstream: it names the zone and has no version of it now"));
+    UNTIL(logged("(ctrl.feed.unavailable)") == 1 && logged("have no version at the upstream any more; they stay until they expire: 1, for example s1.test. of feed 'one' (view '" VIEW "')") == 1);
+    uz(&U[0], "s1.test.")->there = true;
+    /* something else has the name */
+    has(&U[0], "own.test.", 7, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    STATUS(REPL_ST_REFUSED, "for example own.test., which the configuration has");
+    CHECK(g_st.refused == 1 && g_st.missing == 0);
+    has_not(&U[0], "own.test.");
+    /* a rule is against it, which is more than one that has not come */
+    conf("options { max-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    has(&U[0], "s2.test.", 2, 40, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    STATUS(REPL_ST_BEHIND, "a rule of this server refuses s2.test.");
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(served("s2.test.", 2));
+    STATUS(REPL_ST_OK, "");
+    /* a list of which a part has not come */
+    has(&U[0], "s2.test.", 3, 1, NULL);
+    manifest(&U[0]);
+    g_mode = HOLD;
+    root(s);
+    STATUS(REPL_ST_BEHIND, "a newer list is being fetched");
+    g_mode = SERVE;
+    UNTIL(served("s2.test.", 3));
+    /* nobody confirms it: karidns-ctrl says so, or the time does */
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 0, "no answer\x01\n"));
+    fresh(s);
+    go(100);
+    CHECK(status_is("one", REPL_ST_OK, ""));     /* (not at once) */
+    STATUS(REPL_ST_STALE, "not confirmed since 20");
+    CHECK(strstr(g_st.why, " UTC, nothing comes from 'ns1': no answer??") && strcmp(g_st.upstream, "ns1") == 0);
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
+    fresh(s);
+    STATUS(REPL_ST_OK, "");
+    has(&U[0], "s2.test.", 4, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("s2.test.", 4) && in_force(s));
+    fresh_age(s, REPL_SUB_STALE_S + 1);
+    STATUS(REPL_ST_STALE, "'ns1' does not reach the server where the zones begin");
+    CHECK(g_st.age > REPL_SUB_STALE_S);
+    fresh(s);
+    STATUS(REPL_ST_OK, "");
+    has_not(&U[0], "s1.test.");
+    has_not(&U[0], "s2.test.");
+    uz(&U[0], "lost.test.")->in = false;
+    for (int i = 0; i < naway; i++) U[0].z[i].in = U[0].z[i].in || away[i];
+    manifest(&U[0]);
+    g_age = 0;
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "s1.test.").in);
+    go(60);
+}
+
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
 static void names(void) {
     const unsigned lists = D.lists;
@@ -1805,9 +1956,11 @@ static void names(void) {
     go(200);
     repl_relay_t r;
     CHECK(!repl_relay_get(VIEW, "one", &r));     /* (the feed is gone) */
+    UNTIL(status_is("two", REPL_ST_OK, "") && g_st.held >= 1);
     CHECK(D.nsub == 1 && zone_is(VIEW, "b.test.").id == b && served("own.test.", 7) && served("d.test.", 51));
     fresh(t);
     UNTIL(!zone_is(VIEW, "own.test.").in);
+    UNTIL(status_is("two", REPL_ST_OK, "") && g_st.held == 0);
     go(60);
     CHECK(zone_is(VIEW, "b.test.").id == b && served("d.test.", 51) && served("c.test.", 50));
     /* no feed in the view: its zones go with the reload */
@@ -2774,6 +2927,7 @@ int main(void) {
     RUN(times);
     RUN(ages);
     RUN(relay);
+    RUN(status);
     RUN(names);
     RUN(restarts);
     RUN(hostile);
