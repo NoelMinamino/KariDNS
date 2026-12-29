@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -184,15 +184,17 @@ the zones that are new, whose serial differs, that the change log
 (\fBkaridns_changes\fR, see \fBdb/karidns_ext.*.sql\fR) lists as edited, or
 whose last version was refused, and a \fBZONE_DELETE\fR for the zones that left
 the database. The reply does not wait for the loader: \fBOK reloaded; DB reload
-requested (request N)\fR; \fBkarictl dbstatus\fR shows the batch when it is
-done. With a zone name, reload only that zone: a primary zone re-reads its zone
-file (errors such as a missing file, a parse error, a missing SOA or a running
-AXFR are reported), and a secondary zone starts a new transfer from its
-primary. For a \fBprogram zone\fR (\fBtype program\fR, 0.6.2) the operator who
-names the zone asks for its data to be read again, and the plugin is dealt with
-by the first of these that applies: (1) the zone's program settings
-(\fBprogram\fR, \fBprogram\-args\fR, \fBprogram\-user\fR,
-\fBprogram\-timeout\fR, \fBprogram\-max\-failures\fR,
+requested (request N)\fR, with \fB; N zone(s) held for the signer ...\fR when
+zones wait for \fBkaridns\-signer\fR at that moment: such a reload keeps their
+signed versions (0.8), and \fBreload \-force\fR reads them as they are;
+\fBkarictl dbstatus\fR shows the batch when it is done. With a zone name, reload
+only that zone: a primary zone re-reads its zone file (errors such as a missing
+file, a parse error, a missing SOA or a running AXFR are reported), and a
+secondary zone starts a new transfer from its primary. For a \fBprogram zone\fR
+(\fBtype program\fR, 0.6.2) the operator who names the zone asks for its data to
+be read again, and the plugin is dealt with by the first of these that applies:
+(1) the zone's program settings (\fBprogram\fR, \fBprogram\-args\fR,
+\fBprogram\-user\fR, \fBprogram\-timeout\fR, \fBprogram\-max\-failures\fR,
 \fBprogram\-max\-waiting\fR, \fBdisable\-auto\-tc\-flag\fR,
 \fBprogram\-reload\-line\fR, or \fBoptions { program\-zone\-mode }\fR) in the
 active configuration are not those of its running plugin: a new plugin is
@@ -225,40 +227,43 @@ Backend deletes the zones of a view that the pass does not list, unless that
 would delete more than 20 percent of the view's zones and more than 1,000: then
 nothing is deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows
 \fBMASS\-DELETE GUARD HELD\fR and \fBkarictl store\fR has
-\fBstore.recon.guard.*\fR. \fBThe operator's release of that guard is \fBreload
-\-force\fB\fR: the pass it asks for is not held back, the zones the database no
-longer lists are deleted and the guard is let go. It needs the permission
-\fBreload\fR of a restricted control key, like a full \fBreload\fR. A zone that
-is not in \fBkaridns.conf\fR is looked up in the database. (A member of a
-catalog zone starts a new transfer; where the database is asked too, the answer
-is \fBOK reloaded (slave)\fR when it has no zone of that name, and that of the
-database zone, which takes the name, when it has one.) For a \fBdatabase zone\fR
-the loader reads that zone only (also a zone just added to the database, which
-the server does not know yet). When several views take database zones and no
-view is named, the loader is asked about every one of them (a mapping in
-\fBkaridns_domain_views\fR may have moved the zone) and the reply is one line,
-\fB<z>: view <v1>: <result>; view <v2>: <result>\fR, \fBOK\fR when at least one
-view has the zone and \fBERROR\fR when it is rejected or failed there or when no
-view has it (\fBzone not found (it is not in the database of any view that takes
-database zones)\fR); a named view gives the single-view replies below, converts
-it, and sends it when its content differs from the version the server serves,
-whatever its serial; \fBforce\fR sends it even when the content is the same (not
-a zone that is out of memory and unchanged; there is nothing in memory to
-replace, the next query reads it from the database, and the reply is
-\fBunchanged, serial <n> (not in memory)\fR). With the zone store a reload of
-one zone without \fBforce\fR is decided by the version stamp of the database
-(\fBkaridns_zone_state\fR; the serial for a source without stamps; a zone
-without a stamp is always read): a zone that did not change is \fBunchanged,
-serial <n> (not in memory)\fR and is not read, one that changed has its body
-read, and the answer waits for it, and so has one whose version was refused
-before (the answer says why, or \fBapplied\fR when it is good now); \fBforce\fR
-reads the body whatever the stamp says, also for a zone that is not in memory
-(nearly every zone of a big server is stored and not in memory). \fBkarictl\fR
-waits for the loader's answer, but the server does not: the connection is parked
-and answered when the result arrives, or after \fBdb\-reload\-timeout\fR seconds
-(\fBERROR timeout: ...\fR; the reload may still be applied). At most 32 clients
-wait at once; the next ones get \fBERROR too many reloads are waiting for the
-database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
+\fBstore.recon.guard.*\fR. It also reads the zones that wait for
+\fBkaridns\-signer\fR as they are, unsigned changes included; for one zone use
+\fBreload <zone> force\fR, which leaves the guard alone. \fBThe operator's
+release of that guard is \fBreload \-force\fB\fR: the pass it asks for is not
+held back, the zones the database no longer lists are deleted and the guard is
+let go. It needs the permission \fBreload\fR of a restricted control key, like a
+full \fBreload\fR. A zone that is not in \fBkaridns.conf\fR is looked up in the
+database. (A member of a catalog zone starts a new transfer; where the database
+is asked too, the answer is \fBOK reloaded (slave)\fR when it has no zone of
+that name, and that of the database zone, which takes the name, when it has
+one.) For a \fBdatabase zone\fR the loader reads that zone only (also a zone
+just added to the database, which the server does not know yet). When several
+views take database zones and no view is named, the loader is asked about every
+one of them (a mapping in \fBkaridns_domain_views\fR may have moved the zone)
+and the reply is one line, \fB<z>: view <v1>: <result>; view <v2>: <result>\fR,
+\fBOK\fR when at least one view has the zone and \fBERROR\fR when it is rejected
+or failed there or when no view has it (\fBzone not found (it is not in the
+database of any view that takes database zones)\fR); a named view gives the
+single-view replies below, converts it, and sends it when its content differs
+from the version the server serves, whatever its serial; \fBforce\fR sends it
+even when the content is the same (not a zone that is out of memory and
+unchanged; there is nothing in memory to replace, the next query reads it from
+the database, and the reply is \fBunchanged, serial <n> (not in
+memory)\fR). With the zone store a reload of one zone without \fBforce\fR is
+decided by the version stamp of the database (\fBkaridns_zone_state\fR; the
+serial for a source without stamps; a zone without a stamp is always read): a
+zone that did not change is \fBunchanged, serial <n> (not in memory)\fR and is
+not read, one that changed has its body read, and the answer waits for it, and
+so has one whose version was refused before (the answer says why, or
+\fBapplied\fR when it is good now); \fBforce\fR reads the body whatever the
+stamp says, also for a zone that is not in memory (nearly every zone of a big
+server is stored and not in memory). \fBkarictl\fR waits for the loader's
+answer, but the server does not: the connection is parked and answered when the
+result arrives, or after \fBdb\-reload\-timeout\fR seconds (\fBERROR
+timeout: ...\fR; the reload may still be applied). At most 32 clients wait at
+once; the next ones get \fBERROR too many reloads are waiting for the database
+loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 .RS 8
 .IP \(bu 2
 \fBOK zone <z> (view <v>): applied, serial <n>\fR: the new version is served.
@@ -267,6 +272,13 @@ database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 content equal to the served version. With memory-limit, \fB (not in memory)\fR
 follows for a zone whose data is out of memory; it is not read, also with
 \fBforce\fR.
+.IP \(bu 2
+\fBOK zone <z> (view <v>): held for the signer: the version in the database is
+not signed yet, the signed version keeps serving (reload <zone> force reads it
+as it is)\fR: a zone that \fBkaridns\-signer\fR keeps signed has changed
+(\fBsigner\-wait\fR, \fBkaridns(8)\fR "The signer's zones"). The change is
+served when the signer has signed it; \fBkarictl dbstatus\fR names the zones
+that wait.
 .IP \(bu 2
 \fBOK zone <z> (view <v>): loaded, serial <n>, but hidden by the zone in
 karidns.conf\fR.
@@ -334,13 +346,14 @@ not done now. \fBreload\fR and \fBreconfig\fR first wait for such readers as
 long as they last in normal operation: the longest \fBprogram\-timeout\fR or
 \fBforward\-timeout\fR of the configuration plus 0.5 s, at least 1 s and at most
 5 s (a worker that waits for a program zone's plugin or a forward zone's
-forwarders reads the configuration meanwhile). Only a reader that stays longer
-gives this reply, within that time. The server then applies the reload by
-itself, with what the command was to do (\fBreload\fR: every zone file and the
-request to the database loader), within a second of the reader leaving; the log
-says when (\fBThe postponed reload was applied\fR). karictl exits with status 3
-for this reply, as for every \fBERROR\fR. A zone transfer that waits for a slow
-client is not such a reader.
+forwarders reads the configuration meanwhile); 5 s while a dynamic update is
+being done, which takes a second or more in a zone of some hundred thousand
+records. Only a reader that stays longer gives this reply, within that time. The
+server then applies the reload by itself, with what the command was to do
+(\fBreload\fR: every zone file and the request to the database loader), within a
+second of the reader leaving; the log says when (\fBThe postponed reload was
+applied\fR). karictl exits with status 3 for this reply, as for every
+\fBERROR\fR. A zone transfer that waits for a slow client is not such a reader.
 .PP
 Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 .RE
@@ -558,14 +571,19 @@ while the checkpoint that ends it cannot be written: an alert) and
 \fBkaridns_store_fill_since_seconds\fR (since when, unix time; 0 when it is on
 disk); in JSON \fBstore_fill\fR (\fBnone\fR: no store, \fBon\-disk\fR,
 \fBrunning\fR, \fBending\fR or \fBblocked\fR) and
-\fBstore_fill_since\fR. \fBkaridns_db_start_dropped_total\fR is the sum of
-counters that several threads write: a read that races the end of the start may
-differ by a few queries from the number the end line \fB[DB] starting
-ended ...\fR and the later reads give, which are fixed. The queries and replies
-that were lost between the routers and the workers (\fBipcstats\fR below) are in
-the server part too:
-\fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and the other
-events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
+\fBstore_fill_since\fR. Dynamic updates over UDP and TCP (0.8): the gauges
+\fBkaridns_updates_waiting\fR and \fBkaridns_updates_running\fR, and the counter
+\fBkaridns_updates_total\fR with \fBresult\fR \fBdone\fR (whatever the answer),
+\fBdropped\fR (past \fBupdate\-quota\fR) or \fBexpired\fR (answered with
+SERVFAIL because it had waited for two minutes; one that would have been refused
+by then in any case is \fBdone\fR); in JSON
+\fBupdates\fR. \fBkaridns_db_start_dropped_total\fR is the sum of counters that
+several threads write: a read that races the end of the start may differ by a
+few queries from the number the end line \fB[DB] starting ended ...\fR and the
+later reads give, which are fixed. The queries and replies that were lost
+between the routers and the workers (\fBipcstats\fR below) are in the server
+part too: \fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and
+the other events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
 \fBrouter.worker.spilled\fR is not a loss), in JSON \fBipc\fR
 \fB{"router.worker.spilled":N, ...}\fR. They are left out when the server does
 not know \fBipcstats\fR. Queries that no zone answered (REFUSED for a name
@@ -839,99 +857,92 @@ started. \fBtls.enabled=0\fR alone: the server has no TLS listener. Needs the
 read permission of a restricted control key. In \fBstats\fR they are the
 \fBkaridns_tls_*\fR metrics, in JSON the object \fBtls\fR.
 .RS 8
-.PP
-.TS
-lbw(23) lbw(40)
-lw(23) lw(40).
-\&Name	\&Meaning
-_
-\&\fBtls.running\fR	T{
+.TP 8
+\fBtls.running\fR
 1 while \fBkaridns\-tls\fR runs, 0 while it waits to be started again
-T}
-\&\fBtls.active\fR	T{
+.TP 8
+\fBtls.active\fR
 connections open now, those in their handshake included (\fBtls\-clients\fR is
 the limit)
-T}
-T{
+.TP 8
 \fBtls.accepted\fR, \fBtls.refused\fR
-T}	T{
 connections accepted, and of them those closed at once: \fBtls\-clients\fR were
 open, or \fBkaridns\-tls\fR did not run
-T}
-\&\fBtls.queries\fR	T{
+.TP 8
+\fBtls.queries\fR
 queries over TLS that a zone was found for (the counters of the zones have them
 under TCP)
-T}
-T{
+.TP 8
 \fBtls.handshakes\fR, \fBtls.handshake_errors\fR
-T}	T{
 handshakes completed, and those that failed or were not finished in time
-T}
-\&\fBtls.handshakes_delayed\fR	T{
+.TP 8
+\fBtls.handshakes_delayed\fR
 connections whose handshake had to wait because the handshakes had used up
 \fBtls\-handshake\-share\fR
-T}
-\&\fBtls.handshake_cpu_ms\fR	T{
+.TP 8
+\fBtls.handshake_cpu_ms\fR
 the CPU time of all handshakes, in milliseconds
-T}
-\&\fBtls.transfers\fR	T{
+.TP 8
+\fBtls.transfers\fR
 zone transfers to secondaries that run over TLS now (32 at
 most). \fBkaridns_transfers_out_total{proto="tls"}\fR in \fBstats\fR counts what
 became of them
-T}
-\&\fBtls.updates_refused\fR	T{
-dynamic updates answered with SERVFAIL because too many waited, or one waited
-too long
-T}
-\&\fBtls.memory_closes\fR	T{
+.TP 8
+\fBtls.updates_refused\fR
+dynamic updates answered with SERVFAIL because 4 others of their connection
+waited
+.TP 8
+\fBtls.memory_closes\fR
 connections closed because too many answers waited for clients that do not read
-T}
-\&\fBtls.channel_full\fR	T{
+.TP 8
+\fBtls.channel_full\fR
 connections closed because \fBkaridns\-tls\fR did not take them in time
-T}
-T{
+.TP 8
 \fBtls.reloads\fR, \fBtls.reload_errors\fR
-T}	T{
 certificates loaded and refused, those of the start included
-T}
-\&\fBtls.listeners_down\fR	T{
+.TP 8
+\fBtls.listeners_down\fR
 listeners without a usable certificate: they close every connection (karidns(8)
 "DNS over TLS")
-T}
-\&\fBtls.listeners_closed\fR	T{
+.TP 8
+\fBtls.listeners_closed\fR
 listeners that could not be opened when the server came back after a crash; they
 are tried again every 10 s (karidns(8) "DNS over TLS")
-T}
-\&\fBtls.off\fR	T{
+.TP 8
+\fBtls.off\fR
 1 (and no other counter but \fBtls.enabled=0\fR) when the server came back after
 a crash without DNS over TLS (\fBtls.off\fR in the log)
-T}
-\&\fBtls.link_broken\fR	T{
+.TP 8
+\fBtls.link_broken\fR
 links to \fBkaridns\-tls\fR that were given up because it broke a rule or stood
 still: it was killed and started again
-T}
-\&\fBtls.late_wakes\fR	T{
+.TP 8
+\fBtls.late_wakes\fR
 wake-ups between the two processes that came by a time limit: a busy host; no
 harm
-T}
-\&\fBtls.late_answers\fR	T{
+.TP 8
+\fBtls.late_answers\fR
 answers dropped because their connection was gone
-T}
-\&\fBtls.unanswered\fR	T{
+.TP 8
+\fBtls.peers.*\fR
+only when a primary or a NOTIFY target has a \fBtls\fR: \fBrunning\fR,
+\fBactive\fR (connections open now), \fBhandshakes\fR, \fBhandshake_errors\fR,
+\fBreloads\fR, \fBreload_errors\fR, \fBstarts\fR, \fBlink_broken\fR,
+\fBdown_why\fR as above, for the connections that this server opens;
+\fBunusable\fR: \fBtls\fR statements whose files cannot be used; \fBoff\fR: 1
+when the server came back after a crash without it
+.TP 8
+\fBtls.unanswered\fR
 queries that got no end, whose connection was closed: a defect of the server,
 always 0 (report it)
-T}
-T{
+.TP 8
 \fBtls.down_why\fR, \fBtls.down_detail\fR
-T}	T{
 why \fBkaridns\-tls\fR ended last, as numbers; \fBstatus\fR says it in words. 0:
 never
-T}
-\&\fBtls.starts\fR	T{
+.TP 8
+\fBtls.starts\fR
 starts of \fBkaridns\-tls\fR: more than 1 means it ended and was started again
 (the log says why)
-T}
-.TE
 .RE
 .TP 8
 \fBplugins [zone [view]]\fR
@@ -2402,13 +2413,14 @@ that host has used it, its address and the fingerprint of its key are shown, and
 the question whether to let it in is asked on the terminal: only \fBy\fR or
 \fByes\fR is a yes. \fB\-\-allow\fR: \fBread\fR (the default), \fBreload\fR,
 \fBreload\-zone\fR, \fBreconfig\fR, \fBnotify\fR, \fBretransfer\fR,
-\fBrollback\fR. With the fingerprint or the public key of the peer given in
-advance (\fBkaridns\-ctrl keygen\fR shows it) there is no question, and another
-key is refused. Without a terminal and without a fingerprint the command is
-refused. A note is shown when \fBpermissions\-ceiling\fR does not allow a right
-that was given, and when a client has the right code but a key that cannot be
-enrolled (it was revoked, or belongs to a peer already): it hears nothing and
-needs a new key (\fBkaridns\-ctrl(8)\fR "NEW KEY").
+\fBrollback\fR, \fBbulk\-get\fR. With the fingerprint or the public key of the
+peer given in advance (\fBkaridns\-ctrl keygen\fR shows it) there is no
+question, and another key is refused. Without a terminal and without a
+fingerprint the command is refused. A note is shown when
+\fBpermissions\-ceiling\fR does not allow a right that was given, and when a
+client has the right code but a key that cannot be enrolled (it was revoked, or
+belongs to a peer already): it hears nothing and needs a new key
+(\fBkaridns\-ctrl(8)\fR "NEW KEY").
 .RS 8
 .PP
 .RS 2

@@ -3,6 +3,7 @@
 # is karidns-ctrl-test, which has the one of the tests, and the client is tests/ctrl_bulk_client.c with the client code of karidns-ctrl.
 #   A  both directions on a clean path: objects of 0 octets to 64 MiB, every octet compared; bulk-rate-limit is kept; the rights
 #   B  a bad path (tests/lib/udp_bad_path.pl): 1, 3 and 10 % loss with duplicates, reordering and delay
+#      and a long one, where the window has to grow
 #   C  cut: the client is killed in the middle of a put and of a get, and goes on where it was; another object starts from 0; karidns-ctrl is killed in the middle
 #   D  beside a transfer: another peer gets its answers, DNS answers; a peer that is revoked in the middle
 # An ordinary karidns-ctrl refuses every transfer.  SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 120 s.
@@ -54,6 +55,7 @@ for s in 0 1 16384 16385 5000001 $((64 * MB)); do
     bulk web1 ns1 get $s $((s + 3)) $_c 120; whole && pass "$s octets, there and back: put $_p, get $OUT" || fail "get of $s octets: $OUT"
 done
 _t=$(secs); [ "$_t" -ge 2 ] && [ "$_t" -le 60 ] && pass "64 MiB take $_t s: bulk-rate-limit (200 Mbit/s: 2.6 s at least)" || fail "64 MiB in $_t s"
+echo "karidns-ctrl, put and get of 64 MiB:"; grep 'test: numbers' "$W/s.log" | tail -2 | sed 's/.*numbers: /  /'
 bulk ro ns1 put 16384 1 16384 20; [ $RC = 1 ] && echo "$OUT" | grep -q '^aborted status=2 ' && pass "a put without the right: denied" || fail "put without the right: $OUT"
 bulk ro ns1 get 16384 1 16384 20; whole && pass "... and a get with its right" || fail "get of the other peer: $OUT"
 
@@ -62,8 +64,19 @@ for l in 1 3 10; do
     bad_path loss=$l dup=2 late=5 delay=5 seed=$l
     bulk web1 bad put $((4 * MB)) $l 65536 200; _p=$OUT; whole || { fail "put with $l % loss: $OUT"; continue; }
     bulk web1 bad get $((4 * MB)) $((l + 100)) 65536 200; whole || { fail "get with $l % loss: $OUT"; continue; }
+    grep 'test: numbers' "$W/s.log" | tail -2 | sed 's/.*numbers: /  /'
     bad_path_end; pass "4 MiB with $l % loss, duplicates and reordering: put $_p, get $OUT ($(tail -1 "$W/path.out"))"
 done
+
+echo "== B2: a long path (50 ms)"
+bad_path delay=25 seed=5
+for _o in put get; do
+    bulk web1 bad $_o $((32 * MB)) 5 65536 100; whole || { fail "$_o over a long path: $OUT"; continue; }
+    grep 'test: numbers' "$W/s.log" | tail -1 | sed 's/.*numbers: /  /'
+    # 3 s on a quiet host; 24 s with a window that does not grow
+    _t=$(secs); [ "$_t" -le 15 ] && pass "32 MiB, $_o: $OUT" || fail "32 MiB, $_o, in $_t s: $OUT"
+done
+bad_path_end; tail -1 "$W/path.out"
 
 echo "== C: cut"
 rate() {   # rate N[M]: bulk-rate-limit, which is what the server sends

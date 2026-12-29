@@ -19,6 +19,9 @@ check (6). Section 6 also has the roll back.
 - To serve DNS over TLS: a certificate and its key, a `tls` statement, `listen-on ... tls` beside the statements for plain DNS (**not in their place**), TCP port 853 open in the packet filter, `karicheck conf`, and a **restart**.
   Then let the program that renews the certificate run `karictl reload` ([karidns(8)](karidns.md) "DNS over TLS").
 - **The transfers that `allow-transfer` admits are possible over TLS too** as soon as there is a TLS listener. A list without `transport` holds for every transport, as in BIND.
+- **Zones from primaries, and NOTIFY, over TLS**: nothing changes for `primaries` and `also-notify` without `tls`. To use it, write a `tls` statement with `ca-file` and `remote-hostname`, add `tls <name>` to the
+  address (the port is then 853 unless one is written), keep the TSIG key, run `karicheck conf`, and **restart** for the first one; later a reload is enough. The zone stays served meanwhile and is refreshed over TLS at
+  once. Without `ca-file` and `remote-hostname` nothing is verified, as in BIND 9.20 ([karidns(8)](karidns.md) "Primaries and NOTIFY targets over TLS").
 - After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
 - A `named.conf` with `response-padding` gets a warning now.
 - A request for a zone transfer over `transfers-out` is answered SERVFAIL, as by BIND, and so is one for which the server has no thread or memory (0.7.x: REFUSED). A secondary treats both alike: it goes to its next primary or tries again later. A monitoring rule that counts REFUSED for this has to follow.
@@ -61,6 +64,11 @@ check (6). Section 6 also has the roll back.
 
 - **With SQLite3 update `karidns-signer` together with the server**: the signer of 0.7 makes a server with a zone store (the default) keep the old version of a zone after each signing.
   Until then run `karictl reload <zone>` once more after a signing.
+- **`karictl reload` and `karictl reload <zone>` do not serve a change of a signer's zone that is not signed yet** (`auto-reload yes;`): the answer says `held for the signer`, and the change is served when the signer has signed it.
+  A script that relied on them to serve such a change at once needs `karictl reload <zone> force` (or `karictl reload -force`, which also lets go of the mass-delete guard).
+- PostgreSQL: a program that reads `karidns_server_status` finds `ok` false and lines `held: <zone>` in `failed_zones` while a server holds a zone for the signer, and
+  `pending: <zone>` until it has read a zone that was asked for: `ok` now means that the zones are served. A signer of 0.7 works with a server of 0.8: its zones are served
+  up to `poll-interval` later, because it writes its state after the request. A signer of 0.8 works with servers of 0.7, which report nothing as held or pending: update the servers before a key rollover.
 - **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,
   which the signer needs as well, comes with the database packages); the `karidns-signer` package no longer depends on `bind-tools` (`pkg delete bind-tools` when
   nothing else needs it). The setting `bind-tools` is ignored with a warning: remove it from `karidns-signer.conf`. The keys in `cryptokeys` and the signed zones

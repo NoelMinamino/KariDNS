@@ -157,6 +157,18 @@ cfix conf.acl.transfer-tls-cert "$MTLS }; $LSN zone \"a.test\" { type master; fi
 printf '%s\n' "$MTLS }; $LSN zone \"a.test\" { type master; file \"/x\"; allow-transfer transport tls { key \"k\"; }; };" > "$T/f.conf"
 "$KC" conf "$T/f.conf" 2>&1 < /dev/null | grep -q 'session-tickets\|client certificate is enough' && bad "a note about tickets or certificates that does not hold" || ok "no note about tickets that nobody asked for, nor about a list with a key"
 cfix conf.acl.transfer-tls12 "key \"k\" { algorithm hmac-sha256; secret \"$SEC\"; }; tls t { cert-file \"$T/good.crt\"; key-file \"$T/good.key\"; protocols { TLSv1.2; }; }; $LSN zone \"a.test\" { type master; file \"/x\"; allow-transfer port 8853 transport tls { key \"k\"; }; };"
+# primaries and NOTIFY targets with a tls (0.8 A3): RFC 9103 section 11 wants one policy for all primaries; NOTIFY to the NS hosts goes out in clear text beside `also-notify ... tls`
+SK="key \"k\" { algorithm hmac-sha256; secret \"$SEC\"; }; options { tls-proxy-path \"/usr/bin/true\"; };"
+cfix conf.tls.peers-mixed "$SK zone \"a.test\" { type secondary; primaries { 192.0.2.1 key k tls ephemeral; 192.0.2.2; }; };"
+cfix conf.tls.peers-unsigned "$SK zone \"a.test\" { type secondary; primaries { 192.0.2.1 tls ephemeral; }; };"
+cfix conf.tls.notify-clear "$SK zone \"a.test\" { type primary; file \"/x\"; also-notify { 192.0.2.1 key k tls ephemeral; }; };"
+cfix conf.transfers-in-tls "$SK options { transfers-in 33; }; zone \"a.test\" { type secondary; primaries { 192.0.2.1 key k tls ephemeral; }; };"
+tlsx 0 warning conf.tls.file "a ca-file that is missing, of a statement that primaries name (the server runs without them)" "$SK tls t { ca-file \"$T/no-such.crt\"; }; zone \"a.test\" { type secondary; primaries { 192.0.2.1 key k tls t; }; };"
+tlsx 0 warning conf.tls.file "a ca-file that is missing, of a statement that nobody names" "tls t { ca-file \"$T/no-such.crt\"; };"
+# a tls that verifies nothing is no finding (as in BIND 9.20); one with a key, one policy and notify explicit has none at all
+printf '%s\n' "$SK tls t { }; zone \"a.test\" { type secondary; primaries { 192.0.2.1 key k tls t; 192.0.2.2 key k tls ephemeral; }; }; zone \"b.test\" { type primary; file \"$T/good.zone\"; notify explicit; also-notify { 192.0.2.1 key k tls t; }; };" > "$T/f.conf"
+printf '$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' > "$T/good.zone"
+_o=$("$KC" conf "$T/f.conf" 2>&1 < /dev/null); printf '%s\n' "$_o" | grep -qi "tls\|verif" && bad "a finding about a tls that verifies nothing" "$_o" || ok "no finding about a tls that verifies nothing"
 cfix conf.zone.name 'zone "a..b" { type master; file "/x"; };'
 cfix conf.zone.type-resolver 'zone "a.test" { type stub; file "/x"; };'
 cfix conf.zone.type-unknown 'zone "a.test" { type bogus; file "/x"; };'
@@ -341,12 +353,14 @@ case "$1" in --drivers) echo sqlite3; exit 0;; esac
 printf 'Z\tok.test.\t1\tprimary\t*\n'
 printf 'S\tok.test.\t1\tbogus-statement;\t\t\n'
 printf 'S\tok.test.\t1\tallow-transfer { 192.0.2.1; };\tp1\tallow-transfer { 192.0.2.2; };\n'
+printf 'S\tok.test.\t1\talso-notify { 192.0.2.1 tls nosuch; };\t\t\n'
 printf 'S\tok.test.\t1\tbroken \\9 escape\t\t\n'
 printf 'R\t1\t0\t0\n'
 EOFAKE
 chmod 755 "$DBD/fake"; [ $IS_ROOT = 1 ] && chown 0:0 "$DBD/fake"
 dbconf 'acl-ceiling { 192.0.2.0/24; };' "$DBD/fake"
 fx db.settings.zone db "$T/f.conf"
+fx db.settings.tls-undefined db "$T/f.conf"
 fx db.protocol.settings db "$T/f.conf"
 printf 'options {\n  user "%s";\n  database { driver sqlite3; database-file "%s/x.db"; loader-user "%s"; loader-path "%s/fake"; };\n};\nview "a" { database none; match-clients { any; }; };\n' "$LU" "$DBD" "$LU" "$DBD" > "$T/none.conf"
 fx db.nothing db "$T/none.conf"

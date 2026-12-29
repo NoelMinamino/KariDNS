@@ -88,7 +88,7 @@ static void errors(void) {
     BAD_HDR(8, 0x80);
     BAD(14, 1);
     BAD(15, 1);
-    BAD(19, 0x80);                               /* a right that there is not */
+    BAD(18, 1);                                  /* a right that there is not */
     CHECK(next(b, n, from, false) == CTL_ERR);   /* ... and HELLO comes only once */
     from = CTL_KCW_DAEMON;
     CHECK(next(b, n, from, true) == CTL_ERR);    /* karidns-ctrl has no ceiling to say */
@@ -98,7 +98,7 @@ static void errors(void) {
     n = ctl_kcw_put_ceiling(b, 1);
     CHECK(next(b, n, CTL_KCW_DAEMON, false) == CTL_ERR && next(b, n, CTL_KCW_BACKEND, true) == CTL_ERR);
     from = CTL_KCW_BACKEND;
-    BAD(15, 0x80);
+    BAD(14, 1);
     BAD_HDR(11, 3);
     BAD_HDR(11, 5);
     for (int t = 0; t < 256; t++) if (t != CTL_KCW_CEILING && t != CTL_KCW_RESPONSE) BAD_HDR(4, t);      /* 16 to 31 are reserved, and refused like the rest */
@@ -108,7 +108,7 @@ static void errors(void) {
     BAD(12, 0);                                  /* no name */
     BAD(12, '/');
     BAD(12 + 20, 'x');                           /* after the end of the name */
-    BAD(12 + 64 + 3, 0x80);
+    BAD(12 + 64 + 2, 1);                         /* a right that there is not */
     BAD(12 + 64, 1);
     for (int i = 0; i < 4; i++) BAD(12 + 68 + i, 1);
     BAD(84, 2);                                  /* the envelope of an answer */

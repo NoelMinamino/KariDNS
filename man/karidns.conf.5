@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -193,10 +193,11 @@ A reload that cannot be applied (the file cannot be read, a configuration error,
 a log file that cannot be opened) keeps the running configuration. A reload
 whose zone files fail to load applies the configuration; a zone that was loaded
 before goes on answering with its old version, one that was never loaded answers
-SERVFAIL, and the failed zones are logged. If readers of the previous
-configuration are still active after 10 seconds, the reload is postponed and
-retried every second until it runs. \fBSIGHUP\fR signals that arrive while a
-reload is running are merged into one reload.
+SERVFAIL, and the failed zones are logged. If a thread still reads the
+configuration before the last one after the wait for it (1 to 5 seconds, see
+"Reloads and long readers"), the reload is postponed and tried again every
+second until it runs. \fBSIGHUP\fR signals that arrive while a reload is running
+are merged into one reload.
 .SS Top-level statements
 .TS
 lbw(35) lbw(36)
@@ -222,8 +223,10 @@ source addresses and other options of the requests to them (BIND \fBserver\fR
 statement; see \fBserver\fR). Also allowed inside \fBview\fR.
 T}
 \&\fBtls <name> { ... };\fR	T{
-A certificate, its key and the TLS settings of the \fBlisten\-on ... tls
-<name>\fR listeners (BIND syntax; see "DNS over TLS").
+The TLS settings of the \fBlisten\-on ... tls <name>\fR listeners (certificate
+and key), or of primaries and NOTIFY targets with \fBtls <name>\fR (what is
+verified) (BIND syntax; see "DNS over TLS" and "Primaries and NOTIFY targets
+over TLS").
 T}
 T{
 \fBremote\-servers "<name>" [ port <n> ] { ... };\fR
@@ -570,9 +573,9 @@ only. BIND 9.20 takes a boolean, its default is \fBno\fR, and it answers
 .br
 \fIDescription:\fR KariDNS only (BIND has no such option). \fBno\fR: a question
 for type RRSIG is answered FORMERR with EDE 30 Invalid Query Type, as BIND
-9.20.31 and later do (see "ANY and RRSIG queries"). \fByes\fR: the 0.6
-behaviour, the RRSIG RRset of the name (at a CNAME owner the name's own RRSIGs,
-RFC 4035 \[u00A7]2.5).
+9.20.32 does (see "ANY and RRSIG queries"). \fByes\fR: the 0.6 behaviour, the
+RRSIG RRset of the name (at a CNAME owner the name's own RRSIGs, RFC 4035
+\[u00A7]2.5).
 .TP 8
 \fBminimal\-any\-ttl <seconds>;\fR
 \fIDefault:\fR \fB86400\fR
@@ -678,7 +681,7 @@ is cut, longer than its header says, or whose RR does not parse (before, such an
 RR was stored with no RDATA). A zone may carry at most 4096 Extended AXFR
 \fBLOC_TAGDEF\fR and 4096 \fBECS_TAGDEF\fR records and 65536 CIDRs in them.
 .TP 8
-\fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
+\fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>] [tls <name>]; <list> [key <name>] [tls <name>]; ... };\fR
 \fIDefault:\fR none
 .br
 \fIDescription:\fR Servers that receive NOTIFY in addition to the apex NS hosts,
@@ -726,8 +729,9 @@ retransmits after 3, 6, 12, 24 and 48 s. Can be overridden per zone.
 \fIDefault:\fR \fB15\fR
 .br
 \fIDescription:\fR 1\[u2013]300. The time one attempt of a NOTIFY over TCP may
-take, the connection and the answer together (NOTIFY over TCP). BIND 9.20 has no
-such option: its TCP request has a fixed timeout of 15 s
+take, the connection and the answer together, over TLS the handshake as well,
+which ends after 10 s in any case (NOTIFY over TCP). BIND 9.20 has no such
+option: its TCP request has a fixed timeout of 15 s
 (\fBnotify_send_toaddr()\fR), which is the default here. A peer that does not
 answer holds one thread for at most this long per attempt (\fBtcp\-only\fR makes
 two attempts). Can be overridden per zone.
@@ -768,6 +772,17 @@ clients. The plain list of a database zone (its settings text) has no \fBkey\fR
 or \fB!key\fR elements: a key is named by its bare name, and a negated key
 cannot be written there (an entry that begins with \fB!\fR and is not an address
 is ignored).
+.TP 8
+\fBupdate\-quota <n>;\fR
+\fIDefault:\fR \fB100\fR
+.br
+\fIDescription:\fR How many Dynamic Updates may wait or be done at the same time
+(BIND 9.20). One more is dropped without an answer, logged as \fBupdating
+zone 'z/IN': update failed: too many DNS UPDATEs queued (dropped)\fR and counted
+in \fBkaridns_updates_total{result="dropped"}\fR of \fBkarictl stats\fR. Only
+updates that have passed \fBallow\-update\fR or \fBupdate\-policy\fR
+count. \fB0\fR is no limit in BIND; here it is 1000, as is every larger
+number. A \fBreconfig\fR sets it for the updates that come after it.
 .TP 8
 \fBallow\-notify { <acl>; ... };\fR
 \fIDefault:\fR the zone's primaries only
@@ -1286,8 +1301,15 @@ its alpn names HTTP; ZONE FILE FORMAT below)
 .PP
 \fB\fBupdate\-policy\fB\fR (primary zones; \fBgrant\fR / \fBdeny\fR \fB<key>\fR
 \fB<match type>\fR \fB[<name>]\fR \fB<types>;\fR). The identity is the TSIG key
-that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix). Match
-types: \fBname\fR, \fBsubdomain\fR, \fBzonesub\fR, \fBwildcard\fR, \fBself\fR,
+that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix, \fB*\fR
+every key; in \fBdeny * ...\fR too). A \fBgrant\fR for such an identity is an
+error when one of the keys has the placeholder secret of the sample
+configuration and could change the zone with it: not with \fBself\fR,
+\fBselfsub\fR or \fBselfwild\fR when the zone has no name of that key, and not
+when a \fBdeny\fR before it covers the whole zone and every type (\fBzonesub
+ANY\fR) for that key; a \fBdeny\fR that covers less does not help. Match types:
+\fBname\fR, \fBsubdomain\fR, \fBzonesub\fR, \fBwildcard\fR (its name is
+\fB*.suffix\fR, the names below the suffix, or \fB*\fR, every name), \fBself\fR,
 \fBselfsub\fR, \fBselfwild\fR; the first rule that matches decides; with no type
 list a rule covers every type except NS, SOA and RRSIG; \fBANY\fR covers
 all. The UPDATE must be signed; one change that no rule grants makes the whole
@@ -1893,11 +1915,10 @@ at its end.) Other answers, and answers over UDP and plain TCP, are not. BIND's
 the clients and with the block size that it names.
 .IP \(bu 2
 \fBDynamic updates\fR work over TLS with the same rules, answers and log lines
-as over TCP. They are done one after the other, in the order in which they came,
-beside the queries: a large zone that is being changed does not hold up the
-queries over TLS. 64 updates may wait, 4 of one connection; one more, and one
-that has waited for two minutes, is answered with SERVFAIL and was not done
-(\fBtls.updates_refused\fR).
+as over TCP. They wait in the same queue, under the same \fBupdate\-quota\fR; a
+large zone that is being changed does not hold up the queries. At most 4 updates
+of one connection wait at the same time; one more is answered with SERVFAIL and
+was not done (\fBtls.updates_refused\fR).
 .IP \(bu 2
 \fBClient certificates\fR (\fBca\-file\fR on a listener, mutual TLS). A client
 without a certificate that a CA of this file has signed gets no answer, not even
@@ -2018,17 +2039,9 @@ needs one nor change a zone that is signed with one. He can say that a client
 has shown a certificate, though: a zone that needs nothing else is his. For
 zones that must stay secret or true even then, use TSIG as well.
 .IP \(bu 2
-\fBNOTIFY messages are not sent over TLS\fR: \fBtls\fR in \fBalso\-notify\fR is
-a configuration error (BIND 9.20 has it). They go over UDP, or over TCP with
-\fBtcp\-only\fR, to port 53 or the \fBport\fR of the entry. A secondary that can
-be reached on its TLS port only gets none, and finds a change when its SOA
-refresh is due: open the plain port for the address of this server, or lower the
-refresh time. A NOTIFY in clear shows that the two servers share the zone (RFC
-9103 \[u00A7]5.3.1), and nothing of its contents; give the entry a \fBkey\fR so
-that it can be verified.
-.IP \(bu 2
-This server does not transfer a zone \fIin\fR over TLS yet: \fBtls\fR in
-\fBprimaries\fR is a configuration error.
+The NOTIFY for such a secondary goes over UDP, or over TLS when its
+\fBalso\-notify\fR entry has a \fBtls\fR (see "Primaries and NOTIFY targets over
+TLS").
 .RE
 .IP \(bu 2
 \fBWhat to look at.\fR \fBkarictl status\fR says whether \fBkaridns\-tls\fR runs
@@ -2043,6 +2056,103 @@ messages have the category \fBnetwork\fR and start with \fB[TLS]\fR; the codes
 \fBtls\-handshake\-share\fR, \fBtls\-idle\-timeout\fR and
 \fBtls\-proxy\-path\fR, which are KariDNS's own: it calls them unknown options,
 and so does \fBnamed\fR. A configuration for both servers leaves them out.
+.SS Primaries and NOTIFY targets over TLS
+Since 0.8 a secondary fetches its zones over TLS (XoT, RFC 9103), and a NOTIFY
+goes out over TLS, when the address has a \fBtls\fR (BIND 9.20 syntax):
+.PP
+.RS 2
+.nf
+tls upstream { ca\-file "/usr/local/etc/karidns/tls/primary\-ca.crt"; remote\-hostname "primary.example.com"; };
+zone "example.com" { type secondary; primaries { 192.0.2.1 key "k" tls upstream; }; };
+zone "example.net" { type primary; file "example.net.zone"; notify explicit; also\-notify { 192.0.2.53 key "k" tls upstream; }; };
+.fi
+.RE
+.IP \(bu 2
+\fBWhere \fBtls\fB stands.\fR Last in an element of \fBprimaries\fR,
+\fBalso\-notify\fR or \fBremote\-servers\fR. A list that is named with \fBtls\fR
+hands it to its addresses that have none (\fBprimaries { my\-list tls upstream;
+}\fR), as with \fBkey\fR. Without \fBport\fR the port is \fBtls\-port\fR (853),
+not \fBport\fR. A name that is not defined is an error, and so is a statement
+with \fBprotocols { TLSv1.2; }\fR: RFC 9103 \[u00A7]7.2 wants TLS 1.3.
+.IP \(bu 2
+\fBWhat is verified\fR is what the \fBtls\fR statement says, as in BIND:
+.RS 2
+.PP
+.TS
+lb lbw(42)
+l lw(42).
+\&In the \fBtls\fR statement	\&The peer
+_
+\&\fBca\-file\fR and \fBremote\-hostname\fR	T{
+its certificate comes from a CA of the file and has this name (an address there
+is compared with the addresses of the certificate)
+T}
+\&\fBca\-file\fR	T{
+\&... and has the address that is written in \fBprimaries\fR or
+\fBalso\-notify\fR. RFC 9103 \[u00A7]7.5 and RFC 8310 \[u00A7]8.1 want a name:
+write \fBremote\-hostname\fR where you can
+T}
+\&\fBremote\-hostname\fR	T{
+its certificate comes from any CA of the system (\fB/etc/ssl/cert.pem\fR, or the
+directory \fB/etc/ssl/certs\fR when that file does not exist, as on FreeBSD 14;
+after a change with certctl(8): \fBkarictl reload\fR) and has this name
+T}
+\&neither, or \fBtls ephemeral\fR	T{
+\fBnothing is verified.\fR Who only listens on the way learns nothing; who can
+stand in the way can read and replace the zone, as without TLS
+T}
+.TE
+.PP
+Names are looked for in the subjectAltName only, never in the CN. RFC 9103
+\[u00A7]7.5 asks a client to authenticate the server; this server says nothing
+when it does not, as BIND, but shows it in every line of a transfer:
+\fBSuccessfully transferred zone example.com. from 192.0.2.1 over TLS
+(tls 'upstream', verified: primary.example.com)\fR, or \fBnot
+verified\fR. \fBkarictl zonestatus\fR says the same. A session is never resumed,
+so an expired certificate is noticed at the next connection. There are no
+revocation lists.
+.RE
+.IP \(bu 2
+\fBUse a TSIG key as well.\fR "Verified" is what the process \fBkaridns\-tls\fR
+says, which speaks with the peers and could be taken over by one; the key is
+known to the other processes only, and it alone protects the content of the zone
+then.
+.IP \(bu 2
+\fB\fBcert\-file\fB and \fBkey\-file\fB\fR in the statement are the client
+certificate, for a primary or target that asks for one.
+.IP \(bu 2
+\fBNever clear text instead.\fR When TLS does not work, the next primary is
+asked, or none; a primary without \fBtls\fR in the same list is one in clear
+text (\fBkaricheck conf\fR says so). The line \fBxfr.tls\fR says why, once a
+minute for each peer, with the number of times.
+.IP \(bu 2
+\fBNOTIFY.\fR One try, no UDP. The NS hosts of the zone still get their NOTIFY
+in clear text, as with BIND: \fBnotify explicit;\fR leaves them out. At most 16
+NOTIFYs are on their way over TLS at a time, 4 of these places only for targets
+that have answered. A target that does not answer, or that \fBkaridns\-tls\fR
+could not be asked for in a minute, does not hold back those of the others.
+.IP \(bu 2
+\fBAt most 32 transfers from primaries over TLS\fR run at the same time,
+whatever \fBtransfers\-in\fR says; the others wait. Each request has a
+connection of its own, as over TCP.
+.IP \(bu 2
+\fBThe first \fBtls\fB\fR of a primary or NOTIFY target needs a restart: the
+process for it is started with the server. A reload says so
+(\fBconf.reload.restart\-needed\fR), and those peers are not asked until
+then. After that \fBkarictl reload\fR is enough, and it reads the certificates
+again. A file that cannot be read leaves the one before in use
+(\fBtls.cert.refused\fR).
+.IP \(bu 2
+\fBWhen \fBtls\fB is added to a zone that is there,\fR the stored copy stays and
+is served, and the zone is refreshed at once over TLS, as a
+difference. \fBkarictl retransfer <zone>\fR fetches all of it, for who does not
+trust the copy.
+.IP \(bu 2
+\fBZones of a database.\fR \fBalso\-notify\fR with \fBtls\fR works in a profile
+(\fBX\-KARIDNS\-*\fR). The primaries of a \fBSLAVE\fR zone come from
+\fBdomains.master\fR, which has no word for \fBtls\fR: such a zone cannot use
+it. A profile whose list has a \fBtls\fR is never replaced by a list of the zone
+itself without: the zone is refused, and \fBkarictl reload <zone>\fR says why.
 .SS Remote control: remote-control { ... } (in options)
 KariDNS only, 0.8. Lets other hosts control this server over UDP, with keys of
 their own and only as far as root allows: \fBkaridns\-ctrl(8)\fR describes both
@@ -2080,8 +2190,8 @@ Datagrams from elsewhere are dropped. 128 at most; no ACL names, no \fB!\fR, no
 \fIDefault:\fR \fBread\fR
 .br
 What any peer can have at most: \fBread\fR, \fBreload\fR, \fBreload\-zone\fR,
-\fBreconfig\fR, \fBnotify\fR, \fBretransfer\fR, \fBrollback\fR. It applies to
-peers that are enrolled already, too.
+\fBreconfig\fR, \fBnotify\fR, \fBretransfer\fR, \fBrollback\fR,
+\fBbulk\-get\fR. It applies to peers that are enrolled already, too.
 .TP 8
 \fBbulk\-rate\-limit <n>;\fR
 \fIDefault:\fR \fB100M\fR
@@ -2131,12 +2241,115 @@ it is corrected (a wrong \fBuser\fR or \fBtx\-user\fR also in the file).
 rights that \fBkarictl remote enroll \-\-allow\fR gave it, and this list.
 .IP \(bu 2
 \fBnamed\fR and \fBnamed\-checkconf\fR do not know the block.
+.SS Giving zones to other servers: publish-feed
+KariDNS only, 0.8. A \fBfeed\fR is a set of primary zones that other hosts can
+fetch over the remote control channel, with their settings.
+.PP
+\fBThe feed alone decides who gets a zone.\fR Every peer it names gets every
+zone of the feed, also one with \fBallow\-transfer { none; }\fR:
+\fBallow\-transfer\fR is for zone transfers (AXFR, IXFR) and is not asked
+here. It travels with the zone as one of its settings.
+.PP
+.RS 2
+.nf
+options { remote\-control { ... permissions\-ceiling { read; bulk\-get; }; ... }; };
+\&
+publish\-feed "customers" {                   # or inside a view
+    peers { "replica1"; "replica2"; };
+    zones { "example.com"; "example.org"; };
+};
+.fi
+.RE
+.PP
+\fB\fBallow\-query\fB does not travel.\fR With a zone go the settings that an
+Extended AXFR brings to a secondary as well ("The settings of the primary" under
+Secondary zones): \fBallow\-transfer\fR and a few more. A zone with
+\fBallow\-query { 192.0.2.0/24; };\fR is answered \fBto everybody\fR by a server
+that takes the feed, unless \fBallow\-query\fR in the view or in \fBoptions\fR
+of that server says otherwise. Nor does \fBallow\-query\-on\fR, nor what
+\fBoptions\fR or the view say with either of the two here. So give zones that
+only some clients may ask in a feed of their own, and have the other server take
+it into a view with the same \fBallow\-query\fR. The line of the log that says
+that a feed has a whole list also says how many of its zones have an
+\fBallow\-query\fR of their own; it does not count what a view or \fBoptions\fR
+say.
+.TP 8
+\fBpeers { "<name>"; ... };\fR
+\fIDefault:\fR required
+.br
+The names that the hosts got with \fBkarictl remote enroll\fR, 64 at most. A
+peer also needs the right \fBbulk\-get\fR, from \fBenroll \-\-allow\fR and in
+\fBpermissions\-ceiling\fR.
+.TP 8
+\fBzones { "<name>"; ... };\fR
+\fIDefault:\fR every primary zone of the view, also those of the database
+.br
+Only these. A name that is not a primary zone of the view is an error; in a view
+that takes zones from the database, a name that the file does not have may come
+from there.
+.IP \(bu 2
+\fBWhere.\fR In a view, or outside every view when there are none. 16 feeds at
+most, and the names of all feeds of the server are different. A zone can be in
+several feeds. Secondary zones, members of a catalog zone, forward and program
+zones and \fBin\-view\fR zones are in no feed.
+.IP \(bu 2
+It needs a \fBremote\-control\fR block. A reload changes feeds: a peer that is
+taken out gets nothing more, also not the rest of what it is fetching, and a new
+one gets nothing before the next whole list. A feed that is in another view, has
+other \fBzones\fR or takes them from another database is another feed: nothing
+of the old list is given to anybody, and until the new one is whole its peers
+are told that there is none yet, and keep the zones that they have.
+.IP \(bu 2
+\fBPeers never see half of a change.\fR They get a new list of zones only when
+the server knows that it is whole: not while it starts or reloads. Until then
+they keep the one that they have. A zone whose file is missing or broken stays
+in the list, marked as unavailable; only a zone that is not in the configuration
+any more leaves it. With a database the list is whole when the zones of the
+view's source have been read once; a database that is away afterwards changes
+nothing, and the zones of one transaction arrive together. If the loader or the
+server ends in the middle of the changes of a database, there is no whole list
+before the database has been read again, also after a restart. The same holds
+after every restart while a view has a zone from a database whose name has more
+than 255 characters when it is written out (an octet that is no letter, digit or
+hyphen can take four, as in \fB\e001\fR), which the zone store cannot keep. The
+root zone is not read from a database, so it is in no such list. A domain in the
+database whose name cannot be read stops the list too, because nobody can tell
+which zone it is: repair or delete the row; the warning says how many there
+are. Meanwhile time goes on for the peers: when they hear of no whole list for
+longer than the EXPIRE of a zone, they do not answer for it any more, as a
+secondary that does not reach its primary. The log has a line when a feed has
+its first whole list (\fB[CTRL] feed 'customers' has its first complete set\fR),
+and a warning when there was none for a minute, with the reason
+(\fBctrl.feed.incomplete\fR, error codes).
+.IP \(bu 2
+\fBSpace:\fR \fBkaridns\-ctrl\fR packs the zones that are asked for in the
+directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth
+of the file system free, 64 MiB at least. With 1,000,000 zones the list of the
+feed needs about 100 MB of it. A zone that has more than 512 MiB when it is
+packed cannot be fetched; it is marked as unavailable, and the log says so.
+.IP \(bu 2
+\fBThe queries come first.\fR Both programs rest after every 2 ms of work for
+the feeds, with one CPU eight times as long, with two four times, so a peer that
+fetches everything does not slow the answers down. On such a server a full fetch
+takes longer for it: 10,000 zones took 22 s instead of 5 s on a slow CPU.
+.IP \(bu 2
+\fBZones of a database\fR come from the zone store and stay out of memory. With
+\fBstore none\fR each one that is not in memory is read from the database, in
+turn with the queries: with many zones have a store. One that has no
+\fBallow\-transfer\fR of its own travels with \fBallow\-transfer { none; }\fR,
+which is what holds for it here.
+.IP \(bu 2
+\fBnamed\fR and \fBnamed\-checkconf\fR do not know the statement.
 .SS ANY and RRSIG queries
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming
 changes to ANY and RRSIG query processing in BIND 9"; BIND main,
-\fBlib/ns/query.c\fR) for the answers it makes from its own data. Forward and
-program zones are not changed (see the last item).
+\fBlib/ns/query.c\fR) for the answers it makes from its own data. In releases:
+the RRSIG question is refused by BIND 9.20.32 and 9.21.29; ANY over UDP is
+answered with TC=1 by BIND 9.21.29, and ISC has announced that for the stable
+branch (9.20) for January 2027
+(https://www.isc.org/blogs/2026\-any\-rrsig/). Forward and program zones are not
+changed (see the last item).
 .IP \(bu 2
 \fBANY over UDP\fR is answered with an empty response with TC=1 (NOERROR, AA=0,
 AD=0, the question and the OPT record), as RFC 8482 section 4.4 allows, so that
@@ -2158,7 +2371,7 @@ nor read for such a query).
 It comes after \fBallow\-query\fR (REFUSED) and the BADCOOKIE answer of RFC 7873
 section 5.2.3, before any answer.
 .IP \(bu 2
-There is no option to turn it off, as in BIND.
+There is no option to turn it off, as in BIND 9.21.29.
 .RE
 .IP \(bu 2
 \fBANY over TCP, and over UDP with a valid server cookie\fR, is answered as
@@ -2171,8 +2384,9 @@ valid cookie the TC=1 answer comes first, whatever the style.
 .IP \(bu 2
 \fBA question for type RRSIG\fR is answered FORMERR with EDE 30 Invalid Query
 Type ("RRSIG queries are not supported"; IANA Extended DNS Error registry), with
-the question echoed, as BIND 9.20.31 and later do. Signatures come with the
-RRsets they cover when the query has DO=1 (RFC 4035 section 3.1.1).
+the question echoed, as BIND 9.20.32 and 9.21.29 do; older versions answer
+it. Signatures come with the RRsets they cover when the query has DO=1 (RFC 4035
+section 3.1.1).
 .RS 2
 .IP \(bu 2
 It is checked before the zone data, the ACLs, the cookies and the response
@@ -3545,11 +3759,13 @@ Shared secret. Invalid base64 is an error (white space around the text is
 ignored). The placeholder of \fBkaridns.conf.sample\fR (\fBUkVQTEFD...\fR) is an
 error when the key is used by an ACL (\fBallow\-transfer\fR,
 \fBallow\-update\fR, \fBallow\-query\fR, \fBallow\-notify\fR,
-\fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by an
-\fBupdate\-policy\fR rule or by \fBcontrol\-channel { keys }\fR, at start-up, on
+\fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by a \fBgrant\fR of
+an \fBupdate\-policy\fR or by \fBcontrol\-channel { keys }\fR, at start-up, on
 reload and in \fBkaricheck conf\fR (\fBconf.tsig.secret\-placeholder\-used\fR);
-a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). The
-name of a key is at most 255 bytes.
+a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). For
+a zone that another view shares with \fBin\-view\fR the keys of that view are
+looked at as well: requests that come through it are signed with them. The name
+of a key is at most 255 bytes.
 .PP
 Keys are referenced by \fBallow\-transfer { key "<name>"; }\fR,
 \fBallow\-update\fR, the \fBkey\fR of a \fBprimaries\fR / \fBalso\-notify\fR
@@ -4011,6 +4227,10 @@ Server statements of this view. When a view has any, they replace the top-level
 \fBserver\fR statements as a whole (BIND uses the first list that exists, it
 does not merge); \fBkaricheck conf\fR notes it.
 .TP 8
+\fBpublish\-feed "<name>" { ... };\fR
+KariDNS: the zones of this view that other servers can fetch. See Giving zones
+to other servers.
+.TP 8
 \fBzone "<name>" { ... };\fR
 Zones of this view. The same zone name may appear in several views. \fBzone
 "<name>" { in\-view "<view>"; };\fR is the zone of an earlier view: see Zones
@@ -4246,8 +4466,8 @@ Grammar (BIND 9.20 ARM, "also-notify" and "remote-servers"), the same in
 .PP
 .RS 2
 .nf
-also\-notify [ port <n> ] { ( <list\-name> | <ipv4> [ port <n> ] | <ipv6> [ port <n> ] ) [ key <name> ]; ... };
-remote\-servers <name> [ port <n> ] { ( <list\-name> | <ipv4> [ port <n> ] | <ipv6> [ port <n> ] ) [ key <name> ]; ... };
+also\-notify [ port <n> ] { ( <list\-name> | <ipv4> [ port <n> ] | <ipv6> [ port <n> ] ) [ key <name> ] [ tls <name> ]; ... };
+remote\-servers <name> [ port <n> ] { ( <list\-name> | <ipv4> [ port <n> ] | <ipv6> [ port <n> ] ) [ key <name> ] [ tls <name> ]; ... };
 .fi
 .RE
 .IP \(bu 2
@@ -4300,12 +4520,13 @@ over the \fBkeys\fR of the \fBserver\fR statement that covers the address, as in
 BIND; an address without any is sent unsigned. An NS host has no element: write
 a \fBserver\fR statement for it.
 .IP \(bu 2
-\fBNot supported (a configuration error, not a silent no-op).\fR \fBtls
-<name>\fR (NOTIFY has no encrypted transport; it goes over UDP, or over TCP: see
-\fBtcp\-only\fR of the \fBserver\fR statement). \fBsource ( <ipv4> | * )\fR /
-\fBsource\-v6 ( <ipv6> | * )\fR before the braces (no port) is the local address
-of the NOTIFY messages to the addresses written in that statement, ahead of
-\fBnotify\-source\fR; see Transfer and NOTIFY options.
+\fB\fBtls <name>\fB.\fR The NOTIFY to that address goes over TLS, to port 853
+when none is written; see Primaries and NOTIFY targets over TLS.
+.IP \(bu 2
+\fB\fBsource\fB.\fR \fBsource ( <ipv4> | * )\fR / \fBsource\-v6 ( <ipv6> | *
+)\fR before the braces (no port) is the local address of the NOTIFY messages to
+the addresses written in that statement, ahead of \fBnotify\-source\fR; see
+Transfer and NOTIFY options.
 .IP \(bu 2
 \fB\fBnotify\fB.\fR \fBnotify yes | no | explicit | primary\-only |
 master\-only;\fR in \fBoptions\fR, \fBview\fR and \fBzone\fR (BIND 9.20 ARM
@@ -4447,9 +4668,10 @@ ample.
 .br
 \fIMeaning:\fR Per second; 0 is raised to 1 (BIND). \fBserial\-query\-rate\fR
 limits how many refresh checks start in a second (KariDNS has no separate SOA
-query: the IXFR / SOA check is the query); \fBnotify\-rate\fR the first NOTIFY
-messages of a second, the rest wait their turn (one for each zone; "NOTIFY for a
-zone that is out of memory" below).
+query: the IXFR / SOA check is the query), and a zone whose primaries can none
+be asked now (\fBtransfers\-per\-ns\fR, \fBkaridns\-tls\fR) takes no share of
+it; \fBnotify\-rate\fR the first NOTIFY messages of a second, the rest wait
+their turn (one for each zone; "NOTIFY for a zone that is out of memory" below).
 .TP 8
 \fBstartup\-notify\-rate\fR
 \fIDefault:\fR \fB20\fR
@@ -4773,15 +4995,16 @@ that answers gets the NOTIFY of every zone, however slow it is, also when it
 leaves some without an answer. One that has answered nothing for 3 s is asked
 with three more; when these fail too, or get no answer within
 \fBnotify\-tcp\-timeout\fR (5 s at least), it has one exchange at a time until
-it answers again. The other targets of the same zones do not wait for it: 1024
-zones wait aside for it (4096 for all targets), and when it answers, they are
-sent. What is more than that, or has waited 10 minutes for a target that is
-still silent, is not sent to it: a line in the log (\fBnotify.failed\fR, once a
-minute for each target) has the number, and the target finds those changes at
-its next refresh. After a reload what waits is made again from the new
-configuration (key, source, targets). \fBnotify\-rate\fR counts the first
-message of an exchange like a first UDP message. \fBkarictl observatory\fR
-counts the NOTIFY once (\fBSent\fR), whichever transport it used.
+it answers again. A target over TLS that \fBkaridns\-tls\fR cannot be asked for
+in 60 s counts as one that did not answer. The other targets of the same zones
+do not wait for it: 1024 zones wait aside for it (4096 for all targets), and
+when it answers, they are sent. What is more than that, or has waited 10 minutes
+for a target that is still silent, is not sent to it: a line in the log
+(\fBnotify.failed\fR, once a minute for each target) has the number, and the
+target finds those changes at its next refresh. After a reload what waits is
+made again from the new configuration (key, source, targets). \fBnotify\-rate\fR
+counts the first message of an exchange like a first UDP message. \fBkarictl
+observatory\fR counts the NOTIFY once (\fBSent\fR), whichever transport it used.
 .PP
 .RS 2
 .nf
@@ -4939,8 +5162,8 @@ and how soon it tries again after an error.
 .br
 \fIDescription:\fR Milliseconds, 0..10000: after the first change the loader
 waits this long for more before it makes one batch (\fBauto\-reload yes\fR
-only); with PostgreSQL also the window in which several reload requests become
-one reload.
+only); with PostgreSQL also how long a reload request of every zone waits for
+others (one of a single zone does not wait).
 .TP 8
 \fBsigner\-wait yes|no;\fR
 \fIDefault:\fR \fByes\fR
@@ -4949,8 +5172,8 @@ one reload.
 \fB1\fR is kept signed by \fBkaridns\-signer\fR (see "The signer's zones"
 below). With \fByes\fR the loader does not reload such a zone because of the
 change log or a moved serial: a change to it is served only after the signer has
-signed it and asked for a reload. \fBno\fR: the zone is reloaded like any other
-(unsigned changes are served at once). Takes effect with \fBkarictl reconfig\fR.
+signed it. \fBno\fR: the zone is reloaded like any other (unsigned changes are
+served at once). Takes effect with \fBkarictl reconfig\fR.
 .TP 8
 \fBdefault\-ttl <n>;\fR
 \fIDefault:\fR \fB3600\fR
@@ -5556,65 +5779,88 @@ loader leaves the version it has: a change in the change log, or a serial that
 moved, does not make it read the zone. The signer sees the change in the log,
 signs the zone and writes the signed data with its serial, then asks for the
 reload: on PostgreSQL a row in \fBkaridns_reload_requests\fR, anywhere with
-\fBkarictl reload <zone>\fR. A reload request reads the zone as it is, and the
-loader remembers, for each zone of the signer that a request read, the position
-of the change log up to which it read it (the highest seq with SQLite3; with
-PostgreSQL the xmin of the snapshot and the transactions above it whose rows of
-the zone the snapshot saw, up to eight: a transaction that committed while an
-older one, such as the other worker of the signer, was still running is above
-the xmin): the rows of that zone up to that position are in what the request
-read, so the poll of the auto reload that reaches them later does not put the
-zone on the list again; a change made after the request does. What is \fBnot\fR
-held back: a zone the Backend does not have yet (a new zone is loaded whole,
-also with the metadata), \fBkarictl reload\fR of every zone, a \fBforce\fR
-request and a zone the Backend refused. A comparison of every zone that the
-loader makes on its own holds the zones that wait: a start of the server or of
-the loader (see "Across a restart" below), a loader that finds its place in the
-change log gone or sees the database file replaced, a source without a change
-log (every change is such a comparison, by SOA serial; it holds the zones the
-signer's state says wait), and more one-zone reload requests at once than it
-queues (more than 64). It holds the zones the signer's state
-(\fBkaridns_signer_state\fR) says still wait, a zone written while the
-comparison runs when the signer's state, read again, says it waits, and the
-zones on the loader's list of waiting zones that still have the metadata: all of
-them in a comparison of an auto batch (a gap, a replaced file), only those
-without a state row of the signer at a start and after overflowed requests (a
-zone the signer has signed meanwhile is read). These rules after the first are
-those of a comparison of stamps: the comparison of a source without a change log
-holds only the zones the signer's state says wait, read in the snapshot its zone
-list is read in (nothing is written while it runs, and the list of waiting zones
-keeps only what that comparison held). A zone whose body the Backend fetches is
-read as the database has it then; when that version waits for the signer it does
-not replace the signed version the Backend has. In those moments an unsigned
-change can be served; the signer catches up within seconds. \fBkarictl
-dbstatus\fR shows the zones that wait, under the view: \fBwaiting for the
-signer: 2 zone(s): example.test, example.net\fR (the first six names, then
-\fBand N more\fR); the line is absent when no zone waits, and a signer that
-stopped shows as a count that does not go down. PowerDNS on the same database
-reads the database live and serves a change at once: documented in
-\fBkaridns\-dbloader(8)\fR. The setting is not used by a database without the
-metadata. The waiting set is per view (a zone that waits in one view does not
-hold the same name back in another), and a waiting zone that loses the metadata
-is read as it is at the next batch. With the zone store (\fBstore\fR, the
-default of a production server) the loader sends the change with a hold flag and
-the Backend keeps a signed version serving, whatever state the zone's record is
-in: the image in the store, or, when the record has none (the scrub or the
-cleaner found the image damaged while the zone is in memory in \fBstore\-mode
-copy\fR, a degraded store kept only the record), the version in memory, which is
-then held there (\fBmemory\-limit\fR does not take it out, and a body of the
-held version does not replace it). A newer version that was asked for and has
-not come yet, and a version the Backend refused, are held the same way. The
-record remembers the newer version (\fBkarictl dbstatus <zone>\fR: "the database
-has another version, which waits for the signer"; with the version in memory:
-"the version in memory (held there) keeps serving"). When nothing signed is here
-to keep (a zone that is new to the Backend; a held version in memory that had to
-leave it because its image was damaged in MAP mode, which the next query then
-reads) the version is served as it is, availability first, and that is said: a
-WARNING in the log once for the zone (at most 8 lines a minute; the next line
-says how many zones it did not name), \fBkarictl dbstatus <zone>\fR: "serving a
-version the signer has not signed yet" until the signer's version comes, and the
-counters \fBstore.recon.signer.unsigned\fR, \fB.held\fR, \fB.held_in_memory\fR
-of \fBkarictl store\fR. \fBAcross a restart\fR (before, the start of a loader
+\fBkarictl reload <zone>\fR. A reload of one zone (a request, \fBkarictl reload
+<zone>\fR, \fBreload\-zone\fR of the remote control) and one of every zone
+(\fBkarictl reload\fR, a request) hold a version that the signer's state
+(\fBkaridns_signer_state\fR) says still waits, and karictl says so (\fBheld for
+the signer\fR, \fBN zone(s) held for the signer\fR); \fBkarictl reload <zone>
+force\fR and \fBkarictl reload \-force\fR read it as it is (0.8; before, every
+reload did, except one of one zone with SQLite3 and the zone
+store). \fB\-force\fR also lets go of the mass-delete guard: for one zone use
+\fBreload <zone> force\fR. Each \fBpoll\-interval\fR the loader looks at the
+signer's state of the zones that wait, and reads those that are signed now: the
+signer's reload can have come before its state, or have been lost. \fBA zone
+that changes faster than it can be read stays at its old version\fR: when the
+server needs longer to read the signed zone (a big zone, a slow database) than
+it takes until the next change, each version it reads is out of date when it
+arrives, and the version before goes on being served, rightly signed, for as
+long as the changes come that fast (until its signatures expire). \fBkarictl
+dbstatus\fR names the zone as waiting for the signer most of the time, and with
+PostgreSQL the row of the server has \fBheld:\fR or \fBpending:\fR for it. Then
+change the zone less often, in fewer and bigger steps. Without
+\fBauto\-reload\fR nothing looks, so a reload reads a zone as it is there (with
+SQLite3 and the zone store a reload of one zone still holds it). When
+\fBauto\-reload\fR is switched off while a zone is held, it stays held until the
+next reload of that zone. The loader remembers, for each zone of the signer that
+a request read, the position of the change log up to which it read it (the
+highest seq with SQLite3; with PostgreSQL the xmin of the snapshot and the
+transactions above it whose rows of the zone the snapshot saw, up to eight: a
+transaction that committed while an older one, such as the other worker of the
+signer, was still running is above the xmin): the rows of that zone up to that
+position are in what the request read, so the poll of the auto reload that
+reaches them later does not put the zone on the list again; a change made after
+the request does. What is \fBnot\fR held back: a zone the Backend does not have
+yet (a new zone is loaded whole, also with the metadata), a zone without a row
+in \fBkaridns_signer_state\fR (the signer has never signed it) in a reload that
+comes before an auto batch has seen the change, a \fBforce\fR request and a zone
+the Backend refused. A comparison of every zone that the loader makes on its own
+holds the zones that wait: a start of the server or of the loader (see "Across a
+restart" below), a loader that finds its place in the change log gone or sees
+the database file replaced, a source without a change log (every change is such
+a comparison, by SOA serial; it holds the zones the signer's state says wait),
+and more one-zone reload requests at once than it queues (more than 64). It
+holds the zones the signer's state (\fBkaridns_signer_state\fR) says still wait,
+a zone written while the comparison runs when the signer's state, read again,
+says it waits, and the zones on the loader's list of waiting zones that still
+have the metadata: all of them in a comparison of an auto batch (a gap, a
+replaced file), only those without a state row of the signer at a start and
+after overflowed requests (a zone the signer has signed meanwhile is
+read). These rules after the first are those of a comparison of stamps: the
+comparison of a source without a change log holds only the zones the signer's
+state says wait, read in the snapshot its zone list is read in (nothing is
+written while it runs, and the list of waiting zones keeps only what that
+comparison held). A zone whose body the Backend fetches is read as the database
+has it then; when that version waits for the signer it does not replace the
+signed version the Backend has. In those moments an unsigned change can be
+served; the signer catches up within seconds. \fBkarictl dbstatus\fR shows the
+zones that wait, under the view: \fBwaiting for the signer: 2 zone(s):
+example.test, example.net\fR (the first six names, then \fBand N more\fR); the
+line is absent when no zone waits, and a signer that stopped shows as a count
+that does not go down. PowerDNS on the same database reads the database live and
+serves a change at once: documented in \fBkaridns\-dbloader(8)\fR. The setting
+is not used by a database without the metadata. The waiting set is per view (a
+zone that waits in one view does not hold the same name back in another), and a
+waiting zone that loses the metadata is read as it is at the next batch. With
+the zone store (\fBstore\fR, the default of a production server) the loader
+sends the change with a hold flag and the Backend keeps a signed version
+serving, whatever state the zone's record is in: the image in the store, or,
+when the record has none (the scrub or the cleaner found the image damaged while
+the zone is in memory in \fBstore\-mode copy\fR, a degraded store kept only the
+record), the version in memory, which is then held there (\fBmemory\-limit\fR
+does not take it out, and a body of the held version does not replace it). A
+newer version that was asked for and has not come yet, and a version the Backend
+refused, are held the same way. The record remembers the newer version
+(\fBkarictl dbstatus <zone>\fR: "the database has another version, which waits
+for the signer"; with the version in memory: "the version in memory (held there)
+keeps serving"). When nothing signed is here to keep (a zone that is new to the
+Backend; a held version in memory that had to leave it because its image was
+damaged in MAP mode, which the next query then reads) the version is served as
+it is, availability first, and that is said: a WARNING in the log once for the
+zone (at most 8 lines a minute; the next line says how many zones it did not
+name), \fBkarictl dbstatus <zone>\fR: "serving a version the signer has not
+signed yet" until the signer's version comes, and the counters
+\fBstore.recon.signer.unsigned\fR, \fB.held\fR, \fB.held_in_memory\fR of
+\fBkarictl store\fR. \fBAcross a restart\fR (before, the start of a loader
 released every hold and the version was read as it is): the start of the server
 or of the loader does not let go of what waits. The loader reads which zones of
 the signer wait from the signer's state in the database: a zone with the
@@ -5711,7 +5957,9 @@ karidns_reload\fR (its socket is in the loader's \fBpoll()\fR set) and, every
 applied; a standby that cannot \fBLISTEN\fR is served by that timer
 alone. \fBauto\-reload\fR is \fBnot\fR needed. At start the highest generation
 counts as applied: the startup load, which comes after the connection is opened,
-covers it. Requests that arrive within the \fBcoalesce\fR window are one reload:
+covers it. A request for one zone is done at once (0.8; before, it waited for
+\fBcoalesce\fR), together with those that are there by then; one for all zones
+waits \fBcoalesce\fR for others. Requests that are read together are one reload:
 a request for all zones (zone NULL), a hole in the generations (requests pruned
 or rolled back), or more than 64 different zones makes it a comparison of the
 whole schema (a batch of kind \fBdiff\fR, the same as \fBkarictl reload\fR),
@@ -5719,19 +5967,44 @@ otherwise each listed zone is reloaded (kind \fBzone\fR); \fBforce\fR is the OR
 of the requests. A zone name that is not a valid name is ignored and reported as
 a failed zone. A request counts as applied only after every view that reads the
 schema was loaded; when the database cannot be read the same requests are read
-again at the next poll.
+again at the next poll. \fBA database that was restored from a backup while the
+server runs\fR is noticed by its requests (0.8): when the database no longer has
+the request that was applied last, or has another one of that number, its
+generations are of another count. The loader then logs a WARNING, reads the
+requests of that database from the first, compares every zone, and the row of
+the server says \fBpending:\fR until the zones of the restored database are here
+(before, its new requests were passed over until their generation was above the
+old one). A database whose schema has no \fBkaridns_reload_requests\fR, or in
+which nobody ever made a request, is noticed when the restore made the database
+or its tables anew, as \fBpg_restore\fR does with \fB\-\-clean\fR or into a new
+database (with \fBauto\-reload\fR, or at the next \fBkarictl reload\fR); after a
+restore of the data alone run \fBkarictl reload \-force\fR.
 .IP \(bu 2
-\fBWhat each server reports.\fR When the Backend has answered the zones of that
-reload, the loader writes one row to \fBkaridns_server_status\fR
-(\fBserver_id\fR, \fBgeneration\fR = the highest request applied,
-\fBapplied_at\fR, \fBok\fR, \fBfailed_zones\fR) in a \fBBEGIN READ
-WRITE ... COMMIT\fR of its own (an upsert on \fBserver_id\fR). \fBok\fR is false
-when any zone failed: one the loader could not read or convert (a record that
-does not parse) or one the Backend rejected; \fBfailed_zones\fR then has one
-\fBzone: reason\fR line per zone (at most 64 lines and 4 KiB, then \fB... and N
-more\fR; control characters, DEL and bytes above 0x7E are written as
-\fB\eDDD\fR). The outcome of the startup load is reported the same way when
-requests exist. \fBSELECT server_id, generation, ok, applied_at FROM
+\fBWhat each server reports.\fR When the reload has been made and the Backend
+has said what became of its zones, the loader writes one row to
+\fBkaridns_server_status\fR (\fBserver_id\fR, \fBgeneration\fR = the highest
+request applied, \fBapplied_at\fR, \fBok\fR, \fBfailed_zones\fR) in a \fBBEGIN
+READ WRITE ... COMMIT\fR of its own (an upsert on \fBserver_id\fR). \fBok\fR is
+false when any zone failed: one the loader could not read or convert (a record
+that does not parse) or one the Backend rejected; \fBfailed_zones\fR then has
+one \fBzone: reason\fR line per zone (at most 64 lines and 4 KiB, then
+\fB... and N more\fR; control characters, DEL and bytes above 0x7E are written
+as \fB\eDDD\fR). \fB\fBok\fB is true only when the server has the version of
+every zone that was asked for, or a newer one\fR (0.8; before, it was true when
+the server had taken note of the change, and the zone itself was read a moment
+later). Until then a line behind the failures names each zone of which the
+server still serves the version before: \fBpending: <zone>\fR, it has not been
+read yet; \fBheld: <zone>\fR, it is \fBheld for the signer\fR ("The signer's
+zones"). Those are no failures and end by themselves: the row is written again,
+with the same \fBgeneration\fR, when they change (at most once a second while
+zones are left). A zone whose new version the server refused stays in the row,
+as \fBzone: reason\fR, until a version of it is accepted. The zones that a
+request named come first; when the row has no room for all, \fBpending: ... and
+N more\fR (or \fBheld: ...\fR, or \fB... and N more\fR) counts the others, and
+\fBserved: <zone>\fR says of the zones that were named last that they are
+here. A server that starts looks at all its zones and reports what is missing
+the same way when requests exist: with a million zones that look takes well
+under a second. \fBSELECT server_id, generation, ok, applied_at FROM
 karidns_server_status;\fR is the overview: a server that is down, or behind,
 keeps its older generation. "At the same time" means within seconds with visible
 status; it is not atomic.
@@ -5753,10 +6026,10 @@ it (below).
 \fB\fBkarictl dbstatus\fB\fR shows, per view that has the tables, \fBreload
 requests (view v): server\-id ns1, last applied generation 7, ok yes, status
 written <time>, last error: none\fR (\fBok no\fR when a zone of the last reload
-failed; \fBstatus written never\fR before the first write; the last error is the
-text of a failed read of the requests or write of the status). The loader
-reports this in the optional tags 6..11 of the \fBAUTO_STATUS\fR stream message
-(\fBdns_db_stream.h\fR).
+failed, is not read yet or is held for the signer; \fBstatus written never\fR
+before the first write; the last error is the text of a failed read of the
+requests or write of the status). The loader reports this in the optional tags
+6..11 of the \fBAUTO_STATUS\fR stream message (\fBdns_db_stream.h\fR).
 .IP \(bu 2
 \fBNot replicated:\fR Dynamic UPDATE (the changes are discarded when the zone
 reloads, as for file zones); a request cannot make a server do anything but
@@ -8087,7 +8360,8 @@ is answered NOERROR with AA and changes nothing, as for a primary zone in memory
 question, apex, \fBallow\-update\fR from the settings kept in the element); one
 that may be made waits for the zone like a query (UDP and TCP; the zone is read,
 the UPDATE is applied to it when it is there, and it does not count for the
-zone's frequency), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
+zone's frequency; the same when the zone is taken out of memory while the update
+waits for its turn), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
 is not an ordinary query: \fBnot\-ready\-answer\fR does not change it); with a
 full park table, a full wait queue or when the time is up it is dropped and
 counted like a query. A zone changed by a dynamic UPDATE is \fBpinned\fR: it is
@@ -8299,15 +8573,21 @@ limited to printable ASCII, TAB and LF and 65,535 bytes; the Backend keeps at
 most 16 MiB of profile text per batch.
 .PP
 \fBEdits and reload.\fR The digest of a zone covers the data \fBand\fR the
-settings text, the profile name and the profile text, so an edit of metadata or
-of a profile that keeps the serial is applied by \fBkarictl reload <zone>\fR and
-by \fBkarictl reload\fR, and \fBkarictl reload <zone>\fR of an unchanged zone
-says \fBunchanged\fR. The triggers of \fBdb/karidns_ext.*.sql\fR log every
-domain whose \fBX\-KARIDNS\-PROFILE\fR names an inserted, edited, renamed or
-deleted profile, so \fBkarictl reload\fR finds the zones of an edited profile
-through the change log. \fBkarictl reload\fR and \fBkarictl reconfig\fR re-check
-the settings of all database zones against the new configuration (the log says
-how many name a key that is not defined).
+settings text, the profile name and the profile text, and \fBkarictl reload
+<zone>\fR of an unchanged zone says \fBunchanged\fR. With the change log
+(\fBdb/karidns_ext.*.sql\fR), an edit of metadata or of a profile that keeps the
+serial is applied by \fBkarictl reload <zone>\fR and by \fBkarictl
+reload\fR. Without it the loader compares SOA serials: with the zone store, a
+change of the records or metadata of a primary zone that keeps the serial is
+applied only by \fBkarictl reload <zone> force\fR (not by \fBreload\fR,
+\fBreload <zone>\fR, \fBreload \-force\fR, \fBreconfig\fR or a restart); with
+\fBstore none\fR also by \fBkarictl reload <zone>\fR and by a restart. The
+triggers of \fBdb/karidns_ext.*.sql\fR log every domain whose
+\fBX\-KARIDNS\-PROFILE\fR names an inserted, edited, renamed or deleted profile,
+so \fBkarictl reload\fR finds the zones of an edited profile through the change
+log. \fBkarictl reload\fR and \fBkarictl reconfig\fR re-check the settings of
+all database zones against the new configuration (the log says how many name a
+key that is not defined).
 .SS Database zone types
 \fBdomains.type\fR decides what the loader makes of a row (PowerDNS 5.1 names,
 case-insensitive):
@@ -8401,8 +8681,10 @@ reload\fR, \fBkarictl reload <zone>\fR, the change log): the settings of the
 zone are replaced, the zone keeps its data, and a refresh from the new masters
 is started at once (an IXFR from the serial it holds; use \fBkarictl retransfer
 <zone>\fR for a full transfer when the new master has an older serial, which a
-secondary refuses to follow). A deleted row removes the zone with the next
-reload, and a deleted \fBCONSUMER\fR takes the member zones it created with
+secondary refuses to follow). Without the change log use \fBkarictl reload
+<zone>\fR or restart: \fBkarictl reload\fR and \fBkarictl reconfig\fR do not
+always apply such a change. A deleted row removes the zone with the next reload,
+and a deleted \fBCONSUMER\fR takes the member zones it created with
 it. \fBkarictl retransfer <zone>\fR works for \fBSLAVE\fR and \fBCONSUMER\fR
 zones; \fBkarictl reload <zone>\fR re-reads the settings (it does not start a
 transfer), \fBkarictl notify <zone>\fR sends NOTIFY to the zone's
@@ -8970,7 +9252,7 @@ the current SOA only (RFC 1995 \[u00A7]2), also over UDP. A transfer request for
 a zone that has no data yet (a secondary before its first transfer) gets
 SERVFAIL with EDE 14 (Not Ready).
 .TP 8
-\fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
+\fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>] [tls <name>]; <list> [key <name>] [tls <name>]; ... };\fR
 \fIApplies to:\fR master
 .br
 \fIDescription:\fR Additional servers that receive NOTIFY (RFC 1996) when the
@@ -9046,31 +9328,42 @@ NOTIFY options).
 \fIDescription:\fR Enables Dynamic Update (RFC 2136) for matching clients or
 TSIG keys; replaces the \fBview\fR and \fBoptions\fR statements. The list is
 evaluated in BIND's order (first match decides) unless \fBupdate\-acl\-match\fR
-is written. Updates are kept in memory only. An update sent to a secondary zone
-is answered with REFUSED (EDE 18) whether or not the client matches
-\fBallow\-update\fR: KariDNS does not forward updates to the primary (RFC 2136
-\[u00A7]6); a warning is printed at load time. Processing follows RFC 2136
-\[u00A7]3: an update whose zone section does not name a zone of the client's
-view gets NOTAUTH; update RRs that \[u00A7]3.4.2 says to ignore (a CNAME next to
-other data or other data next to a CNAME, an SOA whose serial is not newer,
-deletion of the apex SOA, of the apex NS RRset or of the last apex NS) are
-ignored and the rest of the update is applied; an error anywhere leaves the zone
-unchanged. A prerequisite or update RR whose RDATA does not have the wire format
-of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3), among them an A, AAAA, NID,
-L32, L64, EUI48 or EUI64 whose RDATA is not the type's fixed size (RFC 1035
-\[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043
-\[u00A7]3.1, \[u00A7]4.1). An update that replaces the SOA with a newer serial
-keeps that serial; any other change increments the serial by one. A record in an
-update has no location, time stamp or tag (\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR,
-tinydns): a CNAME, DNAME, SOA or WKS of an update replaces the record that every
-client sees and leaves the records for some clients as they are; when every
-record of the RRset is for some clients, a CNAME, DNAME or WKS is added beside
-them, and a SOA replaces one of them. Deleting an RRset, or everything at a
-name, likewise removes only the records that every client sees. The records for
-some clients do not count in a prerequisite, nor as the last NS record of the
-zone, which is never deleted. An update that changes nothing (only
-prerequisites, or only ignored or already present records) answers NOERROR
-without changing the serial or sending NOTIFY.
+is written. Updates are kept in memory only. An update makes the whole next
+version of its zone, which takes a second and more for some hundred thousand
+records; it is done by a thread of its own, which leaves the CPU to the workers
+again and again (1 ms after 2 ms of work, as long as there are queries, a client
+of DNS over TLS is connected, or \fBudp\-receive frontend;\fR is set), so
+queries do not wait for it. The updates of a zone are done one after the other,
+in the order in which they came; up to 4 zones, but no more than there are
+\fBworker\-threads\fR, are updated at the same time. An update that waits is
+checked again when its turn comes, with the configuration that is in force then;
+the time of its signature is compared with the time at which it came. One that
+has waited for two minutes is answered with SERVFAIL and is not done. What a
+client sends behind an update on the same TCP connection is answered after
+it. An update sent to a secondary zone is answered with REFUSED (EDE 18) whether
+or not the client matches \fBallow\-update\fR: KariDNS does not forward updates
+to the primary (RFC 2136 \[u00A7]6); a warning is printed at load
+time. Processing follows RFC 2136 \[u00A7]3: an update whose zone section does
+not name a zone of the client's view gets NOTAUTH; update RRs that \[u00A7]3.4.2
+says to ignore (a CNAME next to other data or other data next to a CNAME, an SOA
+whose serial is not newer, deletion of the apex SOA, of the apex NS RRset or of
+the last apex NS) are ignored and the rest of the update is applied; an error
+anywhere leaves the zone unchanged. A prerequisite or update RR whose RDATA does
+not have the wire format of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3),
+among them an A, AAAA, NID, L32, L64, EUI48 or EUI64 whose RDATA is not the
+type's fixed size (RFC 1035 \[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742
+\[u00A7]2.1-2.3, RFC 7043 \[u00A7]3.1, \[u00A7]4.1). An update that replaces the
+SOA with a newer serial keeps that serial; any other change increments the
+serial by one. A record in an update has no location, time stamp or tag
+(\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR, tinydns): a CNAME, DNAME, SOA or WKS of an
+update replaces the record that every client sees and leaves the records for
+some clients as they are; when every record of the RRset is for some clients, a
+CNAME, DNAME or WKS is added beside them, and a SOA replaces one of
+them. Deleting an RRset, or everything at a name, likewise removes only the
+records that every client sees. The records for some clients do not count in a
+prerequisite, nor as the last NS record of the zone, which is never deleted. An
+update that changes nothing (only prerequisites, or only ignored or already
+present records) answers NOERROR without changing the serial or sending NOTIFY.
 .TP 8
 \fBrate\-limit { ... };\fR
 \fIApplies to:\fR all

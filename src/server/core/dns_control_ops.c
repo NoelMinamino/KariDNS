@@ -29,6 +29,7 @@
 #include "dns_store_status.h"
 #include "dns_thread_name.h"
 #include "dns_tls_link.h"
+#include "dns_update_queue.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_xfr_store.h"
@@ -366,7 +367,7 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
     bool rx_on = false;
     char rbtxt[160];
     rbtxt[0] = '\0';
-    char sttxt[480];                                 /* 0.7 P4 (secondary store 11): a database secondary's copy in the store, its refresh times and, when it is expired, how it answers */
+    char sttxt[1100];                                /* 0.7 P4 (secondary store 11): a database secondary's copy in the store, its refresh times and, when it is expired, how it answers */
     sttxt[0] = '\0';
     ctrl_zonestatus_t z = { .serial = zi->serial, .refresh = zi->refresh, .database = true, .view = zi->view, .result = res, .source_id = (int64_t)zi->source_id };
     {
@@ -379,7 +380,8 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
         if (ze->is_secondary) {
           rcu_aux_read_lock();
           server_config_t *zcfg = acquire_config_snapshot();
-          (void)xfr_store_zonestatus(ze, zcfg, sttxt, sizeof(sttxt));
+          const size_t stl = xfr_store_zonestatus(ze, zcfg, sttxt, sizeof(sttxt));
+          (void)xfr_tls_zonestatus(zcfg, zsnap, ze, sttxt + stl, sizeof(sttxt) - stl);
           release_config_snapshot(zcfg);
           rcu_aux_read_unlock();
         }
@@ -825,10 +827,13 @@ static void cmd_reload(const ctrl_cmd_t *x) {
     reload_wait_tls(&rr);
     char reply[CTRL_RELOAD_REPLY_SIZE];
     int rlen = format_reload_reply(&rr, "OK reloaded", reply, sizeof(reply));
-    if (rid && rlen > 0 && reply[rlen - 1] == '\n' && (size_t)rlen + 64 < sizeof(reply)) {
+    if (rid && rlen > 0 && reply[rlen - 1] == '\n' && (size_t)rlen + 160 < sizeof(reply)) {
       rlen--;
-      rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; DB reload requested (request %llu)\n",
-                       (unsigned long long)rid);
+      const uint32_t held = all_force ? 0 : db_ingest_signer_waiting();      /* (what is known now: the loader reads after this answer) */
+      rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; DB reload requested (request %llu)", (unsigned long long)rid);
+      if (held) rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; %u zone(s) held for the signer (dbstatus names them, reload -force reads them as they are)", (unsigned)held);
+      reply[rlen++] = '\n';
+      reply[rlen] = '\0';
     }
     if (x->remote) x->remote->status = ctrl_enc_reload(x->remote->a, &rr, reply);
     else (void)ctl_send_all(x->cfd, reply, (size_t)rlen);
@@ -924,6 +929,15 @@ static void cmd_status(const ctrl_cmd_t *x) {
     st.db_start_dropped = si.dropped;
   }
   store_status_fill(&st.store_fill, &st.store_fill_since);                 /* 0.8: is the first fill on disk? */
+  {
+    update_queue_stats_t us;
+    update_queue_stats(&us);
+    st.updates_waiting = us.waiting;
+    st.updates_running = us.running;
+    st.updates_done = us.done;
+    st.updates_dropped = us.dropped;
+    st.updates_expired = us.expired;
+  }
   snprintf(st.version, sizeof(st.version), "%s", KARIDNS_VERSION);
   snprintf(st.hostname, sizeof(st.hostname), "%s", g_host_status_info.un.nodename);
   snprintf(st.os_name, sizeof(st.os_name), "%s", g_host_status_info.un.sysname);
@@ -987,6 +1001,7 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
     if (lr.entry->is_secondary && slen > 0 && (size_t)slen < sizeof(smsg) - 1) {
       rcu_aux_read_lock();
       slen += (int)xfr_store_zonestatus(lr.entry, active_cfg, smsg + slen, sizeof(smsg) - (size_t)slen);
+      if ((size_t)slen < sizeof(smsg) - 1) slen += (int)xfr_tls_zonestatus(active_cfg, snap, lr.entry, smsg + slen, sizeof(smsg) - (size_t)slen);
       rcu_aux_read_unlock();
     }
     /* 0.8 A2: a program zone adds its plugin (the line of `karictl plugins`) */
@@ -1027,6 +1042,19 @@ static bool ctrl_enc_observed(const ctrl_cmd_t *x, zone_db_entry_t *const *e, si
   return true;
 }
 
+/* one more entry in the list; false: out of memory */
+static bool obs_push(zone_db_entry_t ***obs, size_t *n, size_t *cap, zone_db_entry_t *e) {
+  if (*n >= *cap) {
+    const size_t ncap = *cap ? *cap * 2 : 64;
+    zone_db_entry_t **no = realloc(*obs, ncap * sizeof(*no));
+    if (!no) return false;
+    *obs = no;
+    *cap = ncap;
+  }
+  (*obs)[(*n)++] = e;
+  return true;
+}
+
 static void cmd_observatory(const ctrl_cmd_t *x) {
   const int cfd = x->cfd;
   char *const arg = x->arg;
@@ -1048,6 +1076,12 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
     rcu_aux_read_lock();       /* 0.7 S3: the zones of the store that are in memory are not kept by the snapshot: they are held below, and found in this section */
     for (size_t v = 0; v < snap->view_count && !obs_oom; v++) {
       if (view_arg && strcasecmp(snap->views[v].name, view_arg) != 0) continue;
+      if (canon_arg) {                             /* one zone: no walk over all of them while the control thread and the read section wait */
+        zdir_elem_t *el = zdir_find_own(&snap->views[v], canon_arg);
+        zone_db_entry_t *e = el ? zdir_entry(el) : NULL;
+        if (e) obs_oom = !obs_push(&obs, &n, &cap, e);
+        continue;
+      }
       zdir_elem_t **els = NULL;
       size_t en = 0, ecap = 0;
       zdir_iter_t it;
@@ -1055,7 +1089,6 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
       for (zdir_elem_t *el; (el = zdir_iter_next(&it));) {
         zone_db_entry_t *e = zdir_entry(el);
         if (!e || !view_owns_elem(el)) continue;   /* a shared zone is listed once, in its owner view */
-        if (canon_arg && !domain_names_match_ci(e->domain, canon_arg)) continue;
         if (en == ecap) {
           zdir_elem_t **ne = realloc(els, (ecap ? ecap * 2 : 64) * sizeof(*ne));
           if (!ne) { obs_oom = true; break; }
@@ -1074,20 +1107,21 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
       for (size_t k = 0; !obs_oom && k < en; k++) obs[n++] = zdir_entry(els[k]);
       free(els);
     }
-    if (dbdir() && !obs_oom) {                       /* 0.7 S3: the zones of the store that are in memory */
+    if (canon_arg && !obs_oom) {                     /* 0.7 S3: the zones of the store that are in memory */
+      dbreg_attached_t *att = NULL;
+      size_t an = 0;
+      obs_oom = !dbreg_attached_named(view_arg, canon_arg, &att, &an);
+      for (size_t i = 0; !obs_oom && i < an; i++) {
+        zone_db_entry_t *e = zdir_entry(att[i].el);
+        if (e) obs_oom = !obs_push(&obs, &n, &cap, e);
+      }
+      free(att);
+    } else if (dbdir() && !obs_oom) {
       size_t pos = 0;
       for (zdir_elem_t *el; !obs_oom && (el = dbdir()->attach_next(&pos)) != NULL;) {
         zone_db_entry_t *e = zdir_entry(el);
         if (!e || attached_replaced(el) || (view_arg && strcasecmp(zone_vname(e), view_arg) != 0)) continue;
-        if (canon_arg && !domain_names_match_ci(e->domain, canon_arg)) continue;
-        if (n >= cap) {
-          size_t ncap = cap ? cap * 2 : 64;
-          zone_db_entry_t **no = realloc(obs, ncap * sizeof(*no));
-          if (!no) { obs_oom = true; break; }
-          obs = no;
-          cap = ncap;
-        }
-        obs[n++] = e;
+        obs_oom = !obs_push(&obs, &n, &cap, e);
       }
     }
     match_count = (uint32_t)n;
@@ -1154,7 +1188,7 @@ static void cmd_stats(const ctrl_cmd_t *x) {
   stats_collect_totals(snap, &tot);
   if (snap) release_zone_snapshot(snap);
   if (x->remote) {
-    char tls[1024];                        /* (the first line says whether there is a DNS-over-TLS listener) */
+    char tls[2048];                        /* (the first line says whether there is a DNS-over-TLS listener) */
     const uint64_t dot = qe_tls_queries();
     (void)tls_format_stats(tls, sizeof(tls), dot);
     ctrl_remote_done(x, ctrl_enc_stats(x->remote->a, &tot, strncmp(tls, "tls.enabled=1", 13) == 0 ? (int64_t)dot : -1));
@@ -1508,7 +1542,7 @@ static void cmd_ipcstats(const ctrl_cmd_t *x) {
 static void cmd_tlsstats(const ctrl_cmd_t *x) {
   const int cfd = x->cfd;
   /* 0.8 A3: the counters of karidns-tls as "tls.<name>=<n>" lines (a read command) */
-  char tlsbuf[1024];
+  char tlsbuf[2048];
   const size_t tlslen = tls_format_stats(tlsbuf, sizeof(tlsbuf), qe_tls_queries());
   (void)ctl_send_all(cfd, tlsbuf, tlslen);
 }

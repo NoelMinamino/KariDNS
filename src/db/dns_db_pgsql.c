@@ -1639,7 +1639,8 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
  *   - a failover / promotion of a standby that had not received the last WAL: another server, another postmaster start time (nothing is kept on a
  *     standby: no snapshot in recovery, see pg_changes_page);
  *   - a restore from a backup, point-in-time recovery, pg_rewind: each needs the server started again, so its start time changes;
- *   - a restart: the start time.
+ *   - a restart: the start time;
+ *   - (0.8) a restore of a dump (pg_restore) while the server runs: the database, or its table of the changes, is another one: their oids.
  * SERVER_EPOCH_SQL is that life: the system identifier (when the role may call pg_control_system()), the start time and stats_reset of pg_stat_bgwriter,
  * every one readable by any role.  When it changes, a cursor taken before is not trusted: the new transaction may have the xid of a lost one, below the
  * cursor, and the gap check sees nothing.  The loader keeps it with the cursor (server_epoch(): part of the identity of the database in the store
@@ -1652,7 +1653,8 @@ static int pg_scan_ext_in(db_conn_t *c, const int64_t *ids, size_t n, const db_e
  * every row from its cursor, as before F-50. */
 #define SERVER_EPOCH_SQL \
     "((CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END) " \
-    "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), ''))"
+    "|| ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '') " \
+    "|| ':' || coalesce((SELECT oid::text FROM pg_database WHERE datname = current_database()), '') || ':' || coalesce(to_regclass('karidns_changes')::oid::text, ''))"
 #define SERVER_IDENT_SQL \
     "CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN " \
     "md5(" SERVER_EPOCH_SQL " || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint())) END"
@@ -2246,7 +2248,10 @@ static int pg_watch_requests(db_conn_t *c) {
     return ensure_listen(c);
 }
 
-static int pg_requests_max(db_conn_t *c, uint64_t *generation) {
+/* when a request was made, in microseconds: with its generation the mark of the request (a restored database gives the generations after the backup out again) */
+#define REQ_AT_SQL "(extract(epoch FROM requested_at) * 1000000)::bigint::text"
+
+static int pg_requests_max(db_conn_t *c, uint64_t *generation, char at[DB_REQ_AT]) {
     if (!c->has_reload_requests) {
         set_err(c, "karidns_reload_requests does not exist in this database");
         return DB_ERR_UNAVAILABLE;
@@ -2256,16 +2261,23 @@ static int pg_requests_max(db_conn_t *c, uint64_t *generation) {
         return -1;
     }
     PGresult *r = NULL;
-    int ret = exec_rows(c, "SELECT coalesce(max(generation), 0)::text FROM karidns_reload_requests", 0, NULL, &r, "requests_max");
+    int ret = exec_rows(c, "SELECT generation, " REQ_AT_SQL " FROM karidns_reload_requests ORDER BY generation DESC LIMIT 1", 0, NULL, &r, "requests_max");
     if (ret != 0) return ret;
+    at[0] = '\0';
+    *generation = 0;
+    if (PQntuples(r) == 0) {
+        PQclear(r);
+        return 0;
+    }
     bool bad = false;
     const int64_t g = cell_i64(c, r, 0, 0, &bad);
     *generation = g < 0 ? 0 : (uint64_t)g;              /* (a negative one: 0, as the zone generation, review D-5; strtoull() made it a huge one) */
+    snprintf(at, DB_REQ_AT, "%s", PQgetisnull(r, 0, 1) ? "" : PQgetvalue(r, 0, 1));
     PQclear(r);
     return bad ? DB_ERR_DATA : 0;
 }
 
-static int pg_reload_requests(db_conn_t *c, uint64_t after, db_reload_cb cb, void *ud, uint64_t *max_gen, bool *gap) {
+static int pg_reload_requests(db_conn_t *c, uint64_t after, const char *after_at, db_reload_cb cb, void *ud, uint64_t *max_gen, char max_at[DB_REQ_AT], bool *gap, bool *other) {
     if (!c->has_reload_requests) {
         set_err(c, "karidns_reload_requests does not exist in this database");
         return DB_ERR_UNAVAILABLE;
@@ -2274,22 +2286,44 @@ static int pg_reload_requests(db_conn_t *c, uint64_t after, db_reload_cb cb, voi
         set_err(c, "reload_requests: a snapshot is open");
         return -1;
     }
+    const bool look = after > 0 && after_at && *after_at;      /* (the request `after` is read as well: is it the one that was applied?) */
     uint64_t cur = after;
-    bool first = true, g = false;
+    char at[DB_REQ_AT];
+    snprintf(at, sizeof(at), "%s", after_at ? after_at : "");
+    bool first = true, g = false, seen = !look;
+    *other = false;
     int ret = 0;
     while (ret == 0) {
         char p[32];
-        snprintf(p, sizeof(p), "%llu", (unsigned long long)cur);
+        snprintf(p, sizeof(p), "%llu", (unsigned long long)(seen ? cur : after - 1));
         const char *pv[1] = { p };
         PGresult *r = NULL;
-        ret = exec_rows(c, "SELECT generation, zone, force FROM karidns_reload_requests WHERE generation > $1::bigint ORDER BY generation LIMIT " REQ_STR(REQ_CHUNK),
+        ret = exec_rows(c, "SELECT generation, zone, force, " REQ_AT_SQL " FROM karidns_reload_requests WHERE generation > $1::bigint ORDER BY generation LIMIT " REQ_STR(REQ_CHUNK),
                         1, pv, &r, "reload_requests");
         if (ret != 0) break;
         int n = PQntuples(r);
+        if (!seen && n == 0) *other = true;               /* (no request as late as the one that was applied) */
         for (int i = 0; i < n && ret == 0; i++) {
             bool bad = false;
             db_reload_row_t row;
             row.generation = (uint64_t)cell_i64(c, r, i, 0, &bad);
+            const char *const rat = PQgetisnull(r, i, 3) ? "" : PQgetvalue(r, i, 3);
+            if (!seen) {
+                seen = true;
+                if (!bad && row.generation == after) {
+                    if (strcmp(rat, at) == 0) continue;
+                    *other = true;
+                    break;
+                }
+                /* it is not there: pruned, with all before it, or never made here */
+                PGresult *o = NULL;
+                const char *av[1] = { p };
+                ret = exec_rows(c, "SELECT EXISTS (SELECT 1 FROM karidns_reload_requests WHERE generation <= $1::bigint)", 1, av, &o, "reload_requests");
+                if (ret != 0) break;
+                *other = cell_true(o, 0, 0);
+                PQclear(o);
+                if (*other) break;
+            }
             row.zone = cell_text(c, r, i, 1, "karidns_reload_requests", (int64_t)row.generation, "zone", &bad);
             row.force = cell_true(r, i, 2);
             if (bad) {
@@ -2302,12 +2336,14 @@ static int pg_reload_requests(db_conn_t *c, uint64_t after, db_reload_cb cb, voi
             }
             if (row.generation <= cur) continue;      /* cannot happen (ORDER BY, > cur); never go backwards */
             cur = row.generation;
+            snprintf(at, sizeof(at), "%s", rat);
             if (cb(ud, &row) != 0) ret = DB_STOPPED;
         }
         PQclear(r);
-        if (n < REQ_CHUNK) break;
+        if (*other || n < REQ_CHUNK) break;
     }
     if (max_gen) *max_gen = cur;
+    if (max_at) snprintf(max_at, DB_REQ_AT, "%s", at);
     if (gap) *gap = g;
     return ret;
 }
@@ -2327,22 +2363,30 @@ static int pg_report_status(db_conn_t *c, const db_status_t *st) {
     }
     char gen[32];
     snprintf(gen, sizeof(gen), "%llu", (unsigned long long)st->generation);
-    const char *pv[4] = { st->server_id, gen, st->ok ? "t" : "f", st->failed_zones ? st->failed_zones : "" };
+    const char *pv[5] = { st->server_id, gen, st->ok ? "t" : "f", st->failed_zones ? st->failed_zones : "", st->requested_at };
     int rc = exec_cmd(c, "BEGIN READ WRITE", "report status");     /* the session is read only by default: this one writes */
     if (rc != 0) return rc;
     PGresult *r = PQexecParams(c->pg,
                                "INSERT INTO karidns_server_status (server_id, generation, applied_at, ok, failed_zones) "
-                               "VALUES ($1, $2::bigint, now(), $3::boolean, $4) "
+                               "SELECT $1, $2::bigint, now(), $3::boolean, $4 WHERE $5::text IS NULL "
+                               "OR EXISTS (SELECT 1 FROM karidns_reload_requests WHERE generation = $2::bigint AND " REQ_AT_SQL " = $5::text) "
+                               "OR (SELECT min(generation) FROM karidns_reload_requests) > $2::bigint "      /* (pruned) */
                                "ON CONFLICT (server_id) DO UPDATE SET generation = EXCLUDED.generation, applied_at = EXCLUDED.applied_at, "
                                "ok = EXCLUDED.ok, failed_zones = EXCLUDED.failed_zones",
-                               4, NULL, pv, NULL, NULL, 0);
+                               5, NULL, pv, NULL, NULL, 0);
     if (!r || PQresultStatus(r) != PGRES_COMMAND_OK) {
         rc = pq_fail(c, r, "report status");
         PQclear(r);
         PQclear(PQexec(c->pg, "ROLLBACK"));                     /* ends the aborted transaction (harmless when the connection is gone) */
         return rc;
     }
+    const bool none = strcmp(PQcmdTuples(r), "0") == 0;
     PQclear(r);
+    if (none) {
+        PQclear(PQexec(c->pg, "ROLLBACK"));
+        set_err(c, "report status: the database does not have the reload request %s (restored from a backup?)", gen);
+        return DB_ERR_HISTORY;
+    }
     return exec_cmd(c, "COMMIT", "report status");
 }
 

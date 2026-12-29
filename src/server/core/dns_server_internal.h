@@ -308,6 +308,7 @@ typedef struct {
   size_t settings_len;
   bool ext_probe;         /* B8t-2: version 3 was asked for and a standard answer means "try version 2" (xfr_ext_probe()) */
   bool no_ext_answer;     /* set when handle_axfr_event() stopped for that reason */
+  bool deferred;          /* nothing was asked: karidns-tls has no place for the connection now (peer_open()) */
   /* batch 4 (BIND 9.20 zone.c refresh_callback(), zone_xfrdone()) */
   bool serial_behind;     /* the primary's serial is older than ours: "serial number received from primary < ours" -- not a failure, the next primary is asked */
   bool take_same_serial;  /* 0.7 (secondary store R2): an AXFR of our own serial is taken whole (a restored copy asks once for the settings its primary sends), not "up to date" */
@@ -544,6 +545,7 @@ static inline zone_kind_t zone_kind_from_type(const char *type) {
 typedef struct {
   char ip[64];
   int port;
+  peer_via_t via;
   char key[KARIDNS_KEY_NAME_MAX + 1];       /* a key name longer than that is refused when the key is defined (parse_key_block()), so none is cut */
   char zone_key[KARIDNS_KEY_NAME_MAX + 1];
 } catalog_master_t;
@@ -597,6 +599,10 @@ struct zone_x_s {
   uint8_t exp_state;
   time_t exp_since;
   bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
+  _Atomic(const char *) tls_why;                /* 0.8 A3: why TLS kept a primary from being used at the last refresh (a constant text), NULL: nothing */
+  _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
+  _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
+  _Atomic(time_t) xfr_later_at;                 /* from then on */
   _Atomic bool xfr_refreshed;
   _Atomic bool xfr_axfr_once;
   /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):
@@ -1139,6 +1145,7 @@ typedef struct dbdir_ops {
   void (*attach_remove)(const zdir_elem_t *el);
   size_t (*attach_count)(void);
   zdir_elem_t *(*attach_get)(uint32_t zid);
+  size_t (*attach_pos)(const zdir_elem_t *el);                               /* where attach_next() comes to the element; SIZE_MAX: it is not in the table (read section) */
   zdir_elem_t *(*attach_next)(size_t *pos);                                  /* the elements of the attach table, in table order (read section); *pos starts at 0; NULL at the end */
   zdir_elem_t *(*attach_sample)(uint64_t r);                                    /* an element of the attach table picked at random (r: the random number; NULL: none); the registry lock is held (S5: eviction by sampling) */
   uint64_t (*attach_tab_id)(void);                                           /* identifies the table a position belongs to (a table that grew is another one) */
@@ -1166,6 +1173,8 @@ bool view_ivdb_alloc(view_snapshot_t *view, size_t names);
 bool view_ivdb_add(view_snapshot_t *view, const char *name, const view_snapshot_t *src);
 void view_ivdb_free(view_snapshot_t *view);
 
+/* the zone of exactly this name that the view's heap directory has itself (view_owns_elem()), or NULL */
+zdir_elem_t *zdir_find_own(const view_snapshot_t *view, const char *domain);
 /* Is the element a zone of this view, rather than a zone shared with an earlier view through zone { in-view } (the same
  * zone_db_entry_t as in the owner view; entry->view_name is the owner's)?  Anything that walks the zones of every view once per
  * zone must skip the shared ones. */
@@ -1459,6 +1468,16 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
+/* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
+ * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
+ * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
+void zone_published_hook(void (*f)(const char *view, const char *zone));
+/* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
+void zone_published_say(const char *view, const char *zone);
+/* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */
+typedef struct { bool asked; int there; uint64_t key; } zone_seen_t;
+zone_seen_t zone_seen(const char *view, const char *zone);
+void zone_published_new(const char *view, const char *zone, const zone_seen_t *before);
 uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
 void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
 #ifdef KARIDNS_UNIT_TEST
@@ -1689,6 +1708,8 @@ bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, 
 bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t stamp, char *out, size_t cap);
 /* the text of a zone for a caller that holds the registry lock (`karictl zonestatus`): the stamp of the store's record is looked up here (a cell that is being written: no sink text) */
 bool dbreg_err_get_locked(const char *view, const char *zone, uint32_t zid, char *out, size_t cap);
+/* ... for a caller that has the stamp of the store's record (gen, time) */
+bool dbreg_err_get_version(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *out, size_t cap);
 /* forget the zone's text in the memory ring (callable with the registry lock held); true: a sink is installed and dbreg_err_sink_clear(zid) is to follow once no lock is held */
 bool dbreg_err_forget(const char *view, const char *zone);
 void dbreg_err_sink_clear(uint32_t zid);
@@ -1752,6 +1773,24 @@ typedef struct { size_t view, bucket, skip; uint64_t unlink_gen, grow_gen; bool 
  * Returns true when the end was reached. */
 typedef bool (*dbreg_walk_cb)(void *ud, const char *view, const dbreg_zone_t *z);
 bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud);
+/* 0.8 B3 (the feeds): what an element says of a primary zone of the database.  1: it is there, with data that answers (in memory, or read when a query asks); 0: its name is known and no more;
+ * -1: nothing here (another kind of zone, or its record in the store says it).  *key: 1: another value for another version, of the data or the settings; 0: DBREG_FEED_NEVER when nothing has to be
+ * waited for (rejected, hidden by a zone of karidns.conf or a catalog member), else 0.  The registry lock is held (dbreg_walk()) */
+#define DBREG_FEED_NEVER 2u
+int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key);
+/* the same for one zone.  sh: a reference of its settings (NULL: none) */
+int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh);
+static inline uint64_t dbreg_feed_key(const uint8_t digest[32]) {
+  uint64_t k;
+  memcpy(&k, digest, sizeof(k));      /* (of a hash) */
+  return k | 1;                       /* (0: no version) */
+}
+/* The zones of the registry with this name, one at most in a view (view NULL: in every view), without a walk: cb under the lock, false ends it. */
+void dbreg_each_named(const char *view, const char *name, dbreg_walk_cb cb, void *ud);
+/* The zones of the store that are in memory with this name (view NULL: in every view), as a walk with attach_next() would find them and in its order, without one.  For a read section; *out is
+ * the caller's to free, also after false (out of memory). */
+typedef struct { zdir_elem_t *el; size_t pos; } dbreg_attached_t;
+bool dbreg_attached_named(const char *view, const char *name, dbreg_attached_t **out, size_t *n);
 /* What the directory costs (D1a, design 3.1), in bytes as requested from malloc: the registry's elements and hash tables (*registry_bytes,
  * *elements of them), and the index tables of the active snapshot's views with their tick lists (*index_bytes).  The entries and images are not in it. */
 void dbreg_dir_bytes(size_t *elements, size_t *registry_bytes, size_t *index_bytes);
@@ -1828,6 +1867,7 @@ extern _Atomic int dbreg_test_rec_told_nomem;                      /* TEST ONLY:
 int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial);      /* TEST ONLY: 0: what is kept of the zone (0: nothing, 1: *serial, 2: something was announced), 1: *serial was, 2: the row goes */
 extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY: so many of the next commits of a zone that is new in memory have no memory after the store took the version */
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
+extern _Atomic int dbreg_test_add_nomem;                           /* TEST ONLY: so many of the next zones that are new in the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
 extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() and dbreg_commit_store_only() in which a query may attach the zone (0: before the look, 2: between the look and the write, 1: after the write) */
@@ -2016,6 +2056,12 @@ void inc_tcp_clients(void);
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname,
                         uint16_t qclass, uint16_t qtype, uint8_t rcode,
                         bool has_edns, bool dnssec_ok);
+/* the pauses of a long work (dns_long_work.h) are for the queries: none while no query needs the CPU */
+struct long_work;
+void queries_watch(struct long_work *w);
+size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
+                      const rate_limit_config_t *rrl_cfg, zone_db_entry_t *zone);
+void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);
 /* broker_connect_opts() がブローカー側で TCP ソケットへ設定する値 (0 = 未指定)。
  * rcvbuf / sndbuf は connect() 前に設定するので SYN で通知する初期ウィンドウから効く。
  * mss は FreeBSD では未接続ソケットに mssdflt (既定 536) を超える値を設定できないため、
@@ -2031,6 +2077,7 @@ typedef struct {
    * request's.  The broker refuses an address that was not in the configuration when the server started (config_xfr_source_allowed()). */
   uint8_t has_src;
   uint8_t src[16];
+  uint8_t for_tls;         /* the connection goes on to karidns-tls: TCP_NODELAY is set by the broker (nobody can set an option later), and the socket stays as it is, not blocking */
 } tcp_sockopts_t;
 #define BROKER_CONNECT_TIMEOUT_MS 4000
 
@@ -2046,7 +2093,7 @@ typedef struct {
 bool broker_send_logstate(const uint8_t *rec, size_t n);
 
 /* family は AF_INET / AF_INET6、または AF_UNIX (起動時に設定された dnstap ソケットだけ。
- * dnstap の再接続用)。戻り値は接続済みでブロッキングモードの fd、失敗時 -1。 */
+ * dnstap の再接続用)。戻り値は接続済みでブロッキングモードの fd (for_tls ならノンブロッキングのまま)、失敗時 -1。 */
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len);
 int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len,
                         const tcp_sockopts_t *tcp_opts);
@@ -2156,6 +2203,10 @@ void control_listen_pause(int kq, int err);   /* (dns_control.c; the control thr
 void *response_logger_thread_func(void *arg);
 void *query_logger_thread_func(void *arg);
 bool init_async_io_pool(void);
+/* the event ring of a thread that is on the query path and no worker (0 to ASYNC_IO_POOL_SIZE - 1: async I/O, then UPDATE_THREADS_MAX for the updates): made before the thread, false: no memory; and
+ * the calling thread's log lines go there from here on */
+bool async_ev_ring_make(int i);
+void async_ev_ring_use(int i);
 int open_router_udp_sockets(server_config_t *cfg, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int *listeners, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 int open_notify_only_sockets(const server_config_t *cfg, int n, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
@@ -2243,6 +2294,7 @@ tcp_sockopts_t xfr_tcp_sockopts(const server_config_t *cfg, const zone_config_t 
 void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg);
 
 #define ASYNC_IO_POOL_SIZE 16
+#define UPDATE_THREADS_MAX 4     /* dns_update_queue.h */
 #define ASYNC_IO_QUEUE_CAPACITY 4096
 _Static_assert(KARIDNS_PROGRAM_MAX_WAITING_MAX <= ASYNC_IO_POOL_SIZE, "program-max-waiting must not exceed the asynchronous threads");
 
@@ -2279,7 +2331,7 @@ typedef struct {
   int64_t deadline_ms;
   int16_t rf, rw;
   int16_t tcp_w;                /* TCP: the worker that sends what the client does not take at once (tcp_rest_give()) */
-  time_t update_at;             /* DNS over TLS: a dynamic update that came then (0: something else).  snap is NULL: it changes the zone as it is when it is run */
+  struct update_place *update;  /* a dynamic update and its place in the queue; nothing else of the task is set (MSG_UPDATE) */
 } async_io_task_t;
 /* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
 enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL, ASYNC_ADMIT_CAP };
@@ -2423,6 +2475,9 @@ int tcp_rest_send(tcp_stream_ctx_t *c);
 void tcp_rest_register(int w, int kq);
 bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms);
 void tcp_rest_take(int w, int kq, bool last);
+struct update_place;
+void tcp_update_answer(struct update_place *p, uint8_t *full, int len, bool keep);
+void udp_update_answer(struct update_place *p, uint8_t *full, int len, bool keep);
 int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued);
 void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);
@@ -2446,7 +2501,7 @@ void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg,
                                zone_observatory_snapshot_t *out);
 const char *find_configured_domain(const char *arg, char *out_buf, size_t out_size);
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
-void backend_sig_handler(int sig);
+void backend_sig_handler(int sig, siginfo_t *si, void *uc);
 void supervisor_sig_handler(int sig);
 void cleanup_pid_file(void);
 int manager_child_slot(pid_t pid, pid_t backend_pid, const pid_t *router_pids, int nrouters, char *kid, size_t cap);
@@ -2522,6 +2577,7 @@ extern _Atomic bool g_privilege_drop_complete;
 /* Backend の通常の終了 (dnstap の STOP/FINISH の後に _exit)。O-03 / O-15 */
 __attribute__((noreturn)) void backend_shutdown(int code);
 void backend_note_stop(void);
+bool backend_is_to_stop(void);
 extern _Atomic bool g_qlog_circuit_broken;
 void qlog_count_skipped(worker_ctx_t *ctx, uint32_t max_qps);
 /* true: the query log is suspended (a ring was 80 % full), and the query is counted as missing from it.  Asked before write_query_log(), so that a worker in

@@ -5,7 +5,7 @@ ARCH=$(dpkg --print-architecture)
 # the time in the packages is that of the commit (of the file VERSION without git), so that the same tree gives the same packages: dpkg-deb gives no file a later one
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || stat -c %Y VERSION)}
 export SOURCE_DATE_EPOCH
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-deb.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-deb.XXXXXX") || exit 1
 trap 'rm -rf "$W"' EXIT
 mkdir -p "${OUT_DIR}"
 

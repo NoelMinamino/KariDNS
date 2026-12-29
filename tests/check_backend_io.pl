@@ -15,6 +15,11 @@
 #                               start, a kqueue or a timer, which reach nothing outside the process, or a message on a socket pair of the start
 #                     test      only in a test build, or only when a test asks for it
 #
+# The C library opens files by itself too: time zones (gmtime_r() as well: it loads "UTC" at its first call), the users and groups, the locale, the services, a shared object.  Capability mode ends the process
+# for that, and only at the first call, so a test that has made one before the sandbox does not see it.  Those functions are in the list like the others (@libc), with one place more:
+#                     warm      the Backend, after tzset() has loaded the time zone before enter_capsicum_sandbox(): localtime_r() and strftime() only (mktime() and what wants another zone load again)
+# A time in UTC is written with dns_utc_text() (src/lib/dns_utc_text.h).
+#
 # Usage: perl tests/check_backend_io.pl [--root DIR] [--list]     (--list: every call found, as "file function call count")
 # A file of @backend_only may not name a function of a header of @manager_only: what is "manager" above stays there.
 # What it does not see: open, socket, bind and the other plain words where they are no call, and what a macro of another file hides.  Portable: perl 5 only, no modules outside the core.
@@ -27,6 +32,12 @@ use Cwd qw(abs_path);
 my @names = qw(socket socketpair pipe pipe2 connect connectat bind bindat listen accept accept4 open openat fopen freopen opendir fdopendir creat mkstemp mkostemp tmpfile
     sendto sendmsg sendmmsg shm_open memfd_create kqueue kqueuex eventfd timerfd_create timer_create inotify_init inotify_init1 mq_open posix_openpt openpty dup dup2 dup3 fork vfork
     rfork pdfork popen posix_spawn posix_spawnp system syscall __syscall getaddrinfo gethostbyname mmap);
+
+my @libc = qw(gmtime gmtime_r localtime localtime_r localtime_rz mktime mktime_z timegm timelocal ctime ctime_r asctime strftime strftime_l strptime tzset tzalloc setlocale newlocale nl_langinfo iconv_open
+    getpwnam getpwnam_r getpwuid getpwuid_r getgrnam getgrnam_r getgrgid getgrgid_r getgrouplist initgroups getservbyname getservbyname_r getservbyport getprotobyname gethostbyaddr getnameinfo res_init res_query dlopen
+    openlog catopen ttyname);
+push @names, @libc;
+my %warm = map { $_ => 1 } qw(localtime_r strftime);
 
 # [file, function, call, count, where, reason]
 my @allow = (
@@ -54,7 +65,7 @@ my @allow = (
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'listen', 1, 'manager', 'as bindat()'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'socket', 2, 'manager', 'as bindat() and connectat()'],
     ['src/server/core/dns_ctrl_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s word to the manager that it has a new configuration (dns_ctrl_link.h)'],
-    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 5, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; two of them between karidns-ctrl and the Backend'],
+    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 7, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; four of them between karidns-ctrl and the Backend'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'bind', 1, 'manager', 'the UDP sockets of the remote control channel; every other process closes them right after its fork'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'socket', 1, 'manager', 'as bind()'],
     ['src/server/core/dns_crash_record.c', 'crash_record_init', 'mmap', 1, 'start', 'the crash records that all processes share, no file'],
@@ -139,9 +150,9 @@ my @allow = (
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'socket', 1, 'start', 'as bind()'],
     ['src/server/core/dns_tls_link.c', 'tls_accept', 'accept4', 1, 'given', 'DNS-over-TLS clients, on the listeners of the start; the socket takes over their rights'],
     ['src/server/core/dns_tls_link.c', 'tls_link_recv', 'mmap', 1, 'given', 'the memory of the link to karidns-tls: a sealed memfd of the manager, received on the socket pair of the start'],
-    ['src/server/core/dns_tls_link.c', 'tls_pass_socket', 'sendmsg', 1, 'given', 'a client\'s socket to karidns-tls, on the channel the manager made; no destination'],
+    ['src/server/core/dns_tls_link.c', 'tls_pass_socket', 'sendmsg', 1, 'given', 'a client\'s socket to karidns-tls, or one that the connect broker opened to a primary or a NOTIFY target, on the channel the manager made; no destination'],
     ['src/server/core/dns_tls_msg.c', 'srv_init', 'kqueue', 1, 'start', 'the kqueue of the thread for DNS over TLS, before the sandbox (main() waits for g_bound_workers)'],
-    ['src/server/core/dns_tls_msg.c', 'ways_init', 'kqueue', 1, 'start', 'a kqueue for each channel of a zone transfer over TLS, made with the one above and kept'],
+    ['src/server/core/dns_tls_msg.c', 'ways_init', 'kqueue', 1, 'start', 'a kqueue for each channel of a zone transfer over TLS, and for each place towards a primary or a NOTIFY target, made with the one above and kept'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'mmap', 1, 'start', 'the counters of karidns-tls, for the manager and the Backend'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s requests to the manager for a reload'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'shm_open', 1, 'start', 'the counters of karidns-tls'],
@@ -151,6 +162,9 @@ my @allow = (
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'listen', 1, 'start', 'as bind()'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'socket', 1, 'start', 'as bind()'],
     ['src/server/core/dns_tls_sup.c', 'profile_open', 'open', 1, 'manager', 'the certificate and key files'],
+    ['src/server/core/dns_tls_sup.c', 'system_cas', 'memfd_create', 1, 'manager', 'the CAs of the system, as one file for karidns-tls'],
+    ['src/tls/tls_sysca.h', 'tls_sysca_read', 'openat', 1, 'manager', 'the CAs of the system'],
+    ['src/tls/tls_sysca.h', 'tls_sysca_read', 'opendir', 1, 'manager', 'the CAs of the system'],
     ['src/server/dbsync/dns_db_ingest.c', 'db_ingest_start', 'kqueue', 3, 'start', 'the kqueues of the ingest threads'],
     ['src/server/dbsync/dns_db_ingest.c', 'ing_kq_rebuild', 'kqueue', 1, 'given', 'a kqueue in place of one that failed'],
     ['src/server/dbsync/dns_db_recon.c', 'db_recon_thread_start', 'kqueue', 1, 'start', 'the reconcile thread\'s kqueue'],
@@ -185,10 +199,29 @@ my @allow = (
     ['src/server/store/dns_store.c', 'store_open', 'mmap', 1, 'start', 'private memory, no file'],
     ['src/server/store/dns_store.c', 'store_quarantine', 'fdopendir', 1, 'start', 'the listing of the store directory'],
     ['src/server/store/dns_store.c', 'store_quarantine', 'openat', 1, 'start', '"." of the store directory'],
+    # what the C library opens by itself (@libc)
+    ['src/config/dns_config_parser.c', 'control_resolve_group', 'getgrnam_r', 1, 'start', 'control-channel allow-group; not in capability mode: a reload uses the group of the start again (g_capsicum_enabled)'],
+    ['src/lib/dns_utils.c', 'identity_names_root', 'getgrnam_r', 1, 'start', 'the user and the group to run as, before the sandbox and in the manager'],
+    ['src/lib/dns_utils.c', 'identity_names_root', 'getpwnam_r', 1, 'start', 'the user and the group to run as, before the sandbox and in the manager'],
+    ['src/server/core/dns_crash_record.c', 'crec_format', 'gmtime_r', 1, 'manager', 'the text of a crash record: the manager writes it (save_crash_record())'],
+    ['src/server/core/dns_crash_record.c', 'crec_format', 'strftime', 1, 'manager', 'the text of a crash record: the manager writes it (save_crash_record())'],
+    ['src/server/core/dns_ctrl_sup.c', 'ident', 'getpwnam', 1, 'manager', 'the users of the remote control programs'],
+    ['src/server/core/dns_log.c', 'klog_time_prefix', 'localtime_r', 2, 'warm', 'the time of a log line'],
+    ['src/server/core/dns_log.c', 'klog_time_prefix', 'strftime', 2, 'warm', 'the time of a log line'],
+    ['src/server/core/dns_log.c', 'klog_write_file', 'localtime_r', 1, 'warm', 'the day of a log file'],
+    ['src/server/core/dns_priv_sandbox.c', 'enter_capsicum_sandbox', 'catopen', 1, 'start', 'just before cap_enter(): it loads what the C library wants for its messages'],
+    ['src/server/core/dns_priv_sandbox.c', 'lookup_group_id', 'getgrnam_r', 1, 'start', 'the group to run as, before the sandbox and in the manager'],
+    ['src/server/core/dns_priv_sandbox.c', 'lookup_user_ids', 'getpwnam_r', 1, 'start', 'the user to run as, before the sandbox and in the manager'],
+    ['src/server/core/dns_server_core.c', 'log_open_channels', 'localtime_r', 1, 'warm', 'the day of a log file; at a reload too'],
+    ['src/server/core/dns_server_core.c', 'main', 'openlog', 1, 'start', 'the system log, opened at once (LOG_NDELAY)'],
+    ['src/server/core/dns_server_core.c', 'main', 'tzset', 2, 'start', 'it loads the time zone for what is "warm" here'],
+    ['src/server/store/dns_store.c', 'store_open', 'gmtime_r', 1, 'start', 'a log line of the open: db_store_start() is before the sandbox'],
+    ['src/server/store/dns_store.c', 'store_open', 'strftime', 1, 'start', 'a log line of the open: db_store_start() is before the sandbox'],
+    ['src/server/xfr/dns_dynamic_update.c', 'update_next_serial', 'localtime_r', 1, 'warm', 'the day of a serial number (serial-update-method date)'],
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
-my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c);
+my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_peer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c src/server/xfr/dns_repl_pub.c src/server/dbsync/dns_db_repl.c);
 my @manager_only = qw(src/server/core/dns_ctrl_sup.h src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);
@@ -314,7 +347,8 @@ for my $e (@allow) {
     my ($f, $fn, $c, $n, $w, $why) = @$e;
     my $k = "$f $fn $c";
     push @fail, "two entries for $k" if exists $ok{$k};
-    push @fail, "$k: the entry has no reason, or no place of start, manager, given, test" unless $why && $w =~ /^(?:start|manager|given|test)$/;
+    push @fail, "$k: the entry has no reason, or no place of start, manager, given, test, warm" unless $why && $w =~ /^(?:start|manager|given|test|warm)$/;
+    push @fail, "$k: \"warm\" is for localtime_r and strftime" if $w eq 'warm' && !$warm{$c};
     $ok{$k} = $n;
     $where{$w} += $n;
 }
@@ -322,7 +356,10 @@ for my $k (sort keys %found) {
     my $n = $ok{$k} // 0;
     next if $found{$k} == $n;
     my ($f, $fn, $c) = split / /, $k;
-    if ($found{$k} > $n) {
+    if ($found{$k} > $n && grep { $_ eq $c } @libc) {
+        push @fail, "$f:" . join(',', @{ $line{$k} }) . ": $fn() uses $c $found{$k} time(s), the list has $n: this function of the C library opens files, at its first call or at any, and capability mode ends the process for that.  "
+            . "A time in UTC: dns_utc_text(); before the sandbox or in the manager: add an entry with the reason (tests/check_backend_io.pl)";
+    } elsif ($found{$k} > $n) {
         push @fail, "$f:" . join(',', @{ $line{$k} }) . ": $fn() uses $c $found{$k} time(s), the list has $n: the Backend makes no I/O of its own.  New I/O, or a new call that makes a descriptor, in code that the Backend runs needs the explicit "
             . "approval of the project owner BEFORE it is written; for the manager, the start or a test add an entry with the reason (tests/check_backend_io.pl)";
     } else { push @fail, "$f: $fn() uses $c $found{$k} time(s), the list has $n: correct the entry"; }

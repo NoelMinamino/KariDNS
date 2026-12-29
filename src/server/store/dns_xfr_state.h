@@ -67,7 +67,7 @@ int  xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *z
 /* the identity (see the top) */
 uint64_t xfr_identity(int kind, const char *zone, const char *view, const char *unique_id, int64_t domain_id);
 /* one element of the primaries digest; crc starts at 0 */
-uint32_t xfr_primaries_add(uint32_t crc, const char *addr, int port, const char *key);
+uint32_t xfr_primaries_add(uint32_t crc, const char *addr, int port, const char *key, const char *tls, int verify);      /* tls NULL: reached without TLS; else the name of its tls statement and what that checks (tls_verify_t) */
 
 /* the times of a state as a restore sets them (2.3, in memory only): last_ok and expire_at as the entry keeps them (expire_at 0 = last_ok + SOA EXPIRE); a time more than
  * XFR_CLOCK_SLACK seconds ahead of now is now, a deadline after now + soa_expire is now + soa_expire (RFC 7314 §4, the bound of xfr_expire_deadline()); clamped says that one was */

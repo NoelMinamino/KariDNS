@@ -5,7 +5,7 @@
  *   ctrl_bulk_client STATE-DIR SERVER get SIZE SEED CHUNK SECONDS FILE
  *
  * FILE keeps what has come, with the values of the object in front, so a later run goes on where this one was killed.  One line: "complete|partial|aborted|lost status=S start=C resume=C
- * seconds=N.NN"; exit status 0 only for a complete object whose every octet is right.
+ * seconds=N.NN srtt=US window=OCTETS packets=N lost=N events=N"; exit status 0 only for a complete object whose every octet is right.  From srtt on: what this side has sent, at the end.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -97,7 +97,9 @@ int main(int argc, char **argv) {
     const double took = (double)(cl_now().mono - t0) / 1e6;
     const ctl_bulk_result_t r = b.result;
     const uint64_t resume = r == CTL_BULK_RUNNING ? kept : b.resume;
-    printf("%s status=%u start=%llu resume=%llu seconds=%.2f\n", R[r], b.status, (unsigned long long)b.d.start_chunk, (unsigned long long)resume, took);
+    const ctl_cc_t *const cc = &cl.s.conn.cc;
+    printf("%s status=%u start=%llu resume=%llu seconds=%.2f srtt=%llu window=%llu packets=%llu lost=%llu events=%llu\n", R[r], b.status, (unsigned long long)b.d.start_chunk, (unsigned long long)resume, took,
+           (unsigned long long)cc->srtt, (unsigned long long)cc->cwnd, (unsigned long long)cl.s.conn.next_pn, (unsigned long long)cc->lost_packets, (unsigned long long)cc->congestion_events);
     if (up && r != CTL_BULK_RUNNING) for (int i = 0; i < 20 && cl.up; i++) cl_pump(&cl, cl_now().mono + 5 * CTL_MSEC);      /* (its last words) */
     ctl_bulk_free(&b);
     cl_close(&cl);

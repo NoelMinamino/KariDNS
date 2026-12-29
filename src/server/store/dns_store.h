@@ -88,6 +88,8 @@ enum { STORE_STATE_FREE = 0, STORE_STATE_KNOWN = 1, STORE_STATE_STORED = 2 };
 #define STORE_F_REJ_LIMIT     0x1000u   /* 0.7: with STORE_F_REJECTED_NEW: refused over a limit of karidns.conf, not for what the version is: asked for once more when the configuration changes, and after a start (dbreg_reject_flags()) */
 #define STORE_F_SIGNER_UNSIGNED 0x0400u /* 0.7: signer-wait: the version of the record came to be held for karidns-signer (KDB_EF_HOLD) but the Backend had no signed version of the zone to keep (no image, nothing in memory): it is served as it is (availability first) and said so (a WARNING, karictl dbstatus, store.recon.signer.unsigned); cleared by the next version that is not held (dns_db_store.c) */
 
+#define STORE_F_IMG_OTHER     0x2000u   /* 0.8: the generation in the image's record header is of another count than the record's: the database was exchanged or set back (its generation of the zone went down, or it has none), so the two cannot be compared (db_store_served()); goes with the next image */
+
 /* access mode of the images */
 enum { STORE_MODE_AUTO = 0, STORE_MODE_MAP = 1, STORE_MODE_COPY = 2 };
 /* journal sync policy */
@@ -554,6 +556,8 @@ bool     store_zone_unchanged(const store_t *s, uint32_t zid, uint32_t seq);
  * (the caller sets the zone back to KNOWN and fetches it again).  Release with store_img_release(). */
 int      store_image_read(const store_t *s, uint32_t zid, store_img_t *img);
 void     store_img_release(const store_t *s, store_img_t *img);
+/* the version stamp of the zone's image (its record header alone is read, not checked with the image's checksum): 0, -ENOENT (no image), -EBADMSG (no such record there) or a read error */
+int      store_image_stamp(const store_t *s, uint32_t zid, uint64_t *gen);
 /* Iterate by zid (design D13).  *cursor starts at 0.  Returns 1 and fills *out with the next non-free zone and advances the
  * cursor; 0 at the end; -EBADMSG for a damaged record (out->zid says which, the cursor has advanced past it). */
 int      store_iter(const store_t *s, uint32_t *cursor, store_zone_t *out);
@@ -784,6 +788,8 @@ extern _Atomic uint32_t store_test_mincore_stall_ms, store_test_mincore_stall_ev
 /* COPY mode reads a record into the image's buffer directly, not through the reading thread's buffer (0.7, store_image_read()) */
 extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST
+/* called by store_journal_wait() before each of its waits (bg_mu held): a test sees that the waiter does not hold the writer mutex (store_test_writer_free()) */
+extern void (*_Atomic store_test_jwait_hook)(store_t *s);
 /* SIGKILL the process at the n-th crash point (0 = off); the points lie between every step of a write sequence (in every thread of the store) */
 extern _Atomic long store_test_crash_countdown;
 extern void (*store_test_crash_hook)(void);           /* called at every crash point before the countdown (a test copies the files there) */

@@ -35,6 +35,8 @@
 #endif
 
 #include "dns_server_internal.h"
+#include "dns_update_queue.h"
+#include "dns_long_work.h"
 #include "dns_tls_link.h"
 #include "dns_park.h"
 #include "dns_snapshot_rcu.h"
@@ -73,7 +75,7 @@ static pid_t quiet_fork(void) {
 void run_frontend_router(pid_t backend_pid, int router_id);
 bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, const char *dir_buf);
 int priv_top_dir_open(const char *dir, uid_t euid, const char *what);
-void backend_sig_handler(int sig);
+void backend_sig_handler(int sig, siginfo_t *si, void *uc);
 void backend_sighup_noop(int sig);
 bool sighup_decide(int drained, bool from_manager, long delivered, bool *last_reload);
 bool daemonize(void);
@@ -1012,6 +1014,166 @@ static void test_tcp_rest_hand_over(void) {
     for (int i = 0; i < MAX_TCP_CLIENTS; i++) assert((all[i] = tcp_ctx_alloc()) != NULL);
     for (int i = 0; i < MAX_TCP_CLIENTS; i++) tcp_ctx_free(all[i]);
     printf("  -> the hand-over to the worker passed.\n");
+}
+
+/* 0.8: the answer of an UPDATE leaves from the thread that did it, and the connection is closed or goes back to its worker (tcp_update_answer()) */
+/* 0.8: a long work pauses while a query needs the CPU, and only then */
+extern bool queries_need_cpu(long_work_t *w);
+static void test_queries_need_cpu(void) {
+    printf("[TEST] Server Core: does a query need the CPU of a long work...\n");
+    static worker_ctx_t ctx[3];
+    const int workers = g_num_workers, count = atomic_load(&g_worker_count), udp = g_be_udp_count;
+    worker_ctx_t *const ctxs = atomic_load(&g_worker_ctxs);
+    tls_shm_t *const shm = g_tls_srv.shm;
+    int kq[2], sv[2];
+    struct kevent ev[4];
+    const struct timespec none = { 0, 0 };
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert((kq[i] = kqueue()) >= 0);
+        tcp_rest_register(i, kq[i]);
+    }
+    EV_SET(&ev[0], sv[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    assert(kevent(kq[1], ev, 1, NULL, 0, NULL) == 0);
+    g_num_workers = 2;
+    g_be_udp_count = 1;
+    g_tls_srv.shm = NULL;
+    atomic_store(&g_worker_ctxs, ctx);
+    atomic_store(&g_worker_count, 3);
+#define TAKE_ALL() do { for (int i_ = 0; i_ < 2; i_++) while (kevent(kq[i_], NULL, 0, ev, 4, &none) > 0) { } } while (0)
+    long_work_t w = { 0 };
+    queries_watch(&w);
+    assert(w.give_way == queries_need_cpu);
+    TAKE_ALL();
+    assert(w.give_way(&w));                  /* the first time always */
+    atomic_store(&ctx[0].query_count, 7);    /* (the query that brought the work) */
+    for (int i = 0; i < 3; i++) assert(!w.give_way(&w));
+    /* something that a worker has not taken: also the last one of them */
+    assert(send(sv[1], "q", 1, 0) == 1);
+    for (int i = 0; i < 3; i++) assert(w.give_way(&w));
+    TAKE_ALL();
+    assert(!w.give_way(&w));
+    /* a query of any worker, of the thread of DNS over TLS too, and for a while after it */
+    for (int i = 0; i < 3; i++) {
+        atomic_fetch_add(&ctx[i].query_count, 1);
+        const int64_t t0 = dns_mono_ms();
+        int64_t t;
+        assert(w.give_way(&w) && w.until_ms >= t0 + 100);
+        while (w.give_way(&w)) usleep(1000);
+        t = dns_mono_ms() - t0;
+        assert(t >= 100 && w.until_ms <= t0 + t);
+    }
+    /* a worker that has given up its kqueue is not asked */
+    assert(send(sv[1], "q", 1, 0) == 1 && w.give_way(&w));
+    tcp_rest_take(1, kq[1], true);
+    assert(!w.give_way(&w));
+    /* where another process reads the queries: always */
+    static tls_shm_t tls;
+    g_tls_srv.shm = &tls;
+    assert(!w.give_way(&w));
+    atomic_store(&tls.active, 1);
+    assert(w.give_way(&w));
+    atomic_store(&tls.active, 0);
+    assert(!w.give_way(&w));
+    g_be_udp_count = 0;
+    assert(w.give_way(&w));
+#undef TAKE_ALL
+    tcp_rest_take(0, kq[0], true);
+    for (int i = 0; i < 2; i++) {
+        close(kq[i]);
+        close(sv[i]);
+    }
+    g_num_workers = workers;
+    g_be_udp_count = udp;
+    g_tls_srv.shm = shm;
+    atomic_store(&g_worker_ctxs, ctxs);
+    atomic_store(&g_worker_count, count);
+}
+
+static void test_tcp_update_answer(void) {
+    printf("[TEST] Server Core: the answer of an update, and its connection after it...\n");
+    enum { W = 3, WHOLE = 100, LARGE = 65000 };
+    static uint8_t full[sizeof(udp_ipc_t) + LARGE], in[LARGE + 2];
+    uint8_t *const msg = full + sizeof(udp_ipc_t);
+    for (int i = 0; i < LARGE; i++) msg[i] = (uint8_t)(i * 7);
+    assert(tcp_pool_init());
+    const int clients0 = atomic_load(&g_tcp_clients);
+    const int kq = kqueue();
+    assert(kq >= 0);
+    tcp_rest_register(W, kq);
+    struct kevent ev[4];
+    struct timespec ts = { 5, 0 }, none = { 0, 0 };
+    assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1);
+    /* len, keep, the client has gone, the worker takes none: what becomes of it */
+    enum { CLOSED, READS, WRITES };
+    static const struct { int len; bool keep, gone, no_worker; int then; } c[] = {
+        { WHOLE, true, false, false, READS }, { WHOLE, false, false, false, CLOSED }, { DNS_NR_DROP, true, false, false, READS }, { 0, false, false, false, CLOSED },
+        { LARGE, true, false, false, WRITES }, { LARGE, false, false, false, WRITES }, { WHOLE, true, true, false, CLOSED },
+        { WHOLE, true, false, true, CLOSED }, { LARGE, true, false, true, CLOSED },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+        const int buf = 8192;                /* (never room for the large one) */
+        assert(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) == 0 && setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) == 0);
+        inc_tcp_clients();
+        tcp_stream_ctx_t *const t = tcp_ctx_alloc();
+        assert(t);
+        t->fd = sv[0];
+        t->state = TCP_STATE_READ_BODY;      /* (as the message left it) */
+        t->accumulated = t->msg_len = 50;
+        if (c[i].gone) close(sv[1]);
+        if (c[i].no_worker) tcp_rest_take(W, kq, true);
+        update_place_t p = { .tcp = t, .tcp_w = W, .tcp_limit_ms = 4000 };
+        const int64_t t0 = dns_mono_ms();
+        tcp_update_answer(&p, full, c[i].len, c[i].keep);
+        size_t got = 0;
+        if (c[i].then == CLOSED) {
+            assert(atomic_load(&g_tcp_clients) == clients0);
+            assert(kevent(kq, NULL, 0, ev, 1, &none) == 0);      /* (the worker is not told) */
+        } else {
+            assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1 && ev[0].ident == TCP_REST_IDENT);
+            assert(t->idle_deadline_ms >= t0 + 4000 && t->idle_deadline_ms <= dns_mono_ms() + 4000);
+            if (c[i].then == READS) {
+                assert(t->state == TCP_STATE_READ_LEN && t->accumulated == 0 && t->msg_len == 0);
+                assert(write(sv[1], "x", 1) == 1);              /* (before the worker watches it: found all the same) */
+                tcp_rest_take(W, kq, false);
+                assert(kevent(kq, NULL, 0, ev, 4, &ts) == 1 && ev[0].filter == EVFILT_READ && ev[0].udata == t && ev[0].ident == (uintptr_t)sv[0]);
+            } else {
+                assert(t->state == TCP_STATE_WRITE && t->close_after == !c[i].keep && t->out_len == LARGE + 2 && t->out_off < LARGE);
+                tcp_rest_take(W, kq, false);
+                while (t->state == TCP_STATE_WRITE) {
+                    const ssize_t n = recv(sv[1], in + got, sizeof(in) - got, 0);
+                    assert(n > 0);
+                    got += (size_t)n;
+                    assert(tcp_rest_send(t) >= 0);
+                }
+            }
+            struct kevent del;
+            EV_SET(&del, sv[0], EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+            assert(kevent(kq, &del, 1, NULL, 0, NULL) == 0);
+            close(sv[0]);
+            dec_tcp_clients();
+            tcp_ctx_free(t);
+            while (kevent(kq, NULL, 0, ev, 4, &none) > 0) {}
+        }
+        if (!c[i].gone) {
+            for (ssize_t n; got < sizeof(in) && (n = recv(sv[1], in + got, sizeof(in) - got, 0)) > 0;) got += (size_t)n;
+            if (c[i].len <= 0) assert(got == 0);
+            else if (c[i].then != CLOSED || c[i].len == WHOLE) assert(got == (size_t)c[i].len + 2 && in[0] == c[i].len >> 8 && in[1] == (c[i].len & 255) && memcmp(in + 2, msg, (size_t)c[i].len) == 0);
+            else assert(got > 0 && got < (size_t)c[i].len);     /* (nobody sends the rest) */
+            close(sv[1]);
+        }
+        if (c[i].no_worker) {
+            tcp_rest_register(W, kq);
+            assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1);
+        }
+    }
+    tcp_rest_take(W, kq, true);
+    close(kq);
+    assert(atomic_load(&g_tcp_clients) == clients0);
+    printf("  -> the answer of an update passed.\n");
 }
 
 static void test_log_write_rotated_timestamp_versions(void) {
@@ -2655,8 +2817,8 @@ static void test_control_socket_thread_and_commands(void) {
     int tls_req[2];
     tls_req_msg_t rq = { 0, 0, 0 };
     assert(pipe2(tls_req, O_CLOEXEC | O_NONBLOCK) == 0);
-    g_tls_shm = &tls_shm;
-    g_tls_req_fd = tls_req[1];
+    g_tls_srv.shm = &tls_shm;
+    g_tls_srv.req_fd = tls_req[1];
     const uint32_t tls_no = tls_reload_request();
     assert(read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.a == tls_no);
     pthread_t th;
@@ -2894,8 +3056,8 @@ static void test_control_socket_thread_and_commands(void) {
 
     test_stop_thread(th);
     atomic_store(&g_privilege_drop_complete, saved_drop);
-    g_tls_req_fd = -1;
-    g_tls_shm = NULL;
+    g_tls_srv.req_fd = -1;
+    g_tls_srv.shm = NULL;
     close(tls_req[0]);
     close(tls_req[1]);
 
@@ -3147,6 +3309,7 @@ static void test_control_restricted_keys(void) {
         assert(kst.dnstap_link == KARIDNS_DNSTAP_LINK_OFF);   /* 0.7: no dnstap block here */
         assert(kst.db_state == KARIDNS_DB_STATE_NONE && kst.db_state_ms == 0 && kst.db_zones_unread == 0 && kst.db_start_dropped == 0);   /* 0.8 K6: no database block, no ingest thread */
         assert(kst.store_fill == KARIDNS_FILL_NONE && kst.store_fill_since == 0);   /* 0.8: no zone store */
+        assert(kst.updates_waiting == 0 && kst.updates_running == 0 && kst.updates_done == 0 && kst.updates_dropped == 0 && kst.updates_expired == 0);
         klog_set_debug_level(0);
     }
 
@@ -3702,6 +3865,72 @@ static void test_ipc_reply_flush(void) {
     printf("  -> ipc_reply_flush passed.\n");
 }
 
+/* 0.8: several threads send on the queue of one worker (the asynchronous threads beside it): one that meets another in the kernel has not met a full queue.  Nothing is refused, waited for or counted,
+ * and the replies of each stay in order.  Rounds: what they send between two readings has room */
+enum { IS_THREADS = 8, IS_EACH = 60, IS_ROUNDS = 400 };
+static int is_sv[2];
+static _Atomic int is_refused;
+static pthread_barrier_t is_begin, is_end;
+static ssize_t is_sendmsg(int fd, const struct msghdr *m, int flags) {
+    const ssize_t r = sendmsg(fd, m, flags);
+    if (r < 0) atomic_fetch_add(&is_refused, 1);
+    return r;
+}
+static void *is_sender(void *arg) {
+    const int me = (int)(intptr_t)arg;
+    alignas(8) uint8_t buf[256];
+    intptr_t dropped = 0;
+    for (int round = 0, n = 0; round < IS_ROUNDS; round++) {
+        pthread_barrier_wait(&is_begin);
+        for (int i = 0; i < IS_EACH; i++, n++) {
+            struct iovec v = { buf, ipcf_put(buf, 0, me << 16 | (n & 0xFFFF), 60) };
+            dropped += ipc_reply_flush(is_sv[0], &v, 1);
+        }
+        pthread_barrier_wait(&is_end);
+    }
+    return (void *)dropped;
+}
+static void test_ipc_reply_senders(void) {
+    printf("[TEST] Server Core: ipc_reply_flush of several threads on one queue...\n");
+    const uint64_t full0 = ipcd_total(IPCD_WREP_FULL), err0 = ipcd_total(IPCD_WREP_ERR), re0 = ipcd_total(IPCD_WREP_RETRIED);
+    ssize_t (*const saved)(int, const struct msghdr *, int) = g_ipc_sendmsg_fn;
+    const int big = 1 << 20;
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, is_sv) == 0);
+    fcntl(is_sv[0], F_SETFL, fcntl(is_sv[0], F_GETFL, 0) | O_NONBLOCK);
+    assert(setsockopt(is_sv[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)) == 0 && setsockopt(is_sv[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big)) == 0);
+    assert(pthread_barrier_init(&is_begin, NULL, IS_THREADS + 1) == 0 && pthread_barrier_init(&is_end, NULL, IS_THREADS + 1) == 0);
+    atomic_store(&is_refused, 0);
+    g_ipc_sendmsg_fn = is_sendmsg;
+    pthread_t th[IS_THREADS];
+    int next[IS_THREADS] = { 0 }, got = 0;
+    for (int i = 0; i < IS_THREADS; i++) assert(pthread_create(&th[i], NULL, is_sender, (void *)(intptr_t)i) == 0);
+    for (int round = 0; round < IS_ROUNDS; round++) {
+        alignas(8) uint8_t b[512];
+        pthread_barrier_wait(&is_begin);
+        pthread_barrier_wait(&is_end);
+        while (recv(is_sv[1], b, sizeof(b), MSG_DONTWAIT) > 0) {
+            const int32_t id = ((const udp_ipc_t *)b)->sock_fd_idx;
+            assert(id >> 16 >= 0 && id >> 16 < IS_THREADS && (id & 0xFFFF) == (next[id >> 16]++ & 0xFFFF));
+            got++;
+        }
+    }
+    intptr_t dropped = 0;
+    for (int i = 0; i < IS_THREADS; i++) {
+        void *d;
+        pthread_join(th[i], &d);
+        dropped += (intptr_t)d;
+    }
+    const uint64_t re = ipcd_total(IPCD_WREP_RETRIED) - re0;
+    printf("  -> %d replies of %d threads: %d refusals, %llu counted as sent again, %d dropped\n", got, IS_THREADS, atomic_load(&is_refused), (unsigned long long)re, (int)dropped);
+    assert(got == IS_THREADS * IS_EACH * IS_ROUNDS && dropped == 0 && atomic_load(&is_refused) == 0 && re == 0);
+    assert(ipcd_total(IPCD_WREP_FULL) == full0 && ipcd_total(IPCD_WREP_ERR) == err0);
+    g_ipc_sendmsg_fn = saved;
+    pthread_barrier_destroy(&is_begin);
+    pthread_barrier_destroy(&is_end);
+    close(is_sv[0]);
+    close(is_sv[1]);
+}
+
 /* a worker -> router queue for ipc_reply_flush() in place of sendmsg(2): it takes fq_take datagrams, then refuses fq_refuse calls in a row (errno
  * fq_errno; fq_refuse < 0: for good), then takes everything; fq_emsg refuses every datagram of more than one frame with EMSGSIZE.  The frames it took
  * are in fq_order (their sock_fd_idx), fq_calls counts the calls. */
@@ -3710,7 +3939,8 @@ static int fq_hard_idx = -1;               /* (>= 0: a datagram with the frame o
 static int fq_order[64];
 static uint32_t fq_seq[64];                /* (the frames' numbers, udp_ipc_t.seq: the depth-bounded admission) */
 static ssize_t fq_sendmsg(int fd, const struct msghdr *m, int flags) {
-    (void)fd; (void)flags;
+    (void)fd;
+    assert(!(flags & MSG_DONTWAIT));         /* (0.8: with it a send that meets another one is refused as by a full queue, also where there is one CPU to test on) */
     fq_calls++;
     if (fq_emsg && m->msg_iovlen > 1) { errno = EMSGSIZE; return -1; }
     for (int i = 0; fq_hard_idx >= 0 && i < (int)m->msg_iovlen; i++)
@@ -5208,8 +5438,8 @@ static void test_router_reply_fd_and_budget(void) {
     assert(!be_udp_budget(4, 2, 4, 95, err, sizeof(err)) && strstr(err, "RLIMIT_NOFILE") && strstr(err, "is 95"));
     assert(be_udp_budget(1, 1, 1, 1024, err, sizeof(err)));                   /* (a small server under a low limit still starts) */
     /* 0.8 A3: a low limit is no reason to refuse DNS over TLS, which needs little without zone transfers: there are fewer channels for them then.  Five links of 3 descriptors, and 6 for a channel */
-    assert(TLS_BACKEND_FDS(32) == 32 + 5 * 35 && tls_channels_for(-1) == 32 && tls_channels_for(100000) == 32 && tls_channels_for(207) == 32 && tls_channels_for(206) == 31);
-    assert(tls_channels_for(21) == 1 && tls_channels_for(20) == 0 && tls_channels_for(3) == 0 && tls_channels_for(0) == 0);
+    assert(TLS_BACKEND_FDS(32) == 32 + 5 * 35 && tls_channels_for(-1, TLS_XFER_CHANNELS) == 32 && tls_channels_for(100000, TLS_XFER_CHANNELS) == 32 && tls_channels_for(207, TLS_XFER_CHANNELS) == 32 && tls_channels_for(206, TLS_XFER_CHANNELS) == 31);
+    assert(tls_channels_for(21, TLS_XFER_CHANNELS) == 1 && tls_channels_for(20, TLS_XFER_CHANNELS) == 0 && tls_channels_for(3, TLS_XFER_CHANNELS) == 0 && tls_channels_for(0, TLS_XFER_CHANNELS) == 0);
 
     /* karictl ipcstats: the queries of each worker (one writer per slot) with udp-receive backend only; the drops of the worker's own sockets */
     static char fb[65536];                                                     /* (the control thread's buffer: dns_control.c "ipcstats") */
@@ -6301,9 +6531,8 @@ static void test_async_io_pool_and_tasks(void) {
     assert(g_async_io_pool.count == cnt0);
     pthread_mutex_unlock(&g_async_io_pool.lock);
 
-    /* 0.8 A3: the time of a query counts for the estimate of how long the others wait; that of an update (DNS over TLS) does not: it can take seconds, and queries that would be in time were
-     * dropped after it */
-    for (int upd = 0; upd < 2; upd++) {
+    /* the time of a query counts for the estimate of how long the others wait */
+    {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
         atomic_store(&g_async_svc_ms, 1600);
@@ -6312,16 +6541,14 @@ static void test_async_io_pool_and_tasks(void) {
         one.req_buf = malloc(qlen);
         assert(one.req_buf);
         memcpy(one.req_buf, qbuf, qlen);
-        one.snap = upd ? NULL : &snap;
-        one.update_at = upd ? time(NULL) : 0;
+        one.snap = &snap;
         assert(enqueue_async_io_task(&one) == ASYNC_ADMIT_OK);
         char x[600];
         struct pollfd pf = { .fd = sp[1], .events = POLLIN };
         do assert(poll(&pf, 1, 10000) > 0); while (recv(sp[1], x, sizeof(x), 0) > 0);      /* (it is closed when the task is done) */
         close(sp[1]);
-        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600 && !upd; i++) usleep(1000);
-        if (upd) usleep(100000);
-        assert((atomic_load(&g_async_svc_ms) == 1600) == (upd == 1));
+        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600; i++) usleep(1000);
+        assert(atomic_load(&g_async_svc_ms) != 1600);
     }
 
     // Stop pool
@@ -6544,7 +6771,7 @@ static void test_server_core_process_lifecycle_and_signals(void) {
     assert(cpid1 >= 0);
     if (cpid1 == 0) {
         atomic_store(&g_privilege_drop_complete, false);
-        backend_sig_handler(SIGTERM);
+        backend_sig_handler(SIGTERM, NULL, NULL);
         _exit(1);
     }
     int status1 = 0;
@@ -6553,17 +6780,33 @@ static void test_server_core_process_lifecycle_and_signals(void) {
 
     // 4b. O-03: after startup the control thread shuts down (dnstap STOP); the handler only
     // records the signal. A second signal (shutdown stuck) exits at once.
+    int told[2];
+    assert(pipe(told) == 0);
     pid_t cpid1b = quiet_fork();
     assert(cpid1b >= 0);
     if (cpid1b == 0) {
         atomic_store(&g_privilege_drop_complete, true);
         atomic_store(&g_control_signals_ready, true);
         g_backend_should_exit = 0;
-        backend_sig_handler(SIGTERM);
+        g_manager_pid = 4711;
+        siginfo_t other, manager;
+        memset(&other, 0, sizeof(other));
+        memset(&manager, 0, sizeof(manager));
+        other.si_pid = 4712;
+        manager.si_pid = 4711;
+        /* pkill and Ctrl-C signal all processes, and the manager sends its own SIGTERM before or after: that one is no second signal */
+        backend_sig_handler(SIGTERM, &manager, NULL);
         if (!g_backend_should_exit) _exit(2);
-        backend_sig_handler(SIGTERM);
+        backend_sig_handler(SIGTERM, &other, NULL);
+        backend_sig_handler(SIGTERM, &manager, NULL);
+        if (write(told[1], "m", 1) != 1) _exit(3);
+        backend_sig_handler(SIGTERM, &other, NULL);
         _exit(1);
     }
+    close(told[1]);
+    char came = 0;
+    assert(read(told[0], &came, 1) == 1 && came == 'm');
+    close(told[0]);
     waitpid(cpid1b, &status1, 0);
     assert(WIFEXITED(status1) && WEXITSTATUS(status1) == 0);
 
@@ -9222,6 +9465,82 @@ static void test_catalog_member_primary_key_precedence_and_port(void) {
     xfr_build_primaries(&cfg, NULL, e, NULL, ctx);
     assert(ctx->nprim == 1 && !ctx->prim[0].has_tsig);
 
+    /* 0.8 A3: how it is reached comes with the copy, and with tls the port is tls-port; a copy without it stays unknown */
+    assert(ctx->prim[0].via.way == PEER_UNSET);
+    memset(ctx->prim, 0, sizeof(ctx->prim));
+    zone_xr(e)->catalog_master->port = 0;
+    zone_xr(e)->catalog_master->via = (peer_via_t){ .way = PEER_TLS, .tls = "x" };
+    xfr_build_primaries(&cfg, NULL, e, NULL, ctx);
+    assert(ctx->nprim == 1 && ctx->prim[0].via.way == PEER_TLS && strcmp(ctx->prim[0].via.tls, "x") == 0 && ctx->prim[0].port == 853);
+
+    /* a zone with a list */
+    server_config_t lc;
+    assert(parse_named_conf("zone \"l.example\" { type secondary; primaries { 192.0.2.1; 192.0.2.2 port 77; }; };", &lc) == 0);
+    zone_config_t *lz = config_find_zone_any_view(&lc, "l.example.");
+    zone_db_entry_t *le = create_new_zone_entry("l.example.", "__default__");
+    assert(lz && le);
+    tzx(lz)->masters[1].via = (peer_via_t){ .way = PEER_TLS, .tls = "y" };
+    tzx(lz)->masters[1].port = 0;
+    memset(ctx->prim, 0, sizeof(ctx->prim));
+    xfr_build_primaries(&lc, NULL, le, lz, ctx);
+    assert(ctx->nprim == 2 && ctx->prim[0].via.way == PEER_PLAIN && ctx->prim[0].port == 53);
+    assert(ctx->prim[1].via.way == PEER_TLS && strcmp(ctx->prim[1].via.tls, "y") == 0 && ctx->prim[1].port == 853);
+    /* before a refresh takes its share of serial-query-rate: is there a primary that can be asked?  One with tls when karidns-tls runs, or is not there for peers at all (that is said at once); one at its transfers-per-ns not */
+    const bool cli_wanted = g_tls_cli.wanted;
+    struct sockaddr_storage a1, a2;
+    memset(&a1, 0, sizeof(a1));
+    a1.ss_family = AF_INET;
+    a2 = a1;
+    inet_pton(AF_INET, "192.0.2.1", &((struct sockaddr_in *)&a1)->sin_addr);
+    inet_pton(AF_INET, "192.0.2.2", &((struct sockaddr_in *)&a2)->sin_addr);
+    const uint32_t per_ns = xfr_cfg_limit(&lc, XL_TRANSFERS_PER_NS);
+    for (int wanted = 0; wanted < 2; wanted++) {
+        for (int full = 0; full < 4; full++) {             /* 1: the first is at its limit, 2: the second */
+            int tls = -1;
+            g_tls_cli.wanted = wanted;
+            for (uint32_t k = 0; k < per_ns; k++) assert((!(full & 1) || xfr_ns_acquire(&a1, per_ns)) && (!(full & 2) || xfr_ns_acquire(&a2, per_ns)));
+            assert(xfr_can_start(&lc, NULL, le, lz, 0, &tls) == (!(full & 1) || (!wanted && !(full & 2))));
+            assert(tls == (full & 1 ? !wanted : -1));
+            tls = -1;                                      /* only the one that was put off the last time */
+            assert(xfr_can_start(&lc, NULL, le, lz, 1u << 1, &tls) == (!wanted && !(full & 2)) && xfr_can_start(&lc, NULL, le, lz, 1u << 0, &tls) == !(full & 1) && !xfr_can_start(&lc, NULL, le, lz, 1u << 7, &tls));
+            for (uint32_t k = 0; k < per_ns; k++) {
+                if (full & 1) xfr_ns_release(&a1);
+                if (full & 2) xfr_ns_release(&a2);
+            }
+        }
+        int tls = -1;
+        assert(xfr_can_start(&cfg, NULL, e, NULL, 0, &tls) == !wanted);      /* (a catalog member with the copy in its entry, over tls) */
+        assert(xfr_can_start(&cfg, NULL, le, NULL, 0, &tls));                /* no primary: not the matter of this */
+    }
+    g_tls_cli.wanted = cli_wanted;
+    server_config_t sc;
+    assert(parse_named_conf("server 192.0.2.1 { transfers 1; }; zone \"l.example\" { type secondary; primaries { 192.0.2.1; }; };", &sc) == 0);
+    int no_tls = -1;
+    assert(per_ns > 1 && xfr_ns_acquire(&a1, 1) && !xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), 0, &no_tls));      /* its server statement allows one */
+    xfr_ns_release(&a1);
+    assert(xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), 0, &no_tls) && no_tls == -1 && !xfr_ns_full("nonsense", 0));
+    free_server_config_fields(&sc);
+    xfr_rl_t rl = { 0 };
+    assert(xfr_rl_left(&rl, 1, 5) && xfr_rl_take(&rl, 1, 5) && !xfr_rl_left(&rl, 1, 5) && xfr_rl_left(&rl, 1, 6) && !xfr_rl_left(&rl, 0, 5));
+    /* ... and zonestatus: nothing of a zone without tls; the primaries, how the last one that answered was verified, and what TLS has against one */
+    char zs[600];
+    assert(xfr_tls_zonestatus(&cfg, NULL, e, zs, sizeof(zs)) > 0 && strcmp(zs, "Primaries: 192.0.2.9 port 853 tls x\n") == 0);
+    zone_xr(e)->catalog_master->via.way = PEER_PLAIN;
+    zs[0] = 'k';
+    assert(xfr_tls_zonestatus(&cfg, NULL, e, zs, sizeof(zs)) == 0 && zs[0] == 'k' && xfr_tls_zonestatus(&cfg, NULL, e, zs, 0) == 0);
+    zone_x_t *const lx = zone_x_need(le);
+    assert(lx);
+    atomic_store(&lx->tls_checked, TLS_CHECK_CA_ADDR);
+    atomic_store(&lx->tls_why, "its certificate has expired");
+    for (size_t cap = sizeof(zs); cap > 0; cap--) {
+        static const char all[] = "Primaries: 192.0.2.1 port 53, 192.0.2.2 port 853 tls y\nLast answer of a primary: over TLS, verified by ca-file and address\nTLS keeps a primary from being used: its certificate has expired\n";
+        memset(zs, 'k', sizeof(zs));
+        const size_t n = xfr_tls_zonestatus(&lc, NULL, le, zs, cap);
+        assert(n == (cap > strlen(all) ? strlen(all) : cap - 1) && strlen(zs) == n && strncmp(zs, all, n) == 0);
+    }
+    free_zone_db_entry(le);
+    free_server_config_fields(&lc);
+
     free(ctx);
     free_zone_db_entry(e);
     free_server_config_fields(&cfg);
@@ -9271,7 +9590,7 @@ static void test_broker_connect_opts_and_xfr_tcp_sockopts(void) {
     g_run_identity = saved_id;
     assert(g_broker_sock >= 0);
 
-    tcp_sockopts_t want = { 1200, 512 * 1024, 256 * 1024, 0, 0, {0} };
+    tcp_sockopts_t want = { 1200, 512 * 1024, 256 * 1024, 0, 0, {0}, 0 };
     int fd = broker_connect_opts(AF_INET, SOCK_STREAM, (struct sockaddr *)&sa, sizeof(sa), &want);
     assert(fd >= 0);
     int v = 0;
@@ -12753,6 +13072,8 @@ int main(void) {
     test_tcp_pool_and_single_write();
     test_tcp_rest_of_answer();
     test_tcp_rest_hand_over();
+    test_queries_need_cpu();
+    test_tcp_update_answer();
     test_tcp_hold();
     test_fill_observatory_snapshot();
     test_alert_check();
@@ -12789,6 +13110,7 @@ int main(void) {
     test_sendmmsg_run_sendto();
     test_ipc_frame_parse_pack();
     test_ipc_reply_flush();
+    test_ipc_reply_senders();
     test_ipc_reply_backpressure();
     test_reply_admission();
     test_reply_depth();

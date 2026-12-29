@@ -91,6 +91,7 @@ typedef struct {
     pid_t pid, helper, backend;
     int set, flushed, log, rec;                  /* the ends of the test; rec and flushed: only when there is no helper */
     int ask, answer;                             /* of the Backend: reads requests, writes answers */
+    int want, zones;                             /* ... and of its feeds */
     int udp4, udp6;
     uint16_t port4, port6;
     char said[60000];
@@ -220,7 +221,7 @@ static void b_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resum
 }
 
 static void start(int how) {
-    int set[2], rec[2], fl[2], lg[2], ask[2], ans[2];
+    int set[2], rec[2], fl[2], lg[2], ask[2], ans[2], want[2], zones[2];
     char a4[40], a6[40], pid[20];
     struct sockaddr_un un = { .sun_family = AF_UNIX };
     memset(&D, 0, sizeof(D));
@@ -233,7 +234,7 @@ static void start(int how) {
     snprintf(un.sun_path, sizeof(un.sun_path), "%s", g_admin);
     const int adm = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
     CHECK(adm >= 0 && bind(adm, (struct sockaddr *)&un, sizeof(un)) == 0 && listen(adm, 16) == 0);
-    CHECK(pipe2(set, O_NONBLOCK) == 0 && pipe2(rec, O_NONBLOCK) == 0 && pipe2(fl, O_NONBLOCK) == 0 && pipe(lg) == 0 && pipe2(ask, O_NONBLOCK) == 0 && pipe2(ans, O_NONBLOCK) == 0);
+    CHECK(pipe2(set, O_NONBLOCK) == 0 && pipe2(rec, O_NONBLOCK) == 0 && pipe2(fl, O_NONBLOCK) == 0 && pipe(lg) == 0 && pipe2(ask, O_NONBLOCK) == 0 && pipe2(ans, O_NONBLOCK) == 0 && pipe2(want, O_NONBLOCK) == 0 && pipe2(zones, O_NONBLOCK) == 0);
     CHECK(fcntl(ask[0], F_SETFL, 0) == 0);       /* (the Backend of the test waits in read()) */
     CHECK(fcntl(rec[0], F_SETFL, 0) == 0 && fcntl(lg[0], F_SETFL, O_NONBLOCK) == 0);
     fflush(NULL);
@@ -242,14 +243,14 @@ static void start(int how) {
     D.pid = fork();
     CHECK(D.pid >= 0);
     if (D.pid == 0) {
-        const int src[] = { set[0], adm, rec[1], fl[0], ans[0], ask[1], D.udp4, D.udp6 };
-        const char *argv[] = { "--link", "2", "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
+        const int src[] = { set[0], adm, rec[1], fl[0], ans[0], ask[1], zones[0], want[1], D.udp4, D.udp6 };
+        const char *argv[] = { "--link", "3", "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
         static ctrl_serve_t s;
-        int up[8];
+        int up[10];
         dup2(lg[1], 2);
-        for (int i = 0; i < 8; i++) up[i] = fcntl(src[i], F_DUPFD, 60);
-        for (int i = 0; i < 8; i++) dup2(up[i], 3 + i);
-        closefrom(how & NO_FD ? 10 : 11);
+        for (int i = 0; i < 10; i++) up[i] = fcntl(src[i], F_DUPFD, 60);
+        for (int i = 0; i < 10; i++) dup2(up[i], 3 + i);
+        closefrom(how & NO_FD ? 12 : 13);
         const int rc = serve_args(12, (char **)(uintptr_t)argv, &s);
         static ctrl_bulk_type_t t = { .type = 7, .right_get = CTL_R_NOTIFY, .get_open = b_open, .end = b_end };
         t.arg = &s;
@@ -264,7 +265,7 @@ static void start(int how) {
             close(rec[1]);
             close(fl[0]);
             close(lg[1]);
-            close(ask[0]); close(ask[1]); close(ans[0]); close(ans[1]);
+            close(ask[0]); close(ask[1]); close(ans[0]); close(ans[1]); close(want[0]); close(want[1]); close(zones[0]); close(zones[1]);
             helper(rec[0], fl[1], D.udp4, D.udp6);
         }
         close(rec[0]);
@@ -281,8 +282,12 @@ static void start(int how) {
     close(adm);
     close(ask[1]);
     close(ans[0]);
+    close(want[1]);
+    close(zones[0]);
     D.ask = ask[0];
     D.answer = ans[1];
+    D.want = want[0];
+    D.zones = zones[1];
     D.log = lg[0];
 }
 
@@ -317,8 +322,8 @@ static int ended(int sig) {
     }
     int bs = 0;
     if (D.backend) CHECK(waitpid(D.backend, &bs, 0) == D.backend && WIFEXITED(bs) && WEXITSTATUS(bs) == 0);      /* (its pipe has ended; 9: what came was no request) */
-    int *const fd[] = { &D.set, &D.log, &D.udp4, &D.udp6, &D.rec, &D.flushed, &D.ask, &D.answer };
-    for (size_t i = 0; i < 8; i++) if (*fd[i] >= 0) close(*fd[i]);
+    int *const fd[] = { &D.set, &D.log, &D.udp4, &D.udp6, &D.rec, &D.flushed, &D.ask, &D.answer, &D.want, &D.zones };
+    for (size_t i = 0; i < 10; i++) if (*fd[i] >= 0) close(*fd[i]);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
 }
 
@@ -464,10 +469,11 @@ static int fetch(const char *dir, uint16_t type, uint8_t id) {
 }
 
 /* a peer that root has approved, with the profile ns1 in `dir` */
+static const char *g_allow = "read,notify";      /* of the next peers */
 static void make_peer(const char *dir, const char *name, int family) {
     char cmd[200], code[100];
     const int a = adm_open();
-    snprintf(cmd, sizeof(cmd), "KCA1 enroll name=%s allow=read,notify minutes=10\n", name);
+    snprintf(cmd, sizeof(cmd), "KCA1 enroll name=%s allow=%s minutes=10\n", name, g_allow);
     CHECK(write(a, cmd, strlen(cmd)) == (ssize_t)strlen(cmd));
     const char *l = adm_line(a);
     CHECK(begins(l, "CODE ") && strlen(l) == 5 + 71);
@@ -485,15 +491,43 @@ static void make_peer(const char *dir, const char *name, int family) {
 
 /* === tests === */
 
+/* After 2 ms of work it rests, so many times as long, but not when it has waited as long already, and 20 ms at most.  What it does not work at does not count */
+static uint64_t rested(ctrl_serve_t *s, unsigned work_ms, unsigned waited_ms) {      /* the time that a rest takes after so much work, in ms */
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    const double end = (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6 + work_ms;
+    s->rest_cpu = (uint64_t)t.tv_sec * CTL_SEC + (uint64_t)t.tv_nsec / 1000;
+    s->waited = waited_ms * CTL_MSEC;
+    do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); while ((double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6 < end);
+    const uint64_t a = serve_now().mono;
+    rest(s);
+    return (serve_now().mono - a) / CTL_MSEC;
+}
+static void rests(void) {
+    static ctrl_serve_t s;
+    s.rest_times = 8;
+    CHECK(rested(&s, 2, 0) >= 15 && s.waited == 0 && rested(&s, 2, 5) >= 10 && rested(&s, 30, 0) >= 19);
+    uint64_t least[4] = { 99, 99, 99, 99 };      /* (none of these sleeps: the least of ten, because the machine is not ours alone) */
+    for (int i = 0; i < 10; i++) {
+        uint64_t is[4] = { rested(&s, 2, 60), rested(&s, 0, 0), 0, 0 };
+        s.rest_times = 0;
+        is[2] = rested(&s, 30, 0);
+        s.rest_times = 8;
+        is[3] = rested(&s, 1, 0);
+        for (int k = 0; k < 4; k++) if (is[k] < least[k]) least[k] = is[k];
+    }
+    CHECK(least[0] < 5 && least[1] < 5 && least[2] < 5 && least[3] < 5);
+}
+
 static void arguments(void) {
     static const struct { const char *a[13]; int rc; } T[] = {
-        { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "3" }, CTL_EXIT_LINK }, { { "--link", "2" }, CTL_EXIT_USAGE },
-        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, 0 }, { { "--link", "2", "--name", "a b", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "2", "--name", "a", "--state-dir", "x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "0.0.0.0#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#70000", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "0" }, CTL_EXIT_USAGE },
-        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5", "--more" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--other", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "2" }, CTL_EXIT_LINK }, { { "--link", "3" }, CTL_EXIT_USAGE },
+        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, 0 }, { { "--link", "3", "--name", "a b", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "3", "--name", "a", "--state-dir", "x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "0.0.0.0#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#70000", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "0" }, CTL_EXIT_USAGE },
+        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5", "--more" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--other", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--manager-pid", "5" }, CTL_EXIT_USAGE },
     };
     static ctrl_serve_t s;
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
@@ -501,7 +535,7 @@ static void arguments(void) {
         while (n < 13 && T[i].a[n]) n++;
         CHECK(serve_args(n, (char **)(uintptr_t)T[i].a, &s) == T[i].rc);
     }
-    const char *nine[24] = { "--link", "2", "--name", "a", "--state-dir", "/x" };
+    const char *nine[24] = { "--link", "3", "--name", "a", "--state-dir", "/x" };
     for (int i = 0; i < 9; i++) nine[6 + 2 * i] = "--addr", nine[7 + 2 * i] = "2001:db8::1#954";
     CHECK(serve_args(22, (char **)(uintptr_t)nine, &s) == CTL_EXIT_USAGE && serve_args(24, (char **)(uintptr_t)nine, &s) == CTL_EXIT_USAGE && s.nsock == 8);
 }
@@ -678,6 +712,26 @@ static void objects(void) {
     CHECK(fetch("web1", 7, 8) == CTL_ST_NOT_FOUND && fetch("web1", 8, 7) == CTL_ST_NOT_FOUND);
     give_set(CTL_R_READ, false, 0, 100000000);
     CHECK(said("permissions-ceiling: read; ") && fetch("web1", 7, 7) == CTL_ST_DENIED);
+    CHECK(ended(SIGTERM) == 0);
+}
+
+/* The operations of the feeds: the right, within the ceiling; this process answers them and the Backend hears nothing of it.  What they do is in tests/test_ctrl_repl.c */
+static void feed_operations(void) {
+    static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN };
+    start(0);
+    wait_ready();
+    give_set(CTL_R_ALL, false, 0, 100000000);
+    CHECK(said("permissions-ceiling: read reload reload-zone reconfig notify retransfer rollback bulk-get; "));
+    g_allow = "read,bulk-get";
+    make_peer("feed1", "feed1", 4);
+    g_allow = "read,notify";
+    make_peer("feed2", "feed2", 4);
+    backend(CTL_R_ALL);
+    X->be_asked = 0;
+    for (int i = 0; i < 3; i++) CHECK(one_status("feed1", 5, OP[i]) == CTL_ST_BAD_REQUEST && one_status("feed2", 5, OP[i]) == CTL_ST_DENIED);      /* (no feed is named) */
+    CHECK(one_status("feed1", 5, 0x0404) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
+    give_set(CTL_R_ALL & ~CTL_R_BULK_GET, false, 0, 100000000);
+    CHECK(said("retransfer rollback; ") && one_status("feed1", 5, CTL_OP_REPL_HEAD) == CTL_ST_DENIED);
     CHECK(ended(SIGTERM) == 0);
 }
 
@@ -1226,6 +1280,7 @@ int main(void) {
     snprintf(g_state, sizeof(g_state), "%s/state", g_top);
     snprintf(g_admin, sizeof(g_admin), "%s/adm", g_top);
     CHECK(mkdir(g_state, 0700) == 0);
+    RUN(rests);
     RUN(arguments);
     RUN(refused);
     RUN(life);
@@ -1240,6 +1295,7 @@ int main(void) {
     RUN(silence_and_governor);
     RUN(admin_protocol);
     RUN(long_answers);
+    RUN(feed_operations);
     char rm[100];
     snprintf(rm, sizeof(rm), "rm -rf %s", g_top);
     CHECK(system(rm) == 0);

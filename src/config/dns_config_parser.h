@@ -64,6 +64,16 @@ typedef struct {
   int port;
 } ip_port_t;
 
+#define KARIDNS_TLS_NAME_MAX 63
+/* How a primary or a NOTIFY target is reached (0.8 A3).  It goes with the address through every copy.  0 is "not known": a copy that leaves it out is refused (peer_open()), and never becomes clear text.
+ * PEER_PLAIN is written where the configuration has been read to its end and has no `tls` for the address, and for the NS hosts of a zone, which no statement names (tests/check_peer_open.pl).  Whether the peer is
+ * verified is not in it: tls_verify_of() says that from the configuration in force. */
+typedef enum { PEER_UNSET = 0, PEER_PLAIN, PEER_TLS } peer_way_t;
+typedef struct {
+  uint8_t way;                 /* peer_way_t */
+  char tls[KARIDNS_TLS_NAME_MAX + 1];   /* PEER_TLS: the name of the tls statement, or "ephemeral" */
+} peer_via_t;
+
 /* One element of an also-notify { } list (BIND 9.20 ARM, "also-notify"): an address with its port and an optional TSIG key, or --
  * while the configuration is being read -- the name of a remote-servers / primaries / masters list.  After the parse has finished
  * every element is an address (list == NULL, port set, where == NULL): the names are expanded into the addresses of the list. */
@@ -80,6 +90,7 @@ typedef struct {
   uint8_t src_set[2];
   uint8_t src[2][16];
   char *src_loc;
+  peer_via_t via;  /* PEER_UNSET until the parse has expanded the lists (a database zone has none: until its statement ends) */
 } notify_target_t;
 
 /* Top-level remote-servers <name> [port <n>] { ... }; (also written primaries / masters).  Items may name other lists. */
@@ -251,6 +262,7 @@ typedef struct {
 #define XFR_TRANSFERS_OUT_DEFAULT 10u
 #define XFR_TRANSFERS_PER_NS_DEFAULT 2u
 #define XFR_RATE_DEFAULT          20u
+#define UPDATE_QUOTA_DEFAULT      100u
 
 typedef struct xfr_opts {
   uint32_t set;                                 /* XO_* bits of the options written at this level */
@@ -406,6 +418,8 @@ typedef struct zone_inview {
  * ext == NULL は「全部既定 (ゼロ)」。読み手は必ず zext(z) 経由で読むこと。
  * 書き手 (パーサ、テスト) は zone_ext_mut(z) で確保してから書く。 */
 typedef struct zone_ext {
+  uint32_t num;                 /* 0.8 A3: settings that can change without a reload have a number of their own (zone_ext_number()): those of a database zone, and what a secondary makes of them with
+                                 * the settings that its primary has sent.  0: those of karidns.conf.  A NOTIFY that waits knows by it whether it was made from the settings in force (dns_notify.c) */
   notify_target_t *masters; /* primaries / masters: addresses with port and optional TSIG key (list names are expanded when the parse ends) */
   int masters_count;
   cidr_entry_t *masters_parsed;
@@ -555,6 +569,7 @@ typedef struct zone_ext_shared {
   char profile[256];            /* "" = none */
 } zone_ext_shared_t;
 
+uint32_t zone_ext_number(void);        /* the next one, never 0 */
 zone_ext_shared_t *zone_ext_shared_ref(zone_ext_shared_t *s);
 void zone_ext_shared_unref(zone_ext_shared_t *s);
 
@@ -729,6 +744,19 @@ typedef struct {
   uint32_t count;
 } zone_cfg_index_t;
 
+/* publish-feed "name" { peers { ... }; zones { ... }; };  in a view, or outside every view (0.8 B3): the zones that peers of the remote control channel can fetch */
+#define KARIDNS_FEEDS_MAX 16              /* of the server; as CTL_KCR_FEEDS */
+#define KARIDNS_FEED_PEERS_MAX 64         /* as CTL_KCR_PEERS */
+typedef struct publish_feed {
+  char *name;                  /* A-Z a-z 0-9 . _ -, at most 63 characters, as the names of the peers */
+  char **peers;
+  int npeers;
+  char **zones;                /* absolute names in lower case, sorted with strcmp(); NULL: every primary zone of the view */
+  int nzones;
+  char loc[240];
+  struct publish_feed *next;
+} publish_feed_t;
+
 typedef struct view_config {
   char *name;
   char **match_clients;
@@ -762,6 +790,7 @@ typedef struct view_config {
   char *database_file;         /* "database-file": sqlite3, this view's own file */
   char *database_schema;       /* "database-schema": postgresql, this view's own schema */
   bool database_none;          /* "database none;": this view takes no DB zones */
+  publish_feed_t *feeds;       /* in the order written */
   struct view_config *next;
 } view_config_t;
 
@@ -916,7 +945,7 @@ static inline bool listen_addr_same(const listen_addr_t *a, const listen_addr_t 
 #define KARIDNS_CTRL_DEFAULT_PATH KARIDNS_PREFIX "/bin/karidns-ctrl"
 #define KARIDNS_CTRL_DEFAULT_TX_PATH KARIDNS_LIBEXECDIR "/karidns-ctrl-tx"
 /* the rights of permissions-ceiling: the bits of the wire (CTL_R_* of src/ctl/ctl_rpc.h; dns_ctrl_sup.c asserts that they are), not the CTLP_* of control-channel */
-enum { CTRL_CEIL_READ = 1, CTRL_CEIL_RELOAD = 2, CTRL_CEIL_RELOAD_ZONE = 4, CTRL_CEIL_RECONFIG = 8, CTRL_CEIL_NOTIFY = 16, CTRL_CEIL_RETRANSFER = 32, CTRL_CEIL_ROLLBACK = 64 };
+enum { CTRL_CEIL_READ = 1, CTRL_CEIL_RELOAD = 2, CTRL_CEIL_RELOAD_ZONE = 4, CTRL_CEIL_RECONFIG = 8, CTRL_CEIL_NOTIFY = 16, CTRL_CEIL_RETRANSFER = 32, CTRL_CEIL_ROLLBACK = 64, CTRL_CEIL_BULK_GET = 128 };
 typedef struct {
   uint8_t family;                /* AF_INET / AF_INET6 */
   uint8_t prefix;
@@ -937,7 +966,6 @@ typedef struct {
   char *state_dir, *admin_socket, *ctrl_path, *tx_path;      /* NULL: the default */
 } remote_control_config_t;
 
-#define KARIDNS_TLS_NAME_MAX 63
 /* One listen-on / listen-on-v6 statement as written (kept until the configuration is freed): the list is matched against the interface
  * addresses of the start-up snapshot when the parse ends. */
 typedef struct {
@@ -953,12 +981,14 @@ typedef struct {
 #define KARIDNS_TLS_PROFILES_MAX 16
 #define KARIDNS_TLS_CIPHERS_MAX 1023          /* the longest `ciphers` / `cipher-suites` text */
 enum { TLS_PROTO_1_2 = 1, TLS_PROTO_1_3 = 2 };
+enum { TLS_W_CA = 1, TLS_W_NAME = 2 };
 typedef struct {
   char name[KARIDNS_TLS_NAME_MAX + 1];
   char *cert_file, *key_file, *ca_file, *dhparam_file, *remote_hostname;
   char *ciphers;               /* TLS 1.2 (OpenSSL cipher list); NULL = OpenSSL's default */
   char *cipher_suites;         /* TLS 1.3; NULL = OpenSSL's default */
   uint8_t protocols;           /* TLS_PROTO_*; 0 = not written: both */
+  uint8_t words;               /* TLS_W_*: ca-file and remote-hostname were written.  tls_verify_of() goes by the words, not by a pointer that can be NULL for another reason */
   bool prefer_server_ciphers_set, prefer_server_ciphers;
   bool session_tickets_set, session_tickets;   /* not written = yes */
   char loc[240];               /* "file:line" of the statement */
@@ -1046,6 +1076,8 @@ typedef struct server_config_s {
   /* options-only limits of the transfer machinery (BIND 9.20 ARM "transfers-in" ...); the *_set flags say that the file wrote them */
   uint32_t transfers_in, transfers_out, transfers_per_ns;   /* concurrent inbound / outbound transfers, inbound per primary */
   uint32_t serial_query_rate, notify_rate, startup_notify_rate;   /* per second; 0 written = 1 */
+  uint32_t update_quota;        /* dynamic updates that wait or run at the same time (dns_update_queue.h); 0: as many as there are places */
+  bool update_quota_set;
   bool transfers_in_set, transfers_out_set, transfers_per_ns_set, serial_query_rate_set, notify_rate_set, startup_notify_rate_set;
   xfr_source_t *xfr_sources;    /* every distinct source address the configuration names, computed when the parse ends (config_collect_xfr_sources()) */
   int xfr_source_count;
@@ -1072,7 +1104,7 @@ typedef struct server_config_s {
   bool any_view_minimal;        /* some view writes minimal-responses (the query path then looks the view up) */
   uint8_t minimal_any;           /* MINIMAL_ANY_* */
   uint32_t minimal_any_ttl;
-  bool answer_rrsig_queries;   /* `answer-rrsig-queries` (0.7): answer a question for type RRSIG with the RRSIG RRset (the 0.6 behaviour); default no = FORMERR + EDE 30, as BIND 9.20.31 / 9.21 */
+  bool answer_rrsig_queries;   /* `answer-rrsig-queries` (0.7): answer a question for type RRSIG with the RRSIG RRset (the 0.6 behaviour); default no = FORMERR + EDE 30, as BIND 9.20.32 / 9.21.29 */
   uint16_t nocookie_udp_size;     /* `nocookie-udp-size` (0.7, BIND 9.20): the largest UDP answer to a query without a valid server cookie, 128..4096; 0 = not written (4096) */
   uint32_t wire_cache_max_records;
   uint32_t router_threads;     /* `router-threads` (restart-only): the Frontend routers, 1..KARIDNS_ROUTER_THREADS_MAX; 0 = by the CPUs this process may run on */
@@ -1123,6 +1155,7 @@ typedef struct server_config_s {
   struct { char name[24]; long v; char loc[64]; } alias_note[3];   /* udp-bufsize / max-udp-size, udp-recvbuf-size / udp-receive-buffer, udp-sndbuf-size / udp-send-buffer */
   bool require_server_cookie;   /* options { require-server-cookie }: a UDP query with a client cookie but no valid server cookie gets BADCOOKIE (RFC 7873 §5.2.3) */
   char **catz_names; int catz_count;   /* options { catalog-zones { zone "name"; } }: names of zones (of every view) that are catalog zones */
+  publish_feed_t *top_feeds;   /* during the parse only: the feeds outside every view, which then belong to the implicit view */
   bool any_view_max_udp, any_view_cookie;   /* some view writes max-udp-size / require-server-cookie (set when the parse ends): the query path then looks the view up */
   bool any_view_rrl;            /* some view writes rate-limit (set when the parse ends): the query path then looks the view up */
   bool any_view_nocookie;        /* some view writes nocookie-udp-size (set when the parse ends) */
@@ -1185,6 +1218,10 @@ static inline uint16_t config_nocookie_udp_size(const server_config_t *cfg, cons
 /* B7a: the first TSIG key name that the settings x of a DB zone name (allow-transfer key, allow-update name, tsig-key) and
  * cfg does not define in a key {} block, or NULL when all exist */
 const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *cfg);
+/* The same for a `tls` of its primaries or also-notify: the name of a statement that karidns.conf does not have, or that allows TLSv1.2 only.  "ephemeral" needs no statement of its own, but karidns-tls
+ * runs for the zones of a database only when there is any (tls_peer_profiles()): then it is returned too.  NULL: none is missing */
+const char *db_settings_missing_tls(const zone_ext_t *x, const server_config_t *cfg);
+#define DB_SETTINGS_TLS_MISSING "the settings name the tls statement '%s', which karidns.conf does not have, or which allows TLSv1.2 only (ephemeral: karidns.conf needs a tls statement, whatever its name)"
 /* ... or that they have an `allow-transfer transport tls` with addresses, without a key and without a listener that has a ca-file: in karidns.conf an error (RFC 9103 7.5); here every transfer of the
  * zone is refused, and somebody has to say why */
 #define DB_SETTINGS_TRANSFER_OPEN "its allow-transfer transport tls names no key, and no listener has a ca-file: every transfer of the zone is refused (RFC 9103 section 7.5)"
@@ -1313,7 +1350,13 @@ void config_set_port_override(int port);
  * NS hosts at view->dstport, which bin/named/server.c sets from the same option), 53 when options writes none.  The elements of a configuration file
  * all have a port after the parse; the settings text of a database zone leaves 0 for an element without one, because it is read without the
  * configuration, and the users call this. */
-int config_target_port(const server_config_t *cfg, int port);
+int config_target_port(const server_config_t *cfg, int port, peer_way_t way);
+/* What is checked about the peer behind a `tls <name>` (BIND 9.20: neither ca-file nor remote-hostname, or `tls ephemeral`: nothing).  TLS_V_UNSET: there is no such statement; the peer is not to be used */
+typedef enum { TLS_V_UNSET = 0, TLS_V_NONE, TLS_V_CA_NAME, TLS_V_CA_ADDR, TLS_V_SYSTEM_NAME } tls_verify_t;
+tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name);
+/* The tls statements (bits: their places in tls_profiles) that primaries and NOTIFY targets name.  *any: there is such a peer, be it one with `tls ephemeral`.  With `database { }` every statement counts:
+ * the settings of its zones can name them, and nobody reads those before the server runs */
+uint32_t tls_peer_profiles(const server_config_t *cfg, bool *any);
 void config_pin_directory(const char *dir);
 void config_unpin_directory(void);
 int parse_named_conf(const char *config_str, server_config_t *config);
@@ -1395,7 +1438,7 @@ void xfr_clamp_timers(const xfr_eff_t *e, uint32_t soa_refresh, uint32_t soa_ret
 /* BIND setrl(): serial-query-rate / notify-rate / startup-notify-rate: 0 is silently raised to 1 */
 uint32_t xfr_rate_clamp(uint32_t v);
 /* The options-only limits (cfg may be NULL: the defaults); the rates come back clamped (>= 1) */
-enum { XL_TRANSFERS_IN = 0, XL_TRANSFERS_OUT, XL_TRANSFERS_PER_NS, XL_SERIAL_QUERY_RATE, XL_NOTIFY_RATE, XL_STARTUP_NOTIFY_RATE };
+enum { XL_TRANSFERS_IN = 0, XL_TRANSFERS_OUT, XL_TRANSFERS_PER_NS, XL_SERIAL_QUERY_RATE, XL_NOTIFY_RATE, XL_STARTUP_NOTIFY_RATE, XL_UPDATE_QUOTA };
 uint32_t xfr_cfg_limit(const server_config_t *cfg, int which);
 /* The source addresses that were in the configuration when the server started are the only ones it can use: the Router pre-binds the NOTIFY
  * sockets and the connect broker (a separate process) is told the transfer sources (and the NOTIFY sources, for NOTIFY over TCP) at its start, neither follows a reload.  The server

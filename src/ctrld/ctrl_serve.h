@@ -12,6 +12,7 @@
 #include "../lib/dns_ctrl_admin.h"
 #include "ctrl_bulk_reg.h"
 #include "ctrl_kcw.h"
+#include "ctrl_repl.h"
 #include "ctl_txrec.h"
 #include "ctrl_state.h"
 
@@ -61,7 +62,9 @@ typedef struct ctrl_serve {
     bool rest_armed;
     flush_state_t flush;
     uint64_t flush_until;
-    ctrl_bulk_reg_t bulk;                        /* no type is registered in version 1 */
+    ctrl_bulk_reg_t bulk;
+    ctrl_repl_t *repl;                           /* the feeds, and the pipes that their zones come over */
+    bool repl_ended;                             /* they have ended */
     /* the pipes to the Backend */
     ctrl_kcw_t kcw;
     bool kcw_writing;                            /* the filter for writing is there */
@@ -72,6 +75,8 @@ typedef struct ctrl_serve {
     bool paused;                                 /* the governor: the UDP filters are off */
     unsigned turn;                               /* the socket whose turn it is */
     uint64_t next_check;                         /* of the sockets */
+    unsigned rest_times;                         /* after work it rests so many times as long; 0: never */
+    uint64_t rest_cpu, waited;                   /* the CPU time at the last rest, and how long it has waited for events since then */
     uint64_t received, writes;                   /* datagrams; writes of the state files */
     uint64_t pauses;                             /* how often the governor has stopped the reading */
     struct { uint64_t at, pauses, received, drops; } flood;      /* when that was said last (monotonic; 0: never), and the counters of then */

@@ -1416,15 +1416,15 @@ static void test_batch_request_id(void) {
     char why[KDB_REASON_LEN];
     kdb_frame_t fr;
     kdb_framer_t f;
-    /* with the tag */
+    /* with the tag (and tag 6) */
     kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
-    kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, KDB_BATCH_ZONE); kdb_enc_u64(&e, 3, 0); kdb_enc_u64(&e, 4, 0x0102030405060708ull);
+    kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, KDB_BATCH_ZONE); kdb_enc_u64(&e, 3, 0); kdb_enc_u64(&e, 4, 0x0102030405060708ull); kdb_enc_u8(&e, 6, 1);
     kdb_enc_end(&e);
     kdb_framer_init(&f, KDB_FROM_LOADER, g_rbuf, sizeof(g_rbuf));
     CHECK_RC("feed", kdb_framer_feed(&f, e.buf, e.len), KDB_OK);
     CHECK_RC("next", kdb_framer_next(&f, &fr), KDB_OK);
     CHECK_RC("decode with request_id", kdb_decode(&fr, NVIEWS, &m, why, sizeof(why)), KDB_OK);
-    CHECK(m.u.batch_begin.request_id == 0x0102030405060708ull && m.u.batch_begin.kind == KDB_BATCH_ZONE);
+    CHECK(m.u.batch_begin.request_id == 0x0102030405060708ull && m.u.batch_begin.kind == KDB_BATCH_ZONE && m.u.batch_begin.one_view);
     /* the state machine accepts it and the id of BATCH_END still has to match batch_id */
     CHECK_RC("state machine", send_enc(KDB_S_READY, &e), KDB_OK);
     /* without the tag: request_id 0 */
@@ -1433,8 +1433,8 @@ static void test_batch_request_id(void) {
     CHECK_RC("feed2", kdb_framer_feed(&f, e.buf, e.len), KDB_OK);
     CHECK_RC("next2", kdb_framer_next(&f, &fr), KDB_OK);
     CHECK_RC("decode without request_id", kdb_decode(&fr, NVIEWS, &m, why, sizeof(why)), KDB_OK);
-    CHECK(m.u.batch_begin.request_id == 0);
-    /* a duplicate tag 4, a short tag 4 and an unknown tag 5 are protocol errors */
+    CHECK(m.u.batch_begin.request_id == 0 && !m.u.batch_begin.one_view);
+    /* a duplicate tag 4, a short tag 4 and an unknown tag are protocol errors */
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
     kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, 3); kdb_enc_u64(&e, 3, 0); kdb_enc_u64(&e, 4, 1); kdb_enc_u64(&e, 4, 2); kdb_enc_end(&e);
     CHECK_RC("duplicate request_id", send_enc(KDB_S_READY, &e), KDB_E_TLV_DUP);
@@ -1442,8 +1442,8 @@ static void test_batch_request_id(void) {
     kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, 3); kdb_enc_u64(&e, 3, 0); kdb_enc_u32(&e, 4, 1); kdb_enc_end(&e);
     CHECK_RC("request_id of 4 bytes", send_enc(KDB_S_READY, &e), KDB_E_TLV_LEN);
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
-    kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, 3); kdb_enc_u64(&e, 3, 0); kdb_enc_u64(&e, 4, 1); kdb_enc_u64(&e, 6, 1); kdb_enc_end(&e);
-    CHECK_RC("tag 6 is unknown", send_enc(KDB_S_READY, &e), KDB_E_TLV_UNKNOWN);
+    kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, 3); kdb_enc_u64(&e, 3, 0); kdb_enc_u64(&e, 4, 1); kdb_enc_u64(&e, 7, 1); kdb_enc_end(&e);
+    CHECK_RC("tag 7 is unknown", send_enc(KDB_S_READY, &e), KDB_E_TLV_UNKNOWN);
     /* review db_ingest [1]: tag 5, the CONFIG generation the batch numbers its views with (optional u64; 0 without it) */
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
     kdb_enc_u64(&e, 1, 5); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0); kdb_enc_u64(&e, 5, 42); kdb_enc_end(&e);
@@ -2810,13 +2810,21 @@ static void test_store_proto(void) {
     kdb_enc_reset(&e); ms_end(&e, 7, 1, 5, 0, 0, 0, 0, NULL);
     CHECK_RC("MANIFEST_END, aborted", dec_loader(&e, &m, why), KDB_OK);
     CHECK(!m.u.manifest_end.complete && !m.u.manifest_end.cursor_valid);
+    CHECK(m.u.manifest_end.n_noname == 0);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_MANIFEST_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u16(&e, 2, 1); kdb_enc_u64(&e, 3, 5); kdb_enc_u64(&e, 4, 3); kdb_enc_u64(&e, 5, 0); kdb_enc_u8(&e, 6, 0);
+    kdb_enc_u8(&e, 8, 0); kdb_enc_u32(&e, 9, 3); kdb_enc_end(&e);
+    CHECK_RC("MANIFEST_END, names that cannot be read", dec_loader(&e, &m, why), KDB_OK);
+    CHECK(m.u.manifest_end.n_noname == 3 && !m.u.manifest_end.complete);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CHANGES); kdb_enc_u64(&e, 1, 7); kdb_enc_u16(&e, 2, 2); kdb_enc_u64(&e, 3, 99); kdb_enc_u8(&e, 4, 0); kdb_enc_u32(&e, 7, 2); kdb_enc_end(&e);
+    CHECK_RC("CHANGES, names that cannot be read", dec_loader(&e, &m, why), KDB_OK);
+    CHECK(m.u.changes.n_noname == 2 && !m.u.changes.last);
     kdb_enc_reset(&e); ms_end(&e, 7, 1, 5, 0, 0, 0, 2, NULL);
     CHECK_RC("complete 2", dec_loader(&e, &m, why), KDB_E_RANGE);
 
     /* CHANGES */
     kdb_enc_reset(&e); ms_changes(&e, 7, 2, 99, 1);
     CHECK_RC("CHANGES", dec_loader(&e, &m, why), KDB_OK);
-    CHECK(m.u.changes.batch_id == 7 && m.u.changes.view == 2 && m.u.changes.cursor == 99 && m.u.changes.last && m.u.changes.n_entries == 4 && m.u.changes.ident_len == 11);
+    CHECK(m.u.changes.batch_id == 7 && m.u.changes.view == 2 && m.u.changes.cursor == 99 && m.u.changes.last && m.u.changes.n_entries == 4 && m.u.changes.ident_len == 11 && m.u.changes.n_noname == 0);
     {
         kdb_iter_t it;
         kdb_changes_entry_t en;
@@ -2909,6 +2917,59 @@ static void test_store_proto(void) {
     CHECK_RC("ZONE_HOLD outside a batch", send_enc(KDB_S_READY, &e), KDB_E_STATE);
     m_batch_end(&e, 7, 0, 0, 0);
     CHECK_RC("ZONE_HOLD in a batch: no count", send_enc(KDB_S_IN_BATCH, &e), KDB_OK);
+    /* 0.8: SERVED_ASK (of zones, or of every zone from a place on) and SERVED */
+    for (int k = 0; k < 12; k++) {
+        static const struct { const char *what; kdb_rc_t rc; } w[12] = {
+            { "SERVED_ASK of two zones", KDB_OK }, { "SERVED_ASK of every zone", KDB_OK }, { "SERVED_ASK of nothing", KDB_E_RANGE }, { "SERVED_ASK of zones and of every zone", KDB_E_RANGE },
+            { "SERVED_ASK, seq 0", KDB_E_RANGE }, { "SERVED_ASK, source id 0", KDB_E_RANGE }, { "SERVED_ASK, source id -1", KDB_E_RANGE }, { "SERVED_ASK, a flag that is not defined", KDB_E_RANGE },
+            { "SERVED_ASK, no view", KDB_E_TLV_MISSING }, { "SERVED_ASK, an empty view", KDB_E_TLV_STR }, { "SERVED_ASK of too many zones", KDB_E_RANGE }, { "SERVED_ASK, a name that is none", KDB_E_TLV_NAME } };
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_SERVED_ASK);
+        kdb_enc_u64(&e, 1, k == 4 ? 0 : 9);
+        if (k != 8) kdb_enc_str(&e, 2, k == 9 ? "" : "v1");
+        if (k == 1 || k == 3) kdb_enc_u32(&e, 3, 77);
+        for (int i = 0; i < (k == 1 || k == 2 ? 0 : k == 10 ? KDB_SERVED_MAX + 1 : 2); i++) {
+            kdb_enc_nest_begin(&e, 4);
+            kdb_enc_i64(&e, 1, k == 5 ? 0 : k == 6 ? -1 : 42 + i); kdb_enc_name(&e, 2, k == 11 ? "no dot" : "h.test."); kdb_enc_u64(&e, 3, 5); kdb_enc_u64(&e, 4, 50);
+            if (i || k == 7) kdb_enc_u8(&e, 5, k == 7 ? KDB_EF_HOLD : KDB_EF_STAMPED | KDB_EF_FORCE);
+            kdb_enc_nest_end(&e);
+        }
+        kdb_enc_end(&e);
+        CHECK_RC(w[k].what, dec_loader(&e, &m, why), w[k].rc);
+        if (k > 1) continue;
+        CHECK(m.u.served.seq == 9 && m.u.served.view.len == 2 && memcmp(m.u.served.view.p, "v1", 2) == 0 && m.u.served.has_pos == (k == 1) && m.u.served.pos == (k == 1 ? 77u : 0u) && m.u.served.n_entries == (k ? 0u : 2u));
+        kdb_iter_t it;
+        kdb_served_entry_t en;
+        kdb_served_entries(&m, &it);
+        for (int i = 0; k == 0 && i < 2; i++)
+            CHECK(kdb_served_ask_next(&it, &en) && en.source_id == 42 + i && strcmp(en.name, "h.test.") == 0 && en.stamp_gen == 5 && en.stamp_time == 50 && en.stamped == (i == 1) && en.force == (i == 1));
+        CHECK(!kdb_served_ask_next(&it, &en));
+        CHECK_RC("SERVED_ASK between batches", send_enc(KDB_S_READY, &e), KDB_OK);
+    }
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_SERVED_ASK); kdb_enc_u64(&e, 1, 9); kdb_enc_str(&e, 2, "v1"); kdb_enc_u32(&e, 3, 0); kdb_enc_end(&e);
+    CHECK_RC("SERVED_ASK in a batch", send_enc(KDB_S_IN_BATCH, &e), KDB_E_STATE);
+    for (int k = 0; k < 7; k++) {
+        static const struct { const char *what; kdb_rc_t rc; } w[7] = { { "SERVED", KDB_OK }, { "SERVED, a state that is not defined", KDB_E_RANGE }, { "SERVED, seq 0", KDB_E_RANGE }, { "SERVED, source id 0", KDB_E_RANGE },
+                                                                        { "SERVED, too many zones", KDB_E_RANGE }, { "SERVED, no state", KDB_E_TLV_MISSING }, { "SERVED, a reason that is not text", KDB_E_TLV_STR } };
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_SERVED); kdb_enc_u64(&e, 1, k == 2 ? 0 : 9); kdb_enc_u32(&e, 2, 300);
+        for (int i = 0; i < (k == 4 ? KDB_SERVED_MAX + 1 : 2); i++) {
+            kdb_enc_nest_begin(&e, 3);
+            if (k != 5) kdb_enc_u8(&e, 1, k == 1 ? KDB_SV_N : i ? KDB_SV_REFUSED : KDB_SV_SERVED);
+            if (i) kdb_enc_str(&e, 2, k == 6 ? "a\nb" : "no key");
+            if (i) { kdb_enc_i64(&e, 3, k == 3 ? 0 : 7); kdb_enc_name(&e, 4, "r.test."); kdb_enc_u64(&e, 5, 8); kdb_enc_u64(&e, 6, 80); kdb_enc_u8(&e, 7, KDB_EF_STAMPED); }
+            kdb_enc_nest_end(&e);
+        }
+        kdb_enc_end(&e);
+        CHECK_RC(w[k].what, decode_backend(&e, 2), w[k].rc);
+        if (k) continue;
+        const kdb_frame_t fr = { .type = KDB_T_SERVED, .len = (uint32_t)(e.len - KDB_HEADER_LEN), .body = e.buf + KDB_HEADER_LEN };
+        kdb_iter_t it;
+        kdb_served_entry_t en;
+        CHECK(kdb_decode(&fr, 2, &m, why, sizeof(why)) == KDB_OK && m.u.served.seq == 9 && m.u.served.has_pos && m.u.served.pos == 300 && m.u.served.n_entries == 2);
+        kdb_served_entries(&m, &it);
+        CHECK(kdb_served_next(&it, &en) && en.state == KDB_SV_SERVED && !en.has_zone && en.reason.p == NULL);
+        CHECK(kdb_served_next(&it, &en) && en.state == KDB_SV_REFUSED && en.has_zone && en.source_id == 7 && en.stamp_gen == 8 && en.stamp_time == 80 && en.stamped && en.reason.len == 6);
+        CHECK(!kdb_served_next(&it, &en));
+    }
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_SIGNER_SET); kdb_enc_end(&e);
     CHECK_RC("BATCH_END with KDB_BEF_SIGNER_SET", dec_loader(&e, &m, why), KDB_OK);
     CHECK(m.u.batch_end.flags == KDB_BEF_SIGNER_SET);

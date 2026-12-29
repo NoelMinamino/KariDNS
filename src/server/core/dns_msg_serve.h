@@ -28,6 +28,7 @@
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_update_queue.h"
 #include "dns_utils.h"
 #include "dns_tls_link.h"
 
@@ -46,7 +47,6 @@ void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined);
 bool worker_attach_try_nf(const view_snapshot_t *view, const zref_t *pel, int widx, bool nf);
 bool not_ready_servfail(void);
 uint32_t async_zone_budget_ms(const zone_db_entry_t *e);
-void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);
 #ifdef KARIDNS_TEST_EVICT
 void xfr_test_delay(void);
 #endif
@@ -67,8 +67,8 @@ typedef enum {                       /*                                         
   MSG_ANSWER_CLOSE,                  /* the same; plain TCP closes the connection when it is out                    as MSG_ANSWER */
   MSG_DROPPED,                       /* nothing is said; the next message is read.  The caller calls msg_state_reset(st)   the same */
   MSG_PARKED,                        /* it waits for its zone, *st says how (park_msg())                            one *st for each query that waits */
-  MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it.  task->update_at: an UPDATE, which waits for its turn;
-                                      * res_buf has the answer that says that it was not done, *answer_len octets */
+  MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it */
+  MSG_UPDATE,                        /* an UPDATE that may be done.  task->update is its place in the queue (dns_update_queue.h): the caller adds the connection and queues it   ... and copies the message */
   MSG_XFER,                          /* a transfer thread runs and has the connection                               it has the channel of env->xfr_channel() */
   MSG_CLOSE                          /* the connection is closed: malformed, no memory, or a client in blackhole */
 } msg_out_t;
@@ -83,12 +83,11 @@ typedef struct {
   bool qlog_enabled;
   uint32_t eff_max_qps;
   bool blackhole_on;                 /* the configuration in force has options { blackhole } */
-  bool update_room;                  /* DNS over TLS: an UPDATE that has passed the checks can wait for its turn */
-  _Atomic uint64_t *updates_refused; /* DNS over TLS: counts those that could not */
+  _Atomic uint64_t *updates_refused; /* DNS over TLS: counts the updates that were not done because their connection has too many */
   uint16_t tls_version;              /* DNS over TLS: of the connection, 0x0303 or 0x0304 */
   bool tls_dot;                      /* ... whether its client has said ALPN "dot", */
   xfr_cert_t cert;                   /* and its certificate */
-  bool (*xfr_channel)(void *arg, xfr_out_t *out);      /* DNS over TLS: a way for a transfer (out->ops, out->ch); false: all g_tls_channels are in use.  When the transfer is not started after all (any
+  bool (*xfr_channel)(void *arg, xfr_out_t *out);      /* DNS over TLS: a way for a transfer (out->ops, out->ch); false: all g_tls_srv.n are in use.  When the transfer is not started after all (any
                                       * other end than MSG_XFER) the caller of msg_serve() has it back */
   void *xfr_arg;
   int kq;                            /* plain TCP: the worker's kqueue and the connection */
@@ -138,7 +137,7 @@ static inline bool msg_blackholed(const msg_peer_t *peer) {
   return c && c->blackhole && aml_allows(c->blackhole, &s);
 }
 
-/* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN only.  Always inlined: one call for each transport, once
+/* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN and MSG_UPDATE only.  Always inlined: one call for each transport, once
  * per message */
 static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t *env, const msg_peer_t *peer, msg_state_t *st, uint8_t *msg, const uint16_t msg_len, const bool resumed,
                                                                  int *answer_len, async_io_task_t *task, const int transport) {
@@ -393,7 +392,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         return MSG_XFER;
       }
       allowed = false;
-      xfr_deny_limit = way ? out_limit : g_tls_channels;      /* ("Zone transfer requests in excess of the limit are refused", ARM transfers-out) */
+      xfr_deny_limit = way ? out_limit : g_tls_srv.n;      /* ("Zone transfer requests in excess of the limit are refused", ARM transfers-out) */
     }
     if (!allowed || (!entry && !xfr_nr)) {
       /* batch 14 (category xfer-out): the reason, first match: a quota or resource failure, a malformed request or EDNS option above, an EDNS version we do not speak (BADVERS), a TSIG
@@ -679,17 +678,11 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                                              cc, true, NULL, snap, &route);
     }
     if (is_tls) edns_resp_transport(false, false);
-    if (is_tls && res_len > 0 && ((msg[2] >> 3) & 0x0F) == 5 && update_passed()) {      /* 0.8 A3: an UPDATE that may be done, but not by this thread (dns_dynamic_update.h) */
-      if (env->update_room && msg_task(task, peer, msg, msg_len, qname, qtype, qclass, client_port, &edns, true)) {
-        task->update_at = time(NULL);
-        *answer_len = res_len;
-        rcu_reader_exit(ctx);
-        return MSG_TAKEN;
-      }
+    if (is_tls && res_len > 0 && ((msg[2] >> 3) & 0x0F) == 5 && update_passed()) {      /* 0.8 A3: it might be done, but its connection has as many in the queue as it may (UPDATE_REFUSED) */
       atomic_fetch_add_explicit(env->updates_refused, 1, memory_order_relaxed);
       char zn[DNS_NAME_TEXT_SIZE];
       logev_name_text(qname, zn, sizeof(zn));
-      logev_post(LOGC_UPDATE, LOG_LVL_WARNING, peer->client_ip, client_port, "updating zone '%s/IN': update failed: too many updates wait for their turn (SERVFAIL)", zn);
+      logev_post(LOGC_UPDATE, LOG_LVL_WARNING, peer->client_ip, client_port, "updating zone '%s/IN': update failed: too many updates of this connection wait for their turn (SERVFAIL)", zn);
     }
     if (res_len == DNS_NR_DROP) {                 /* 0.7 first-fill latency: not answered SERVFAIL while its data is being loaded (a database zone, counted; a secondary before its first transfer, review #279, 3):
                                                    * the message is dropped and logged as such, and the connection stays open (as tcp_drop_message() says), whatever tcp-connection-reuse says */
@@ -703,6 +696,19 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                           res_buf[3] & 0x0F, has_edns, dnssec_ok);
       write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, res_buf, res_len, &peer->client_addr, peer->client_len,
                          peer->has_server_addr ? &peer->server_addr : NULL, peer->has_server_addr, tap_proto);
+    } else if (res_len == DNS_UPDATE_PASSED) {      /* 0.8: it may be done, but not by this thread */
+      (void)update_passed();      /* (said already) */
+      update_place_t *const u = update_place(qname, peer->client_ip, client_port);
+      rcu_reader_exit(ctx);
+      if (!u) return MSG_DROPPED;
+      u->msg = msg;
+      u->len = msg_len;
+      u->peer = peer;
+      u->has_edns = has_edns;
+      u->dnssec_ok = dnssec_ok;
+      u->pad = edns.has_padding;
+      task->update = u;
+      return MSG_UPDATE;
     } else {
       submit_unanswered_log(res_len, peer->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
     }

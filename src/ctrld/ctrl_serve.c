@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../lib/dns_cpu_rest.h"
 #include "../lib/dns_parent_watch.h"
 #include "ctl_selftest.h"
 #include "ctrl_serve.h"
@@ -94,6 +95,52 @@ static void hook_forbidden(ctrl_serve_t *s) {
  * or in part, and says in the log how it went */
 #include "../../tests/ctrl_bulk_object.h"
 static struct { uint8_t *data; ctl_bulk_desc_t d; uint64_t have; bool busy; } B;
+/* What the rate of a transfer depends on, from its start to its end: said in the log behind the end, for whoever looks for the reason of a slow one.  waits: turns that ended because their time
+ * was over, late: how much later than asked for (microseconds); window, rtt: sums over the turns with something in flight, of the session that has sent most */
+static struct { uint64_t mono, cpu, sent, full, turns, waits, late, late_max, seen, window, rtt; } M;
+static uint64_t hook_cpu(void) {
+    struct rusage u;
+    if (getrusage(RUSAGE_SELF, &u) != 0) return 0;
+    return (uint64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * CTL_SEC + (uint64_t)(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+}
+static const ctl_cc_t *hook_cc(const ctrl_serve_t *s, uint64_t *packets) {
+    const ctl_session_t *x = NULL;
+    for (int i = 0; i < CTL_SESSIONS; i++) if (s->r->sess.s[i] && (!x || s->r->sess.s[i]->conn.next_pn > x->conn.next_pn)) x = s->r->sess.s[i];
+    *packets = x ? x->conn.next_pn : 0;
+    return x ? &x->conn.cc : NULL;
+}
+static void hook_measure(const ctrl_serve_t *s) {
+    memset(&M, 0, sizeof(M));
+    M.mono = serve_now().mono;
+    M.cpu = hook_cpu();
+    M.sent = s->tx_session;
+    M.full = s->tx_full;
+}
+/* the wait of a turn is over: until: when it had to be, n: what kevent() said */
+static void hook_waited(const ctrl_serve_t *s, uint64_t until, int n) {
+    uint64_t packets;
+    const ctl_cc_t *const c = hook_cc(s, &packets);
+    const uint64_t now = serve_now().mono;
+    M.turns++;
+    if (n == 0 && now > until) {
+        M.waits++;
+        M.late += now - until;
+        if (now - until > M.late_max) M.late_max = now - until;
+    }
+    if (!c || !c->flight_n) return;
+    M.seen++;
+    M.window += c->cwnd;
+    M.rtt += c->srtt;
+}
+static void hook_measured(const ctrl_serve_t *s) {
+    uint64_t packets;
+    const ctl_cc_t *const c = hook_cc(s, &packets);
+    const uint64_t seen = M.seen ? M.seen : 1;
+    ctrl_log(LOG_NOTICE, "test: numbers: %.2f s, %.2f s of CPU, %llu datagrams, %llu without room in the pipe, %llu turns, %llu waits on average %llu us late (at most %llu); window %llu, rtt %llu us (least %llu) on average; of the "
+             "session: %llu packets, %llu lost, %llu loss events", (double)(serve_now().mono - M.mono) / 1e6, (double)(hook_cpu() - M.cpu) / 1e6, (unsigned long long)(s->tx_session - M.sent), (unsigned long long)(s->tx_full - M.full),
+             (unsigned long long)M.turns, (unsigned long long)M.waits, (unsigned long long)(M.late / (M.waits ? M.waits : 1)), (unsigned long long)M.late_max, (unsigned long long)(M.window / seen),
+             (unsigned long long)(M.rtt / seen), (unsigned long long)(c ? c->min_rtt : 0), (unsigned long long)packets, (unsigned long long)(c ? c->lost_packets : 0), (unsigned long long)(c ? c->congestion_events : 0));
+}
 static int hook_put_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     (void)arg;
     memcpy(p, B.data + off, n);
@@ -117,10 +164,11 @@ static int hook_get_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_
     d->total_len = o->size;
     *io = (ctl_bulk_io_t){ bulk_object_read, NULL, o };
     *obj = o;
-    return ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+    const int rc = ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+    hook_measure(arg);
+    return rc;
 }
 static int hook_put_open(void *arg, const char *peer, const ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj, uint64_t *have) {
-    (void)arg;
     (void)peer;
     if (B.busy || d->total_len > BULK_OBJECT_MAX) return CTL_ERR_BUSY;
     *have = B.data ? ctl_bulk_resume_at(d, &B.d, B.have) : 0;
@@ -132,11 +180,11 @@ static int hook_put_open(void *arg, const char *peer, const ctl_bulk_desc_t *d, 
     B.busy = true;
     *io = (ctl_bulk_io_t){ hook_put_read, hook_put_write, NULL };
     *obj = &B;
+    hook_measure(arg);
     return CTL_OK;
 }
 static void hook_bulk_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
     static const char *const R[] = { "running", "complete", "partial", "aborted" };
-    (void)arg;
     if (obj == &B) {
         B.busy = false;
         B.have = resume;
@@ -144,6 +192,7 @@ static void hook_bulk_end(void *arg, void *obj, ctl_bulk_result_t result, uint64
         free(obj);
     }
     ctrl_log(LOG_NOTICE, "test: bulk %s ended: %s, resume at %llu", obj == &B ? "put" : "get", R[result], (unsigned long long)resume);
+    hook_measured(arg);
 }
 static void hook_bulk(ctrl_serve_t *s) {
     static ctrl_bulk_type_t t = { .type = CTL_BULK_TYPE_TEST, .right_get = CTL_R_READ, .right_put = CTL_R_NOTIFY, .total_max = BULK_OBJECT_MAX, .get_open = hook_get_open, .put_open = hook_put_open,
@@ -246,6 +295,13 @@ static void records_go_on(ctrl_serve_t *s) {
     rest_arm(s, false);
 }
 
+/* room for another datagram of a session.  A session that is told so makes none: one that is made and then dropped here would count as lost on the way, and halve its window */
+static bool cb_may_send(void *arg) {
+    ctrl_serve_t *const s = arg;
+    if (s->rest_at < s->rest_len) records_go_on(s);
+    return s->rest_len == 0;
+}
+
 static void cb_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) {
     ctrl_serve_t *const s = arg;
     const bool answer = d[0] == CTL_HS2 || d[0] == CTL_EN2;
@@ -259,12 +315,7 @@ static void cb_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, con
         return;
     }
     s->rest_len = ctl_txrec_put(s->rest, &r, d);
-    s->rest_at = record_write(s, s->rest, s->rest_len);
-    if (s->rest_at == 0) {
-        s->rest_len = 0;
-        s->tx_full++;
-        return;
-    }
+    s->rest_at = record_write(s, s->rest, s->rest_len);                  /* (what the pipe does not take now, or nothing of it, waits as the rest) */
     if (answer) s->tx_handshake++;
     else s->tx_session++;
     if (s->rest_at < s->rest_len) rest_arm(s, true);
@@ -306,6 +357,7 @@ static void policy(ctrl_serve_t *s) {
 static void cb_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     ctrl_serve_t *const s = arg;
     const ctl_peer_t *const p = &s->r->peer[k->peer];
+    if (k->op->flags & CTL_OPF_FEED) return ctrl_repl_exec(s->repl, k, now, body, len);
     ctrl_kcw_exec(&s->kcw, &s->r->rpc, k, now, p->name, p->rights & s->r->ceiling, body, len);
 }
 
@@ -331,13 +383,36 @@ static void kcw_arm(ctrl_serve_t *s, bool on) {
     watch(s, CTL_FD_KCW_OUT, EVFILT_WRITE, on ? EV_ADD : EV_DELETE);
 }
 
-/* It has ended just now, and every call that waited has its answer.  Those go out first; then this process ends, and the manager starts it with new pipes */
-static void kcw_ended(ctrl_serve_t *s) {
-    if (s->kcw.why) ctrl_log(LOG_ERR, "(ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: %s.  Both processes of the remote control channel are started again", s->kcw.why);
+/* One of the two connections to it has ended, and says why.  This process ends too, and the manager starts it with new pipes */
+static void backend_ended(ctrl_serve_t *s, const char *why) {
+    if (s->kcw_until) return;
+    if (why) ctrl_log(LOG_ERR, "(ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: %s.  Both processes of the remote control channel are started again", why);
     else ctrl_log(LOG_NOTICE, "the server has closed its connection to karidns-ctrl");
     s->kcw_until = serve_now().mono + KCW_LAST_US;
+}
+
+/* It has ended just now, and every call that waited has its answer.  Those go out first */
+static void kcw_ended(ctrl_serve_t *s) {
+    backend_ended(s, s->kcw.why);
     kcw_arm(s, false);
     watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_DELETE);
+}
+
+/* The feeds, once in a turn: when the next one is due */
+static uint64_t repl_go_on(ctrl_serve_t *s, ctl_now_t now) {
+    const char *why;
+    char line[1400];
+    const uint64_t next = ctrl_repl_turn(s->repl, now);
+    for (int l; (l = ctrl_repl_says(s->repl, now, line, sizeof(line))) != REPL_QUIET;) {
+        if (l == REPL_LATE_LINE) ctrl_log(LOG_WARNING, "(ctrl.feed.incomplete) %s", line);
+        else ctrl_log(LOG_NOTICE, "%s", line);
+    }
+    if (!s->repl_ended && ctrl_repl_over(s->repl, &why)) {
+        s->repl_ended = true;
+        watch(s, CTL_FD_KCR_IN, EVFILT_READ, EV_DELETE);
+        backend_ended(s, why);
+    }
+    return next;
 }
 
 static void kcw_read(ctrl_serve_t *s) {
@@ -548,6 +623,20 @@ static void udp_read(ctrl_serve_t *s) {
 
 static void sooner(uint64_t *t, uint64_t v) { if (v < *t) *t = v; }
 
+/* The CPU belongs to the queries.  After 2 ms of work it leaves it for some time, as long as it has not waited for events anyway: a peer that fetches many zones brings work without an end.  Small
+ * requests one after the other do not come near that, and their answers wait REST_MAX at most when somebody else brings such work */
+#define REST_MAX (20 * CTL_MSEC)
+static void rest(ctrl_serve_t *s) {
+    struct timespec t;
+    if (!s->rest_times || clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return;
+    const uint64_t cpu = (uint64_t)t.tv_sec * CTL_SEC + (uint64_t)t.tv_nsec / 1000;
+    if (cpu - s->rest_cpu < CPU_REST_WORK_US) return;
+    const uint64_t due = (cpu - s->rest_cpu) * s->rest_times, left = due > s->waited ? due - s->waited : 0;
+    s->rest_cpu = cpu;
+    s->waited = 0;
+    if (left) usleep((useconds_t)(left < REST_MAX ? left : REST_MAX));
+}
+
 void serve_turn(ctrl_serve_t *s) {
     struct kevent ev[32];
     bool udp = false;
@@ -569,6 +658,7 @@ void serve_turn(ctrl_serve_t *s) {
         serve_end(s, CTL_EXIT_PARTNER);
     }
     if (s->paused && ctl_gov_may_read(&s->r->budget, now.mono)) udp_pause(s, false);
+    sooner(&next, repl_go_on(s, now));
     if (kcw_go_on(s, now.mono)) next = now.mono;
     if (s->over) return;
     if (s->kcw_until) sooner(&next, s->kcw_until);
@@ -576,9 +666,14 @@ void serve_turn(ctrl_serve_t *s) {
     sooner(&next, admin_deadline(s));
     if (s->paused) sooner(&next, s->r->budget.paused_until);
     if (s->flush != FL_NONE) sooner(&next, s->flush_until);
+    rest(s);
     const uint64_t t = serve_now().mono, wait = next > t ? next - t : 0;
     const struct timespec ts = { (time_t)(wait / CTL_SEC), (long)(wait % CTL_SEC * 1000) };
     const int n = kevent(s->kq, NULL, 0, ev, 32, &ts);
+    if (wait) s->waited += serve_now().mono - t;
+#ifdef KARIDNS_CTRL_TEST
+    hook_waited(s, t + wait, n);
+#endif
     if (n < 0 && errno != EINTR) {
         ctrl_log(LOG_ERR, "kevent: %s", strerror(errno));
         return serve_end(s, 1);
@@ -593,6 +688,7 @@ void serve_turn(ctrl_serve_t *s) {
         if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_FLUSHED) flush_answer(s);
         else if (ev[i].filter == EVFILT_WRITE && ev[i].ident == CTL_FD_RECORDS) records_go_on(s);
         else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCW_IN) kcw_read(s);
+        else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCR_IN) ctrl_repl_read(s->repl);
     }
     for (int i = 0; i < n && !s->over; i++) {
         if (ev[i].filter != EVFILT_READ && ev[i].filter != EVFILT_WRITE) continue;
@@ -723,7 +819,7 @@ static int peers_load(ctrl_serve_t *s, ctl_now_t now) {
 
 static int state_load(ctrl_serve_t *s) {
     static uint8_t replay[CTL_REPLAY_FILE];
-    static const ctl_resp_cb_t CB = { .send = cb_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .session_end = cb_session_end, .log = cb_log };
+    static const ctl_resp_cb_t CB = { .send = cb_send, .may_send = cb_may_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .session_end = cb_session_end, .log = cb_log };
     char err[PATH_MAX + 200];
     st_key_t k;
     size_t have;
@@ -743,13 +839,19 @@ static int state_load(ctrl_serve_t *s) {
 #ifdef KARIDNS_CTRL_TEST
     hook_bulk(s);
 #endif
-    if (s->bulk.ntypes) cb.bulk = cb_bulk;       /* (without one the library refuses every transfer) */
+    cb.bulk = cb_bulk;
+    s->repl = ctrl_repl_open(s->c, s->dir, CTL_FD_KCR_IN, CTL_FD_KCR_OUT, &s->bulk);
+    if (!s->repl) {
+        ctrl_log(LOG_ERR, "(ctrl.state) the directory spool in %s cannot be used: %s", s->state_dir, strerror(errno));
+        return CTL_EXIT_STATE;
+    }
     rc = ctl_resp_new(&s->r, s->c, &cb, s->name, k.seed, k.have_next ? k.next : NULL, CTL_RATE_MIN, step, now);
     OPENSSL_cleanse(&k, sizeof(k));
     if (rc != CTL_OK) {
         ctrl_log(LOG_ERR, "the protocol cannot be started");
         return 1;
     }
+    ctrl_repl_attach(s->repl, s->r);
     rc = peers_load(s, now);
     if (rc) return rc;
     s->replay = st_replay_open(s->dir, replay, &have);
@@ -818,6 +920,7 @@ static int events_start(ctrl_serve_t *s) {
     watch(s, CTL_FD_FLUSHED, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_ADMIN, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_ADD);
+    watch(s, CTL_FD_KCR_IN, EVFILT_READ, EV_ADD);
     for (unsigned i = 0; i < s->nsock; i++) watch(s, CTL_FD_UDP + i, EVFILT_READ, EV_ADD);
     return s->over ? s->status : 0;
 }
@@ -836,6 +939,7 @@ int serve_main(ctrl_serve_t *s) {
     if (!rc) rc = state_load(s);
     if (!rc) rc = first_set(s);
     if (!rc) rc = events_start(s);
+    s->rest_times = cpus_usable() >= 8 ? 0 : cpu_rest_times();      /* (with so many nobody was seen to wait for it) */
     if (!rc) rc = sandbox(s);
     if (!rc) {
         unsigned peers = 0;
@@ -846,6 +950,7 @@ int serve_main(ctrl_serve_t *s) {
     }
     ctrl_kcw_free(&s->kcw);
     ctl_resp_free(s->r);                         /* the keys are wiped */
+    ctrl_repl_free(s->repl);
     ctl_crypto_free(s->c);
     s->r = NULL;
     s->c = NULL;

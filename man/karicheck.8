@@ -636,10 +636,10 @@ is skipped\fR); an address-list element with host bits below the prefix length
 (\fB10.0.0.1/8\fR) is a warning with file and line.
 .IP \(bu 2
 The placeholder secret of \fBkaridns.conf.sample\fR is an error for a key that
-an ACL, an \fBupdate\-policy\fR rule or \fBcontrol\-channel { keys }\fR uses
-(\fBconf.tsig.secret\-placeholder\-used\fR), and a warning for a key nobody
-uses. A database configuration whose CONFIG message for the loader would exceed
-1 MiB is an error.
+an ACL, a \fBgrant\fR of an \fBupdate\-policy\fR or \fBcontrol\-channel { keys
+}\fR uses (\fBconf.tsig.secret\-placeholder\-used\fR), and a warning for a key
+nobody uses. A database configuration whose CONFIG message for the loader would
+exceed 1 MiB is an error.
 .IP \(bu 2
 \fBtransfer\-acl\-match\fR and \fBupdate\-acl\-match\fR take \fBany\fR or
 \fBall\fR (anything else is an error). A warning says when an option has nothing
@@ -1747,8 +1747,32 @@ under the same limit karidns takes fewer clients over TLS
 \fBconf.tls.program\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR karidns-tls, the program of the DNS-over-TLS listeners, is
-missing or fails the ownership, mode or execute checks
+\fIMeaning:\fR karidns-tls, the program for DNS over TLS, is missing or fails
+the ownership, mode or execute checks
+.TP 8
+\fBconf.tls.peers\-mixed\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR a secondary zone has primaries with tls and others without: it is
+transferred in clear text when one of those answers
+.TP 8
+\fBconf.tls.peers\-unsigned\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR a primary or NOTIFY target has a tls and no TSIG key: only TSIG
+protects the content of a zone from end to end
+.TP 8
+\fBconf.tls.notify\-clear\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR also-notify has a tls, and the NS hosts of the zone get their
+NOTIFY in clear text all the same: notify explicit leaves them out
+.TP 8
+\fBconf.transfers\-in\-tls\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR transfers-in is above 32, and at most 32 transfers from primaries
+with tls run at the same time
 .TP 8
 \fBconf.remote\-control.user\fR
 \fISeverity:\fR error
@@ -3255,6 +3279,12 @@ consumes it (catalog-zones)
 \fISeverity:\fR error
 .br
 \fIMeaning:\fR the settings name a TSIG key that is not defined
+.TP 8
+\fBdb.settings.tls\-undefined\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the settings name a tls statement that is not defined, or that
+allows TLSv1.2 only
 .TP 8
 \fBdb.settings.transfer\-tls\-open\fR
 \fISeverity:\fR warning

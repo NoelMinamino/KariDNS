@@ -23,11 +23,12 @@ const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || 
 // The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
 // identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
 // call pg_control_checkpoint(): then no position is kept.
-// SERVER_EPOCH, the life of the server (system identifier, start time, stats_reset of pg_stat_bgwriter, which crash recovery resets): when it changed since
+// SERVER_EPOCH, the life of the server (system identifier, start time, stats_reset of pg_stat_bgwriter, which crash recovery resets; the oids of the database and of its change log, which a restored dump has not): when it changed since
 // the cursor was taken, the xids of lost commits may have been given out again below the cursor, so the look reports a gap and the daemon makes its
 // catch-up scan (dns_db_pgsql.c SERVER_EPOCH_SQL explains).
 const SERVER_EPOCH = `left(md5((CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END)
-  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '')), 16)`;
+  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '')
+  || ':' || coalesce((SELECT oid::text FROM pg_database WHERE datname = current_database()), '') || ':' || coalesce(to_regclass('karidns_changes')::oid::text, '')), 16)`;
 const SERVER_IDENT = `CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN
   md5(${SERVER_EPOCH} || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint())) END`;
 
@@ -78,6 +79,7 @@ export class PgDb {
     // 0.8: what there is to say about a zone that was signed (recordNotice()); without the column it is in the log only
     const w = await this.c.query(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'last_warning'
       AND attnum > 0 AND NOT attisdropped) AS ok`);
+    this.noRequests = (await this.c.query("SELECT to_regclass('karidns_reload_requests') IS NOT NULL AS ok")).rows[0]?.ok !== true;     // (optional tables: the loader finds the state by itself then)
     this.noNotice = w.rows[0]?.ok === true ? null : 'karidns_signer_state has no column last_warning: apply db/karidns_ext.pgsql.sql again';
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
@@ -218,10 +220,38 @@ export class PgDb {
     if (!this.noNotice) await this.query('UPDATE karidns_signer_state SET last_warning = $2 WHERE domain_id = $1 AND last_warning IS DISTINCT FROM $2', [id, text]);
   }
 
-  // what the servers have applied (served.js): the newest reload request, and the row of every server
-  async lastReloadRequest() {
-    return Number((await this.query('SELECT coalesce(max(generation), 0)::text AS g FROM karidns_reload_requests')).rows[0].g);
+  // The zone is signed, and the servers are asked to read it: one statement, so that no loader sees the request without the state (it would hold the zone: db_sqlite.js recordSigned()).  next_due stays,
+  // so a signer that dies before it signs the zone again.  -> the generation of the request, or null without karidns_reload_requests
+  async recordSigned(id, serial, generation, zone) {
+    const state = `INSERT INTO karidns_signer_state (domain_id, next_due, signed_serial, signed_generation) VALUES ($1, to_timestamp(0), $2, $3::bigint)
+      ON CONFLICT (domain_id) DO UPDATE SET signed_serial = excluded.signed_serial, signed_generation = excluded.signed_generation`;
+    if (this.noRequests) {
+      await this.query(state, [id, serial, generation]);
+      return null;
+    }
+    const r = await this.query(`WITH s AS (${state} RETURNING domain_id) INSERT INTO karidns_reload_requests (zone) SELECT $4 FROM s RETURNING generation::text AS g`, [id, serial, generation, zone]);
+    return Number(r.rows[0].g);
   }
+
+  // a request of its own for a zone that was signed before (served.js): the servers say then what became of this zone.  -> its generation, or null without karidns_reload_requests
+  async requestReload(zone) {
+    if (this.noRequests) return null;
+    return Number((await this.query('INSERT INTO karidns_reload_requests (zone) VALUES ($1) RETURNING generation::text AS g', [zone])).rows[0].g);
+  }
+
+  async zoneGeneration(id) {
+    return Number((await this.query('SELECT generation::text AS g FROM karidns_zone_state WHERE domain_id = $1', [id])).rows[0]?.g ?? 0);
+  }
+
+  // (as db_sqlite.js; here the request itself could not be written)
+  async reloadsWaiting(note) {
+    if (this.noNotice) return [];
+    const r = await this.query(`SELECT s.domain_id AS "domainId", d.name AS zone, s.signed_generation::text AS generation, s.signed_serial AS serial, s.last_warning AS warning FROM karidns_signer_state s
+      JOIN domains d ON d.id = s.domain_id WHERE strpos(s.last_warning, $1) > 0 AND s.signed_generation IS NOT NULL ORDER BY s.domain_id`, [note]);
+    return r.rows.map((x) => ({ ...x, domainId: Number(x.domainId), generation: Number(x.generation), serial: Number(x.serial) }));
+  }
+
+  // what the servers have applied (served.js): the row of every server
 
   async serverStatus() {
     const r = await this.query('SELECT server_id, generation::text AS generation, ok, failed_zones FROM karidns_server_status ORDER BY server_id');

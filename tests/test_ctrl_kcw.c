@@ -107,7 +107,7 @@ static uint16_t op_run(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *
 /* ---- the manager ---- */
 static bool send_fds(const void *m, size_t len, const int *fd, int n) {
     struct iovec v = { (void *)(uintptr_t)m, len };
-    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 4)]; } u;
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 5)]; } u;
     memset(&u, 0, sizeof(u));
     struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1 };
     if (n) {
@@ -122,26 +122,44 @@ static bool send_fds(const void *m, size_t len, const int *fd, int n) {
 }
 
 static int g_ask, g_answer;                      /* the ends of karidns-ctrl: writes requests, reads answers */
-enum { GOOD = 0, SWAPPED, ONE_FD, THREE_FDS, MAGIC_WRONG, SHORT, NO_WRITE };
+static int g_want = -1, g_zones = -1;            /* ... and those of the feeds */
+static uint32_t g_start;                         /* the number of the last start */
+enum { GOOD = 0, SWAPPED, FEED_SWAPPED, ONE_FD, TWO_FDS, FIVE_FDS, MAGIC_WRONG, SHORT, NO_WRITE, TOO_MANY, FEED_TOO_MANY, TWICE };
 static void hand(int how) {
-    int q[2], a[2];
-    ctrl_link_msg_t m = { CTRL_LINK_MAGIC, 1 };
-    CHECK(pipe2(q, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(a, O_CLOEXEC | O_NONBLOCK) == 0);
-    int fd[3] = { q[0], a[1], q[0] };
-    if (how != GOOD) {                           /* (as the manager gives them; GOOD has more rights than it needs, which are taken away) */
-        cap_rights_t in, out;
-        cap_rights_init(&in, CAP_READ, CAP_EVENT);
-        cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
-        if (how == NO_WRITE) cap_rights_init(&out, CAP_EVENT);
-        CHECK(cap_rights_limit(q[0], &in) == 0 && cap_rights_limit(a[1], &out) == 0);
+    int p[4][2], fd[5];                          /* in the order of ctrl_link_fd_t: the Backend reads, writes, reads, writes */
+    ctrl_link_msg_t m = { CTRL_LINK_MAGIC, how == TWICE ? g_start : ++g_start };
+    cap_rights_t in, out, more;
+    cap_rights_init(&in, CAP_READ, CAP_EVENT);
+    cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
+    cap_rights_init(&more, CAP_READ, CAP_EVENT, CAP_FSTAT);
+    if (how == NO_WRITE) cap_rights_init(&out, CAP_EVENT);
+    for (int i = 0; i < 4; i++) {
+        CHECK(pipe2(p[i], O_CLOEXEC | O_NONBLOCK) == 0);
+        fd[i] = p[i][i & 1];
+        const bool too = i == (how == TOO_MANY ? CTRL_LINK_IN : how == FEED_TOO_MANY ? CTRL_LINK_FEED_IN : -1);
+        CHECK(cap_rights_limit(fd[i], too ? &more : i & 1 ? &out : &in) == 0);
     }
-    if (how == SWAPPED) fd[0] = a[1], fd[1] = q[0];
+    fd[4] = fd[0];
+    if (how == SWAPPED) fd[0] = p[1][1], fd[1] = p[0][0];
+    if (how == FEED_SWAPPED) fd[2] = p[3][1], fd[3] = p[2][0];
     if (how == MAGIC_WRONG) m.magic++;
-    CHECK(send_fds(&m, how == SHORT ? sizeof(m) - 1 : sizeof(m), fd, how == ONE_FD ? 1 : how == THREE_FDS ? 3 : 2));
-    close(q[0]);
-    close(a[1]);
-    g_ask = q[1];
-    g_answer = a[0];
+    CHECK(send_fds(&m, how == SHORT ? sizeof(m) - 1 : sizeof(m), fd, how == ONE_FD ? 1 : how == TWO_FDS ? 2 : how == FIVE_FDS ? 5 : 4));
+    for (int i = 0; i < 4; i++) close(p[i][i & 1]);
+    if (g_want >= 0) close(g_want);
+    if (g_zones >= 0) close(g_zones);
+    g_ask = p[0][1];
+    g_answer = p[1][0];
+    g_want = p[2][1];
+    g_zones = p[3][0];
+}
+/* the thread of the feeds, which gets the other two */
+static int g_feed_in = -1, g_feed_out = -1, g_fed;
+static void feed_take(int in, int out) {
+    if (g_feed_in >= 0) close(g_feed_in);
+    if (g_feed_out >= 0) close(g_feed_out);
+    g_feed_in = in;
+    g_feed_out = out;
+    g_fed++;
 }
 
 static bool backend_turn(void) {                 /* true: something has happened */
@@ -219,16 +237,21 @@ static bool logged(const char *what) { return strstr(g_log, what) != NULL; }
 /* what the manager hands over: two pipes with their rights in their order, or nothing is kept of it and karidns-ctrl sees the end */
 static void handover(void) {
     static const struct { int how; const char *why; } T[] = {
-        { SWAPPED, "the pipes do not have the rights they need" }, { NO_WRITE, "the pipes do not have the rights they need" }, { ONE_FD, "is not known" }, { MAGIC_WRONG, "is not known" }, { THREE_FDS, "is damaged" }, { SHORT, "is damaged" },
+        { SWAPPED, "the pipes do not have the rights they need" }, { FEED_SWAPPED, "the pipes do not have the rights they need" }, { NO_WRITE, "the pipes do not have the rights they need" },
+        { TOO_MANY, "the pipes do not have the rights they need" }, { FEED_TOO_MANY, "the pipes do not have the rights they need" }, { ONE_FD, "is not known" }, { TWO_FDS, "is not known" },
+        { MAGIC_WRONG, "is not known" }, { FIVE_FDS, "is damaged" }, { SHORT, "is damaged" },
     };
     char c;
     backend_new(CTL_R_READ);
+    W.feed = feed_take;
+    g_fed = 0;
     CHECK(!backend_turn() && W.in == -1);
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
         g_nlog = 0;
         hand(T[i].how);
         CHECK(backend_turn() && W.in == -1 && W.out == -1 && logged("(ctrl.link.lost)") && logged(T[i].why));
         CHECK(read(g_answer, &c, 1) == 0 && write(g_ask, "x", 1) == -1 && errno == EPIPE);
+        CHECK(g_fed == 0 && read(g_zones, &c, 1) == 0 && write(g_want, "x", 1) == -1 && errno == EPIPE);
         hang_up();
     }
     for (int i = 0; i < 3; i++) {                /* no memory for the buffers (there are none yet), a right that cannot be limited */
@@ -245,7 +268,17 @@ static void handover(void) {
         hang_up();
     }
     hand(GOOD);
-    CHECK(backend_turn() && W.in >= 0);
+    CHECK(backend_turn() && W.in >= 0 && g_fed == 1);
+    CHECK(read(g_zones, &c, 1) == -1 && errno == EAGAIN && write(g_want, "x", 1) == 1 && read(g_feed_in, &c, 1) == 1 && write(g_feed_out, "y", 1) == 1 && read(g_zones, &c, 1) == 1 && c == 'y');
+    /* the same message once more: refused, and the connection that stands goes on */
+    const int was_ask = g_ask, was_answer = g_answer;
+    g_nlog = 0;
+    g_log[0] = '\0';
+    hand(TWICE);
+    CHECK(backend_turn() && W.link == 1 && W.in >= 0 && g_fed == 1 && logged("came twice") && read(g_answer, &c, 1) == 0 && read(g_zones, &c, 1) == 0);
+    hang_up();
+    g_ask = was_ask;
+    g_answer = was_answer;
     cap_rights_t r, in, out;
     cap_rights_init(&in, CAP_READ, CAP_EVENT);
     cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
@@ -258,7 +291,7 @@ static void handover(void) {
     hand(GOOD);
     const int ask2 = g_ask, answer2 = g_answer;
     hand(GOOD);
-    CHECK(backend_turn() && W.link == 3 && W.ilen == 0);
+    CHECK(backend_turn() && W.link == 3 && W.ilen == 0 && g_fed == 3);
     char b[64];
     CHECK(read(answer, b, 64) == 20 && read(answer, b, 1) == 0 && write(ask, "x", 1) == -1 && read(answer2, b, 64) == 20 && read(answer2, b, 1) == 0 && write(ask2, "x", 1) == -1);
     close(ask); close(answer); close(ask2); close(answer2);

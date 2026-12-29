@@ -193,6 +193,11 @@ bool ctrl_enc_status(ctrl_wire_answer_t *a, const karidns_status_t *st) {
   u64(&e, "db_start_dropped", st->db_start_dropped);
   str(&e, "store_fill", st->store_fill >= 0 && st->store_fill < 5 ? fill[st->store_fill] : fill[0], 16);
   i64(&e, "store_fill_since", st->store_fill_since);
+  u64(&e, "updates_waiting", st->updates_waiting);
+  u64(&e, "updates_running", st->updates_running);
+  u64(&e, "updates_done", st->updates_done);
+  u64(&e, "updates_dropped", st->updates_dropped);
+  u64(&e, "updates_expired", st->updates_expired);
   u64(&e, "rrl_dropped", st->rrl_dropped);
   u64(&e, "rrl_slipped", st->rrl_slipped);
   u64(&e, "extended_errors_prohibited", st->ede_proh);

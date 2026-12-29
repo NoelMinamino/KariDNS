@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include "dns_thread_name.h"
+#include "dns_update_queue.h"
 #include <sched.h>
 #ifdef __FreeBSD__
 #include <sys/param.h>
@@ -72,6 +73,7 @@
 #include "dns_tsig_acl.h"
 #include "dns_priv_sandbox.h"
 #include "dns_notify.h"
+#include "dns_repl_pub.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
@@ -279,6 +281,10 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   for (int i = 0; !tls_differs && i < n->tls_listen_count; i++)
     tls_differs = !listen_addr_same(&o->tls_listen[i].a, &n->tls_listen[i].a);
   if (tls_differs) append_list_item(buf, sz, "listen-on tls");
+  /* the other karidns-tls: its descriptors are made at the start, so the first `tls` of a primary or a NOTIFY target needs one.  Compared with what runs, not with the reload before: every reload says so */
+  bool tls_peers = false;
+  (void)tls_peer_profiles(n, &tls_peers);
+  if (tls_peers && !g_tls_cli.wanted) append_list_item(buf, sz, "the first tls of primaries / also-notify");
   if (cfg_tls_clients(o) != cfg_tls_clients(n)) append_list_item(buf, sz, "tls-clients");
   if (str_differs(cfg_tls_proxy_path(o), cfg_tls_proxy_path(n))) append_list_item(buf, sz, "tls-proxy-path");
   /* 0.8 B1: allow-from, permissions-ceiling and bulk-rate-limit are taken by the reload (ctrl_reload_say()) */
@@ -330,7 +336,8 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
 
 /* The readers of the configuration before (perform_config_reload_wait()).  An explicit reload (control channel, SIGHUP) waits for them as long as a
  * reader may stay in its section in normal operation: a worker that waits for a program zone's plugin (program-timeout) or for a forward zone's
- * forwarders (forward-timeout, one budget for all of them), plus a margin; at least RELOAD_WAIT_MIN_MS, at most RELOAD_WAIT_MAX_MS (a reader that
+ * forwarders (forward-timeout, one budget for all of them), plus a margin; at least RELOAD_WAIT_MIN_MS, at most RELOAD_WAIT_MAX_MS, which is also the
+ * wait while a dynamic update is being done (a reader that
  * stays longer than that is not a normal one: the reload is postponed).  The control tick's retry of a postponed reload only tries
  * (RELOAD_RETRY_TRY_MS): it runs every second until the readers have left. */
 #define RELOAD_WAIT_MIN_MS 1000
@@ -354,8 +361,13 @@ STATIC_TEST int reload_readers_wait_ms(const server_config_t *cfg) {
 }
 
 /* The readers an explicit reload waits for began under the configuration before the active one (the standby buffer, intact while it is not reaped):
- * the wait is sized from the larger of the two (a reload that removed a slow program zone still waits for its queries) */
+ * the wait is sized from the larger of the two (a reload that removed a slow program zone still waits for its queries).
+ * 0.8: a dynamic update that is being done is such a reader for as long as it builds its zone, pauses included (dns_long_work.h): seconds for some hundred thousand records.  Nobody knows how many
+ * are left, so the wait is the longest there is; it ends when the update that began under that configuration ends, and those behind it are not waited for */
 STATIC_TEST int reload_previous_readers_wait_ms(void) {
+  update_queue_stats_t updates;
+  update_queue_stats(&updates);
+  if (updates.running) return RELOAD_WAIT_MAX_MS;
   const server_config_t *active = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
   int ms = reload_readers_wait_ms(active);
   if (g_config_db.standby_pending) {
@@ -370,6 +382,15 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
 static bool notify_zone_again(const char *view, const char *zone);
 STATIC_TEST config_reload_result_t perform_config_reload_ext(bool skip_unchanged) {
   return perform_config_reload_wait(skip_unchanged, reload_previous_readers_wait_ms());
+}
+
+/* rcu_writer_try_wait(), but a server that is to stop does not wait: this thread is the one that stops it (0.8: the wait can be RELOAD_WAIT_MAX_MS) */
+static bool previous_readers_left(uint64_t retire_epoch, int wait_ms) {
+  const int64_t end = dns_mono_ms() + wait_ms;
+  for (int64_t left = wait_ms;; left = end - dns_mono_ms()) {
+    if (rcu_writer_try_wait(retire_epoch, left < 50 ? (left > 0 ? (int)left : 0) : 50)) return true;
+    if (left <= 50 || backend_is_to_stop()) return false;
+  }
 }
 
 static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, int readers_wait_ms) {
@@ -397,7 +418,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * may still hold, so this check guards that reuse and stays.  0.7: an explicit reload waits readers_wait_ms (reload_readers_wait_ms(): the
    * readers of normal operation), the tick's retry a short try; a reader that stays longer makes the reload "postponed" (run_config_reload()
    * writes the log lines and remembers what the reload is to do). */
-  if (!rcu_writer_try_wait(g_config_db.retire_epoch, readers_wait_ms)) {
+  if (!previous_readers_left(g_config_db.retire_epoch, readers_wait_ms)) {
     res.status = CONFIG_RELOAD_POSTPONED;
     snprintf(res.detail, sizeof(res.detail), "readers of the previous configuration are still active");
     free(config_str);
@@ -485,7 +506,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   /* beta design 4.5: the loader gets a CONFIG with the new generation.  After the snapshot: the ingest thread answers it
    * with a walk of the registry (reeval_settings()) under the rebuild lock, which the rebuild would otherwise wait for. */
   db_ingest_config_changed();
-  notify_tcp_reload(notify_zone_again);
+  notify_tcp_reload();
   if (res.zones_failed < 0) {
     res.zones_failed = 0;
     snprintf(res.detail, sizeof(res.detail), "zone database could not be rebuilt (out of memory)");
@@ -532,7 +553,10 @@ config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db, bool 
   const bool was_pending = g_reload_pending;
   /* a reload while one is postponed is merged into it (full, the database request): only the short try, so that n commands do not stack n waits
    * on the control thread; the answer is "postponed" again unless the readers have left */
+  repl_pub_reload(true);
   config_reload_result_t r = perform_config_reload_wait(!full, retry || was_pending ? RELOAD_RETRY_TRY_MS : reload_previous_readers_wait_ms());
+  repl_pub_reload(false);
+  repl_pub_config();
   if (r.status == CONFIG_RELOAD_READ_ERROR || r.status == CONFIG_RELOAD_PARSE_ERROR || r.status == CONFIG_RELOAD_REJECTED ||
       r.status == CONFIG_RELOAD_ZONE_ERRORS)
     atomic_fetch_add_explicit(&g_reload_failures_total, 1, memory_order_relaxed);
@@ -592,7 +616,7 @@ STATIC_TEST bool auxlog_send_router(int r, const uint8_t *rec, size_t n) {
   memset(&mh, 0, sizeof(mh));
   mh.msg_iov = iov;
   mh.msg_iovlen = 2;
-  return sendmsg(g_ipc_fds[r][0][1], &mh, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)(sizeof(hdr) + n);
+  return sendmsg(g_ipc_fds[r][0][1], &mh, MSG_NOSIGNAL) == (ssize_t)(sizeof(hdr) + n);      /* (no MSG_DONTWAIT: worker 0 sends on it too, ipc_send_frames()) */
 }
 
 /* The most bytes of a record: the routers get it as one unix datagram, and the kernel refuses a datagram above net.local.dgram.maxdgram
@@ -783,7 +807,9 @@ static void control_db_results(void) {
   }
 }
 
-/* The NOTIFY of a zone that waits for TCP is made again after a reload (notify_tcp_reload()).  Of a zone in memory, or out of memory with its apex; another one is asked for as when it changes, for all its targets */
+/* A NOTIFY of the zone that waits is made again, for its one target (notify_again()).  From the zone in memory, its apex, or its settings alone: they say everything about a target of also-notify, and one that is a
+ * name server stays what it was.  Nothing is brought into memory for it and no place in a table is asked for: what waits for such a place can be the reason that the table has none (notify_room()).
+ * false: the zone cannot be looked at now, for a moment */
 static bool notify_zone_again(const char *view, const char *zone) {
   bool done = true;                                       /* (the view serves no such zone any more: nothing is to be sent) */
   rcu_aux_read_lock();
@@ -794,7 +820,12 @@ static bool notify_zone_again(const char *view, const char *zone) {
     const zdir_apex_t *ap = zr.el ? atomic_load_explicit(&((zdir_elem_t *)zr.el)->apex, memory_order_acquire) : NULL;
     if (zr.entry) send_notify_to_all(zr.entry);
     else if (ap && ap->serial == zdir_serial(zr.el)) notify_send_nonresident(zr.el, v->name);
-    else done = dbreg_notify_later(NULL, view, zone);
+    else if (zr.busy) done = false;
+    else {
+      bool known;
+      zone_ext_shared_t *const sh = zref_settings(&zr, &known);
+      if (known) (void)notify_from_apex(v->name, zone, NULL, sh);      /* (else nothing of the zone but its name is here any more: when its data comes it is notified as one that has changed) */
+    }
   }
   if (snap) release_zone_snapshot(snap);
   rcu_aux_read_unlock();
@@ -878,12 +909,12 @@ STATIC_TEST void tick_manual_notify(zone_db_entry_t *entry, time_t now) {
   notify_entry(entry, now, false);
 }
 
-/* the NOTIFYs of a zone that is not in memory, from an apex and settings that no element of a directory has (a read section is open) */
+/* the NOTIFYs of a zone that is not in memory, from an apex (NULL: none) and settings that no element of a directory has (a read section is open) */
 bool notify_from_apex(const char *view, const char *zone, zdir_apex_t *ap, zone_ext_shared_t *sh) {
   union { zdir_elem_t z; uint8_t room[sizeof(zdir_elem_t) + 256]; } u;
   memset(&u, 0, sizeof(u));
   snprintf(u.z.name, sizeof(u.room) - offsetof(zdir_elem_t, name), "%s", zone);
-  atomic_store_explicit(&u.z.serial, ap->serial, memory_order_relaxed);
+  atomic_store_explicit(&u.z.serial, ap ? ap->serial : 0, memory_order_relaxed);
   atomic_store_explicit(&u.z.sh, sh, memory_order_relaxed);
   atomic_store_explicit(&u.z.apex, ap, memory_order_relaxed);
   notify_send_nonresident(&u.z, view);
@@ -1370,6 +1401,7 @@ void *control_thread_func(void *arg) {
   (void)arg;
   dns_thread_name("kd-control");
   t_control_thread = true;
+  notify_again_by(notify_zone_again);
   /* 制御スレッドは設定・ゾーン DB・arena の writer で、ロックを持ったまま
    * 読み取り区間に入るので、スロットを常時確保しておく (空き待ちを起こさない)。
    * 設定の writer はこのスレッドだけなので、ここでの設定の読み取りは区間不要。*/
@@ -1413,6 +1445,7 @@ void *control_thread_func(void *arg) {
 
   /* 0.8 B1: the pipes to every karidns-ctrl that is started (dns_ctrl_wire.c), and later the pipes themselves */
   ctrl_wire_init(&g_ctrl_wire, g_ctrl_link_fd, remote_ceiling(atomic_load_explicit(&g_config_db.active, memory_order_acquire)), ctrl_remote_exec, NULL);
+  g_ctrl_wire.feed = repl_pub_feed;
   ctrl_wire_kqueue(&g_ctrl_wire, kq);
 
   /* O-18: main() の起動処理 (権限降格・Capsicum 突入) が終わるまで、制御コマンド・SIGHUP・
@@ -1817,6 +1850,7 @@ void *control_thread_func(void *arg) {
              * read section held here blocks the grace period of the ingest thread's batch (zone_retire_process(true)). */
             static time_t walked;                           /* the second of the last walk */
             bool walk_all = atomic_exchange_explicit(&g_zone_notify_pending, 0, memory_order_acq_rel) != 0;
+            int tls_way = -1;                               /* xfr_can_start() */
             if (walk_all || now != walked) {
               if (atomic_exchange_explicit(&g_zone_notify_delayed, false, memory_order_acq_rel)) walk_all = true;      /* (the walk sets it again for what still waits.  An exchange: a mark made before the flag is seen by the walk, one after it finds the flag down and puts it up) */
               if (walk_all) walked = now;
@@ -1883,15 +1917,21 @@ void *control_thread_func(void *arg) {
                         /* a request (a NOTIFY, karictl retransfer) that comes while a transfer runs stays set until the refresh after it takes it (BIND: DNS_ZONEFLG_NEEDREFRESH) */
                         const bool force = atomic_load_explicit(&entry->refresh_now, memory_order_acquire);
                         time_t entry_next_check = atomic_load_explicit(&entry->next_check, memory_order_acquire);
-                        if (force || entry_next_check == 0 || (entry_next_check > 0 && now >= entry_next_check)) {
+                        const bool due = force || entry_next_check == 0 || (entry_next_check > 0 && now >= entry_next_check);
+                        /* (or not due, but a primary could not be asked the last time and the others failed) */
+                        const zone_x_t *const lx = zone_xr(entry);
+                        const uint32_t later = due || now < atomic_load_explicit(&lx->xfr_later_at, memory_order_relaxed) ? 0 : atomic_load_explicit(&lx->xfr_later, memory_order_relaxed);
+                        if (due || later) {
                             bool expected = false;
                             if (atomic_compare_exchange_strong_explicit(
                                     &entry->is_transferring, &expected, true,
                                     memory_order_acquire, memory_order_relaxed)) {
                                 /* transfers-in (concurrent inbound transfers) and serial-query-rate (refresh checks a second): a refresh over
-                                 * a limit waits for a later tick, with its timers untouched (BIND queues the zone) */
+                                 * a limit waits for a later tick, with its timers untouched (BIND queues the zone); so does one that no primary can be asked for now */
                                 bool admitted = xfr_counter_acquire(&g_xfr_in_active, xfr_cfg_limit(active, XL_TRANSFERS_IN));
-                                if (admitted && !xfr_rl_take(&g_serial_query_rl, xfr_cfg_limit(active, XL_SERIAL_QUERY_RATE), now)) {
+                                const uint32_t query_rate = xfr_cfg_limit(active, XL_SERIAL_QUERY_RATE);
+                                if (admitted && !(xfr_rl_left(&g_serial_query_rl, query_rate, now) && xfr_can_start(active, snap, entry, slave_zcfg, later, &tls_way) &&
+                                                  xfr_rl_take(&g_serial_query_rl, query_rate, now))) {
                                     xfr_counter_release(&g_xfr_in_active);
                                     admitted = false;
                                 }

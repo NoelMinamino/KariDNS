@@ -753,6 +753,46 @@ static bool member_served(const char *view, const char *name) {
     return e && e->is_catalog_member && e->source == ZONE_SRC_CATALOG;
 }
 
+/* 0.8 B3: the feeds hear of a zone when it is another one than before, and not when it only comes into memory again: queries can bring tens of thousands of them a second */
+static unsigned g_heard;
+static void hear(const char *view, const char *zone) { g_heard += strcmp(view, "default") == 0 && strcmp(zone, "heard.test.") == 0; }
+static void commit_heard(uint8_t version, uint32_t serial) {
+    msg_t m;
+    char why[128];
+    uint8_t dg[32] = { version };
+    bool sh = false;
+    zone_db_entry_t *const e = new_entry("default", "heard.test.");
+    zone_msg(&m, "heard.test.", serial, 1);
+    CHECK(install_msgs(e, "heard.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
+    CHECK(dbreg_commit("default", "heard.test.", e, true, 77, serial, dg, &sh) == 0);
+    (void)snapshot_apply_db_delta();
+}
+static void test_feeds_hear(void) {
+    printf("[TEST] DB registry: the feeds hear of a new version, and not of a zone that comes into memory again...\n");
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    zone_published_hook(hear);
+    commit_heard(1, 1);
+    CHECK(g_heard == 1);
+    for (int i = 0; i < 3; i++) {
+        for (int w = 0; w < 500 && !dbreg_test_evict("default", "heard.test."); w++) {
+            zone_retire_process(true);
+            usleep(1000);
+        }
+        CHECK(dbreg_lookup_entry("default", "heard.test.") == NULL);
+        commit_heard(1, 1);
+        CHECK(dbreg_lookup_entry("default", "heard.test.") != NULL && g_heard == 1);
+    }
+    commit_heard(2, 1);                                             /* (the serial does not matter) */
+    CHECK(g_heard == 2);
+    CHECK(dbreg_delete("default", "heard.test.", 77) == 1);
+    (void)snapshot_apply_db_delta();
+    const unsigned before = g_heard;
+    for (int i = 0; i < 3; i++) CHECK(dbreg_reject("default", "heard.test.", 78, "test"));
+    CHECK(g_heard == before + 1);
+    zone_published_hook(NULL);
+    dbreg_reset();
+}
+
 static void test_own_zone_wins(void) {
     printf("[TEST] DB registry: a DB zone takes the name from a catalog member and gives it back when it leaves...\n");
     char path[300];
@@ -1290,6 +1330,7 @@ static void test_settings_interning(void) {
     db_settings_reset();
     const char *t1 = "allow-transfer { 192.0.2.1; };";
     zone_ext_shared_t *a = mk_shared("p", t1), *b = mk_shared("p", t1), *c = mk_shared("q", t1);
+    CHECK(a->ext.num != 0 && c->ext.num != 0 && a->ext.num != c->ext.num);      /* 0.8 A3: other settings, another number */
     CHECK(a && b && c && a == b && c != a);                          /* same profile name, profile text and zone text: one object */
     CHECK(atomic_load(&a->refs) == 3 && atomic_load(&c->refs) == 2);  /* the table + the two callers / the table + one */
     CHECK(db_settings_count() == 2);
@@ -1460,7 +1501,7 @@ static void test_secondary_entries(void) {
     }
     CHECK(mem2 && mem2->is_catalog_member && mem2->is_secondary && zone_xr(mem2)->catalog_master != NULL);
     CHECK(tick_list("default", mem2, &in_tick) == 2 && in_tick);                  /* the consumer and its member */
-    CHECK(mem2 && strcmp(zone_xr(mem2)->catalog_master->ip, "192.0.2.1") == 0 && zone_xr(mem2)->catalog_master->port == 5300 &&
+    CHECK(mem2 && strcmp(zone_xr(mem2)->catalog_master->ip, "192.0.2.1") == 0 && zone_xr(mem2)->catalog_master->port == 5300 && zone_xr(mem2)->catalog_master->via.way == PEER_PLAIN &&
           strcmp(zone_xr(mem2)->catalog_master->zone_key, "k1") == 0 && zone_xr(mem2)->catalog_master->key[0] == '\0');   /* the masters and the tsig-key of the consumer (a database zone's primaries have no key of their own) */
     CHECK(mem1 == hid && in_snapshot("default", hid) && dbreg_find_info("default", "m1.test.", info, 1) == 1 && !info[0].shadowed);     /* D17-1: the DB zone wins */
 
@@ -4198,6 +4239,7 @@ int main(void) {
     test_incremental_delta();
     test_shadowing();
     test_own_zone_wins();
+    test_feeds_hear();
     test_view_database_none();
     test_dbcfg();
     test_zcfg_cache();
