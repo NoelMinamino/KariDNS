@@ -632,6 +632,24 @@ static void failures(void) {
     UNTIL(in_force(s));
     go(60);
     CHECK(D.zone_needs == needs && served("a.test.", serial));
+    /* the version that is held already comes instead of the wanted one: it is of no use, and the zone is asked for again, but not at once */
+    has(&U[0], "a.test.", ++serial, 5, NULL);
+    manifest(&U[0]);
+    g_only = "a.test.";
+    g_mode = HOLD;
+    root(s);
+    UNTIL(in_force(s) && s->nwant == 1);
+    const want_t held = s->want[0];
+    const unsigned late = D.done[CTL_KCA_LATER];
+    s->nwant = 0;
+    begin(s, &held, CTL_KCA_ZONE, held.has);
+    end(s->token, CTL_KCA_OK);
+    UNTIL(!s->token && s->nwant == 1);
+    CHECK(D.done[CTL_KCA_LATER] == late + 1 && s->want[0].need != held.need && served("a.test.", serial - 1));
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("a.test.", serial));
+    go(60);
     /* a newer root while a bucket of the last one is wanted: that bucket is of no use any more, and the need ends with 3 */
     has(&U[0], "b.test.", 1, 1, NULL);
     manifest(&U[0]);
