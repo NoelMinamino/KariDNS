@@ -805,15 +805,17 @@ static inline time_t zone_expire_deadline(zone_db_entry_t *e) {
 }
 
 /* RFC 7314 §3: EXPIRE オプションで返す値。プライマリは SOA EXPIRE、セカンダリは
- * expire タイマーの残り秒数 (期限切れなら 0)。 */
+ * expire タイマーの残り秒数 (期限切れなら 0)。
+ * 0.8 B3: a secondary never says the whole SOA EXPIRE: who gets that takes the zone to begin here.  In a circle of secondaries without a primary each round costs a second, and the zone expires */
 static inline uint32_t zone_expire_option_value(zone_db_entry_t *e, time_t now) {
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
   if (!e->is_secondary) return expire;
+  const uint32_t most = expire > 0 ? expire - 1 : 0;
   time_t deadline = zone_expire_deadline(e);
-  if (deadline == 0) return expire;
+  if (deadline == 0) return most;
   if (deadline <= now) return 0;
   time_t left = deadline - now;
-  if (left > (time_t)expire && expire > 0) return expire;
+  if (left > (time_t)most && expire > 0) return most;
   return left > (time_t)UINT32_MAX ? UINT32_MAX : (uint32_t)left;   /* the option is 32 bits (RFC 7314 §3) */
 }
 

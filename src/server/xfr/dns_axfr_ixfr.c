@@ -2360,6 +2360,7 @@ void *axfr_bg_thread_func(void *arg) {
    * a transfer ends the refresh) */
   xfr_run_t run;
   const time_t attempt_at = time(NULL);
+  const int64_t asked_ms = dns_mono_ms();            /* (before the question: what the primary says is true for this moment at least) */
   if (ctx->entry && zone_x(ctx->entry)) atomic_store_explicit(&zone_x(ctx->entry)->tls_why, NULL, memory_order_relaxed);
   xfr_run_primaries(ctx->nprim, xfr_try_primary, ctx, &run);
   xfr_log_failures(ctx, &run);
@@ -2388,6 +2389,11 @@ void *axfr_bg_thread_func(void *arg) {
     if (outcome == XFR_OUT_TRANSFERRED || outcome == XFR_OUT_UPTODATE) {
       zone_x_t *rx = zone_x_need(ctx->entry);
       if (rx) atomic_store_explicit(&rx->xfr_refreshed, true, memory_order_release);
+      if (rx) atomic_store_explicit(&rx->xfr_ok_ms, asked_ms, memory_order_release);
+    }
+    if (outcome != XFR_OUT_NONE) {                 /* (0.8 B3: a feed says how old the zone is) */
+      zone_x_t *const fx = zone_x_need(ctx->entry);
+      if (fx) atomic_store_explicit(&fx->xfr_failed, outcome == XFR_OUT_FAILED, memory_order_release);
     }
     const xfr_store_ops_t *xo = atomic_load_explicit(&g_xfr_ops, memory_order_acquire);
     if (xo && xo->after_refresh && outcome != XFR_OUT_NONE) xo->after_refresh(ctx->entry, outcome, attempt_at);
