@@ -42,7 +42,7 @@ export class Daemon {
     this.notBefore = new Map();            // domain id -> epoch seconds: in memory only
     this.changed = new Map();              // domain id -> consecutive exit status 3
     this.busy = new Map();                 // domain id -> consecutive exit status 4
-    this.reloads = new Map();              // domain id -> { zone, generation, notice, tries, at, said }: signed, but the reload failed (SQLite3)
+    this.reloads = new Map();              // domain id -> { zone, serial, generation, notice, tries, at, said }: signed, but the reload failed (PostgreSQL: its request could not be written)
     this.failing = [];                     // { zone, warning }: what the next log line about them says
     this.askSaid = -Infinity;
     this.stopping = false;
@@ -72,7 +72,7 @@ export class Daemon {
     await this.tryCatchUp();
     try {
       for (const z of await this.db.reloadsWaiting?.(RELOAD_NOTE) ?? []) {
-        this.reloads.set(z.domainId, { zone: z.zone, generation: z.generation, notice: z.warning.split(RELOAD_NOTE)[0].replace(/; $/, '') || null, tries: 0, at: 0, said: 0 });
+        this.reloads.set(z.domainId, { zone: z.zone, serial: z.serial, generation: z.generation, notice: z.warning.split(RELOAD_NOTE)[0].replace(/; $/, '') || null, tries: 0, at: 0, said: 0 });
       }
     } catch (e) {
       this.log.error(`the zones whose reload had failed cannot be read, they are reloaded after their next signature: ${e.message}`);
@@ -287,7 +287,7 @@ export class Daemon {
   }
 
   async reload1(id, r) {
-    const out = await this.reload(this.ctx, { domainId: id, zone: r.zone, generation: r.generation }, this.ctx.work);
+    const out = await this.reload(this.ctx, { domainId: id, zone: r.zone, serial: r.serial, generation: r.generation }, this.ctx.work);
     if (out.warning) {
       const now = this.clock();
       r.at = now + backoff(++r.tries);
@@ -349,7 +349,7 @@ export class Daemon {
         const why = out.reload?.warning;
         const notice = withReload(out.notice, why);
         if (why) {
-          this.reloads.set(id, { zone: job.zone, generation: out.generation, notice: out.notice ?? null, tries: 1, at: now + backoff(1), said: now });
+          this.reloads.set(id, { zone: job.zone, serial: out.serial, generation: out.generation, notice: out.notice ?? null, tries: 1, at: now + backoff(1), said: now });
           // (before the state says that the zone is not due: a signer that dies in between must find it)
           try { await db.recordNotice(id, notice); } catch { /* tried again below */ }
         }

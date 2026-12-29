@@ -22,7 +22,7 @@ if ! command -v ldns-signzone >/dev/null 2>&1; then
     exit 0
 fi
 
-TMP_DIR=$(mktemp -d /tmp/kc_zonemd_ldns.XXXXXX)
+TMP_DIR=$(mktemp -d /tmp/kc_zonemd_ldns.XXXXXX) || exit 1
 trap 'rm -rf "$TMP_DIR"' EXIT
 trap 'exit 129' HUP
 FAILED=0

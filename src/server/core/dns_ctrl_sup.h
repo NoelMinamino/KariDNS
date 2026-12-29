@@ -39,7 +39,7 @@ typedef struct {
   int admin_fd;
   int req_fd;                              /* the Backend's word that it has a new configuration; -1: it has closed it */
   int link_fd;                             /* to the Backend: ctrl_link_msg_t, one way; -1: it could not be made (only after a restart of the server) */
-  struct { int set[2], rec[2], flushed[2], ask[2], answer[2]; } start;      /* the pipes of a start: rec[0] and flushed[1] are for the helper, ask[0] and answer[1] for the Backend */
+  struct { int set[2], rec[2], flushed[2], ask[2], answer[2], want[2], zones[2]; } start;      /* the pipes of a start: rec[0] and flushed[1] are for the helper, ask[0], answer[1], want[0] and zones[1] for the Backend */
   ctrl_feed_t feed[2];
   ctl_set_t set;                           /* what is in force */
   child_reread_t reread;

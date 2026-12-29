@@ -262,12 +262,12 @@ static void a_start(void) {
   CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
   child_sup_start_all();
   CHECK(turns(5000, "serve", "set ") && turns(5000, "tx", "set "));
-  snprintf(want, sizeof(want), "start serve --link 2 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
+  snprintf(want, sizeof(want), "start serve --link 3 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
   CHECK(strstr(notes("serve"), want) != NULL);
-  snprintf(want, sizeof(want), "start --link 2 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
+  snprintf(want, sizeof(want), "start --link 3 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
   CHECK(strstr(notes("tx"), want) != NULL);
   /* r w c(onnect) a(ccept) F(cntl) n(ames).  No right to change a flag, and the helper's sockets cannot be read */
-  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:rn 10:rn\n") != NULL);
+  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:r 10:w 11:rn 12:rn\n") != NULL);
   CHECK(strstr(notes("tx"), "fds 0:r 1:w 2:w 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
   if (!strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa")) printf("%s", notes("serve"));
   char nice_want[20];
@@ -277,12 +277,12 @@ static void a_start(void) {
   CHECK(child_group_running(&S.g));
 }
 
-/* As the Backend: the two pipes to the karidns-ctrl that runs.  false: there is no message */
-static int g_ask = -1, g_answer = -1;
+/* As the Backend: the four pipes to the karidns-ctrl that runs.  false: there is no message */
+static int g_ask = -1, g_answer = -1, g_want = -1, g_zones = -1;
 static uint32_t g_start;
 static bool take_pipes(void) {
   ctrl_link_msg_t m = { 0, 0 };
-  int fd[2];
+  int fd[CTRL_LINK_FDS];
   struct iovec v = { &m, sizeof(m) };
   union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(fd))]; } u;
   struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof(u.b) };
@@ -293,8 +293,12 @@ static bool take_pipes(void) {
   memcpy(fd, CMSG_DATA(c), sizeof(fd));
   close_fd(&g_ask);
   close_fd(&g_answer);
+  close_fd(&g_want);
+  close_fd(&g_zones);
   g_ask = fd[CTRL_LINK_IN];
   g_answer = fd[CTRL_LINK_OUT];
+  g_want = fd[CTRL_LINK_FEED_IN];
+  g_zones = fd[CTRL_LINK_FEED_OUT];
   g_start = m.start;
   return true;
 }
@@ -309,8 +313,12 @@ static void the_pipes(void) {
   CHECK(take_pipes() && !take_pipes() && g_start == 1);
   CHECK(cap_rights_get(g_ask, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
   CHECK(cap_rights_get(g_answer, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
+  CHECK(cap_rights_get(g_want, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
+  CHECK(cap_rights_get(g_zones, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
   CHECK(read(g_ask, &c, 1) == -1 && errno == EAGAIN && write(g_answer, "x", 1) == 1);      /* (they do not block, and the other ends are open) */
-  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1);
+  CHECK(read(g_want, &c, 1) == -1 && errno == EAGAIN && write(g_zones, "x", 1) == 1);
+  /* the manager keeps none of them, so each side sees the end of the other */
+  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1 && S.start.want[i] == -1 && S.start.zones[i] == -1);
 }
 
 static void a_reload(void) {
@@ -440,8 +448,8 @@ static void not_handed(void) {
   int fits = 0;
   const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, 7 };
   while (fits < 1000) {
-    const int two[2] = { g_ask, g_answer };
-    if (!child_send_fds(S.link_fd, &m, sizeof(m), two, 2)) break;
+    const int four[CTRL_LINK_FDS] = { g_ask, g_answer, g_want, g_zones };
+    if (!child_send_fds(S.link_fd, &m, sizeof(m), four, CTRL_LINK_FDS)) break;
     fits++;
   }
   printf("  (%d messages fit)\n", fits);
@@ -451,6 +459,35 @@ static void not_handed(void) {
 }
 
 static bool is_open(int fd) { return fcntl(fd, F_GETFD) >= 0; }
+
+static volatile sig_atomic_t g_sigio;
+static void on_sigio(int sig) { (void)sig; g_sigio = 1; }
+
+/* the manager after its fork: it closes the Backend's ends, and a word of the Backend wakes it with SIGIO.  In a child, because this process plays the Backend too */
+static int manager_part(void) {
+  const int say = dup(g_ctrl_reload_fd), reload = g_ctrl_reload_fd, link = g_ctrl_link_fd;
+  struct sigaction sa = { .sa_handler = on_sigio };
+  char c = 'r';
+  if (say < 0 || sigaction(SIGIO, &sa, NULL) != 0) return 1;
+  child_sup_after_fork_manager();
+  if (is_open(reload) || is_open(link) || g_ctrl_reload_fd != -1 || g_ctrl_link_fd != -1 || !is_open(S.req_fd) || !is_open(S.link_fd)) return 2;
+  if (g_sigio || write(say, &c, 1) != 1) return 3;
+  for (int i = 0; i < 300 && !g_sigio; i++) usleep(10000);
+  if (read(S.req_fd, &c, 1) != 1) return 4;     /* (the pipe is that of the real manager too: nothing is left in it) */
+  if (!g_sigio) return 5;
+  /* without the pipe there is one line in the log, and the poll of the manager stays */
+  int p[2];
+  char b[400];
+  if (pipe(p) != 0 || dup2(p[1], STDERR_FILENO) < 0) return 6;
+  openlog("ctrl_sup", LOG_PERROR, LOG_USER);
+  close_fd(&S.req_fd);
+  child_sup_after_fork_manager();
+  close(p[1]);
+  close(STDERR_FILENO);
+  const ssize_t n = read(p[0], b, sizeof(b) - 1);
+  b[n > 0 ? n : 0] = '\0';
+  return strstr(b, "Cannot arm SIGIO") ? 0 : 7;
+}
 
 static void other_processes(void) {
   printf("[TEST] what the other processes of the server keep\n");
@@ -470,6 +507,13 @@ static void other_processes(void) {
     int st;
     CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
   }
+  fflush(NULL);
+  const pid_t m = fork();
+  if (m == 0) _exit(manager_part());
+  int ms;
+  CHECK(waitpid(m, &ms, 0) == m && WIFEXITED(ms));
+  if (WIFEXITED(ms) && WEXITSTATUS(ms) != 0) printf("  the manager's part: %d\n", WEXITSTATUS(ms));
+  CHECK(WIFEXITED(ms) && WEXITSTATUS(ms) == 0);
   /* the Backend closes its end: the manager does not turn round and round */
   close_fd(&g_ctrl_reload_fd);
   turns(1200, NULL, NULL);

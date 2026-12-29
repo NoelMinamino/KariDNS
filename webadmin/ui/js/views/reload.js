@@ -64,7 +64,8 @@ export function reloadControl(ctx, { ds, zone, signer }) {
       const generation = z.zone.last_reload_request?.generation;
       const servers = (s.servers ?? []).filter((x) => x.dataset === ds);
       if (generation === undefined || servers.length === 0) { stop(); return; }
-      const applied = servers.filter((x) => x.generation >= generation);
+      const absolute = `${zone.toLowerCase().replace(/\.$/, '')}.`;
+      const applied = servers.filter((x) => x.generation >= generation && !(x.pending_zones ?? []).some((p) => p.toLowerCase() === absolute || p.startsWith('... and ')));
       if (applied.length === servers.length) {
         stop();
         status.set(t('reload.applied', { total: servers.length }));

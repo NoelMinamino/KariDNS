@@ -707,7 +707,7 @@ static uint32_t rights_of(const ctl_resp_t *r, const ctl_session_t *s) { return 
 static void flush(ctl_resp_t *r, ctl_session_t *s, uint64_t mono) {
     uint8_t d[CTL_DGRAM_MAX];
     size_t n;
-    for (int i = 0; i < CTL_GOV_BATCH && (n = ctl_session_tx(r->c, s, mono, d)) > 0; i++) r->cb.send(r->cb.arg, &s->remote, &s->local, d, n);
+    for (int i = 0; i < CTL_GOV_BATCH && (!r->cb.may_send || r->cb.may_send(r->cb.arg)) && (n = ctl_session_tx(r->c, s, mono, d)) > 0; i++) r->cb.send(r->cb.arg, &s->remote, &s->local, d, n);
 }
 
 /* v1 has no object type (13.1) */
@@ -743,10 +743,7 @@ static void sess_drop(ctl_resp_t *r, const ctl_session_t *s) {
 }
 
 static void serve(ctl_resp_t *r, ctl_session_t *s, ctl_now_t now) {
-    static const ctl_rate_t ENROLL_RATE = { 50, CTL_SEC, 100 };
-    ctl_peer_budget_t none;
-    if (s->enroll) ctl_bucket_fill(&none.rpc, ENROLL_RATE, now.mono);
-    ctl_rpc_serve(&r->rpc, s, s->enroll ? &none : &r->peer[s->peer].budget, rights_of(r, s), now);
+    ctl_rpc_serve(&r->rpc, s, s->enroll ? &r->win.calls : &r->peer[s->peer].budget, rights_of(r, s), now);
     if (r->cb.bulk && !s->enroll) r->cb.bulk(r->cb.arg, s, now);
     else refuse_bulk(s);
 }
@@ -1048,6 +1045,7 @@ int ctl_resp_enroll(ctl_resp_t *r, ctl_now_t now, const char *name, uint32_t rig
     w->rights = rights;
     w->until = now.mono + minutes * 60 * CTL_SEC;
     ctl_loc_budget_init(&w->budget, now.mono);
+    ctl_peer_budget_init(&w->calls, now.mono);
     w->open = true;
     return CTL_OK;
 }

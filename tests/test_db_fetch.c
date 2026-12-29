@@ -39,6 +39,7 @@
 
 #include "dns_config_parser.h"
 #include "dns_db_ingest.h"
+#include "dns_db_repl.h"
 #include "dns_query_engine.h"
 #include "dns_db_stream.h"
 #include "dns_dynamic_update.h"
@@ -553,6 +554,125 @@ static void test_kq_rebuild(void) {
     close(sp[1]);
 }
 
+/* ---------------------------------------------------------------- the zones of the database for the feeds (dns_db_repl.c, without the zone store) */
+#define READING "the changes of the database are being read"
+#define NOT_ALL "the list of the database's zones is not complete yet"
+static bool list_says(const char *view, const char *want) {
+    uint64_t token;
+    const char *const r = g_repl_db_ops.state(view, &token);
+    return want ? r && strcmp(r, want) == 0 : !r;
+}
+static bool list_comes_to(const char *view, const char *want) {
+    for (int i = 0; i < 2000 && !list_says(view, want); i++) usleep(5000);
+    return list_says(view, want);
+}
+static uint64_t list_token(void) {
+    uint64_t token;
+    (void)g_repl_db_ops.state("default", &token);
+    return token;
+}
+static void batch(int fd, kdb_enc_t *e, uint64_t id, int kind, int one_view) {      /* its beginning */
+    kdb_enc_begin(e, KDB_T_BATCH_BEGIN);
+    kdb_enc_u64(e, 1, id); kdb_enc_u8(e, 2, (uint8_t)kind); kdb_enc_u64(e, 3, 0);
+    if (one_view) kdb_enc_u8(e, 6, 1);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+}
+static void batch_over(int fd, kdb_enc_t *e, ch_t *mc, uint64_t id, uint32_t zones, uint32_t failed) {
+    kdb_msg_t m;
+    kdb_enc_begin(e, KDB_T_BATCH_END);
+    kdb_enc_u64(e, 1, id); kdb_enc_u32(e, 2, zones); kdb_enc_u32(e, 3, failed); kdb_enc_u32(e, 4, 0);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+    while (ch_next(mc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {}
+    CHECK(m.type == KDB_T_BATCH_RESULT);
+}
+/* The lock of the registry is not held by this thread: whoever hears of a zone can take memory for all of them, and a commit of a zone would wait for that.  (Another thread has it for a moment now and then) */
+static bool registry_free(void) {
+    for (int i = 0; i < 2000; i++) {
+        if (pthread_mutex_trylock(&g_zone_db_rebuild_lock) == 0) return pthread_mutex_unlock(&g_zone_db_rebuild_lock) == 0;
+        usleep(1000);
+    }
+    return false;
+}
+typedef struct { int n, there, never; bool r, s, other; } feed_seen_t;
+static void feed_see(void *ud, const char *zone, bool there, uint64_t key, uint64_t loc) {
+    feed_seen_t *const w = ud;
+    CHECK(registry_free());
+    w->n++;
+    w->there += there;
+    w->never += !there && key == DBREG_FEED_NEVER;
+    w->r |= there && strcmp(zone, "r.test.") == 0;
+    w->s |= there && strcmp(zone, "s.test.") == 0;
+    w->other |= strcmp(zone, "static.test.") == 0 || strcmp(zone, "vz.test.") == 0 || loc != 0 || (there && !(key & 1));
+}
+static feed_seen_t feed_walk(const char *view) {
+    repl_db_cursor_t cur;
+    feed_seen_t w;
+    memset(&cur, 0, sizeof(cur));
+    memset(&w, 0, sizeof(w));
+    int r;
+    while ((r = g_repl_db_ops.walk(&cur, view, feed_see, &w)) == 1) {}
+    CHECK(r == 0);
+    return w;
+}
+static bool make_cold(const char *view, const char *zone);
+typedef struct { const char *zone; repl_db_body_t b; int r; } feed_body_t;
+static void *feed_body_thread(void *p) {
+    feed_body_t *const t = p;
+    t->r = g_repl_db_ops.body("default", t->zone, &t->b);
+    return NULL;
+}
+static void feed_zones(int fd, ch_t *fc, kdb_enc_t *e) {
+    uint64_t key, was;
+    zone_ext_shared_t *sh = NULL;
+    kdb_msg_t m;
+    const feed_seen_t w = feed_walk("default");
+    CHECK_MSG(w.r && w.s && !w.other && w.there == 2 && w.never == w.n - 2 && w.never == 9, "the walk: %d zones, %d there, %d refused", w.n, w.there, w.never);
+    CHECK(feed_walk("nosuch").n == 0);
+    CHECK(g_repl_db_ops.one("default", "static.test.", &key, &sh) == -1 && !sh && g_repl_db_ops.one("default", "nosuch.test.", &key, &sh) == -1);
+    CHECK(g_repl_db_ops.one("default", "forged0.test.", &key, &sh) == 0 && key == DBREG_FEED_NEVER);
+    CHECK(g_repl_db_ops.one("default", "s.test.", &was, &sh) == 1 && (was & 1) && !sh);
+    /* in memory: its version is held */
+    feed_body_t t = { .zone = "s.test." };
+    (void)feed_body_thread(&t);
+    CHECK(t.r == 1 && t.b.entry && t.b.ver && !t.b.stored && t.b.img == t.b.ver->image && atomic_load(&t.b.ver->xfr_refs) == 1);
+    zone_version_t *const v = t.b.ver;
+    g_repl_db_ops.drop(&t.b);
+    CHECK(atomic_load(&v->xfr_refs) == 0 && !t.b.entry && !t.b.img);
+    /* an UPDATE has changed it: the digest is not that of its data any more */
+    zone_db_entry_t *const se = dbreg_lookup_entry("default", "s.test.");
+    atomic_store(&se->updated, true);
+    CHECK(g_repl_db_ops.one("default", "s.test.", &key, &sh) == 1 && key == atomic_load(&se->publish_order) << 1);
+    atomic_store(&se->updated, false);
+    /* out of memory: the same version, and the loader reads it; a zone that it cannot read, and one that is not there */
+    CHECK(dbreg_test_evict("default", "s.test."));
+    CHECK(g_repl_db_ops.one("default", "s.test.", &key, &sh) == 1 && key == was);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, feed_body_thread, &t) == 0);
+    CHECK(req_next(fc, &m, 5000) && strcmp(m.u.fetch_req.name, "s.test.") == 0);
+    send_zone(fd, e, 0, "s.test.", 6, m.u.fetch_req.request_id, 12);
+    pthread_join(th, NULL);
+    CHECK(t.r == 1 && t.b.entry && zone_image_find_name(t.b.img, "s.test.") == t.b.img->apex_name);
+    g_repl_db_ops.drop(&t.b);
+    /* queries have every place of fetch-concurrency: a background request is refused then, for as long as that goes on.  The first one was that; then the zone waits for its turn among the queries */
+    CHECK(make_cold("default", "s.test."));
+    int places = 0;
+    while (park_place_take()) places++;
+    CHECK(places > 0 && pthread_create(&th, NULL, feed_body_thread, &t) == 0);
+    CHECK(!req_next(fc, &m, 500));
+    while (places-- > 0) park_place_give();
+    CHECK(req_next(fc, &m, 5000) && strcmp(m.u.fetch_req.name, "s.test.") == 0 && m.u.fetch_req.priority == KDB_FETCH_PRIO_QUERY);
+    send_zone(fd, e, 0, "s.test.", 6, m.u.fetch_req.request_id, 12);
+    pthread_join(th, NULL);
+    CHECK(t.r == 1);
+    g_repl_db_ops.drop(&t.b);
+    t.zone = "nosuch.test.";
+    (void)feed_body_thread(&t);
+    CHECK(t.r == -1 && !t.b.entry);
+    drain_wakes_settled();
+}
+
 /* ---------------------------------------------------------------- the views change while requests are out */
 /* a configuration with these views ("default" is always the first; dbextra NULL: and no database block), in force: the directory is rebuilt, the ingest thread told */
 static void views_cfg(const char *dbextra, const char *views) {
@@ -643,6 +763,7 @@ static void test_views_change(int ctrl, kdb_enc_t *e) {
     ch_send(a[0], e);
     while (ch_next(&mc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
     CHECK(m.type == KDB_T_BATCH_RESULT && m.u.batch_result.n_applied == 2);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL) && list_says("nosuch", NULL));      /* (a view that is not there has all of its no zones; that it is not there is said by the configuration) */
     for (int i = 0; i < 200 && (!elem_of("int", "vz.test.") || !elem_of("ext", "vz.test.")); i++) usleep(50000);
     CHECK(elem_of("int", "vz.test.") && elem_of("ext", "vz.test."));
     #define COLD(v) CHECK(make_cold(v, "vz.test."))
@@ -711,9 +832,17 @@ static void test_views_change(int ctrl, kdb_enc_t *e) {
     COLD("int");
     ASK("int", KDB_FETCH_FULL);
     id1 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    CHECK(list_says("int", NULL));
     views_cfg("", VEXT VINT2);
     id2 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
     CHECK(id2 > id1);
+    CHECK(list_says("int", NOT_ALL) && list_says("ext", NULL));                  /* (what is there is what the first database had) */
+    batch(a[0], e, 7, KDB_BATCH_DIFF, 1);                                        /* a batch that looks at one view says nothing of the others, and does not say which one it was */
+    batch_over(a[0], e, &mc, 7, 0, 0);
+    CHECK(list_says("int", NOT_ALL));
+    batch(a[0], e, 8, KDB_BATCH_DIFF, 0);
+    batch_over(a[0], e, &mc, 8, 0, 0);
+    CHECK(list_says("int", NULL));
     send_zone(f[0], e, 2, "vz.test.", 141, id1, 71);
     send_zone(f[0], e, 2, "vz.test.", 142, id2, 71);
     CHECK(wait_wake("int", "vz.test.", false) && vserial("int", "vz.test.") == 142);
@@ -826,6 +955,59 @@ extern void (*_Atomic ing_test_job_hook)(bool fetched, bool fill, bool pauses);
 static _Atomic unsigned g_jobs_seen[2][2][2];
 static void job_seen(bool fetched, bool fill, bool pauses) { atomic_fetch_add(&g_jobs_seen[fetched][fill][pauses], 1); }
 
+/* 0.8 B3: the loader ends in the middle of a batch.  What is there is half of what the database has, and only a batch that has looked at all of the view again ends that */
+static void loader_new(int ctrl, kdb_enc_t *e, int a[2], int f[2], ch_t *mc) {
+    kdb_msg_t m;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0);
+    hand_over(ctrl, a[1], f[1]);
+    ch_init(mc, a[0], KDB_FROM_BACKEND);
+    send_hello(a[0], e);
+    CHECK(wait_cfg(mc, &m) && m.u.config.n_views == 3);
+}
+static void batch_over_bad(int fd, kdb_enc_t *e, ch_t *mc, uint64_t id, uint8_t views) {      /* the end of one that could not read these views */
+    kdb_msg_t m;
+    kdb_enc_begin(e, KDB_T_BATCH_END);
+    kdb_enc_u64(e, 1, id); kdb_enc_u32(e, 2, 0); kdb_enc_u32(e, 3, 0); kdb_enc_u32(e, 4, 0); kdb_enc_u8(e, 5, KDB_BEF_VIEW_ERR); kdb_enc_bytes(e, 6, &views, 1);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+    while (ch_next(mc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {}
+    CHECK(m.type == KDB_T_BATCH_RESULT);
+}
+static void test_batch_cut(int ctrl, kdb_enc_t *e) {
+    printf("[the loader ends in the middle of a batch]\n");
+    static ch_t mc;
+    int a[2], f[2];
+    views_cfg("", VINT VEXT);
+    loader_new(ctrl, e, a, f, &mc);
+    batch(a[0], e, 1, KDB_BATCH_STARTUP, 0);
+    batch_over(a[0], e, &mc, 1, 0, 0);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL));
+    /* one that ends between two batches takes nothing away */
+    close(a[0]);
+    close(f[0]);
+    loader_new(ctrl, e, a, f, &mc);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL));
+    batch(a[0], e, 1, KDB_BATCH_AUTO, 0);
+    send_zone(a[0], e, 1, "cut.test.", 5, 0, 81);
+    CHECK(list_comes_to("int", READING));
+    close(a[0]);
+    close(f[0]);
+    CHECK(list_comes_to("int", NOT_ALL) && list_says("ext", NOT_ALL));
+    /* the next one: a batch of one zone, one that could not read the view, one that could */
+    loader_new(ctrl, e, a, f, &mc);
+    batch(a[0], e, 1, KDB_BATCH_ZONE, 0);
+    batch_over(a[0], e, &mc, 1, 0, 0);
+    CHECK(list_says("int", NOT_ALL) && list_says("ext", NOT_ALL));
+    batch(a[0], e, 2, KDB_BATCH_STARTUP, 0);
+    batch_over_bad(a[0], e, &mc, 2, 0x02);
+    CHECK(list_says("int", NOT_ALL) && list_says("ext", NULL));
+    batch(a[0], e, 3, KDB_BATCH_DIFF, 0);
+    batch_over(a[0], e, &mc, 3, 0, 0);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL));
+    close(a[0]);
+    close(f[0]);
+}
+
 int main(void) {
     atomic_store(&ing_test_job_hook, job_seen);
     test_outq_room();
@@ -887,6 +1069,7 @@ int main(void) {
         db_start_info_t si;
         db_ingest_start_info(&si);
         CHECK(si.state == KARIDNS_DB_STATE_STARTING && !si.batch_ended && db_ingest_starting() && atomic_load(&g_db_start_gate) && db_start_gate_silent("default"));      /* (no mask: every view was not read) */
+        CHECK(list_says("default", NOT_ALL));
     }
     {   /* 0.8 K6 D1: the same, with tag 6 naming the views that could not be read (bit n of octet n/8 = view n): view 1 (there is none here) only: the view `default` was read, so it is not silent any more, but the
          * start does not end with a view that was not */
@@ -906,6 +1089,7 @@ int main(void) {
         CHECK(!db_start_gate_silent("default"));
     }
 
+    CHECK(list_says("default", NULL));                                             /* (the feeds: the view was read, and it has no zone) */
     /* a zone in memory, installed from a batch of the first stream (r.test.), and a second one (s.test.) */
     kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
     kdb_enc_u64(&e, 1, 1); kdb_enc_u8(&e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(&e, 3, 0);
@@ -1011,6 +1195,38 @@ int main(void) {
             CHECK_MSG(seen[k] && dbreg_lookup_entry("default", zn) == NULL, "forged image '%s': a result, and no zone in the registry", fc[k].what);
         }
         CHECK(dbreg_lookup_entry("default", "r.test.") != NULL && dbreg_lookup_entry("default", "s.test.") != NULL);          /* (the zones that were there are as they were) */
+    }
+    {   /* 0.8 B3: a batch is seen whole or not at all */
+        const uint64_t was = list_token();
+        batch(a[0], &e, 91, KDB_BATCH_DIFF, 0);
+        CHECK(list_comes_to("default", READING));
+        batch_over(a[0], &e, &mainc, 91, 0, 0);
+        CHECK(list_says("default", NULL) && list_token() > was);
+        feed_zones(f[0], &fetchc, &e);
+        /* a zone that is refused and cannot be noted either: the list lacks it until all zones have been looked at again, without such a thing.  One that the loader cannot read, and one with a bad image */
+        for (int k = 0; k < 2; k++) {
+            batch(a[0], &e, 92, KDB_BATCH_DIFF, 0);
+            atomic_store(&dbreg_test_add_nomem, 1);
+            if (k == 0) {
+                kdb_enc_begin(&e, KDB_T_ZONE_FAILED);
+                kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "noroom.test."); kdb_enc_i64(&e, 3, 951); kdb_enc_str(&e, 4, "no SOA");
+                kdb_enc_end(&e);
+                ch_send(a[0], &e);
+            } else {
+                zone_image_t *const img = zi_zone("noroom.test.", 9, NULL, NULL, 0);
+                zi_zone_msgs(&e, 0, "noroom.test.", 950, 10, img, 0, NULL, NULL, 0, 9);      /* (another serial) */
+                ch_send(a[0], &e);
+                zone_image_free(img);
+            }
+            batch_over(a[0], &e, &mainc, 92, k, !k);
+            CHECK(atomic_load(&dbreg_test_add_nomem) == 0 && list_says("default", "a zone of the database could not be noted (no memory)"));
+            batch(a[0], &e, 93, KDB_BATCH_ZONE, 0);
+            batch_over(a[0], &e, &mainc, 93, 0, 0);
+            CHECK(!list_says("default", NULL));
+            batch(a[0], &e, 94, KDB_BATCH_DIFF, 0);
+            batch_over(a[0], &e, &mainc, 94, 0, 0);
+            CHECK(list_says("default", NULL));
+        }
     }
 
     /* -- a full rebuild of the zone directory (a zone { } block is added to the configuration) keeps a zone that is out of memory in the index: it
@@ -3455,6 +3671,7 @@ int main(void) {
         #undef ST
     }
 
+    test_batch_cut(c[0], &e);
     test_views_change(c[0], &e);
     usleep(300000);
     gc_snapshot_wait_idle();                          /* (the cleanup threads of the retired snapshots are joined, as the manager does before it forks) */

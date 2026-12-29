@@ -290,8 +290,7 @@ export class SqliteDb {
   }
 
   // The zone is signed, before the server is asked to read it: a server with a zone store looks at this row when it reads the zone, and holds a version whose generation is another.
-  // next_due stays (a new row is due at once), so a signer that dies before recordSuccess() signs the zone again and asks for the reload.  PostgreSQL has no use for it: its reload
-  // request is a row, and the loader takes the version it finds.
+  // next_due stays (a new row is due at once), so a signer that dies before recordSuccess() signs the zone again and asks for the reload.
   async recordSigned(id, serial, generation) {
     return this.retry(() => {
       this.db.prepare(`INSERT INTO karidns_signer_state (domain_id, next_due, signed_serial, signed_generation) VALUES (?, 0, ?, ?)
@@ -318,7 +317,7 @@ export class SqliteDb {
   // the zones whose last_warning says that their reload has not worked yet (a signer that is started asks for it once more): -> [{ domainId, zone, generation, warning }]
   async reloadsWaiting(note) {
     if (this.noNotice) return [];
-    return this.retry(() => this.db.prepare(`SELECT s.domain_id AS domainId, d.name AS zone, s.signed_generation AS generation, s.last_warning AS warning FROM karidns_signer_state s
+    return this.retry(() => this.db.prepare(`SELECT s.domain_id AS domainId, d.name AS zone, s.signed_generation AS generation, s.signed_serial AS serial, s.last_warning AS warning FROM karidns_signer_state s
       JOIN domains d ON d.id = s.domain_id WHERE instr(s.last_warning, ?) > 0 AND s.signed_generation IS NOT NULL ORDER BY s.domain_id`).all(note).map((r) => ({ ...r })));
   }
 

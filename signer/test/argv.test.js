@@ -19,9 +19,9 @@ test('karidns-zone: the signer reads no server configuration, only its own datab
   assert.deepEqual(checkArgv('example.test', '/w/out.zone'), ['zone', 'example.test', '/w/out.zone']);
 });
 
-test('import --signer: --reload on PostgreSQL only', () => {
+test('import --signer: the reload is not asked for here (pipeline.js reloadZone())', () => {
   assert.deepEqual(importArgv(PG, 'example.test', '/w/out.zone'),
-    ['import', '--signer', '--json', '--no-config', '--conninfo-file', '/etc/ks.conninfo', '--schema', 'karidns', '--reload', 'example.test', '/w/out.zone']);
+    ['import', '--signer', '--json', '--no-config', '--conninfo-file', '/etc/ks.conninfo', '--schema', 'karidns', 'example.test', '/w/out.zone']);
   assert.deepEqual(importArgv(SQ, 'example.test', '/w/out.zone'),
     ['import', '--signer', '--json', '--no-config', '--sqlite3', '/var/db/p.sqlite3', 'example.test', '/w/out.zone']);
 });

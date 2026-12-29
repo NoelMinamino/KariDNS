@@ -450,18 +450,16 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (waiting) served.signed(job.domainId, zone, dnskeys, was.ttl);
   else served.forget(job.domainId);
 
-  let reload = null;
-  // PostgreSQL: import --signer --reload has put the reload request in the transaction of the signature; SQLite3 has no request table
+  // (the state first, or with the request: the server compares it with the zone, and would hold the new version as not signed yet)
   if (cfgDb.database === 'sqlite3') {
-    // (the state first: the server compares it with the zone, and would hold the new version as not signed yet)
     try {
       await ctx.db.recordSigned(job.domainId, sg.serial, generation);
     } catch (e) {
       warnings.push(`the signature of ${zone} was not recorded before the reload, so the server may keep the old version: ${clip(e.message, 300)}`);
     }
-    reload = await reloadZone(ctx, { domainId: job.domainId, zone, generation }, dir);
-    if (reload.warning) warnings.push(reload.warning);
   }
+  const reload = await reloadZone(ctx, { domainId: job.domainId, zone, serial: sg.serial, generation }, dir);
+  if (reload.warning) warnings.push(reload.warning);
 
   let message = 'signing enabled with the zone\'s keys';
   if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.tag} (algorithm ${g.algorithm}, flags ${g.flags})`).join(', ')}`;
@@ -470,15 +468,20 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings, reload, notice: notices.length > 0 ? clip(notices.join('; ')) : null };
 }
 
-// SQLite3: ask the server to read the zone again through karictl and the restricted key of the signer (PostgreSQL: import --signer --reload puts the reload
-// request in the transaction of the signature).  -> what came of it, never an exception: the zone is signed whatever the server says.
-//   {}                 the server has read it
+// Ask the server to read the zone again.  SQLite3: through karictl and the restricted key of the signer.  PostgreSQL: a row in karidns_reload_requests for every server, written with the state of the
+// signer (db_pg.js recordSigned()).  -> what came of it, never an exception: the zone is signed whatever the server says.
+//   {}                 the server has read it (PostgreSQL: the request is written)
 //   { again: true }    the zone changed after the signature: the server refused that version or keeps the one it has; the next run, which the change makes due, signs it and asks again
 //   { warning }        the server serves the old version still, or did not say: the daemon asks again
-export async function reloadZone(ctx, { domainId, zone, generation }, cwd) {
+export async function reloadZone(ctx, { domainId, zone, serial, generation }, cwd) {
   const s = ctx.config.settings;
   let warning;
   try {
+    if (s.database === 'pg') {
+      const request = await ctx.db.recordSigned(domainId, serial, generation, zone);
+      ctx.served?.requested(domainId, request);
+      return {};
+    }
     const rr = await ctx.run(ctx.tools.karictl, reloadArgv(s, zone), { cwd, timeoutMs: 60000 });
     const said = `${rr.stderr ?? ''}\n${rr.stdout ?? ''}`;
     const held = /: held for the signer:/.test(said);

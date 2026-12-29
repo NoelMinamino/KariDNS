@@ -5,12 +5,31 @@
 
 import crypto from 'node:crypto';
 import http from 'node:http';
+import net from 'node:net';
 
 // The ports that fetch (undici) refuses to connect to ("bad port", WHATWG Fetch "bad port" list; the part above 1023).  An ephemeral port can be one of them
 // (FreeBSD hands out 10000 and up, so 10080 is possible): a test server on port 0 takes another port then.
 const BAD_PORTS = new Set([1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
-export const fetchBadPort = (port) => BAD_PORTS.has(port);
-
+// fetch (and http.request) also keeps connections, by host and port.  A server that got the port of one before it in this process would be asked on a connection whose other end
+// is closed, when that was not noticed yet: `fetch failed`, read ECONNRESET.  So no port comes twice.
+const had = new Set();
+// make(): a server that listens on port 0; close(server) -> the server, on a port that fetch can use and that no other one here had
+export async function freshPort(make, close) {
+  for (;;) {
+    const server = await make();
+    const { port } = server.address();
+    if (!BAD_PORTS.has(port) && !had.has(port)) { had.add(port); return server; }
+    await close(server);
+  }
+}
+// such a port for a server that takes its port from a configuration
+export async function freePort() {
+  const shut = (s) => new Promise((resolve) => { s.close(resolve); });
+  const s = await freshPort(() => new Promise((resolve) => { const n = net.createServer().listen(0, '127.0.0.1', () => resolve(n)); }), shut);
+  const { port } = s.address();
+  await shut(s);
+  return port;
+}
 
 export const b64 = (buf) => Buffer.from(buf).toString('base64url');
 
@@ -76,13 +95,13 @@ export class FakeIdp {
   get redirectUris() { return this.redirects ??= new Set(); }
 
   async start(port = 0, host = '127.0.0.1') {
-    for (;;) {
-      this.server = http.createServer((req, res) => { this.handle(req, res).catch((e) => { res.statusCode = 500; res.end(String(e)); }); });
-      await new Promise((resolve) => { this.server.listen(port, host, resolve); });
-      this.port = this.server.address().port;
-      if (port !== 0 || !fetchBadPort(this.port)) break;
-      await new Promise((resolve) => { this.server.close(resolve); });
-    }
+    const make = async () => {
+      const s = http.createServer((req, res) => { this.handle(req, res).catch((e) => { res.statusCode = 500; res.end(String(e)); }); });
+      await new Promise((resolve) => { s.listen(port, host, resolve); });
+      return s;
+    };
+    this.server = port ? await make() : await freshPort(make, (s) => new Promise((resolve) => { s.close(resolve); }));
+    this.port = this.server.address().port;
     return this;
   }
 

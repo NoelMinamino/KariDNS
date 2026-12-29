@@ -1164,6 +1164,7 @@ typedef struct dbdir_ops {
   void (*attach_remove)(const zdir_elem_t *el);
   size_t (*attach_count)(void);
   zdir_elem_t *(*attach_get)(uint32_t zid);
+  size_t (*attach_pos)(const zdir_elem_t *el);                               /* where attach_next() comes to the element; SIZE_MAX: it is not in the table (read section) */
   zdir_elem_t *(*attach_next)(size_t *pos);                                  /* the elements of the attach table, in table order (read section); *pos starts at 0; NULL at the end */
   zdir_elem_t *(*attach_sample)(uint64_t r);                                    /* an element of the attach table picked at random (r: the random number; NULL: none); the registry lock is held (S5: eviction by sampling) */
   uint64_t (*attach_tab_id)(void);                                           /* identifies the table a position belongs to (a table that grew is another one) */
@@ -1191,6 +1192,8 @@ bool view_ivdb_alloc(view_snapshot_t *view, size_t names);
 bool view_ivdb_add(view_snapshot_t *view, const char *name, const view_snapshot_t *src);
 void view_ivdb_free(view_snapshot_t *view);
 
+/* the zone of exactly this name that the view's heap directory has itself (view_owns_elem()), or NULL */
+zdir_elem_t *zdir_find_own(const view_snapshot_t *view, const char *domain);
 /* Is the element a zone of this view, rather than a zone shared with an earlier view through zone { in-view } (the same
  * zone_db_entry_t as in the owner view; entry->view_name is the owner's)?  Anything that walks the zones of every view once per
  * zone must skip the shared ones. */
@@ -1510,6 +1513,16 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
+/* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
+ * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
+ * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
+void zone_published_hook(void (*f)(const char *view, const char *zone));
+/* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
+void zone_published_say(const char *view, const char *zone);
+/* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */
+typedef struct { bool asked; int there; uint64_t key; } zone_seen_t;
+zone_seen_t zone_seen(const char *view, const char *zone);
+void zone_published_new(const char *view, const char *zone, const zone_seen_t *before);
 uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
 void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
 #ifdef KARIDNS_UNIT_TEST
@@ -1740,6 +1753,8 @@ bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, 
 bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t stamp, char *out, size_t cap);
 /* the text of a zone for a caller that holds the registry lock (`karictl zonestatus`): the stamp of the store's record is looked up here (a cell that is being written: no sink text) */
 bool dbreg_err_get_locked(const char *view, const char *zone, uint32_t zid, char *out, size_t cap);
+/* ... for a caller that has the stamp of the store's record (gen, time) */
+bool dbreg_err_get_version(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *out, size_t cap);
 /* forget the zone's text in the memory ring (callable with the registry lock held); true: a sink is installed and dbreg_err_sink_clear(zid) is to follow once no lock is held */
 bool dbreg_err_forget(const char *view, const char *zone);
 void dbreg_err_sink_clear(uint32_t zid);
@@ -1803,6 +1818,24 @@ typedef struct { size_t view, bucket, skip; uint64_t unlink_gen, grow_gen; bool 
  * Returns true when the end was reached. */
 typedef bool (*dbreg_walk_cb)(void *ud, const char *view, const dbreg_zone_t *z);
 bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud);
+/* 0.8 B3 (the feeds): what an element says of a primary zone of the database.  1: it is there, with data that answers (in memory, or read when a query asks); 0: its name is known and no more;
+ * -1: nothing here (another kind of zone, or its record in the store says it).  *key: 1: another value for another version, of the data or the settings; 0: DBREG_FEED_NEVER when nothing has to be
+ * waited for (rejected, hidden by a zone of karidns.conf or a catalog member), else 0.  The registry lock is held (dbreg_walk()) */
+#define DBREG_FEED_NEVER 2u
+int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key);
+/* the same for one zone.  sh: a reference of its settings (NULL: none) */
+int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh);
+static inline uint64_t dbreg_feed_key(const uint8_t digest[32]) {
+  uint64_t k;
+  memcpy(&k, digest, sizeof(k));      /* (of a hash) */
+  return k | 1;                       /* (0: no version) */
+}
+/* The zones of the registry with this name, one at most in a view (view NULL: in every view), without a walk: cb under the lock, false ends it. */
+void dbreg_each_named(const char *view, const char *name, dbreg_walk_cb cb, void *ud);
+/* The zones of the store that are in memory with this name (view NULL: in every view), as a walk with attach_next() would find them and in its order, without one.  For a read section; *out is
+ * the caller's to free, also after false (out of memory). */
+typedef struct { zdir_elem_t *el; size_t pos; } dbreg_attached_t;
+bool dbreg_attached_named(const char *view, const char *name, dbreg_attached_t **out, size_t *n);
 /* What the directory costs (D1a, design 3.1), in bytes as requested from malloc: the registry's elements and hash tables (*registry_bytes,
  * *elements of them), and the index tables of the active snapshot's views with their tick lists (*index_bytes).  The entries and images are not in it. */
 void dbreg_dir_bytes(size_t *elements, size_t *registry_bytes, size_t *index_bytes);
@@ -1879,6 +1912,7 @@ extern _Atomic int dbreg_test_rec_told_nomem;                      /* TEST ONLY:
 int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial);      /* TEST ONLY: 0: what is kept of the zone (0: nothing, 1: *serial, 2: something was announced), 1: *serial was, 2: the row goes */
 extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY: so many of the next commits of a zone that is new in memory have no memory after the store took the version */
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
+extern _Atomic int dbreg_test_add_nomem;                           /* TEST ONLY: so many of the next zones that are new in the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
 extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() and dbreg_commit_store_only() in which a query may attach the zone (0: before the look, 2: between the look and the write, 1: after the write) */

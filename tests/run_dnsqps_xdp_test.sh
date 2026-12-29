@@ -21,7 +21,7 @@ command -v ip >/dev/null 2>&1 || skip "no ip(8)"
 
 NS="dqx$$"
 V0="dqv0$$"; V1="dqv1$$"
-T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_xdp.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_xdp.XXXXXX") || exit 1
 REFL=""
 FAILED=0
 cleanup() {

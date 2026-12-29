@@ -167,7 +167,7 @@ for e in "$@"; do
         man)
             if [ "$ACTION" = install ]; then
                 if [ $GZ = yes ]; then
-                    TMPF=$(mktemp "${TMPDIR:-/tmp}/karidns_man.XXXXXX")
+                    TMPF=$(mktemp "${TMPDIR:-/tmp}/karidns_man.XXXXXX") || exit 1
                     gzip -9 -n -c "$src" > "$TMPF" || die "gzip $src failed"
                     put 0444 "$TMPF" "$tgt.gz"
                     rm -f "$TMPF"

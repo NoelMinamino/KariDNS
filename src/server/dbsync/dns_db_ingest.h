@@ -98,6 +98,8 @@ typedef struct { uint64_t id; bool ok; char text[200]; } db_reload_result_t;
 
 /* Is the ingest thread running (a database block is configured)? */
 bool db_ingest_enabled(void);
+/* 0.8: the zones that wait for karidns-signer, of every view, as the loader said last (dbstatus names them) */
+uint32_t db_ingest_signer_waiting(void);
 /* 0.7 store S2: a new entry for a primary zone of the database (the attach in dns_db_store.c makes its entry like an install does); NULL: out of memory */
 zone_db_entry_t *db_ingest_new_entry(const char *view, const char *zone, zone_ext_shared_t *shared);
 /* all: RELOAD_REQ scope all (the caller has reloaded the configuration already).  Otherwise one zone of the view
@@ -117,6 +119,12 @@ bool db_ingest_reload_result(db_reload_result_t *out);
 zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view);
 /* 0.7 store S3: the same for a zone of the store that is not in memory (the zone with its trailing dot): the entry held with xfr_entry_hold(), or NULL when it did not come in time */
 zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view);
+/* ... for a feed (dns_db_repl.c), which nobody waits for: the loader reads it when it has nothing more urgent */
+zone_db_entry_t *db_ingest_feed_await_zone(const char *zone, const char *view);
+
+/* 0.8 B3 (the feeds): NULL: what the server knows of the database zones of this view is whole: every zone of its source is known by name, and no batch is half done.  Else why not.  *token:
+ * another value after every batch */
+const char *db_ingest_list_state(const char *view, uint64_t *token);
 
 /* 0.7 P3: the restore of the stored copy of a database secondary (zone with its trailing dot) as a job of the ingest thread, serialized with the
  * loader's jobs of the same zone (no zone gets two entries).  Any thread; the job may be posted before the ingest thread runs (it runs them at its start).  false: no memory */

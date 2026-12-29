@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OSSL=${OPENSSL:-openssl}
 skip() { if [ -n "${KARIDNS_REQUIRE_MLDSA:-}" ]; then echo "[-] FAIL: $1 (KARIDNS_REQUIRE_MLDSA is set)"; exit 1; fi; echo "SKIP: $1"; exit 0; }
 $OSSL list -signature-algorithms 2>/dev/null | grep -qi 'ML-DSA-44' || skip "the openssl command has no ML-DSA-44"
-TMP=$(mktemp -d /tmp/kz_mldsa.XXXXXX)
+TMP=$(mktemp -d /tmp/kz_mldsa.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 129' HUP
 cd "$TMP" || exit 1

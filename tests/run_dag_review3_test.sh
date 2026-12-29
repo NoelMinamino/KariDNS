@@ -17,7 +17,7 @@ DAG="${DAG:-./dag}"
 command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
 MOCK="$DIR/mock_dag_review3_server.pl"
 P1=$(kari_port 0 25771); P2=$(kari_port 1 25772); P3=$(kari_port 2 25773); P4=$(kari_port 3 25774)
-W=$(mktemp -d "${TMPDIR:-/tmp}/dag_review3.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/dag_review3.XXXXXX") || exit 1
 PIDS=""
 cleanup() {
     set +e

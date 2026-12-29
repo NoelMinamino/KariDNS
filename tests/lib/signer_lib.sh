@@ -752,6 +752,8 @@ EOF
 # sg_store_add NAME ADDRESS: one more name in store.test, as an operator adds it
 sg_store_part() { printf '$ORIGIN store.test.\n$TTL 300\n%s IN A %s\n' "$1" "$2" > "$3"; chmod 644 "$3"; }
 sg_store_add() { sg_store_part "$1" "$2" "$T/z/s.part"; sg_import store.test "$T/z/s.part" --mode merge; }
+# auto-reload of the server on or off: with it the loader looks at the zones that wait for the signer by itself (0.8), and the reload of the signer is not needed
+sg_store_auto() { perl -pi -e "s/auto-reload (yes|no);/auto-reload $1;/" "$T/s.conf"; ./karictl -c "$T/main-karictl.conf" reconfig > /dev/null 2>&1 || fail "karictl reconfig (auto-reload $1)"; }
 sg_store_served() { qa_dnssec "$1.store.test" A | grep -q "$2"; }
 # the signature of www.fast.test A that is served, and the one of the database
 sg_store_sig() { qa_dnssec www.fast.test A | awk '$1 == "www.fast.test." && $4 == "RRSIG" && $5 == "A" { print $9 }'; }
@@ -784,6 +786,7 @@ sg_phase_store() {
     sg_eq "...and warns of no failed reload" "$(grep -cE 'karictl reload .* failed|the server did not answer within' "$SG_LOG")" 0
 
     echo "== S3: a reload that is refused is asked for again, and nothing is signed for it"
+    sg_store_auto no
     : > "$T/out/s.refuse"
     sg_store_add four 192.0.2.65
     sg_wait 30 "the refusal is a warning" 'grep -q "store.test: karictl reload store.test failed .*this reload is refused" "$SG_LOG"'
@@ -802,6 +805,7 @@ sg_phase_store() {
     sg_start
     sg_wait 15 "the signer that is started again brings the version to the server" 'sg_store_served again 192.0.2.68'
     sg_eq "...with the same serial" "$(sg_serial store.test)" "$s0"
+    sg_store_auto yes
 
     echo "== S4: a new signature without a change is served before the old one expires"
     sg_wait 60 "fast.test: the signature of the first signing ($x0) is served no more" 'x1=$(sg_store_sig); [ -n "$x1" ] && [ "$x1" != "$x0" ]'
@@ -809,6 +813,7 @@ sg_phase_store() {
 
     for at in hold-record hold-reload; do
         case $at in hold-record) n=five; a=192.0.2.66; echo "== S5: the signer dies between the import and its state" ;; *) n=six; a=192.0.2.67; echo "== S6: the signer dies between its state and the reload" ;; esac
+        sg_store_auto no
         rm -f "$T/out/s.held"; : > "$T/out/s.$at"
         sg_store_add "$n" "$a"
         sg_quiet_wait 30 '[ -e "$T/out/s.held" ] && [ "$(sg_try_export store.test; sg_sig "$T/out/store.test.zone" "$n" A tag)" ]' || fail "the signer did not come to the point where it is killed"
@@ -817,5 +822,71 @@ sg_phase_store() {
         sg_store_served "$n" "$a" && fail "$n is served before the signer asked for it" || pass "the server has the old version"
         sg_start
         sg_wait 30 "the signer that is started again brings $n to the server" 'sg_store_served "$n" "$a"'
+        sg_store_auto yes
     done
+}
+
+# --- a zone that somebody changes all the time (tests/run_signer_busy_pg_test.sh; PostgreSQL) ----------------------------------------------------
+# Every 0.7 s another address, with `coalesce 3000`: a reload request that waited for the coalesce window always found a change that the signer has not signed, and the zone was held until the changes stopped
+# --- a key rollover while the bodies of the server are later than the changes (0.8) ----------------------------------------------------------
+sg_late_db() { dbq "SELECT split_part(content, ' ', 7) FROM records WHERE type = 'RRSIG' AND name = 'www.late.test' AND content LIKE 'A %' ORDER BY 1" | tr '\n' ' '; }      # the key tags that sign www A in the database
+sg_late_keys() { qa_dnssec late.test DNSKEY | awk '$1 == "late.test." && $4 == "DNSKEY"' | wc -l | tr -d ' '; }                                                           # the DNSKEYs the server serves
+sg_phase_late() {
+    echo "== a CSK is replaced by a CSK and a ZSK while the zone changes every 4 s and a body needs 9 s"
+    sg_zone late.test 1; sed 's/^\$TTL 300/$TTL 5/' "$T/z/late.test.zone" > "$T/z/late.part"; cat "$T/z/late.part" > "$T/z/late.test.zone"; sg_import late.test "$T/z/late.test.zone"
+    sg_request late.test enable 13 csk
+    sg_start
+    sg_wait 60 "late.test: signed" '[ "$(sg_req_state late.test)" = done ]'
+    sg_wait 60 "late.test: served with signatures" 'qa_dnssec www.late.test A | grep -q RRSIG'
+    csk=$(sg_late_db)
+    sg_eq "the server has one DNSKEY" "$(sg_late_keys)" 1
+    : > "$T/out/late"
+    ( n=10; while [ -e "$T/out/late" ]; do n=$((n + 1)); dbq "UPDATE records SET content = '198.51.100.$n' WHERE type = 'A' AND name = 'www.late.test'" > /dev/null; sleep 4; done ) &
+    _bw=$!
+    sg_request late.test add 13 zsk
+    sg_wait 60 "a ZSK is added" '[ "$(sg_req_state late.test)" = done ]'
+    sg_wait 60 "...and the zone is signed with it as well" 'case "$(sg_late_db)" in *" "*" ") true ;; *) false ;; esac'
+    _i=0; _alone=0; _had=0; _both=0
+    while [ $_i -lt 90 ]; do
+        [ "$(sg_late_keys)" = 2 ] && _had=1
+        _t=$(sg_late_db)
+        case "$_t" in "$csk"|*"$csk"*) _both=$((_both + 1)) ;; ?*) [ $_had = 0 ] && _alone=$((_alone + 1)) ;; esac
+        sleep 1; _i=$((_i + 1))
+    done
+    echo "  (90 looks: $_both with a signature of the CSK, $_alone with the ZSK alone before the server had it; the server $([ $_had = 1 ] && echo has || echo does not have) the ZSK)"
+    sg_eq "the ZSK never signs alone before the server has published it" "$_alone" 0
+    rm -f "$T/out/late"; wait $_bw 2>/dev/null
+    sg_wait 90 "the changes stop: the server publishes the ZSK" '[ "$(sg_late_keys)" = 2 ]'
+    # (a signature makes a new version, which the server needs 9 s to read: signed again every 3 s the zone would stay behind for ever)
+    _i=0
+    while [ $_i -lt 6 ]; do
+        sg_quiet_wait 40 '[ "$(dbq "SELECT count(*) FROM karidns_server_status WHERE ok AND generation = (SELECT max(generation) FROM karidns_reload_requests)")" = 1 ]'
+        sleep 12                                             # (the signer looks every 5 s, and the TTL is 5 s)
+        sg_due_now late.test; sleep 5
+        case "$(sg_late_db)" in *"$csk"*) ;; ?*) break ;; esac
+        _i=$((_i + 1))
+    done
+    case "$(sg_late_db)" in *"$csk"*) fail "the rollover does not end: www A is signed by $(sg_late_db)(the CSK is $csk)"; sg_logtail ;; *) pass "...and the ZSK signs alone when the TTL of the DNSKEY RRset has passed" ;; esac
+}
+sg_phase_busy() {
+    echo "== a zone that changes every 0.7 s is served meanwhile, with its own signatures"
+    sg_newzone busy.test
+    sg_request busy.test enable 13 csk nsec3
+    sg_start
+    sg_wait 60 "busy.test: signed" '[ "$(sg_req_state busy.test)" = done ]'
+    sg_wait 30 "busy.test: served with signatures" 'qa_dnssec www.busy.test A | grep -q RRSIG'
+    : > "$T/out/busy"
+    ( n=10; while [ -e "$T/out/busy" ]; do n=$((n + 1)); dbq "UPDATE records SET content = '198.51.100.$n' WHERE type = 'A' AND name = 'www.busy.test'" > /dev/null; sleep 0.7; done ) &
+    _bw=$!
+    : > "$T/out/busy.seen"; _i=0
+    while [ $_i -lt 120 ]; do
+        qa_dnssec www.busy.test A | awk '$1 == "www.busy.test." && $4 == "A" { a = $5 } $1 == "www.busy.test." && $4 == "RRSIG" && $5 == "A" { s = $NF } END { if (a && s) print a, s }' >> "$T/out/busy.seen"
+        sleep 0.4; _i=$((_i + 1))
+    done
+    rm -f "$T/out/busy"; wait $_bw 2>/dev/null
+    _v=$(awk '{ print $1 }' "$T/out/busy.seen" | sort -u | grep -c '^198\.51\.100\.')
+    [ "$_v" -ge 2 ] && pass "$_v versions were served while the zone changed (the signer signs every 12 s at most: debounce 2, 6 times)" || fail "$_v version(s) served while the zone changed" "$(grep -c 'signed busy.test' "$SG_LOG") signatures"
+    sg_eq "...no signature was served with two addresses" "$(sort -u "$T/out/busy.seen" | awk '{ print $2 }' | sort | uniq -d | wc -l | tr -d ' ')" 0
+    _a=$(dbq "SELECT content FROM records WHERE type = 'A' AND name = 'www.busy.test'")
+    sg_wait 30 "the last address is served when the changes have stopped" 'qa_dnssec www.busy.test A | grep -q "$_a"'
 }

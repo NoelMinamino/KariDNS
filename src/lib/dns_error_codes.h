@@ -85,12 +85,13 @@ X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls can
 
 /* ---- the remote control channel ---- */
 X (CTRL_ALERT, "ctrl.alert", "C", 1, "CTRL", "an enrollment code was used with a second or a wrong key, or it could not be stored that a peer is out")
+X (CTRL_FEED_INCOMPLETE, "ctrl.feed.incomplete", "W", 3, "CTRL", "a feed (publish-feed) has no complete set of zones; the servers that take it keep what they have")
 X (CTRL_FLOOD, "ctrl.flood", "W", 2, "CTRL", "the port of the remote control channel is flooded; peers can stay without an answer, DNS goes on")
-X (CTRL_LINK_BROKEN, "ctrl.link.broken", "E", 2, "CTRL", "karidns-ctrl or the server broke the rules of the connection between them, or karidns-ctrl stood still; the connection ends and is made again")
+X (CTRL_LINK_BROKEN, "ctrl.link.broken", "E", 3, "CTRL", "karidns-ctrl or the server broke the rules of the connection between them, or karidns-ctrl stood still; the connection ends and is made again")
 X (CTRL_LINK_LOST, "ctrl.link.lost", "E", 1, "CTRL", "the server could not take its end of the connection to a karidns-ctrl that was started; it is started again")
 X (CTRL_SELFTEST, "ctrl.selftest", "C", 2, "CTRL", "this OpenSSL cannot do what the remote control channel needs: no remote control")
 X (CTRL_SOCKET, "ctrl.socket", "C", 2, "CTRL", "a UDP socket of the remote control channel was connected or lost its address; it is replaced")
-X (CTRL_STATE, "ctrl.state", "CE", 7, "CTRL", "a file in the state directory of the remote control channel cannot be used or written")
+X (CTRL_STATE, "ctrl.state", "CE", 8, "CTRL", "a file in the state directory of the remote control channel cannot be used or written")
 X (CTRL_STOPPED, "ctrl.stopped", "E", 2, "Manager", "karidns-ctrl or karidns-ctrl-tx ended by itself, was killed or had to be stopped; both are started again")
 X (CTRL_UNUSABLE, "ctrl.unusable", "E", 2, "Manager", "the processes of the remote control channel cannot be started")
 

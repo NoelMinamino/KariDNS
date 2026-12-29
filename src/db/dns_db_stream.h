@@ -52,7 +52,8 @@
  *                     the loader and the Backend are one package, and there is no other way to send a zone.
  *   INVENTORY_REQ (2) no tags (empty body)
  *   BATCH_BEGIN (3)   1 batch_id u64 R | 2 kind u8 R (0 startup,1 full,2 diff,3 zone,4 auto) | 3 change_seq u64 R |
- *                     4 request_id u64 O (B6a: the batch answers that RELOAD_REQ; absent or 0 = not an answer)
+ *                     4 request_id u64 O (B6a: the batch answers that RELOAD_REQ; absent or 0 = not an answer) | 5 cfg_generation u64 O (the CONFIG it numbers its views with) |
+ *                     6 one_view u8 O (0.8 B3: 1 = a diff that looked at one view only: it says nothing about the zones of the others)
  *   ZONE_BEGIN (4)    1 view view R | 2 zone name R | 3 source_id i64 R (above 0) | 4 zone_kind u8 R (0 primary,1 secondary,
  *                     2 catalog) | 5 serial u32 R | 6 flags u32 R (bit0 presigned, bit1 extended, bit2 tinydns, bit3 summary, bit4 image, bit5 signer-wait (0.7, KDB_ZF_SIGNER_WAIT); others 0) |
  *                     7 rr_count u64 R (primary: the RRs of the zone image, >= 1; secondary and catalog: 0, no data, B7b) | 8 digest bytes R (exactly 32) |
@@ -144,10 +145,12 @@
  *                     type); the others are counted in MANIFEST_END n_skipped, and the Backend that sweeps a zone that is not listed deletes it.
  *   MANIFEST_END (17) 1 batch_id u64 R | 2 view view R | 3 n_entries u64 R (the sum of the pages) | 4 n_skipped u64 R | 5 cursor u64 R | 6 cursor_valid u8 R |
  *                     7 db_ident bytes<=64 O | 8 complete u8 R (1: every page was sent, the Backend may sweep what the pass did not list; 0: the loader gave up (a database
- *                     error): no sweep).  The mass-delete guard (decision D7) is the Backend's: the loader only reports the counts.
+ *                     error): no sweep).  The mass-delete guard (decision D7) is the Backend's: the loader only reports the counts. | 9 n_noname u32 O (0.8: that is so because
+ *                     so many domains have a name that cannot be read; KDB_NONAME_MAX: or more)
  *   CHANGES (18)      Distinct domains the change log says changed since the cursor: 1 batch_id u64 R | 2 view view R | 3 cursor u64 R (valid only when tag 4 is 1: the
  *                     position the drain has reached; earlier pages carry the cursor the drain started at) | 4 last u8 R (1: the drain is complete up to tag 3,
- *                     which the Backend may make durable once the entries are recorded) | 5 db_ident bytes<=64 O | 6 ENTRY nested, repeatable (<= KDB_MANIFEST_PAGE_MAX):
+ *                     which the Backend may make durable once the entries are recorded) | 7 n_noname u32 O (as in MANIFEST_END) | 5 db_ident bytes<=64 O | 6 ENTRY nested,
+ *                     repeatable (<= KDB_MANIFEST_PAGE_MAX):
  *                     1 source_id i64 R | 2 op u8 R (1 upsert: the domain exists and the view serves it; 2 delete: it is gone, or the view no longer serves it, or its type
  *                     cannot be loaded) | 3 name name (an upsert needs it; a delete has it when the loader knows it) | 4 kind u8 (an upsert needs it) | 5 stamp_gen u64 |
  *                     6 stamp_time u64 | 7 flags u8 O (bit0 KDB_EF_STAMPED, bit1 KDB_EF_FORCE: read the body whatever the stamp says: a reload request; bit2 KDB_EF_HOLD (0.7,
@@ -162,6 +165,11 @@
  *                     ZONE_IMAGE .. ZONE_END (or ZONE_FAILED, or ZONE_ABORT), as the answer to a FETCH_REQ mode 0 for the zone would be; with found = 0 nothing follows.  From the Backend's
  *                     side the request becomes a fetch of the zone with the same id: the body must be the zone the result named (the name and the source id), at most one body comes
  *                     for a request, and a body that comes without a result, for another zone, or for a mode 2 request is discarded.
+ *   SERVED_ASK (22)   0.8, between batches, only after CONFIG tag 14: does the Backend have the version of these zones, or a newer one, so that it answers from it?  1 seq u64 R (> 0) | 2 view name str ne <=255 R (the name: a CONFIG may be on its way) |
+ *                     3 scan u32 O (every zone of the view, from this place on: 0, then tag 2 of the answer) | 4 ENTRY nested, repeatable (<= KDB_SERVED_MAX): 1 source_id i64 R (> 0) |
+ *                     2 zone name R | 3 stamp_gen u64 R | 4 stamp_time u64 R | 5 flags u8 O (bit0 KDB_EF_STAMPED, bit1 KDB_EF_FORCE: the body was asked for whatever the stamp says, so an
+ *                     image of an earlier version is no answer).  Tag 3, or entries, not both.  One question at a time: the next goes out after the answer
+ *
  * Backend -> loader (type | 0x8000)
  *   CONFIG (0x8001)   1 generation u64 R | 2 driver str ne <=32 R | 3 server_id str<=64 O |
  *                     4 VIEW nested, repeatable (<= 1024):
@@ -182,6 +190,8 @@
  *                     12 not_read u8 O (0/1; 0.7: the Backend takes ZONE_FAILED tag 6; sent only to a loader whose HELLO features have KDB_FEAT_NOT_READ, and a loader sends tag 6 only when it got
  *                         this tag: both ends refuse a message with a tag they do not know) |
  *                     13 catprod u8 O (0/1; 0.8 A10: the Backend takes ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED (bit6) and sends FETCH_REQ tag 10; sent only to a loader whose HELLO features have KDB_FEAT_CATPROD)
+ *                     14 served u8 O (0/1; 0.8: the Backend answers SERVED_ASK; sent only to a loader whose HELLO features have KDB_FEAT_SERVED, with the store protocol, and a loader asks only when
+ *                     it got this tag)
  *   RELOAD_REQ (0x8002) 1 request_id u64 R | 2 scope u8 R (0 all, 1 one zone) | 3 view view O | 4 zone name O |
  *                     5 force u8 R (0/1); scope 1 needs tags 3 and 4, scope 0 forbids them.  The view is the one of the CONFIG that stands before the request in the stream.
  *                     Store protocol: scope 0 with force = 1 is a MANIFEST pass of every source (`karictl reload -force`); scope 0 without it drains the change log; scope 1
@@ -226,6 +236,10 @@
  *                     the last part has come, and answers with HOT_ACK.  The entries are untrusted input of the loader: counts, names and views are checked.
  *   DEBUG (0x8009)    0.7 M2, first stream only: 1 level u8 R (<= 99): the debug level in force (karictl trace / notrace), sent after the CONFIG of
  *                     every handshake and at every change; the loader logs its messages up to that level (karidns-dbloader --debug at its start)
+ *   SERVED (0x800A)   0.8, first stream only, the answer to one SERVED_ASK: 1 seq u64 R (the one of the question) | 2 next u32 O (the answer to a look at every zone: the view has more, ask from here;
+ *                     absent: that was the end) | 3 ENTRY nested, repeatable (<= KDB_SERVED_MAX): 1 state u8 R (KDB_SV_*) | 2 reason str<=255 O (KDB_SV_REFUSED) | 3 source_id i64 O |
+ *                     4 zone name O | 5 stamp_gen u64 O | 6 stamp_time u64 O | 7 flags u8 O (bit0 KDB_EF_STAMPED).  To a question with entries: an entry for each, in their order, tags 1 and 2.  To a
+ *                     look at every zone: only the zones that are not KDB_SV_SERVED, with tags 3 to 6 (the version the Backend wants)
  *
  * The fetch stream (D1a, design 6.1) is a second KDB1 stream, made by the supervisor with the first.  It carries only what a
  * parked query waits for: CONFIG and FETCH_REQ from the Backend; from the loader, ZONE_BEGIN .. ZONE_IMAGE .. ZONE_END / ZONE_ABORT (PROFILE
@@ -255,6 +269,11 @@
 #define KDB_FEAT_NOT_READ 0x80u     /* HELLO features: the loader can say in ZONE_FAILED (tag 6) that the zone could not be read, which is no verdict on it (0.7); the Backend that takes the tag says so in CONFIG tag 12 */
 #define KDB_FEAT_FGP 0x20u          /* HELLO features: the loader reads FETCH_REQ tag 9, the foreground pressure (0.7 plan A); the Backend sends the tag only to such a loader (an older one refuses an unknown tag) */
 #define KDB_FEAT_CATPROD 0x100u     /* HELLO features: the loader makes catalog zones (RFC 9432) from the database (0.8 A10): it marks them with ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED once CONFIG tag 13 said the Backend takes it, and reads FETCH_REQ tag 10 */
+#define KDB_FEAT_SERVED 0x200u      /* HELLO features: the loader asks which version of a zone the Backend answers from (SERVED_ASK) and reads SERVED (0.8); the Backend that answers says so in CONFIG tag 14 */
+#define KDB_SERVED_MAX 200           /* entries of one SERVED_ASK / SERVED */
+/* SERVED, tag 1 of an entry.  PENDING: not yet (its body is on its way, or cannot be had now).  SERVED: the version that was asked about, or a newer one, is installed.  HELD: it waits for the signer.
+ * REFUSED: the Backend refused it, the version before stays.  NONE: the Backend has no such zone */
+enum { KDB_SV_PENDING = 0, KDB_SV_SERVED, KDB_SV_HELD, KDB_SV_REFUSED, KDB_SV_NONE, KDB_SV_N };
 #define KDB_FGP_MAX 4096u            /* FETCH_REQ tag 9: the largest value (the Backend clamps to it, the loader refuses more) */
 #define KDB_FGP_STALE_MS 1000        /* the loader takes a value of tag 9 older than this for 0 */
 /* 0.7 plan A: the pressure of the foreground (requests of queries that wait) at which the fill's share of the paths it shares with the queries halves: the Backend's limit of the fill's bodies in flight
@@ -272,6 +291,7 @@ _Static_assert(KDB_VIEW_MASK_MAX * 8 >= 65536, "BATCH_END tag 6: one bit for eve
 enum { KDB_HOLD_RELEASE = 0, KDB_HOLD_KEEP = 1, KDB_HOLD_UNSIGNED = 2 };      /* ZONE_HOLD state (0.7 signer-wait without the store protocol) */
 #define KDB_MANIFEST_PAGE_MAX 16384  /* entries of one MANIFEST / CHANGES message */
 #define KDB_IDENT_MAX 64             /* database identity, bytes */
+#define KDB_NONAME_MAX 64            /* the loader counts so many domains whose name cannot be read */
 #define KDB_FETCH_BUSY_REASON "busy: too many fetch requests are waiting"   /* the loader's ZONE_FAILED reason when its fetch queue is full (the Backend counts these) */
 #define KDB_DIGEST_LEN 32
 #define KDB_VIEWS_ANY 0xFFFFFFFFu    /* view_count: do not check view indexes */
@@ -296,12 +316,14 @@ enum {
     KDB_T_LOOKUP_RESULT = 19,           /* 0.7: the answer to FETCH_REQ mode KDB_FETCH_LOOKUP (fetch stream only) */
     KDB_T_ZONE_IMAGE = 20,              /* 0.7 M3: the next octets of a zone image (raw, up to KDB_MAX_BODY; ZONE_BEGIN with KDB_ZF_IMAGE, .. ZONE_END) */
     KDB_T_ZONE_HOLD = 21,               /* 0.7 signer-wait without the store protocol: a zone waits for karidns-signer (KDB_HOLD_*) */
+    KDB_T_SERVED_ASK = 22,              /* 0.8: which version of these zones does the Backend answer from (KDB_SV_*) */
     /* Backend -> loader: high bit set */
     KDB_T_CONFIG = 0x8001, KDB_T_RELOAD_REQ = 0x8002, KDB_T_INVENTORY = 0x8003, KDB_T_INVENTORY_END = 0x8004,
     KDB_T_ZONE_RESULT = 0x8005, KDB_T_BATCH_RESULT = 0x8006,
     KDB_T_FETCH_REQ = 0x8007,           /* D1a: fetch stream */
     KDB_T_HOT_LIST = 0x8008,            /* D1a step 7: the zones most asked for (first stream) */
-    KDB_T_DEBUG = 0x8009                /* 0.7 M2: the debug level in force (first stream) */
+    KDB_T_DEBUG = 0x8009,               /* 0.7 M2: the debug level in force (first stream) */
+    KDB_T_SERVED = 0x800A               /* 0.8: the answer to SERVED_ASK (first stream) */
 };
 
 enum { KDB_FETCH_PRIO_QUERY = 0, KDB_FETCH_PRIO_WARM, KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_PRIO_N };
@@ -408,7 +430,8 @@ typedef struct { const char *p; uint32_t len; } kdb_str_t;     /* p == NULL: abs
 typedef struct { uint16_t proto; kdb_str_t loader_version, driver; uint32_t pid; uint32_t features; /* tag 5, KDB_FEAT_*; 0 = absent */
                  uint32_t image_version;   /* tag 6 (0.7 M3): the zone image version the loader builds; 0 = absent */ } kdb_hello_t;
 typedef struct { uint64_t batch_id; uint8_t kind; uint64_t change_seq; uint64_t request_id; /* 0 = none */
-                 uint64_t cfg_generation; /* the CONFIG the loader made the batch with (tag 5; 0 = not sent) */ } kdb_batch_begin_t;
+                 uint64_t cfg_generation; /* the CONFIG the loader made the batch with (tag 5; 0 = not sent) */
+                 bool one_view; /* tag 6 */ } kdb_batch_begin_t;
 typedef struct {
     uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; uint8_t zone_kind; uint32_t serial;
     uint32_t flags; uint64_t rr_count; uint8_t digest[KDB_DIGEST_LEN]; kdb_str_t settings, profile;
@@ -448,6 +471,7 @@ typedef struct {
     bool sigw_mark;             /* tag 11 (0.7): the Backend takes ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; absent = false */
     bool not_read;              /* tag 12 (0.7): the Backend takes ZONE_FAILED tag 6; absent = false */
     bool catprod;               /* tag 13 (0.8 A10): the Backend takes ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED and says in FETCH_REQ tag 10 which serial it has; sent only to a loader with KDB_FEAT_CATPROD; absent = false */
+    bool served;                /* tag 14 (0.8): the Backend answers SERVED_ASK; absent = false */
     uint32_t n_views;
     const uint8_t *body; uint32_t body_len;       /* for kdb_config_views() */
 } kdb_config_t;
@@ -471,6 +495,8 @@ typedef struct {
 } kdb_hot_list_t;
 typedef struct { uint64_t list_id; uint8_t status; uint32_t zones; kdb_str_t error; } kdb_hot_ack_t;
 typedef struct { uint8_t level; } kdb_debug_t;
+/* 0.8: SERVED_ASK (has_pos: a look at every zone from pos on) and SERVED (has_pos: the view has more, from pos on) */
+typedef struct { uint64_t seq; kdb_str_t view; bool has_pos; uint32_t pos; uint32_t n_entries; const uint8_t *body; uint32_t body_len; } kdb_served_t;
 typedef struct {
     uint64_t request_id; uint16_t view; char name[DNS_NAME_TEXT_SIZE]; uint8_t priority, mode;
     bool has_range; char range_lo[DNS_NAME_TEXT_SIZE], range_hi[DNS_NAME_TEXT_SIZE];
@@ -496,11 +522,13 @@ typedef struct { uint64_t batch_id; uint16_t view; uint32_t page; uint32_t n_ent
 typedef struct {
     uint64_t batch_id; uint16_t view; uint64_t n_entries, n_skipped; uint64_t cursor; bool cursor_valid;
     uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; bool complete;
+    uint32_t n_noname;
 } kdb_manifest_end_t;
 typedef struct {
     uint64_t batch_id; uint16_t view; uint64_t cursor; bool last;
     uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len;
     uint32_t n_entries; const uint8_t *body; uint32_t body_len;       /* for kdb_changes_entries() */
+    uint32_t n_noname;
 } kdb_changes_t;
 
 typedef struct {
@@ -514,7 +542,7 @@ typedef struct {
         kdb_inventory_end_t inventory_end; kdb_zone_result_t zone_result; kdb_batch_result_t batch_result;
         kdb_fetch_req_t fetch_req; kdb_hot_list_t hot_list; kdb_hot_ack_t hot_ack; kdb_debug_t debug;
         kdb_manifest_begin_t manifest_begin; kdb_manifest_t manifest; kdb_manifest_end_t manifest_end; kdb_changes_t changes;
-        kdb_lookup_result_t lookup_result; kdb_zone_image_t zone_image; kdb_zone_hold_t zone_hold;
+        kdb_lookup_result_t lookup_result; kdb_zone_image_t zone_image; kdb_zone_hold_t zone_hold; kdb_served_t served;
     } u;
 } kdb_msg_t;
 
@@ -548,6 +576,13 @@ typedef struct {
     uint8_t flags; kdb_str_t server_id; uint64_t req_generation; bool req_ok; kdb_str_t req_error; uint64_t req_time;   /* B11 */
     uint32_t sig_wait; kdb_str_t sig_names;      /* item C: the zones that wait for the signer (tags 12, 13); 0 / empty = absent */
 } kdb_auto_status_entry_t;
+/* 0.8: an entry of SERVED_ASK (state 0, no reason) and of SERVED (has_zone: tags 3 to 6 are there) */
+typedef struct {
+    uint8_t state; kdb_str_t reason; bool has_zone; int64_t source_id; char name[DNS_NAME_TEXT_SIZE]; bool stamped, force; uint64_t stamp_gen, stamp_time;
+} kdb_served_entry_t;
+void kdb_served_entries(const kdb_msg_t *m, kdb_iter_t *it);
+bool kdb_served_ask_next(kdb_iter_t *it, kdb_served_entry_t *out);          /* SERVED_ASK */
+bool kdb_served_next(kdb_iter_t *it, kdb_served_entry_t *out);              /* SERVED */
 void kdb_auto_status_entries(const kdb_msg_t *m, kdb_iter_t *it);
 bool kdb_auto_status_entries_next(kdb_iter_t *it, kdb_auto_status_entry_t *out);
 void kdb_config_views(const kdb_msg_t *m, kdb_iter_t *it);

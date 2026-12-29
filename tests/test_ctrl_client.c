@@ -498,7 +498,7 @@ static void call_input(void) {
     static const struct { const char *in, *err; } T[] = {
         { "", "has no request" }, { "\n", "line 1: not an object" }, { "[]", "line 1: not an object" }, { "{\"id\":\"1\"}", "\"id\" and \"op\"" }, { "{\"id\":1,\"op\":\"status\"}", "\"id\" and \"op\"" },
         { "{\"id\":\"\",\"op\":\"status\"}", "1 to 64 characters" }, { "{\"id\":\"1\",\"op\":\"stop\"}", "does not have" }, { "{\"id\":\"1\",\"op\":\"key-rotate\"}", "does not have" },
-        { "{\"id\":\"1\",\"op\":\"key-next-ack\"}", "does not have" }, { "{\"id\":\"1\",\"op\":\"enroll-confirm\"}", "does not have" }, { "{\"id\":\"1\",\"op\":\"status\",\"froce\":true}", "not known" },
+        { "{\"id\":\"1\",\"op\":\"key-next-ack\"}", "does not have" }, { "{\"id\":\"1\",\"op\":\"enroll-confirm\"}", "does not have" }, { "{\"id\":\"1\",\"op\":\"repl-head\"}", "does not have" }, { "{\"id\":\"1\",\"op\":\"status\",\"froce\":true}", "not known" },
         { "{\"id\":\"1\",\"op\":\"status\",\"zone\":\"a\"}", "does not have: zone" }, { "{\"id\":\"1\",\"op\":\"reload\",\"force\":true}", "no force from afar" },
         { "{\"id\":\"1\",\"op\":\"reload-zone\"}", "needs a \"zone\"" }, { "{\"id\":\"1\",\"op\":\"observatory\"}", "needs a \"zone\"" }, { "{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":5}", "wrong type: zone" },
         { "{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"\"}", "\"zone\" has" }, { "{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"a\",\"view\":\"\"}", "\"view\" has" },
@@ -680,6 +680,28 @@ static void call_losses(void) {
     give(&p.in, "{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"a.test\"}\n{\"id\":\"2\",\"op\":\"notify\",\"zone\":\"b.test\"}\n");
     WANT(end(&p) == 1);
     CHECK(strcmp(z("execs"), "2") == 0);         /* both ran */
+}
+
+/* A turn of the client takes 64 datagrams at most.  What it does not look at stays in the socket (the 65th was read and thrown away: a loss that nobody could explain) */
+static void none_is_thrown_away(void) {
+    static client_t cl;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t l = sizeof(a);
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && cl_connect(&cl) == CL_OK && cl_session(&cl) == CL_OK);
+    const int in = socket(AF_INET, SOCK_DGRAM, 0), out = socket(AF_INET, SOCK_DGRAM, 0), was = cl.sock;
+    CHECK(in >= 0 && out >= 0 && bind(in, (struct sockaddr *)&a, sizeof(a)) == 0 && getsockname(in, (struct sockaddr *)&a, &l) == 0 && connect(out, (struct sockaddr *)&a, sizeof(a)) == 0);
+    for (int i = 0; i < 70; i++) CHECK(send(out, "x", 1, 0) == 1);
+    CHECK(getsockname(out, (struct sockaddr *)&a, &l) == 0 && connect(in, (struct sockaddr *)&a, sizeof(a)) == 0);      /* (what the client sends goes there) */
+    cl.sock = in;
+    CHECK(cl_pump(&cl, cl_now().mono));
+    int left = 0;
+    char b[10];
+    while (recv(in, b, sizeof(b), MSG_DONTWAIT) > 0) left++;
+    CHECK(left == 6);
+    cl.sock = was;
+    close(in);
+    close(out);
+    cl_free(&cl);
 }
 
 static void lock_and_clock(void) {
@@ -872,6 +894,7 @@ int main(void) {
     RUN(call_pages);
     RUN(call_slow_reader);
     RUN(call_losses);
+    RUN(none_is_thrown_away);
     RUN(small_mtu);
     RUN(lock_and_clock);
     RUN(rotate_own_key);

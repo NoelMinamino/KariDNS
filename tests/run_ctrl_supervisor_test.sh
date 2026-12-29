@@ -55,7 +55,7 @@ for _p in $PID $(pgrep -P "$PID"); do
     [ "$_n" = $_want ] || fail "$(ps -o command= -p "$_p"): the admin socket is open $_n times, not $_want"
 done
 pass "the UDP port and the admin socket are open in the manager and in the two processes, and nowhere else (every other process of the server was looked at)"
-[ "$(procstat -f "$S" | awk 'NR > 1 && $3 ~ /^[0-9]+$/' | wc -l | tr -d ' ')" -le 14 ] && ! procstat -f "$S" "$X" | grep -q 'ctl.sock' && ! kari_has_file "$S" "$W/ex.zone" && ! kari_has_file "$S" "$W/s.conf" && ! kari_has_file "$X" "$W/ex.zone" && ! kari_has_file "$X" "$W/s.conf" \
+[ "$(procstat -f "$S" | awk 'NR > 1 && $3 ~ /^[0-9]+$/' | wc -l | tr -d ' ')" -le 16 ] && ! procstat -f "$S" "$X" | grep -q 'ctl.sock' && ! kari_has_file "$S" "$W/ex.zone" && ! kari_has_file "$S" "$W/s.conf" && ! kari_has_file "$X" "$W/ex.zone" && ! kari_has_file "$X" "$W/s.conf" \
     && pass "they have no file of the server" || fail "$(procstat -f "$S")"
 # (the file system and the inode: procstat gives a path only while the kernel has it in its name cache)
 [ "$(fstat -p "$X" | awk '$4 == "root" { print $5, $6 }')" = "$(df /var/empty | awk 'END { print $NF }') $(stat -f %i /var/empty)" ] && pass "the helper is locked into /var/empty" || fail "$(fstat -p "$X" | head -6)"

@@ -414,6 +414,8 @@ int cl_connect(client_t *cl) {
 #ifdef IPV6_DONTFRAG
     if (cl->sock >= 0 && a->family == 6) (void)setsockopt(cl->sock, IPPROTO_IPV6, IPV6_DONTFRAG, &on, sizeof(on));
 #endif
+    /* A bulk window that arrives while a chunk is hashed and written: FreeBSD gives 42 KB unasked, and refuses what is above its limit (1.8 MB as installed) instead of giving less */
+    for (int size = 1 << 20; cl->sock >= 0 && size > 1 << 16 && setsockopt(cl->sock, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) != 0; size /= 2) {}
     if (cl->sock < 0 || connect(cl->sock, (const struct sockaddr *)&ss, sl) != 0) {
         addr_text(a, t);
         cl_say("%s cannot be reached: %s", t, strerror(errno));
@@ -610,9 +612,9 @@ bool cl_pump(client_t *cl, uint64_t until) {
     until = earlier(until, ctl_conn_deadline(&cl->s.conn, mono));
     if (until <= mono) until = mono + CTL_MSEC;
     n = net_recv(cl, until, d);
-    for (int k = 0; n && k < CTL_GOV_BATCH; k++) {
+    for (int k = 1; n; k++) {
         if (d[0] == CTL_DATA) (void)ctl_session_rx(cl->c, &cl->s, cl_now().mono, &cl->p.addr, d, n);
-        n = net_recv(cl, 0, d);
+        n = k < CTL_GOV_BATCH ? net_recv(cl, 0, d) : 0;                 /* (none is taken from the socket that is not looked at) */
     }
     mono = cl_now().mono;
     for (int k = 0; k < CTL_GOV_BATCH && (n = ctl_session_tx(cl->c, &cl->s, mono, d)) > 0; k++) net_send(cl, d, n);

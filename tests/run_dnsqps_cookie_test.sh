@@ -11,7 +11,7 @@ DQ="${DNSQPS:-./dnsqps}"
 [ -x "$DQ" ] || { echo "SKIP: no $DQ"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
 PORT=$(kari_port 0 15731)
-T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_cookie.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_cookie.XXXXXX") || exit 1
 SRV=""
 cleanup() {
     set +e
