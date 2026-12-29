@@ -155,16 +155,21 @@ export function createFleet({ api, store, timers, interval = 15 }) {
       let timer = null;
       let polls = 0;
       let over = false;
+      let saving = false;                          // what has changed is on its way into the list
       const finish = () => { if (!over) { over = true; stop.abort(); on.end(); } };
       const said = async (doc) => {
         on.status(doc);
-        if (!doc.changed) return;
+        // (a stream asks with the list it was opened with, so every round of it has the same news until they are saved: they are saved once, however long that takes)
+        if (!doc.changed || saving) return;
+        saving = true;
         try {
           const servers = await keepChanged(doc.changed);
           if (servers && !signal.aborted) on.list(servers);
         } catch (e) {
           // (the next round has them again.  Another tab is at it, or the session is over: the next question tells)
           if (!signal.aborted && e.code !== 'list-changed' && e.status !== 401 && !e.otherPrincipal) on.problem(e);
+        } finally {
+          saving = false;
         }
       };
       const poll = async () => {
@@ -194,7 +199,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
           if (res.status === 401) { finish(); return; }
           if (res.ok && res.body) {
             await readEvents(res.body, (name, data) => {
-              if (signal.aborted) return;
+              if (signal.aborted || mine.signal.aborted) return;       // (what is left of a stream that was given up)
               heard();
               if (name === 'status') said(data).then(saved, leave);
               else if (name === 'problem') on.problem(new ApiProblem({ status: 0, ...data }));

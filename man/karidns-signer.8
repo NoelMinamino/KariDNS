@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -626,31 +626,32 @@ verified unless \fB\-P\fR (\fBverify no\fR).
 .IP 5. 4
 \fBCheck.\fR \fBkaricheck zone <zone> <signed file>\fR.
 .IP 6. 4
-\fBWrite.\fR \fBkaridns\-zone import \-\-signer \-\-json [\-\-reload]\fR in one
-transaction: the DNSSEC rows are brought to the file's (0.6.1: only the rows
-that differ are deleted and inserted; rows that are the same stay, with their
-ids, and are not in the change log), the SOA serial updated, \fBordername\fR /
-\fBauth\fR updated, the metadata set. If the zone changed since the export,
-nothing is written (exit status 3) and the signer starts again at once (up to 3
-times in a row, then it counts as an error). The result carries the new serial,
-the \fBearliest RRSIG expiration\fR, the id of the write and the \fBzone
+\fBWrite.\fR \fBkaridns\-zone import \-\-signer \-\-json\fR in one transaction:
+the DNSSEC rows are brought to the file's (0.6.1: only the rows that differ are
+deleted and inserted; rows that are the same stay, with their ids, and are not
+in the change log), the SOA serial updated, \fBordername\fR / \fBauth\fR
+updated, the metadata set. If the zone changed since the export, nothing is
+written (exit status 3) and the signer starts again at once (up to 3 times in a
+row, then it counts as an error). The result carries the new serial, the
+\fBearliest RRSIG expiration\fR, the id of the write and the \fBzone
 generation\fR the write left (\fBkaridns_zone_state.generation\fR, read in the
 transaction after its own writes; karidns-zone.md).
 .IP 7. 4
-\fBReload.\fR PostgreSQL: the row in \fBkaridns_reload_requests\fR is written by
-\fBimport \-\-signer \-\-reload\fR in the same transaction as the
-signatures. SQLite3: \fBsigned_serial\fR and \fBsigned_generation\fR of the
-state (step 8) are written first, because the server compares them with the
-zone, then \fBkarictl reload <zone>\fR with the signer's restricted key. A
-failed reload is a warning (the zone is signed; the server serves the old
-version until it reloads) and is repeated after 1 minute, doubling to 1 hour,
-without a new signature; until it works \fBlast_warning\fR says so (\fBthe
-server may still serve an older version of the zone: ...\fR), and a signer that
-is started again asks for these reloads at once. A zone that changed again
-between the signature and the reload is no failure: the next run signs the
-change and asks again. So is a reload the server did not confirm within its
-\fBdb\-reload\-timeout\fR (a slow disk): the server goes on with it, and
-\fBkarictl dbstatus\fR tells whether it failed after all.
+\fBReload.\fR PostgreSQL: a row in \fBkaridns_reload_requests\fR, written in one
+statement with \fBsigned_serial\fR and \fBsigned_generation\fR of the state
+(step 8) right after the import (0.7: by \fBimport \-\-signer \-\-reload\fR), so
+that no server sees the request without the state. SQLite3: \fBsigned_serial\fR
+and \fBsigned_generation\fR of the state (step 8) are written first, because the
+server compares them with the zone, then \fBkarictl reload <zone>\fR with the
+signer's restricted key. A failed reload is a warning (the zone is signed; the
+server serves the old version until it reloads) and is repeated after 1 minute,
+doubling to 1 hour, without a new signature; until it works \fBlast_warning\fR
+says so (\fBthe server may still serve an older version of the zone: ...\fR),
+and a signer that is started again asks for these reloads at once. A zone that
+changed again between the signature and the reload is no failure: the next run
+signs the change and asks again. So is a reload the server did not confirm
+within its \fBdb\-reload\-timeout\fR (a slow disk): the server goes on with it,
+and \fBkarictl dbstatus\fR tells whether it failed after all.
 .IP 8. 4
 \fBState.\fR \fBkaridns_signer_state\fR: \fBsigned_at\fR, \fBsigned_serial\fR,
 \fBsigned_generation\fR, \fBmin_expire\fR, \fBnext_due\fR, \fBattempts\fR = 0,
@@ -776,26 +777,34 @@ validating resolver must never see a changed RRset with a stale signature, so
 with \fBdatabase { signer\-wait yes; }\fR (the default; \fBkaridns(8)\fR, "The
 signer's zones") the loader \fBdoes not reload a zone with
 \fBX\-KARIDNS\-SIGNER\fB = 1 because of the change log\fR. It reloads on a
-reload request: the signer's after it has written the signatures. Until then the
-server serves the last signed version. Consequences:
+reload request, the signer's after it has written the signatures, when
+\fBkaridns_signer_state\fR says that the zone is signed; a request for a zone
+that has changed since is held (0.8), and the loader looks at the state of the
+zones that wait every \fBpoll\-interval\fR. Until then the server serves the
+last signed version. Consequences:
 .IP \(bu 2
 \fBLatency.\fR A change is served \fBdebounce\fR + the signing time + the reload
 later. The signing time of a small zone is a fraction of a second; see the
 measurements.
+.IP \(bu 2
+\fBA zone that changes faster than the server can read it\fR stays at its old,
+rightly signed version until the changes come more slowly (\fBkaridns(8)\fR,
+"The signer's zones"); a key rollover waits as long.
 .IP \(bu 2
 \fBA stopped or failing signer\fR keeps changes from being served. \fBkarictl
 dbstatus\fR shows \fBwaiting for the signer: N zone(s): ...\fR; a count that
 does not go down means the signer is not working. \fBsigner\-wait no;\fR serves
 changes at once, unsigned.
 .IP \(bu 2
-\fBNot held back:\fR a zone the server does not have yet, \fBkarictl reload\fR
-of every zone (also \fB\-force\fR) and a refused zone. In those moments an
-unsigned change can be served; the signer catches up within seconds. A
-comparison of every zone that the loader makes on its own (a gap in the change
-log, a replaced database file, a source without a change log, more one-zone
-reload requests at once than it queues) holds the zones this program's state
-says still wait, and a zone written while it runs; a body the server fetches
-later that turns out to be such a version does not replace the signed one.
+\fBNot held back:\fR a zone the server does not have yet, \fBkarictl reload
+<zone> force\fR, \fBkarictl reload \-force\fR and a refused zone. In those
+moments an unsigned change can be served; the signer catches up within
+seconds. A comparison of every zone that the loader makes on its own (a gap in
+the change log, a replaced database file, a source without a change log, more
+one-zone reload requests at once than it queues) holds the zones this program's
+state says still wait, and a zone written while it runs; a body the server
+fetches later that turns out to be such a version does not replace the signed
+one.
 .IP \(bu 2
 \fBAcross restarts\fR (a change of behaviour: before, the start of the server or
 the loader released every hold): the loader reads from this program's state
@@ -1000,9 +1009,13 @@ PostgreSQL: the signer does not wait for the servers. Look at \fBSELECT
 server_id, generation, ok, applied_at, failed_zones FROM
 karidns_server_status;\fR: every server has a \fBgeneration\fR that is not
 smaller than \fBSELECT max(generation) FROM karidns_reload_requests;\fR was
-after the signature, and does not name the zone in \fBfailed_zones\fR. A server
-that is down keeps its older \fBgeneration\fR. Count from the latest
-\fBapplied_at\fR.
+after the signature, and does not name the zone in \fBfailed_zones\fR, neither
+as failed (\fBzone: reason\fR) nor as held (\fBheld: zone\fR: it serves the
+version before still, because the zone was changed again) nor as not read yet
+(\fBpending: zone\fR). When a line ends in \fB... and N more\fR, the zone can be
+one of them: ask for it by name (\fBINSERT INTO karidns_reload_requests (zone)
+VALUES ('example.test');\fR) and look again. A server that is down keeps its
+older \fBgeneration\fR. Count from the latest \fBapplied_at\fR.
 .PP
 \fBZSK, pre-publish (RFC 7583 section 4).\fR The new key is published before it
 signs.
@@ -1118,19 +1131,19 @@ signatures of the KSK; so until that run every active key goes on signing every
 RRset, also a new one; it is one of the next runs then (a change, or the one
 before the signatures expire). The time is counted from the reload that brought
 this DNSKEY RRset to the server (SQLite3), or from the moment
-\fBkaridns_server_status\fR shows the reload applied by every server that has a
-row there (PostgreSQL; \fBlast_warning\fR names the servers it waits for: delete
-the row of a server that is gone). The signer remembers it only while it runs:
-started again, it counts from its next reload of the zone, so with restarts
-between any two runs, or where no server ever confirms a reload, that run never
-comes, and the KSKs go on signing everything (larger answers, a valid zone). A
-ZSK that is stopped and activated again, or a CSK that gets a ZSK of its own
-algorithm, has the same effect. The signer does not know when the secondaries
-have the zone, and on PostgreSQL it looks at \fBkaridns_server_status\fR every 5
-seconds: a refusal that it sees there counts until the zone is signed again, but
-one that the report of the next reload replaces within these seconds is not
-seen. Do not lower the TTL of the DNSKEY RRset together with adding a ZSK, but
-at least the old TTL before it.
+\fBkaridns_server_status\fR has shown the reload applied by every server that
+has a row there for 5 seconds (PostgreSQL; \fBlast_warning\fR names the servers
+it waits for: delete the row of a server that is gone). The signer remembers it
+only while it runs: started again, it counts from its next reload of the zone,
+so with restarts between any two runs, or where no server ever confirms a
+reload, that run never comes, and the KSKs go on signing everything (larger
+answers, a valid zone). A ZSK that is stopped and activated again, or a CSK that
+gets a ZSK of its own algorithm, has the same effect. The signer does not know
+when the secondaries have the zone, and on PostgreSQL it looks at
+\fBkaridns_server_status\fR every 5 seconds: a refusal that it sees there counts
+until the zone is signed again, but one that the report of the next reload
+replaces within these seconds is not seen. Do not lower the TTL of the DNSKEY
+RRset together with adding a ZSK, but at least the old TTL before it.
 .SH LIMITS
 .IP \(bu 2
 \fBSigning a big zone again is not always cheaper than the first time\fR; the

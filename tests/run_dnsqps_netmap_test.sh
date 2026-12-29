@@ -19,7 +19,7 @@ skip() {
 [ -c /dev/netmap ] || kldload netmap >/dev/null 2>&1
 [ -c /dev/netmap ] || skip "no /dev/netmap (kldload netmap failed)"
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_nm.XXXXXX")
+T=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_nm.XXXXXX") || exit 1
 REFL=""
 FAILED=0
 cleanup() {

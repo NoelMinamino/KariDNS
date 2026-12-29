@@ -30,7 +30,7 @@ export function exportArgv(cfg, zone, outFile) {
 
 // import --signer; --reload only on PostgreSQL (the reload request is committed with the data); SQLite3 has no request table: karictl does it
 export function importArgv(cfg, zone, file) {
-  return ['import', '--signer', '--json', ...dbArgs(cfg), ...(cfg.database === 'pg' ? ['--reload'] : []), canonicalZone(zone), file];
+  return ['import', '--signer', '--json', ...dbArgs(cfg), canonicalZone(zone), file];
 }
 
 export function checkArgv(zone, file) {

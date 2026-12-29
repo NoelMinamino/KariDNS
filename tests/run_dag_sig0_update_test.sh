@@ -25,7 +25,7 @@ if ! command -v openssl >/dev/null 2>&1; then
     exit 1
 fi
 
-TEST_TMPDIR=$(mktemp -d /tmp/dag_sig0_test_XXXXXX 2>/dev/null || mktemp -d -t 'dag_sig0_test')
+TEST_TMPDIR=$(mktemp -d /tmp/dag_sig0_test_XXXXXX 2>/dev/null || mktemp -d -t 'dag_sig0_test') || exit 1
 cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     rm -rf "$TEST_TMPDIR"

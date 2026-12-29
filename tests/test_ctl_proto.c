@@ -955,6 +955,33 @@ static void enroll_approved(void) {
     w_end();
 }
 
+/* The requests of an enrollment session have the budget of a peer (12.4a: 50 a second, burst 100): what is above it is BUSY, and not looked at */
+static void enroll_call_budget(void) {
+    bool more;
+    w_begin();
+    w_client_t *k = w_client(0);
+    CHECK(ctl_resp_enroll(W.r, W.now, "p", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_OK);
+    enroll_with(k);
+    CHECK(w_handshake(k) && k->s.enroll);
+    unsigned denied = 0, busy = 0;
+    const uint64_t t0 = W.now.mono;
+    for (int i = 0; i < 400; i++) {
+        const uint16_t st = w_call(k, CTL_OP_STATUS, NULL, 0);
+        denied += st == CTL_ST_DENIED;
+        busy += st == CTL_ST_BUSY;
+    }
+    const uint64_t most = 100 + 50 * (W.now.mono - t0) / CTL_SEC + 1;
+    CHECK(denied + busy == 400 && busy > 0 && denied >= 100 && denied <= most);
+    if (denied > most) printf("  %u of 400 requests were looked at in %llu ms, at most %llu may be\n", denied, (unsigned long long)((W.now.mono - t0) / CTL_MSEC), (unsigned long long)most);
+    w_run(2 * CTL_SEC);                                                  /* and the enrollment goes on when it asks at a normal pace */
+    const uint32_t st = confirm(k);
+    CHECK(answer_of(k, st, &more) == CTL_ST_IN_PROGRESS && more && W.r->win.confirmed);
+    CHECK(ctl_resp_approve(W.r, W.now, "p", k->key.h) == CTL_OK);
+    w_run(50 * CTL_MSEC);
+    CHECK(answer_of(k, st, &more) == CTL_ST_OK && !more);
+    w_end();
+}
+
 static void enroll_rejected(void) {
     bool more;
     static w_dgram_t g[8];
@@ -1677,6 +1704,7 @@ static void state_machines(void) {
     RUN(hs_forged_answers);
     RUN(hs_restart);
     RUN(enroll_approved);
+    RUN(enroll_call_budget);
     RUN(enroll_rejected);
     RUN(enroll_two_keys);
     RUN(enroll_late_second_key);

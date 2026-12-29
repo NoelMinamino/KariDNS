@@ -18,7 +18,7 @@ DAG="$ROOT/dag"
 [ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
 
 PORT=$(kari_port 0 15853)
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-rdcanon.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-rdcanon.XXXXXX") || exit 1
 chmod 755 "$W" # readable after the privilege drop when run as root
 USER_OPT=""
 if [ "$(id -u)" = "0" ]; then

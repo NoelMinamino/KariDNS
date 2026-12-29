@@ -26,7 +26,7 @@ skip() {
 }
 for t in dnssec-signzone dnssec-keygen dnssec-verify openssl perl; do command -v $t >/dev/null 2>&1 || skip "$t not installed"; done
 HERE=$(cd "$(dirname "$0")" && pwd)
-TMP=$(mktemp -d /tmp/kz_dnskey_bind.XXXXXX)
+TMP=$(mktemp -d /tmp/kz_dnskey_bind.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 129' HUP
 cd "$TMP" || exit 1

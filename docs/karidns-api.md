@@ -324,7 +324,7 @@ Paths are `/datasets/{ds}/zones/{zone}/...`. Any principal with a grant on the z
 | | |
 |---|---|
 | `GET /audit` | newest first. `?zone=`, `?principal=ID`, `?change_set=`, `?table=`, `?since=`, `?until=` (ISO 8601). `{audit:[{id, at, source, principal_id, principal, db_role, change_set, schema, table, op (I U D), zone, row_id, before, after}]}`. A global master reads all; a domain master the rows of its zones (data rows and the grants made on them; the query asks for those zones only, so `next_cursor` always names a row the principal sees); others none (an empty page at once, `next_cursor` null). Secrets are `"<redacted>"` in the log itself. A `before` or `after` of more than 16384 characters is not sent: `{"cut": <its length>}` stands in its place (the database has it). `source` is `audit` (PostgreSQL), or `zone` / `auth` (SQLite3: the two files) |
-| `GET /servers` | PostgreSQL: per dataset and server the generation applied, whether every zone loaded, and the zones that did not (lines filtered to the zones the principal has a grant on). SQLite3: empty, with a note (ask the server with `karictl status`) |
+| `GET /servers` | PostgreSQL: per dataset and server the generation applied, `state` (0.8: `ok`; `held`: nothing failed, but a zone waits for `karidns-signer`, and the server serves the version before; `pending`: nothing failed, but the server has not read a zone yet; `failed`), `ok` (false for `held` and `pending` too), and the zones that did not load (`failed_zones`, lines `zone: reason`), wait (`held_zones`) or are not read yet (`pending_zones`), filtered to the zones the principal has a grant on. SQLite3: empty, with a note (ask the server with `karictl status`) |
 
 ### Webhooks
 

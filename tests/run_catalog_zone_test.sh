@@ -14,7 +14,7 @@ echo "[*] Building required binaries (karidns, karictl, dag, karicheck)..."
 [ -x "$BIN_DIR/karidns" ] && [ -x "$BIN_DIR/karictl" ] && [ -x "$BIN_DIR/dag" ] && [ -x "$BIN_DIR/karicheck" ] || kari_make -C "$BIN_DIR" karidns karictl dag karicheck
 
 # Setup workspace (readable by "nobody", which the server drops to)
-TEST_DIR_ABS=$(mktemp -d "${TMPDIR:-/tmp}/karidns-catalog.XXXXXX")
+TEST_DIR_ABS=$(mktemp -d "${TMPDIR:-/tmp}/karidns-catalog.XXXXXX") || exit 1
 chmod 755 "$TEST_DIR_ABS"
 cd "$TEST_DIR_ABS"
 

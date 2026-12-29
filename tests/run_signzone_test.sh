@@ -13,7 +13,7 @@ case $SZ in /*) ;; *) SZ=$(pwd)/$SZ ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 KC=${KARICHECK:-$ROOT/karicheck}
-TMP=$(mktemp -d /tmp/kz_cli.XXXXXX)
+TMP=$(mktemp -d /tmp/kz_cli.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 129' HUP
 FAILED=0
@@ -185,7 +185,7 @@ run kg9 "$SZ" keygen -K kgl -S $pl; expect "keygen -S: a zone name of 229 octets
 [ "$(ls -A kgl | wc -l | tr -d ' ')" = 4 ] && grep -q '^Successor: ' kgl/$pl.private && pass "keygen -S: the key before with a long name is updated" || fail "keygen -S: $(ls -A kgl)"
 # the key before is another user's, and the group may write it: the file goes to the user who runs keygen (as BIND does), the group and the mode stay
 if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
-    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX); po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chgrp $(id -gn nobody) $kgo/*; chmod 660 $kgo/$po.private
+    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX) || exit 1; po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chgrp $(id -gn nobody) $kgo/*; chmod 660 $kgo/$po.private
     if su -m nobody -c "test -x '$SZ' && cd $kgo" 2>/dev/null; then
         su -m nobody -c "cd $kgo && '$SZ' keygen -K . -S $po" > kg10 2>&1; echo $? > kg10.rc; expect "keygen -S: the key before is another user's" 0 kg10 "it is now that of the user who runs"
         ls -l $kgo/$po.private | grep -q "^-rw-rw----.* nobody " && grep -q '^Successor: ' $kgo/$po.private && pass "keygen -S: the group and the mode stay" || fail "keygen -S: $(ls -l $kgo)"
@@ -197,7 +197,7 @@ p4=$("$SZ" keygen -a 15 -K kgl -A now -I +60d -D +90d example.com 2>/dev/null); 
 run kg11 "$SZ" keygen -K kgl -S $p4; expect "keygen -S: the key before has mode 0400" 0 kg11 '^Kexample'
 [ "$(ls -l kgl/$p4.private | cut -c1-10)" = -r-------- ] && grep -q '^Successor: ' kgl/$p4.private && pass "keygen -S: it is updated and keeps mode 0400" || fail "keygen -S: $(ls -l kgl/$p4.private)"
 if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
-    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX); po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chmod 644 $kgo/$po.private; cp $kgo/$po.private kgo.before
+    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX) || exit 1; po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chmod 644 $kgo/$po.private; cp $kgo/$po.private kgo.before
     if su -m nobody -c "test -x '$SZ' && cd $kgo" 2>/dev/null; then
         su -m nobody -c "cd $kgo && '$SZ' keygen -K . -S $po" > kg12 2>&1; echo $? > kg12.rc; expect "keygen -S: the key before is another user's and may not be written" 1 kg12 "failed to update predecessor"
         cmp -s kgo.before $kgo/$po.private && [ "$(ls -A $kgo | wc -l | tr -d ' ')" = 2 ] && pass "keygen -S: it is as it was, and no new key is left" || fail "keygen -S: $(ls -lA $kgo)"
