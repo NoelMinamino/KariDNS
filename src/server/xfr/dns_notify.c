@@ -37,7 +37,7 @@
 
 /* NOTIFY is not sent per UPDATE: the zone is marked (zone_notify_request()) and the control thread, woken here, sends one NOTIFY round for all
  * the marks at its next tick (one-second tick), so several UPDATEs inside a tick give one NOTIFY (BIND waits a little before it notifies, too). */
-static void notify_wake(void) {
+void notify_wake(void) {
   int kq = atomic_load_explicit(&g_control_kq, memory_order_acquire);
   if (kq != -1) {
     struct kevent ev;
