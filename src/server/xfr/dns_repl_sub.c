@@ -112,7 +112,7 @@ void repl_sub_prepare(void) {
 
 /* ---- the zones and the feeds.  Of the thread, as everything below ---- */
 
-/* What is known of the entry that is served for a zone, and of its version.  It is true of that entry only: know() gives nothing of it for another one, and know_set() is the one place that writes it */
+/* What is known of the entry that is served for a zone, and of its version.  It is true of that entry only: know() gives nothing of it for another one, and know_put() is the one place that writes it */
 typedef struct {
   uint64_t of;                             /* zone_db_entry_t.id; 0: none */
   uint32_t copy_ok;                        /* not stored: when the version of the copy was the confirmed one for the last time */
@@ -142,7 +142,7 @@ typedef struct zone {
   uint8_t wait, tries;
   bool hashed;                             /* it is in the slots of Z */
   bool dead;                               /* it is not served any more, and only here because it waits or because of its need */
-  const know_t k;                          /* (const: the compiler lets nothing but know_set() write it) */
+  const know_t k;                          /* (const: the compiler lets nothing but know_put() write it) */
   char name[];                             /* absolute, lower case */
 } zone_t;
 
@@ -393,10 +393,12 @@ static void zone_reap(zone_t *z) {
 static uint64_t moment(void) { return ++T.moment; }
 
 static know_t know(const zone_t *z, const zone_db_entry_t *e) { return e && z->k.of == e->id ? z->k : (know_t){ .of = e ? e->id : 0 }; }
-static void know_set(zone_t *z, know_t k) {
+static void know_put(zone_t *z, know_t k) {
   T.unread += (size_t)k.unread - (size_t)z->k.unread;
   memcpy((void *)(uintptr_t)&z->k, &k, sizeof(k));
 }
+/* Only zone_link() and zone_drop() let it be about another entry: a reload can bring one at any moment, and zones_sync() finds that by comparing the two.  What was found out about the other one here is thrown away */
+static void know_set(zone_t *z, know_t k) { if (k.of == z->k.of) know_put(z, k); }
 static void know_ok(zone_t *z, know_t k, bool ok) {
   k.ok = ok;
   know_set(z, k);
@@ -418,7 +420,9 @@ static void zone_link(zone_t *z, unsigned owner) {
   if (owner == NOBODY) z->over = moment();
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
-  know_ok(z, know(z, e), false);
+  know_t k = know(z, e);
+  k.ok = false;
+  know_put(z, k);
   if (e) entry_is(e, s->now ? REPLICA_IS_OLD : REPLICA_IS_UNKNOWN);      /* (sub_match() follows a manifest) */
   if (e && owner != NOBODY) replica_entry_feed(e, s->feed);
   else if (e && !atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_relaxed)) replica_entry_feed(e, NULL);
@@ -437,7 +441,7 @@ static void zone_unlink(zone_t *z) {
 
 static void zone_drop(zone_t *z) {
   zone_unlink(z);
-  know_set(z, (know_t){ 0 });
+  know_put(z, (know_t){ 0 });
   zone_reap(z);
 }
 

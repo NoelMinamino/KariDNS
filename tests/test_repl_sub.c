@@ -85,8 +85,15 @@ static int t_commit(void) { T_WRITE(int, xfr_store_replica_commit()); }
 /* the change of a snapshot that has to wait, as when a reload began a moment ago; and what happens while the settings of a zone are read */
 static _Atomic bool t_wait;
 static _Atomic unsigned t_waited;
-static int t_apply(const replica_change_t *c) { return atomic_load(&t_wait) ? (atomic_fetch_add(&t_waited, 1), 1) : snapshot_apply_replicas(c); }
 static void (*_Atomic t_meanwhile)(void);
+static void (*_Atomic t_applied)(void);          /* directly after a change of the snapshot */
+static int t_apply(const replica_change_t *c) {
+    if (atomic_load(&t_wait)) return atomic_fetch_add(&t_waited, 1), 1;
+    const int r = snapshot_apply_replicas(c);
+    void (*const f)(void) = r == 0 ? atomic_exchange(&t_applied, NULL) : NULL;
+    if (f) f();
+    return r;
+}
 static zone_ext_shared_t *t_parse(const char *text, size_t len, char *err, size_t errlen) {
     void (*const f)(void) = atomic_exchange(&t_meanwhile, NULL);
     if (f) f();
@@ -1485,6 +1492,13 @@ static bool zone_feed_is(const char *zone, const char *feed) {
     return is;
 }
 static void without_other(void) { conf(HCONF); }
+#define Z4 "zone \"h%d.test\" { type master; file \"%s\"; allow-query { 192.0.2.0/24; }; };\n"
+static const char *g_between;
+static void block_between(void) {
+    reload(HCONF Z4, 1, g_between);
+    reload(HCONF);
+    look_on();
+}
 static void held_over(void) {
     char path[200];
     t_template(path, sizeof(path), "repl_sub_held");
@@ -1492,7 +1506,6 @@ static void held_over(void) {
     const char *const text = "$TTL 300\n@ IN SOA ns h 77 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
     CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && close(fd) == 0);
     for (int i = 0; i < U[0].n; i++) U[0].z[i].in = false;
-    #define Z4 "zone \"h%d.test\" { type master; file \"%s\"; allow-query { 192.0.2.0/24; }; };\n"
     conf(HCONF Z4 Z4 Z4, 1, path, 2, path, 3, path);
     csub_t *s = NULL;
     UNTIL(D.nsub == 1 && (s = sub_named("db")));
@@ -1573,6 +1586,15 @@ static void held_over(void) {
         UNTIL(served("h1.test.", 80));
         CHECK(asks("h1.test.", "198.51.100.5") && zone_feed_is("h1.test.", "db"));
     }
+    /* ... and both while the thread is at work, between the change of the snapshot and its own table */
+    g_between = path;
+    has(&U[0], "new.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    atomic_store(&t_applied, block_between);
+    root(s);
+    UNTIL(served("new.test.", 1) && atomic_load(&t_applied) == NULL);
+    UNTIL(served("h1.test.", 80));
+    has_not(&U[0], "new.test.");
     /* ... and the feed goes in the same moment: what was known of its zone is not taken for the content of the other entry when the feed is back */
     reload(RC "replicate \"db\" { " UP " };\nreplicate \"other\" { " UP " };\n" Z4, 1, path);
     reload(RC "replicate \"other\" { " UP " };\n");

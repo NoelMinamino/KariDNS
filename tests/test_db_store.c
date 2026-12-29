@@ -13309,9 +13309,15 @@ static uint64_t rl_key(void) {
     }
     return key;
 }
+/* (the moment between the write of the record and the install into the entry is made longer, or the loads hit it once in some 100,000 versions) */
+static void rl_window(int where, const char *view, const char *name) {
+    (void)view;
+    if (where == 3 && strcmp(name, "rl.test.") == 0) usleep((useconds_t)(mono_ms() * 7919 % 3000));
+}
 static void rl_race(void) {
     rl_t l;
     memset(&l, 0, sizeof(l));
+    atomic_store(&dbreg_test_commit_window_hook, rl_window);
     atomic_store(&g_rf_any, 0);
     zone_published_hook(rf_told);
     const int64_t s = kc_new("rl.test.", 1);
@@ -13339,23 +13345,94 @@ static void rl_race(void) {
         CHECK_MSG(in, "version %u: %s", v, kc_recstr("rl.test."));
         /* as the thread of the feeds does it: it looks after each notice, and not without one.  A notice can come before the registry has the new key; then another one follows */
         uint64_t seen = was;
+        unsigned told = 0;
+        const int64_t t0 = mono_ms();
         for (int w = 0; w < 400 && seen == was; w++) {
-            if (atomic_exchange(&g_rf_any, 0)) seen = rl_key();
+            const int n = atomic_exchange(&g_rf_any, 0);
+            told += (unsigned)n;
+            if (n) seen = rl_key();
             else kc_poll(5);
         }
+        const int64_t t1 = mono_ms();
         const uint64_t is = rl_key();
         CHECK_MSG(was && is && is != was, "version %u: the feeds see no other one (%llx, %llx)", v, (unsigned long long)was, (unsigned long long)is);
-        missed += seen != is;
+        if (seen != is) {                                                /* which of the two is it: no notice after the change, or a look between two versions? */
+            const uint64_t first = seen;
+            const unsigned before = told;
+            int64_t late = -1;
+            for (int w = 0; w < 1000 && seen != is; w++) {
+                const int n = atomic_exchange(&g_rf_any, 0);
+                told += (unsigned)n;
+                if (n) seen = rl_key();
+                else kc_poll(5);
+                if (seen == is) late = mono_ms() - t1;
+            }
+            printf("    version %u: was %llx, after %u notice(s) and %lld ms seen %llx, is %llx; then %u more notice(s), %s after %lld ms\n", v, (unsigned long long)was, before, (long long)(t1 - t0),
+                   (unsigned long long)first, (unsigned long long)is, told - before, seen == is ? "heard" : "NOT HEARD", (long long)(late < 0 ? mono_ms() - t1 : late));
+            missed += seen != is;
+        }
     }
     atomic_store(&l.stop, true);
     pthread_join(l.th, NULL);
     zone_published_hook(NULL);
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
     printf("    came into memory %u times, 119 versions, %d of them not heard of\n", atomic_load(&l.came), missed);
     CHECK_MSG(missed == 0 && atomic_load(&l.came) > quiet + 119, "%d new version(s) that the feeds did not hear of; %u loads meanwhile", missed, atomic_load(&l.came) - quiet);
 }
 
+/* The same moment by moment: the body goes to the store alone, because the zone is not in memory; a query has brought the old version in by then, so the entry has to get the new one too; and the zone leaves memory
+ * again before that.  What the entry gets is no other version any more than what the record says already, and the feeds hear of it all the same */
+static _Atomic int g_rw_step;
+static void rw_window(int where, const char *view, const char *name) {
+    if (strcmp(name, "rw.test.") != 0) return;
+    if (where == 2 && atomic_load(&g_rw_step) == 0) {                      /* directly before the write */
+        db_store_attach_zone(view, name);
+        for (int i = 0; i < 20000 && !in_memory(name); i++) usleep(1000);
+        if (in_memory(name)) atomic_store(&g_rw_step, 1);
+    } else if (where == 3 && atomic_load(&g_rw_step) == 1) {               /* the record is written, and the old version was seen in memory */
+        for (int i = 0; i < 20000 && in_memory(name); i++) {
+            zone_retire_process(true);
+            if (!dbreg_test_evict(view, name)) usleep(1000);
+        }
+        if (!in_memory(name)) atomic_store(&g_rw_step, 2);
+    }
+}
+static void rw_case(void) {
+    zone_ext_shared_t *sh = NULL;
+    uint64_t was = 0, is = 0, seen;
+    zone_published_hook(rf_told);
+    const int64_t s = kc_new("rw.test.", 1);
+    for (int w = 0; w < 200; w++) kc_poll(5);                              /* (the notice of the first version) */
+    CHECK(g_repl_db_ops.one("default", "rw.test.", &was, &sh) == 1);
+    if (sh) zone_ext_shared_unref(sh);
+    seen = was;
+    atomic_store(&g_rf_any, 0);
+    atomic_store(&g_rw_step, 0);
+    atomic_store(&dbreg_test_commit_window_hook, rw_window);
+    kc_pri("rw.test.", s, 2);
+    kc_req_t *const r = kc_want("rw.test.", 10000);
+    CHECK(r != NULL);
+    kc_send_pri(r, s, 2);
+    CHECK_MSG(kw_stored("rw.test.", 2, 10000), "%s", kc_recstr("rw.test."));
+    for (int w = 0; w < 600 && seen == was; w++) {                         /* as the thread of the feeds: it looks after each notice */
+        kc_poll(5);
+        if (!atomic_exchange(&g_rf_any, 0)) continue;
+        sh = NULL;
+        if (g_repl_db_ops.one("default", "rw.test.", &is, &sh) == 1) seen = is;
+        if (sh) zone_ext_shared_unref(sh);
+    }
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
+    zone_published_hook(NULL);
+    sh = NULL;
+    CHECK(g_repl_db_ops.one("default", "rw.test.", &is, &sh) == 1);
+    if (sh) zone_ext_shared_unref(sh);
+    CHECK_MSG(atomic_load(&g_rw_step) == 2, "the moments did not come: %d", atomic_load(&g_rw_step));
+    CHECK_MSG(is != was && seen == is, "a new version that the feeds did not hear of: was %llx, seen %llx, is %llx", (unsigned long long)was, (unsigned long long)seen, (unsigned long long)is);
+}
+
 static void kc_cases(void) {
     store_zone_t z;
+    if (kc_case("change-between", "a zone comes into memory before the write of its new version and leaves it after that: the feeds hear of the version")) rw_case();
     if (kc_case("load-and-change", "queries bring a zone into memory while the database gives it new versions: the feeds hear of each version, and not of a zone that only came into memory")) rl_race();
     if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
         char zn[64];
