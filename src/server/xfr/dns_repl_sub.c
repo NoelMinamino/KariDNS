@@ -1954,7 +1954,6 @@ static void status_of(const sub_t *s, repl_status_t *o) {
   }
   if (w->away) why_add(o, "%s%s has no version at the upstream", o->why[0] ? "; " : "", w->gone);
   if (w->away_expires) why_add(o, " and expires %s", utc(w->away_expires, t));
-  for (char *p = o->why; *p; p++) if (*p < 0x20 || *p > 0x7e) *p = '?';      /* (the text of LINK is what karidns-ctrl says) */
 }
 
 static void status_look(void) {

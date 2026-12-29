@@ -220,6 +220,7 @@ static void put_out(const uint8_t *p, size_t n) {
     }
 }
 #define FRAME(...) do { uint8_t f_[CTL_KCA_MAX]; put_out(f_, __VA_ARGS__); } while (0)
+static char t_file[200];
 static void hello(void) {
     g_ended = false;
     hands();
@@ -1048,7 +1049,6 @@ static void changes(void) {
 
 /* The most zones that the server takes: a list that leads above that is not used, and costs no more memory than there is room for; what is in force goes on in every view, and a name that found no room
  * comes when there is some */
-static char t_file[200];
 static void zone_file(void) {                    /* a zone for a zone { } that is held over */
     const char *const text = "$TTL 300\n@ IN SOA ns h 77 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
     t_template(t_file, sizeof(t_file), "repl_sub_zone");
@@ -1240,6 +1240,14 @@ static bool content_is(const char *zone, const uint8_t *id) {
     xfr_entry_release(e);
     return same;
 }
+/* Who holds the version that is served */
+static int refs_of(const char *zone) {
+    rcu_aux_read_lock();
+    const zone_version_t *const v = atomic_load(&snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone)->rcu.active);
+    const int n = v ? (int)atomic_load(&v->xfr_refs) : -1;
+    rcu_aux_read_unlock();
+    return n;
+}
 /* A new version of a.test, and its need waits; its place in the needs is 0 */
 static uint32_t g_a = 200;
 static void a_wanted(csub_t *s, unsigned records) {
@@ -1296,6 +1304,7 @@ static void differences(void) {
         CHECK(!one || D.done[M[i].done] == done + 1);
         CHECK(D.done[CTL_KCA_WRONG] + D.done[CTL_KCA_MISFIT] + D.done[CTL_KCA_REFUSED] + D.done[CTL_KCA_LATER] == all + 1);
         CHECK(content_is("a.test.", was) && ctl_is_zero(s->want[0].has, 48) && memcmp(s->want[0].id, uz(&U[0], "a.test.")->id, 48) == 0);
+        UNTIL(refs_of("a.test.") == 0);          /* (nobody has forgotten to let go of it) */
         const unsigned diffs = g_diffs;
         UNTIL(served("a.test.", g_a));
         CHECK(g_diffs == diffs && content_is("a.test.", uz(&U[0], "a.test.")->id));
@@ -1318,13 +1327,16 @@ static void differences(void) {
     UNTIL(served("a.test.", g_a));
     g_diff = DIFF;
     /* a rule of this server refuses what comes out */
-    conf("options { max-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    conf("options { max-zone-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
     go(60);
     s = sub_named("one");
-    const unsigned refused = D.done[CTL_KCA_REFUSED];
+    const unsigned refused = D.done[CTL_KCA_REFUSED], before = g_diffs;
     a_wanted(s, 40);
+    wrong = D.done[CTL_KCA_WRONG];
     CHECK(serve_one(s));
     UNTIL(D.done[CTL_KCA_REFUSED] == refused + 1);
+    CHECK(g_diffs == before + 1 && D.done[CTL_KCA_WRONG] == wrong);
+    UNTIL(refs_of("a.test.") == 0);
     unsigned needs = D.needs;
     go(200);
     CHECK(D.needs == needs && served("a.test.", g_a - 1));
@@ -1347,15 +1359,25 @@ static void differences(void) {
     printf("    (%d allocations)\n", n - 1);
     CHECK(n > 5);
     /* the zone goes to the configuration while the difference is on its way, and comes back without the version that it starts from */
-    a_wanted(s, 5);
+    a_wanted(s, 40);
+    const want_t w = s->want[0];
+    static buf_t d;
+    CHECK(diff_for(&w, &d));
+    s->nwant = 0;
+    g_zone.kind = CTL_KCA_KRD1;
+    begin(s, &w, CTL_KCA_ZONE, w.id);
+    g_zone.kind = CTL_KCA_WHOLE;
+    const uint64_t token = s->token;
+    data(token, d.p, d.n);
     conf(RC "replicate \"one\" { " UP " };\nzone \"a.test\" { type master; };");
     UNTIL(zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
-    go(60);
-    const unsigned later = D.done[CTL_KCA_LATER];
+    go(100);
+    const unsigned later = D.done[CTL_KCA_LATER], misfit = D.done[CTL_KCA_MISFIT];
     s = sub_named("one");
-    if (s->nwant) CHECK(serve_one(s));
+    CHECK(s->token == token);
+    end(token, CTL_KCA_OK);
     UNTIL(!s->token);
-    CHECK(D.done[CTL_KCA_LATER] >= later && zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
+    CHECK(D.done[CTL_KCA_LATER] == later + 1 && D.done[CTL_KCA_MISFIT] == misfit && zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
     conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
     UNTIL(served("a.test.", g_a));
     CHECK(content_is("a.test.", uz(&U[0], "a.test.")->id));
@@ -1825,7 +1847,13 @@ static void status(void) {
     has(&U[0], "s1.test.", 2, 1, NULL);
     manifest(&U[0]);
     root(s);
-    UNTIL(served("s1.test.", 2));
+    UNTIL(served("s1.test.", 2) && in_force(s));
+    g_zone.age = 0;                              /* (a younger one, which came later) */
+    has(&U[0], "s3.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("s3.test.", 1) && in_force(s));
+    g_zone.age = 5000;
     UNTIL(status_is("one", REPL_ST_OK, "") && strcmp(g_st.first, "s1.test.") == 0 && about(g_st.expires, time(NULL) - 5000 + 86400 - 30));
     /* the clock of the wall goes on by a day */
     atomic_store(&t_moved, 2000);
@@ -1848,6 +1876,12 @@ static void status(void) {
     for (time_t at = end - 30; at < end + 60; at++) date = date || strstr(g_st.why, utc(at, t));
     CHECK(date && g_st.unavailable == 1 && served("s1.test.", 2) && zonestatus_has("s1.test.", "Upstream: it names the zone and has no version of it now"));
     UNTIL(logged("(ctrl.feed.down) zones that are served from feeds of other servers have no version at the upstream any more; they stay until they expire: 1, for example s1.test. of feed 'one' (view '" VIEW "')") == 1);
+    has_not(&U[0], "s3.test.");                  /* (another list, and it is still so: that is said once) */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    go(100);
+    CHECK(logged("have no version at the upstream any more; they stay until they expire") == 1);
     uz(&U[0], "s1.test.")->there = true;
     /* something else has the name */
     has(&U[0], "own.test.", 7, 1, NULL);
@@ -1861,8 +1895,14 @@ static void status(void) {
     conf("options { max-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
     has(&U[0], "s2.test.", 2, 40, NULL);
     manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "s2.test.";
     root(s);
     UNTIL(in_force(s));
+    STATUS(REPL_ST_BEHIND, "s2.test. has not come yet");
+    go(200);
+    g_mode = SERVE;
+    g_only = NULL;
     STATUS(REPL_ST_BEHIND, "a rule of this server refuses s2.test.");
     conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
     UNTIL(served("s2.test.", 2));
@@ -1876,12 +1916,12 @@ static void status(void) {
     g_mode = SERVE;
     UNTIL(served("s2.test.", 3));
     /* nobody confirms it: karidns-ctrl says so, or the time does */
-    FRAME(ctl_kca_put_link(f_, s->num, 0, 0, "no answer\x01\n"));
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 0, "no answer"));
     fresh(s);
     go(100);
     CHECK(status_is("one", REPL_ST_OK, ""));     /* (not at once) */
     STATUS(REPL_ST_STALE, "not confirmed since 20");
-    CHECK(strstr(g_st.why, " UTC, nothing comes from 'ns1': no answer??") && strcmp(g_st.upstream, "ns1") == 0);
+    CHECK(strstr(g_st.why, " UTC, nothing comes from 'ns1': no answer") && strcmp(g_st.upstream, "ns1") == 0 && zonestatus_has("s2.test.", "no answer"));
     FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
     fresh(s);
     STATUS(REPL_ST_OK, "");
@@ -1894,6 +1934,17 @@ static void status(void) {
     CHECK(g_st.age > REPL_SUB_STALE_S);
     fresh(s);
     STATUS(REPL_ST_OK, "");
+    /* a zone { } goes, and is held over until the feed has said again that it does not have it */
+    g_age = CTL_AGE_NONE;
+    zone_file();
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };\nzone \"h.test\" { type master; file \"%s\"; };", t_file);
+    go(200);
+    CHECK(status_is("one", REPL_ST_OK, "") && g_st.held == 0);
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(status_is("one", REPL_ST_OK, "") && g_st.held == 1);
+    fresh(s);
+    UNTIL(status_is("one", REPL_ST_OK, "") && g_st.held == 0);
+    unlink(t_file);
     has_not(&U[0], "s1.test.");
     has_not(&U[0], "s2.test.");
     uz(&U[0], "lost.test.")->in = false;
