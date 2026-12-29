@@ -85,12 +85,11 @@ X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls can
 
 /* ---- the remote control channel ---- */
 X (CTRL_ALERT, "ctrl.alert", "C", 1, "CTRL", "an enrollment code was used with a second or a wrong key, or it could not be stored that a peer is out")
-X (CTRL_FEED_DOWN, "ctrl.feed.down", "W", 1, "CTRL", "nothing comes from an upstream of a feed that this server takes (replicate); the zones stay until they expire")
+X (CTRL_FEED_DOWN, "ctrl.feed.down", "W", 2, "CTRL", "nothing comes from an upstream of a feed that this server takes (replicate), or it has no version of zones that are served here; they stay until they expire")
 X (CTRL_FEED_INCOMPLETE, "ctrl.feed.incomplete", "W", 3, "CTRL", "a feed (publish-feed) has no complete set of zones; the servers that take it keep what they have")
 X (CTRL_FEED_REFUSED, "ctrl.feed.refused", "W", 2, "CTRL", "zones of a feed of another server are not taken: a rule of this server is against it, or something else has the name")
 X (CTRL_FEED_ROOM, "ctrl.feed.room", "E", 2, "CTRL", "no memory, or more than 1,000,000 zones, for what the feeds of other servers have; their zones stay as they are")
 X (CTRL_FEED_SERIAL, "ctrl.feed.serial", "W", 1, "CTRL", "zones of a feed of another server changed without a greater serial, so the secondaries of this server do not see that")
-X (CTRL_FEED_UNAVAILABLE, "ctrl.feed.unavailable", "W", 1, "CTRL", "the upstream of a feed names zones that this server serves, and has no version of them any more; they stay until they expire")
 X (CTRL_FEED_WRONG, "ctrl.feed.wrong", "W", 1, "CTRL", "what came for a feed of another server is not what its id says; it is not used, and asked for again")
 X (CTRL_FLOOD, "ctrl.flood", "W", 2, "CTRL", "the port of the remote control channel is flooded; peers can stay without an answer, DNS goes on")
 X (CTRL_LINK_BROKEN, "ctrl.link.broken", "E", 4, "CTRL", "karidns-ctrl or the server broke the rules of the connection between them, or karidns-ctrl stood still; the connection ends and is made again")

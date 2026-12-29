@@ -24,6 +24,7 @@
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_thread_name.h"
+#include "dns_utc_text.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_xfr_store.h"
@@ -374,7 +375,7 @@ static void note_say(int kind, unsigned long long n, const char *example) {
       syslog(LOG_WARNING, "[CTRL] (ctrl.feed.serial) zones of other servers changed without a greater serial: the secondaries of this server do not see that: %llu, for example %s", n, example);
       break;
     case N_AWAY:
-      syslog(LOG_WARNING, "[CTRL] (ctrl.feed.unavailable) zones that are served from feeds of other servers have no version at the upstream any more; they stay until they expire: %llu, for example %s", n, example);
+      syslog(LOG_WARNING, "[CTRL] (ctrl.feed.down) zones that are served from feeds of other servers have no version at the upstream any more; they stay until they expire: %llu, for example %s", n, example);
       break;
     case N_MANY:
       syslog(LOG_ERR, "[CTRL] (ctrl.feed.room) feeds of other servers stay as they are, because the server would have more than 1000000 of their zones: %llu, for example %s", n, example);
@@ -1910,8 +1911,7 @@ __attribute__((format(printf, 2, 3))) static void why_add(repl_status_t *o, cons
   va_end(ap);
 }
 static const char *utc(time_t t, char out[32]) {
-  struct tm tm;
-  if (!gmtime_r(&t, &tm) || !strftime(out, 32, "%Y-%m-%d %H:%M:%S UTC", &tm)) snprintf(out, 32, "?");
+  dns_utc_text(t, out, 32);
   return out;
 }
 

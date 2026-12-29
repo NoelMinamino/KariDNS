@@ -1847,7 +1847,7 @@ static void status(void) {
     bool date = false;                           /* (the date of that) */
     for (time_t at = end - 30; at < end + 60; at++) date = date || strstr(g_st.why, utc(at, t));
     CHECK(date && g_st.unavailable == 1 && served("s1.test.", 2) && zonestatus_has("s1.test.", "Upstream: it names the zone and has no version of it now"));
-    UNTIL(logged("(ctrl.feed.unavailable)") == 1 && logged("have no version at the upstream any more; they stay until they expire: 1, for example s1.test. of feed 'one' (view '" VIEW "')") == 1);
+    UNTIL(logged("(ctrl.feed.down) zones that are served from feeds of other servers have no version at the upstream any more; they stay until they expire: 1, for example s1.test. of feed 'one' (view '" VIEW "')") == 1);
     uz(&U[0], "s1.test.")->there = true;
     /* something else has the name */
     has(&U[0], "own.test.", 7, 1, NULL);

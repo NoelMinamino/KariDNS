@@ -2449,9 +2449,9 @@ has the time (\fBLast\-refresh\fR, \fBExpires\fR).
 \fBAn upstream names a zone and has no version of it\fR (its file is broken
 there, it has expired there, or something else has the name on that server): the
 zone stays here with the version that it has, nobody confirms it, and it
-expires. The log says that (\fBctrl.feed.unavailable\fR), \fBkarictl
-replstatus\fR has the number of these zones and the first one that expires. A
-second upstream does not help, because a feed comes from one upstream at a time.
+expires. The log says that (\fBctrl.feed.down\fR), \fBkarictl replstatus\fR has
+the number of these zones and the first one that expires. A second upstream does
+not help, because a feed comes from one upstream at a time.
 .PP
 \fBA wrong clock.\fR While the server runs, the age is counted by a clock that
 nobody can set: when the time of the host is set forward or back, by a month

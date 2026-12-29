@@ -92,12 +92,11 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `tls.proxy.stopped` | E | repeat | `karidns-tls` ended, is started again | the same |
 | `tls.proxy.unusable` | E | today | `karidns-tls` cannot be started. Read the line | the same |
 | `ctrl.alert` | C | now | an enrollment code used by another key, or a revocation not stored | - |
-| `ctrl.feed.down` | W | today | nothing comes from an upstream of a `replicate`. Its zones are answered until they expire: `karictl zonestatus` says when. Look at the upstream and the way to it | `[CTRL] feeds of other servers have an upstream in use: ...` |
+| `ctrl.feed.down` | W | today | nothing comes from an upstream of a `replicate`, or it has no version of some zones any more (`karictl replstatus`). Its zones are answered until they expire: `karictl zonestatus` says when. Look at the upstream and the way to it | `[CTRL] feeds of other servers have an upstream in use: ...` |
 | `ctrl.feed.incomplete` | W | today | a feed has had no complete set of zones for a minute; the line has the reason. DNS is not affected | - |
 | `ctrl.feed.refused` | W | today | a zone of a feed is over a limit here, or something else has its name. Raise the limit, or take one of the two out | - |
 | `ctrl.feed.room` | E | today | the zones of a feed stay as they are: no memory, or more than 1,000,000 zones. Memory, a smaller feed | - |
 | `ctrl.feed.serial` | W | today | a zone changed at the upstream without a greater serial: the secondaries of this server do not see it. Raise the serial there | - |
-| `ctrl.feed.unavailable` | W | today | zones of a feed are answered here, and the upstream has no version of them any more: they end when they expire. `karictl replstatus` has the first one. Repair the zone at the upstream | - |
 | `ctrl.feed.wrong` | W | today | what came for a feed was not what its id says, and was not used. If it repeats, take the upstream out and look at it | - |
 | `ctrl.flood` | W | repeat | the remote control port is flooded. Packet filter | - |
 | `ctrl.selftest` | C | today | OpenSSL too old or damaged: no remote control | - |
