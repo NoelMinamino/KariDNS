@@ -9705,7 +9705,11 @@ it. The copy of a \fBmember that leaves its catalog\fR, and of a database
 secondary whose row is deleted, goes before the zone does (0.8): a zone that is
 back a moment later is a new one and answers when its transfer has ended. The
 copy of a \fBzone\fR block that is taken out goes a moment afterwards: a block
-that a reconfiguration puts back soon enough starts from it.
+that a reconfiguration puts back soon enough starts from it. One limit: a copy
+that the store cannot delete (an I/O error, a first fill that is being written)
+is not used by the running server and is deleted later; when the server is
+killed before that, the next start can answer from it until the zone has
+refreshed.
 .IP \(bu 2
 \fBDatabase secondaries.\fR Their copies are kept like the others, with the id
 of the zone's settings (\fBsettings.dat\fR in the store directory) and the
