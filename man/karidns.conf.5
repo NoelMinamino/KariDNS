@@ -4188,10 +4188,12 @@ control\-channel {
 A key without \fBread\-only\fR (or with \fBread\-only no\fR) has full
 power. \fBread\-only yes\fR has BIND's meaning (\fBcontrols { ... read\-only
 yes; }\fR): only \fBstatus\fR, \fBzonestatus\fR, \fBobservatory\fR,
-\fBdbstatus\fR and \fBstats\fR. \fBallow\-commands { ... }\fR is a KariDNS
-extension that adds commands to a read-only key; without \fBread\-only yes\fR it
-is an error, because a key that is not read-only can run everything already. The
-clauses may be written in either order.
+\fBdbstatus\fR, \fBstats\fR, \fBstore\fR (without the subcommands that change
+it), \fBipcstats\fR, \fBtlsstats\fR, \fBplugins\fR and
+\fBreplstatus\fR. \fBallow\-commands { ... }\fR is a KariDNS extension that adds
+commands to a read-only key; without \fBread\-only yes\fR it is an error,
+because a key that is not read-only can run everything already. The clauses may
+be written in either order.
 .IP \(bu 2
 The names that \fBallow\-commands\fR takes (nothing else is accepted, the
 test-only commands included):
