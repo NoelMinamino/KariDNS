@@ -234,7 +234,7 @@ X (ZONE_LOOKUP_FAILED, "zone.lookup.failed", 'W', "the DNS look-up of an NS, MX 
 X (ZONE_NS_ADDRESS, "zone.ns.address", 'W', "an NS target is an IP address")
 X (ZONE_NS_NO_ADDRESS, "zone.ns.no-address", 'E', "an in-zone target of the apex NS RRset has no A or AAAA record")
 X (ZONE_TARGET_NO_ADDRESS, "zone.target.no-address", 'W', "an in-bailiwick MX, SRV or similar target has no A or AAAA record")
-X (ZONE_CNAME_COEXISTS, "zone.cname.coexists", 'E', "a CNAME shares its name with other record types")
+X (ZONE_CNAME_COEXISTS, "zone.cname.coexists", 'E', "a CNAME shares its name with other record types that one client can see with it (the server does not load the zone)")
 X (ZONE_CNAME_COEXISTS_OTHER, "zone.cname.coexists-other", 'W', "a CNAME co-exists with other records (RFC 1912)")
 X (ZONE_RECORD_OCCLUDED, "zone.record.occluded", 'W', "a record is hidden by a delegation above it")
 X (ZONE_CUT_DATA, "zone.cut.data", 'W', "a record other than NS, DS, DNSSEC or address data at a delegation point")

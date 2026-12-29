@@ -63,7 +63,7 @@ kari_wait_answer "$DAG" "$P" member.test || { fail "the primary does not start";
 ZONES="zone \"cat.test\" { type slave; masters { 127.0.0.1 port $P; }; file \"cat.db\"; }; zone \"plain.test\" { type slave; masters { 127.0.0.1 port $P; }; file \"plain.db\"; };"
 CATS="catalog-zones { zone \"cat.test\" default-primaries { 127.0.0.1 port $P; }; };"
 start_karidns() { # OPTIONS VIEWS [STATEMENTS]
-    rm -rf "${W:?}"/k/*
+    rm -rf "${W:?}"/k/* "${W:?}/s.log"      # (the log too: the shell in the background empties it only when it runs, and until then the lines of the server before are read as those of this one)
     echo "$KEYS ${3:-} options { directory \"$W/k\"; pid-file \"none\"; $USER_OPT port $S; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; notify no; $1 }; $2" > "$W/s.conf"
     "$KARIDNS" -f -c "$W/s.conf" > "$W/s.log" 2>&1 &
     SPID=$!
