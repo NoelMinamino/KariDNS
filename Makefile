@@ -340,7 +340,7 @@ FUZZ_CTRL_JSON_SRCS = tests/fuzz/fuzz_ctrl_json.c src/ctrld/ctrl_json.c src/lib/
 FUZZ_CTRL_STATE_TARGET = tests/fuzz/fuzz_ctrl_state
 FUZZ_CTRL_STATE_SRCS = tests/fuzz/fuzz_ctrl_state.c src/ctrld/ctrl_client.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctl/ctl_txrec.c $(CTL_NOKEYS_SRCS)
 FUZZ_CTRL_ADMIN_TARGET = tests/fuzz/fuzz_ctrl_admin
-FUZZ_CTRL_ADMIN_SRCS = tests/fuzz/fuzz_ctrl_admin.c src/ctrld/ctrl_state.c src/ctrld/ctrl_kcw.c src/ctrld/ctrl_bulk_reg.c src/ctl/ctl_kcw.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctl/ctl_txrec.c $(CTL_NOKEYS_SRCS)
+FUZZ_CTRL_ADMIN_SRCS = tests/fuzz/fuzz_ctrl_admin.c src/ctrld/ctrl_state.c src/ctrld/ctrl_kcw.c src/ctrld/ctrl_bulk_reg.c src/ctrld/ctrl_repl.c src/ctrld/ctrl_feed.c src/lib/dns_krm.c src/ctl/ctl_kcr.c src/ctl/ctl_kcw.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctl/ctl_txrec.c $(CTL_NOKEYS_SRCS)
 FUZZ_CTRL_KCW_BACKEND_TARGET = tests/fuzz/fuzz_ctrl_kcw_backend
 FUZZ_CTRL_KCW_BACKEND_SRCS = tests/fuzz/fuzz_ctrl_kcw_backend.c src/server/core/dns_ctrl_enc.c $(RESP_CONF_SRCS) src/ctl/ctl_wire.c $(CTL_KCW_SRCS)
 FUZZ_CTRL_KCW_DAEMON_TARGET = tests/fuzz/fuzz_ctrl_kcw_daemon
@@ -2164,7 +2164,7 @@ $(COV_FUZZ_DIR)/fuzz_ctrl_state: $(FUZZ_CTRL_STATE_SRCS)
 
 $(COV_FUZZ_DIR)/fuzz_ctrl_admin: $(FUZZ_CTRL_ADMIN_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CTRL_ADMIN_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CTRL_ADMIN_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lz
 
 $(COV_FUZZ_DIR)/fuzz_ctrl_kcw_backend: $(FUZZ_CTRL_KCW_BACKEND_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
@@ -2916,7 +2916,7 @@ $(FUZZ_CTRL_STATE_TARGET): $(FUZZ_CTRL_STATE_SRCS:.c=.fz.o)
 
 fuzz_ctrl_admin: $(FUZZ_CTRL_ADMIN_TARGET)
 $(FUZZ_CTRL_ADMIN_TARGET): $(FUZZ_CTRL_ADMIN_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CTRL_ADMIN_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CTRL_ADMIN_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lz
 
 fuzz_karictl_report: $(FUZZ_KARICTL_REPORT_TARGET)
 $(FUZZ_KARICTL_REPORT_TARGET): $(FUZZ_KARICTL_REPORT_SRCS:.c=.fz.o)
