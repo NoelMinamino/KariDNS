@@ -24,6 +24,7 @@
 #include "ctl_fake_pq.h"
 #include "ctl_test.h"
 #include "ctl_txrec.h"
+#include "ctrl_ages.h"
 #include "ctrl_client.h"
 #include "ctrl_repl.h"
 #include "ctrl_sub.h"
@@ -64,7 +65,7 @@ static void w_content(unsigned i, unsigned version, uint8_t *p, size_t n) {
     uint64_t x = (uint64_t)i << 32 | version;
     for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60);      /* (it can be packed, but not to nothing) */
 }
-typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; } wz_t;             /* bad: the server there cannot read it to its end */
+typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; bool old; ctl_when_t when; } wz_t;             /* bad: the server there cannot read it to its end; old: it is older than its feed */
 static void wz_set(wz_t *z, unsigned i, unsigned version, size_t size) {
     uint8_t *const p = malloc(size + 1);
     w_content(i, version, p, size);
@@ -93,7 +94,7 @@ static void net_put(int up, bool to_server, const uint8_t *d, size_t len) {
 
 /* === the upstreams ========================================================================================================================================= */
 
-typedef struct { bool on; char name[16]; uint64_t def; wz_t z[W_ZONES]; bool dirty, incomplete; } wfeed_t;
+typedef struct { bool on; char name[16]; uint64_t def; wz_t z[W_ZONES]; bool dirty, incomplete, aged; ctl_when_t when; } wfeed_t;       /* aged: its zones do not begin there */
 typedef struct wup {
     int no;
     char name[8], dir[220];                       /* the name of its profile; its state directory */
@@ -270,12 +271,26 @@ static void u_zone(wup_t *u, unsigned feed, unsigned i) {
     const nm_t x = nm(i);
     u_raw(u, b, z->there ? ctl_kcr_put_zone(b, (uint16_t)feed, x.w, x.n, z->version, z->size, z->id) : ctl_kcr_put_gone(b, (uint16_t)feed, x.w, x.n));
 }
+static int64_t w_ms(void) { return (int64_t)(g_now.mono / 1000); }
+static void u_old(wup_t *u, unsigned feed, unsigned i) {
+    uint8_t b[100];
+    const wz_t *const z = &u->f[feed].z[i];
+    const nm_t x = nm(i);
+    u_raw(u, b, ctl_kcr_put_old(b, (uint16_t)feed, x.w, x.n, z->old ? ctl_age(w_ms(), z->when) : CTL_AGE_NONE));
+}
+static void u_age(wup_t *u, unsigned feed) {
+    uint8_t b[32];
+    const uint32_t age = u->f[feed].aged ? ctl_age(w_ms(), u->f[feed].when) : 0;
+    u_raw(u, b, ctl_kcr_put_age(b, (uint16_t)feed, u->f[feed].aged && age == 0 ? 1 : age));              /* (0 is said only where the zones begin) */
+}
 static void u_complete(wup_t *u, unsigned feed) {
     uint8_t b[32];
+    if (u->f[feed].aged) u_age(u, feed);
     u_raw(u, b, ctl_kcr_put_complete(b, (uint16_t)feed));
 }
 static void u_all(wup_t *u, unsigned feed) {
     for (unsigned i = 0; i < W_ZONES; i++) if (u->f[feed].z[i].there) u_zone(u, feed, i);
+    for (unsigned i = 0; i < W_ZONES; i++) if (u->f[feed].z[i].there && u->f[feed].z[i].old) u_old(u, feed, i);
     if (!u->f[feed].incomplete) u_complete(u, feed);
 }
 
@@ -431,6 +446,11 @@ typedef struct {
     bool listed[W_ZONES], held[W_ZONES];
     uint8_t want[W_ZONES][48], id_of[W_ZONES][48];
     uint64_t retry;
+    /* how old they are: when each version was known to be the present one, for all that it was told; and the marks of the last list */
+    ctl_when_t known, when[W_ZONES], zwhen;      /* zwhen: of the zone that comes */
+    bool marked[W_ZONES], zmarked;
+    int64_t begun;                               /* when the object began: the ages in a list count from there */
+    unsigned lists;
     /* the object that comes */
     uint64_t token;                              /* 0: none */
     bool done;                                   /* its DONE went out before its END */
@@ -507,7 +527,7 @@ static void b_list(void) {
 }
 static void b_state(const bsub_t *x) {
     uint8_t b[128];
-    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, x->have ? 0 : CTL_AGE_NONE));
+    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), x->known)));
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
@@ -517,6 +537,7 @@ static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
     x->on = true;
     x->number = ++B.subs;
     x->link_state = -1;
+    x->known = CTL_WHEN_NEVER;
     snprintf(x->feed, sizeof(x->feed), "%s", feed);
     for (; ups[x->nup] >= 0; x->nup++) {
         snprintf(x->up[x->nup].name, sizeof(x->up[0].name), "%s", U[ups[x->nup]].name);
@@ -682,6 +703,22 @@ static void b_whole(bsub_t *x) {
         x->diffs++;
         return b_done(x, CTL_KCA_TAKEN);
     }
+    if (x->object == CTL_KCA_TIMES) {
+        ages_t a = { .n = 0 };
+        const int r = ages_read(&a, x->mem, x->len, x->begun);
+        CHECK(r == 1);
+        x->lists++;
+        memset(x->marked, 0, sizeof(x->marked));
+        for (unsigned z = 0; z < W_ZONES; z++) {
+            ctl_when_t w;
+            const nm_t n = nm(z);
+            if (!ages_find(&a, n.w, n.n, &w)) continue;
+            x->marked[z] = true;
+            if (x->held[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], w);
+        }
+        ages_free(&a);
+        return b_done(x, memcmp(x->oid, x->id, 48) == 0 ? CTL_KCA_TAKEN : CTL_KCA_LATER);
+    }
     if (x->object == CTL_KCA_ROOT) {
         x->root_at = g_now.mono;
         CHECK(krm_manifest_id(x->mem, x->len, id) && memcmp(id, x->oid, 48) == 0);           /* (that is what the other side has to see to) */
@@ -729,6 +766,8 @@ static void b_whole(bsub_t *x) {
         return b_done(x, CTL_KCA_REFUSED);
     }
     if (!x->listed[n->what]) return b_done(x, CTL_KCA_REFUSED);
+    x->when[n->what] = x->held[n->what] && memcmp(x->id_of[n->what], id, 48) == 0 ? ctl_when_later(x->when[n->what], x->zwhen) : x->zwhen;
+    x->marked[n->what] = x->zmarked;
     x->held[n->what] = true;
     memcpy(x->id_of[n->what], id, 48);
     b_done(x, CTL_KCA_TAKEN);
@@ -766,6 +805,10 @@ static void b_frame(const ctl_kca_t *f) {
             x->len = 0;
             x->need = NULL;
             CHECK(f->kind == CTL_KCA_WHOLE);
+            x->begun = w_ms();
+            x->zwhen = ctl_when(w_ms(), f->age);
+            x->zmarked = f->listed;
+            if (f->object == CTL_KCA_TIMES) return;
             if (f->object == CTL_KCA_ROOT || f->object == CTL_KCA_CHANGES) {
                 x->roots++;
                 if (B.at_begin == 0) return;
@@ -818,6 +861,9 @@ static void b_frame(const ctl_kca_t *f) {
             x->fresh++;
             x->fresh_at = g_now.mono;
             memcpy(x->fresh_id, f->id, 48);
+            if (!x->have || memcmp(x->id, f->id, 48) != 0) return;
+            x->known = ctl_when_later(x->known, ctl_when(w_ms(), f->age));
+            for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && x->listed[z] && !x->marked[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], ctl_when(w_ms(), f->age));
             return;
         default:
             x->links++;

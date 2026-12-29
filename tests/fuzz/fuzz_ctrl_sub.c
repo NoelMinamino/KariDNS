@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "../../src/ctrld/ctrl_ages.h"
 #include "../../src/ctrld/ctrl_up.h"
 #include "../../src/ctrld/ctrl_obj.h"
 #include "../../src/ctl/ctl_bulk.h"
@@ -95,6 +96,7 @@ static int f_send(ctl_conn_t *c, uint64_t mono, uint16_t op, const uint8_t id[CT
     }
     if (op == CTL_OP_REPL_HEAD) MUST(ctl_tlv_find(tlv, len, CTL_T_WAIT, &t) && ctl_get32(t.val) <= 30000 && (waits < 6 || ctl_get32(t.val) == 0));
     else if (op == CTL_OP_REPL_BUCKETS) MUST(many < 2 && ctl_tlv_find(tlv, len, CTL_T_BUCKETS, &t) && t.len && t.len % 48 == 0 && t.len <= 128 * 48);
+    else if (op == CTL_OP_REPL_EXPIRE) MUST(ctl_tlv_find(tlv, len, CTL_T_TIMES, &t) && !ctl_is_zero(t.val, 8) && (!ctl_tlv_find(tlv, len, CTL_T_CURSOR, &t) || ctl_zone_name_ok(t.val, t.len)));
     else if (op == CTL_OP_REPL_CHANGES) MUST(ctl_tlv_find(tlv, len, CTL_T_MANIFEST, &t) && !ctl_is_zero(t.val, 48));
     else MUST(op == CTL_OP_REPL_PLAN && plans == 0 && all <= 1 && ctl_tlv_find(tlv, len, CTL_T_ZONES, &t) && t.len);
     const uint8_t *last = NULL;
@@ -282,6 +284,11 @@ static void took(const ctl_kca_t *f) {
         case CTL_KCA_END: {
             uint8_t id[48];
             if (f->state == CTL_KCA_OK && g_sub[s].object == CTL_KCA_CHANGES) MUST(g_sub[s].len > 48 && !ctl_is_zero(g_sub[s].mem, 48));        /* (what they say the server finds out) */
+            else if (f->state == CTL_KCA_OK && g_sub[s].object == CTL_KCA_TIMES) {
+                ages_t a = { .n = 0 };
+                MUST(ages_read(&a, g_sub[s].mem, g_sub[s].len, 0) == 1 && !ctl_is_zero(g_sub[s].id, 48));
+                ages_free(&a);
+            }
             else if (f->state == CTL_KCA_OK && g_sub[s].object != CTL_KCA_ZONE)
                 MUST((g_sub[s].object == CTL_KCA_ROOT ? krm_manifest_id(g_sub[s].mem, g_sub[s].len, id) : krm_bucket_id(g_sub[s].mem, g_sub[s].len, id)) && memcmp(id, g_sub[s].id, 48) == 0);
             if (f->state == CTL_KCA_OK && !g_sub[s].done) {
@@ -466,6 +473,33 @@ static void answer_one(void) {
             id = m.val;
         }
         if (id) MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, id, 48) == CTL_OK);
+        if (y & 0x10) MUST(ctl_tlv_put_u32(t, sizeof(t), &n, CTL_T_AGE, y & 0x40 ? 0xffffff00u + next() : next()) == CTL_OK);
+        if (y & 0x20) MUST(ctl_tlv_put_u32(t, sizeof(t), &n, CTL_T_WAIT, (uint32_t)next() << (y & 0x40 ? 24 : 4)) == CTL_OK);
+        if (y & 0x08) {
+            uint8_t no[8] = { [7] = (uint8_t)(1 + (y >> 6)) };
+            MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_TIMES, no, 8) == CTL_OK);
+        }
+    } else if (a->op == CTL_OP_REPL_EXPIRE) {    /* a page of the list, or nearly: letters behind the one of the question, or one of the zones */
+        ctl_tlv_t m, from;
+        MUST(ctl_tlv_find(a->tlv, a->len, CTL_T_TIMES, &m));
+        uint8_t no[8], last[256], at = 0;
+        size_t k = 0, nl = 0;
+        memcpy(no, m.val, 8);
+        no[7] ^= y == 5;
+        if (ctl_tlv_find(a->tlv, a->len, CTL_T_CURSOR, &from) && from.len > 1) at = from.val[1];
+        for (unsigned i = y >> 4 & 3; i; i--) {
+            const uint8_t one[3] = { 1, (uint8_t)(at + 1 + next() % 8), 0 };
+            const uint8_t *const name = y & 2 ? (const uint8_t *)ZONE[next() & 7] : one;
+            nl = name_len(name, 256);
+            memcpy(l + k, name, nl);
+            memcpy(last, name, nl);
+            ctl_put32(l + k + nl, next() * 1000u);
+            k += nl + 4;
+            at = one[1];
+        }
+        if (k && y & 4) l[next() % k] ^= (uint8_t)(1 + next());
+        MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_TIMES, no, 8) == CTL_OK && ctl_tlv_put(t, sizeof(t), &n, CTL_T_ENTRIES, l, k) == CTL_OK);
+        if (y & 8 && nl) MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_CURSOR, last, nl - (y >> 6 & 1)) == CTL_OK);
     } else if (a->op == CTL_OP_REPL_CHANGES) {   /* to a manifest that REPL_HEAD can have named, or to the one of the question */
         ctl_tlv_t m;
         MUST(ctl_tlv_find(a->tlv, a->len, CTL_T_MANIFEST, &m));

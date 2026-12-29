@@ -68,6 +68,7 @@ typedef struct {
     unsigned npeers;
     bool admit;                                  /* the manifest that is made is that of a whole set that was said after the last list of peers */
     bool have;                                   /* there is a manifest */
+    bool unsaid;                                 /* nobody knows how old its zones are: nothing of it is given out */
     uint8_t id[KRM_ID_LEN];
     uint8_t *root;                               /* its octets */
     size_t root_len;

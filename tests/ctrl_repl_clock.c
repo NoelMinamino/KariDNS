@@ -6,6 +6,7 @@
 #include <sys/mount.h>
 #include <time.h>
 
+#define REPL_PAGE 900                            /* octets: a list of times has many pages */
 #include "../src/ctrld/ctrl_repl.h"
 #include "../src/ctrld/ctrl_up.h"
 

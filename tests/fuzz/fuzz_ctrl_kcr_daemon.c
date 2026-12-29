@@ -70,6 +70,7 @@ static void f_finish(ctl_rpc_t *r, ctl_call_t *c, uint64_t mono, uint16_t status
 #define ctl_rpc_finish f_finish
 #include "../../src/ctrld/ctrl_repl.c"
 #include "../../src/ctrld/ctrl_feed.c"
+#include "../../src/ctrld/ctrl_ages.c"
 #undef read
 #undef write
 #undef fstatfs
@@ -191,6 +192,14 @@ static void ask(uint8_t s, uint64_t mono) {
         if (y & 2) id_of(next(), t + tn), tn += 48;
         if (y == 0xfc) memset(t + tn, 1, 3000), tn += 3000;
         MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_BUCKETS, t, tn) == CTL_OK);
+    }
+    if (op == CTL_OP_REPL_EXPIRE) {              /* a list that is there, or not; behind a zone of it, or something else */
+        const uint8_t y = next();
+        size_t zn;
+        const uint8_t *const z = zone_of(next(), &zn);
+        ctl_put64(t, y & 0x80 ? y : R->age[x % 3].list[y & 3].number);
+        MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_TIMES, t, 8) == CTL_OK);
+        if (y & 0x10) MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_CURSOR, z, zn - (y >> 5 & 1)) == CTL_OK);
     }
     if (ctl_tlv_check(b, n) != CTL_OK) return;   /* (ctl_rpc.c refuses it) */
     P->rpc.call[i] = (ctl_call_t){ .used = true, .running = true, .peer = x >> 4 & 3, .s = &session, .op = ctl_op_find(op) };

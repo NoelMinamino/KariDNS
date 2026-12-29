@@ -33,6 +33,9 @@
 #define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them, and fetch half of them at a time */
 #endif
 #define REPL_SPOOL_FREE (64ull << 20)            /* so much of the file system stays free, or a tenth of it */
+#ifndef REPL_PAGE                                /* (a unit test has a smaller one) */
+#define REPL_PAGE (CTL_RPC_REQ_MAX - CTL_ENV_LEN)        /* octets of an answer to REPL_EXPIRE */
+#endif
 #ifndef REPL_LATE
 #define REPL_LATE (60 * CTL_SEC)                 /* so long a feed cannot be given out completely: that is said, once for each reason (as REPL_LATE_MS in the server) */
 #endif

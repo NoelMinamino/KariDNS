@@ -135,7 +135,7 @@ bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame) {
 bool feed_has_peer(const ctrl_feed_t *f, const char *peer) { return peer_of(f, peer) != NULL; }
 
 bool feed_serves(const ctrl_feed_t *f, const char *peer) {
-    const feed_peer_t *const p = f->have ? peer_of(f, peer) : NULL;
+    const feed_peer_t *const p = f->have && !f->unsaid ? peer_of(f, peer) : NULL;
     return p && !p->fresh;
 }
 

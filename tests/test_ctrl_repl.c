@@ -50,6 +50,7 @@ static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t sta
 #define ctl_rpc_finish t_finish
 #include "../src/ctrld/ctrl_repl.c"
 #include "../src/ctrld/ctrl_feed.c"
+#include "../src/ctrld/ctrl_ages.c"
 #undef malloc
 #undef calloc
 #undef realloc
@@ -1515,6 +1516,193 @@ static void too_many(void) {
 }
 
 /* What the server can do wrong, and that it ends */
+/* --- how old the zones are ------------------------------------------------------------------------------------------------------------------------------------------- */
+static void say_age(unsigned no, uint32_t age) {
+    uint8_t b[32];
+    raw(b, ctl_kcr_put_age(b, (uint16_t)no, age));
+    turn();
+}
+static void old(unsigned no, unsigned i, uint32_t age) {
+    uint8_t b[100];
+    const nm_t x = nm(i);
+    raw(b, ctl_kcr_put_old(b, (uint16_t)no, x.w, x.n, age));
+}
+static struct { bool there, aged; uint32_t age; uint64_t times; } H;
+static void look(unsigned peer) {                /* what REPL_HEAD says of "one" now */
+    const uint8_t *p;
+    turn();
+    req("one");
+    call(7, peer, CTL_OP_REPL_HEAD);
+    CHECK(status(7) == CTL_ST_OK);
+    H.there = got(7, CTL_T_MANIFEST, NULL) != NULL;
+    p = got(7, CTL_T_AGE, NULL);
+    H.aged = p != NULL;
+    H.age = p ? ctl_get32(p) : 0;
+    p = got(7, CTL_T_TIMES, NULL);
+    H.times = p ? ctl_get64(p) : 0;
+    CHECK(H.there || A[7].len == 0);
+}
+static uint16_t list(uint64_t number, const uint8_t *cursor, size_t n, ages_t *into) {        /* a page of REPL_EXPIRE; the cursor for the next one is in A[6] */
+    uint8_t b[8];
+    size_t l;
+    ctl_put64(b, number);
+    req("one");
+    if (number) with(CTL_T_TIMES, b, 8);
+    if (cursor) with(CTL_T_CURSOR, cursor, n);
+    call(6, 0, CTL_OP_REPL_EXPIRE);
+    if (status(6) != CTL_ST_OK) return status(6);
+    const uint8_t *const p = got(6, CTL_T_ENTRIES, &l);
+    CHECK(A[6].len <= CTL_RPC_REQ_MAX - CTL_ENV_LEN && ctl_get64(got(6, CTL_T_TIMES, NULL)) == number && p && ages_read(into, p, l, 0) == 1);
+    return CTL_ST_OK;
+}
+/* the age of zone i in the list with this number; -1: it is not there */
+static int64_t age_of(uint64_t number, unsigned i) {
+    ages_t a = { .n = 0 };
+    ctl_when_t w;
+    const nm_t x = nm(i);
+    CHECK(list(number, NULL, 0, &a) == CTL_ST_OK && !got(6, CTL_T_CURSOR, NULL));
+    const int64_t r = ages_find(&a, x.w, x.n, &w) ? (int64_t)ctl_age(0, w) : -1;
+    ages_free(&a);
+    return r;
+}
+static void ages(void) {
+    uint8_t ms[4], none[48] = { 0 };
+    ages_t a = { .n = 0 };
+    two_feeds();
+    look(0);
+    CHECK(H.there && !H.aged && !H.times);
+    say_age(0, 0);
+    g_mono += 100 * CTL_SEC;
+    look(0);
+    CHECK(H.there && !H.aged);                   /* the zones begin here: that does not get old */
+    say_age(0, 5);
+    look(0);
+    CHECK(H.there && H.age == 5);
+    g_mono += 10 * CTL_SEC + CTL_SEC / 2;
+    look(0);
+    CHECK(H.age == 16);
+    say_age(0, CTL_AGE_MAX);
+    g_mono += 10 * CTL_SEC;
+    look(0);
+    CHECK(H.there && H.age == CTL_AGE_MAX);
+    /* nobody knows it: nothing is given out, and who waits hears of the manifest when it is known again */
+    say_age(0, CTL_AGE_NONE);
+    look(0);
+    CHECK(!H.there);
+    req("one");
+    with(CTL_T_MANIFEST, none, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_PRECONDITION);
+    buckets_call(0, 0, "one", 48);
+    turn();
+    CHECK(status(0) == CTL_ST_NOT_FOUND);
+    obj_t o;
+    CHECK(fetch(&o, 1, REPL_OBJ_ROOT, R->feed[0].id, CHUNK) == CTL_ERR_NOT_FOUND);           /* (p0 has the other feed, which has the same manifest) */
+    ctl_put32(ms, 30000);
+    req("one");
+    with(CTL_T_WAIT, ms, 4);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    CHECK(!A[0].done);
+    say_age(0, 1);
+    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_MANIFEST, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 1);
+    /* the age of a set that is not whole yet is that of the next manifest */
+    zone(0, 1, 2, 1000);
+    say_age(0, 500);
+    look(0);
+    CHECK(H.age == 1);
+    complete(0);
+    look(0);
+    CHECK(H.age == 500);
+    say_age(0, 7);
+    look(1);
+    CHECK(H.age == 7 && !H.times);               /* (the other feed has its own) */
+    CHECK(!R->age[1].aged);
+    /* a zone that is older: a list, at once; the next one a minute later */
+    CHECK(list(0, NULL, 0, &a) == CTL_ST_BAD_REQUEST && list(1, NULL, 0, &a) == CTL_ST_PRECONDITION);
+    old(0, 3, 50);
+    look(0);
+    const uint64_t first = H.times;
+    CHECK(first && H.age == 7 && age_of(first, 3) == 50 && age_of(first, 4) == -1);
+    g_mono += 10 * CTL_SEC;
+    old(0, 4, 90);
+    old(0, 3, 70);
+    look(0);
+    CHECK(H.times == first && age_of(first, 3) == 60 && ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + 50 * CTL_SEC);
+    g_mono += 50 * CTL_SEC;
+    look(0);
+    CHECK(H.times == first + 1 && age_of(first + 1, 3) == 120 && age_of(first + 1, 4) == 140 && age_of(first, 3) == 110 && age_of(first, 4) == -1);
+    /* with a manifest at once: a zone that comes with its age, one that goes, one without data */
+    zone(0, 5, 2, 1000);
+    old(0, 5, 33);
+    gone(0, 3);
+    look(0);
+    CHECK(H.times == first + 1);
+    complete(0);
+    look(0);
+    CHECK(H.times == first + 2 && age_of(H.times, 5) == 33 && age_of(H.times, 3) == -1 && age_of(H.times, 4) == 140);
+    zone(0, 4, 0, 0);
+    complete(0);
+    look(0);
+    CHECK(H.times == first + 3 && age_of(H.times, 4) == -1 && age_of(first, 3) == 110);
+    old(0, 5, CTL_AGE_NONE);
+    old(0, 6, 1);
+    old(0, 6, CTL_AGE_NONE);
+    g_mono += 60 * CTL_SEC;
+    look(0);
+    CHECK(!H.times && list(first, NULL, 0, &a) == CTL_ST_PRECONDITION && age_of(first + 1, 4) == 200);
+    /* cursors: one behind the end, a name that is none; a peer without the feed */
+    const nm_t z = nm(9999);
+    CHECK(list(first + 1, z.w, z.n, &a) == CTL_ST_OK && a.n == 0 && !got(6, CTL_T_CURSOR, NULL) && list(first + 1, z.w, z.n - 1u, &a) == CTL_ST_BAD_REQUEST);
+    call(5, 2, CTL_OP_REPL_EXPIRE);
+    CHECK(status(5) == CTL_ST_NOT_FOUND);
+    /* a list of many pages, while newer ones come */
+    for (unsigned i = 0; i < 9000; i++) zone(0, i, 3, 1000), old(0, i, 1000 + i);
+    complete(0);
+    look(0);
+    const uint64_t large = H.times;
+    unsigned pages = 0;
+    uint8_t at[64];
+    size_t n = 0;
+    do {
+        CHECK(list(large, pages ? at : NULL, n, &a) == CTL_ST_OK);
+        const uint8_t *const c = got(6, CTL_T_CURSOR, &n);
+        if (c) memcpy(at, c, n);
+        if (pages < 2) {
+            old(0, 17, 5);
+            g_mono += 60 * CTL_SEC;
+            look(0);
+            CHECK(H.times == large + pages + 1);
+        }
+        pages++;
+    } while (n && got(6, CTL_T_CURSOR, NULL));
+    CHECK(pages > 2 && a.n == 9000);
+    ages_free(&a);
+    /* another definition is another feed */
+    g_def++;
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    zone(0, 1, 1, 10);
+    complete(0);
+    look(0);
+    CHECK(H.there && !H.aged && !H.times && list(large, NULL, 0, &a) == CTL_ST_PRECONDITION);
+    g_def = 1;
+    stop();
+    /* the next karidns-ctrl begins with other numbers */
+    two_feeds();
+    old(0, 1, 5);
+    look(0);
+    CHECK(H.times && (H.times < first || H.times > large + 1000));
+    stop();
+    /* they are of a feed that is there */
+    two_feeds();
+    say_age(2, 5);
+    CHECK(strstr(over(), "the age of a feed that is not there"));
+    two_feeds();
+    old(2, 1, 5);
+    CHECK(strstr(over(), "a zone of a feed that is not there"));
+}
+
 static const char *over(void) {
     const char *why = "it goes on";
     turn();
@@ -1593,6 +1781,7 @@ static void memory(void) {
         feeds(2);
         zone(0, 1, 2, 100);
         zone(1, 1, 2, 100);
+        old(0, 2, 5);
         complete(0);
         complete(1);
         if (ctrl_repl_over(R, &why)) {
@@ -1638,6 +1827,7 @@ int main(void) {
     RUN(many_buckets);
     RUN(many);
     RUN(too_many);
+    RUN(ages);
     RUN(wrong);
     RUN(memory);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", top);
