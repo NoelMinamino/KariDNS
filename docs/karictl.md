@@ -225,6 +225,20 @@ Commands that take a zone name accept an optional view name as the next argument
   | `tls.down_why`, `tls.down_detail` | why `karidns-tls` ended last, as numbers; `status` says it in words. 0: never |
   | `tls.starts` | starts of `karidns-tls`: more than 1 means it ended and was started again (the log says why) |
 
+`replstatus [feed]`
+: The feeds that the server gives (`publish-feed`) and takes (`replicate`), one line for each (only the feed that is named, when one is). The first three words are for programs: `give` or `take`, the name, and the state; behind them how many zones, what is missing, and why. **The exit status is 1 when one of them is not `ok`.** The server writes this down about once a second; the command looks at no zone.
+  | State | |
+  |---|---|
+  | `ok` | Every zone of the feed is there, or was given out. |
+  | `behind` | Zones are missing or unavailable, or a new list is being made. The line names one, or the reason. A zone that stays unavailable has a file that is missing or broken, a primary that does not answer, or has expired: see `zonestatus` for it. |
+  | `stale` | Nobody confirms the zones: the upstream is away, and they expire when their SOA EXPIRE has passed. |
+  | `no-list` | There is no whole list, and nobody gets one: since the start a catalog zone has not come, the database has not been read, or `karidns-ctrl` does not run. Peers keep the zones that they have. |
+  | `refused` | Everything else is right, but this server has zones of its own, or from its database or a catalog zone, with names of the feed. Those are not taken, and a relay gives them on as unavailable. Take the local zone out, or put it in another view. |
+  ```sh
+  karictl replstatus
+  karictl replstatus customers || echo "customers needs a look"
+  ```
+
 `plugins [zone [view]]`
 : The plugins of the program zones (`type program`, [`karidns(8)`](karidns.md) "PROGRAM ZONE PLUGINS"), one line per zone (only the zone and view named, when given), as `key=value` words that a `karictl` of another version can read: `zone`, `view`, `mode` (`guarded` or `free`), `state` (`up`; `down`: it ended or was killed and the manager starts it again after its backoff; `refused`: the manager would not start it, see its log, and the server asks again with a backoff; `starting`: the manager has not answered yet), `pid` (0 unless up), `user` (the `program-user` as written; `-` when none), `starts` (processes of the zone's plugin that came up since the server started; the counts of a zone go on through a restart or a replacement), `last_exit` (`exit:N` or `signal:N` of the last process that ended, `-` when none), `waiting` (the queries that hold or wait for the plugin now) and `max_waiting` (`program-max-waiting`), `dropped_cap` (queries dropped past it), `timeouts` (exchanges that ran out of `program-timeout`), `failures` (failed exchanges, timeouts included) and `breaker` (`open` when `program-max-failures` was reached and the plugin is down). A read command: a key restricted to the read commands has it. `zonestatus <program zone>` shows the same line after its own, as `plugin: ...`. With `stats` the same numbers are `karidns_plugin_up`, `karidns_plugin_restarts_total` (starts after the first), `karidns_plugin_waiting`, `karidns_plugin_dropped_cap_total`, `karidns_plugin_timeouts_total` and `karidns_plugin_failures_total`, with the labels `zone` and `view` (and `"plugins":[...]` in the JSON).
   ```sh

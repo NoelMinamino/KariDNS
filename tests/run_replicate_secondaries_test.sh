@@ -97,12 +97,16 @@ at U ctrl_code --name rep --allow read,bulk-get --expect-fingerprint "$_f" || { 
 echo "$CODE" | su -m "$CU" -c "'$RW/karidns-ctrl' enroll --state-dir '$RW/state' --server 127.0.0.1:$UCP --name u --timeout 20" > "$RW/client.out" 2>&1 || { fail "enroll: $(cat "$RW/client.out")"; exit 1; }
 wait "$EPID"; EPID=""
 u_log "feed 'all' has had no complete set for 60 s: the catalog zone 'cat.test.' has not been received yet" 90 && pass "no list, and the reason names the catalog zone" || fail "U says: $(grep feed "$UW/s.log" | tail -3)"
+_o=$("$KARICTL" -c "$UW/ctl.conf" replstatus); _x=$?
+[ $_x = 1 ] && echo "$_o" | grep -q "^give all no-list .*: the catalog zone 'cat.test.' has not been received yet$" && pass "karictl replstatus says it too, and ends with 1" || fail "replstatus ($_x): $_o"
 [ -z "$(www s.test)$(www turn.test)" ] && pass "R has nothing" || fail "s.test $(www s.test), turn.test $(www turn.test)"
 m_start || { fail "M does not start: $(tail -5 "$M/m.log")"; exit 1; }
 "$KARICTL" -c "$UW/ctl.conf" retransfer cat.test > /dev/null; "$KARICTL" -c "$UW/ctl.conf" retransfer s.test > /dev/null
 says m1.test 192.0.2.1 90 && says m2.test 192.0.2.1 20 && says s.test 192.0.2.1 20 && says turn.test 198.51.100.7 20 && pass "R has the secondary zone, the members and the zone of the database" ||
     { fail "m1 $(www m1.test), m2 $(www m2.test), s $(www s.test), turn $(www turn.test); U: $(tail -5 "$UW/s.log")"; exit 1; }
 
+_i=0; while ! _o=$("$KARICTL" -c "$UW/ctl.conf" replstatus all) && [ $_i -lt 50 ]; do sleep 0.2; _i=$((_i + 1)); done
+[ "$_o" = "give all ok 5 zones" ] && pass "replstatus: ok" || fail "replstatus: $_o"
 echo "= B: versions of the zones and of the catalog zone"
 loop_start m1.test m2.test s.test turn.test
 m_zone m1.test 2; m_reload; says m1.test 192.0.2.2 30 && pass "a new version of a member" || fail "m1.test: $(www m1.test)"

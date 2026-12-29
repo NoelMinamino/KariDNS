@@ -1105,7 +1105,7 @@ control-channel {
 };
 ```
 
-- A key without `read-only` (or with `read-only no`) has full power. `read-only yes` has BIND's meaning (`controls { ... read-only yes; }`): only `status`, `zonestatus`, `observatory`, `dbstatus` and `stats`. `allow-commands { ... }` is a KariDNS extension that adds commands to a read-only key; without `read-only yes` it is an error, because a key that is not read-only can run everything already. The clauses may be written in either order.
+- A key without `read-only` (or with `read-only no`) has full power. `read-only yes` has BIND's meaning (`controls { ... read-only yes; }`): only `status`, `zonestatus`, `observatory`, `dbstatus`, `stats`, `store` (without the subcommands that change it), `ipcstats`, `tlsstats`, `plugins` and `replstatus`. `allow-commands { ... }` is a KariDNS extension that adds commands to a read-only key; without `read-only yes` it is an error, because a key that is not read-only can run everything already. The clauses may be written in either order.
 - The names that `allow-commands` takes (nothing else is accepted, the test-only commands included):
 
   | Name | Allows |

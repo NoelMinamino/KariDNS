@@ -143,10 +143,26 @@ static void keep_sweep(int64_t before) {
   for (keep_t *k; (k = keep_take(NULL, before)) != NULL;) keep_drop(k);
 }
 
-/* (not there yet) */
+/* What the thread says of itself (karictl replstatus): it fills this once in a while, and whoever asks copies it */
+static struct {
+  pthread_mutex_t mu;
+  repl_status_t s[KARIDNS_FEEDS_MAX];
+  size_t n;
+  int64_t at;                              /* dns_mono_ms() */
+} Q = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
 size_t repl_pub_status(repl_status_t out[REPL_STATUS_MAX]) {
-  (void)out;
-  return 0;
+  _Static_assert((int)KARIDNS_FEEDS_MAX <= (int)REPL_STATUS_MAX, "every feed has its place");
+  const int64_t now = dns_mono_ms();
+  pthread_mutex_lock(&Q.mu);
+  const size_t n = Q.n;
+  memcpy(out, Q.s, n * sizeof(*out));
+  const int64_t late = now - Q.at;
+  pthread_mutex_unlock(&Q.mu);
+  for (size_t i = 0; i < n; i++) {         /* (the ages are those of the moment when they were written) */
+    if (out[i].age != CTL_AGE_NONE && out[i].age > 0 && late > 0) out[i].age += (uint32_t)(late / 1000);
+  }
+  return n;
 }
 
 static void ends_close(int in, int out) {
@@ -206,6 +222,7 @@ typedef struct {
   bool secs;                               /* it has every secondary zone of the view too */
   bool aged;                               /* its zones do not all begin here: karidns-ctrl hears again and again that they are as old as they may be, 1 s */
   int64_t age_at;                          /* ... last at this time */
+  time_t whole;                            /* the last COMPLETE, by the clock of the wall; 0: none */
   size_t names_at;                         /* with this T.changes its names were looked for: ... */
   bool sec, lost;                          /* ... some are secondary zones; some are nowhere */
   bool owed;                               /* something was said of it since its last COMPLETE, or it had none, or it has other peers: a new one waits for it */
@@ -526,6 +543,7 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
       for (unsigned i = 0; i < T.nfeeds; i++) {      /* what the log has heard of it stays */
         if (strcmp(T.feed[i].name, p->name) != 0 || T.feed[i].def != def) continue;
         p->told = T.feed[i].told;
+        p->whole = T.feed[i].whole;
         p->said = T.feed[i].said;
         p->since = T.feed[i].since;
       }
@@ -1034,6 +1052,7 @@ typedef struct {
   const uint8_t *name;                     /* in the manifest */
   uint16_t name_len;
   bool there, due;                         /* it is served here with the id of the manifest; it is to be looked at */
+  bool taken;                              /* something else here has the name */
   bool said, said_there;                   /* karidns-ctrl knows it; ... and as what */
   bool tell;                               /* ... with the id of another manifest */
   bool has;                                /* id, serial and size are those of the version with this entry and publish_order */
@@ -1153,19 +1172,21 @@ static bool relay_take(unsigned i, const repl_relay_t *r) {
 }
 
 /* The version of a zone of the feed that is served here, held, with the settings that came with it.  PIN_NONE: there is none that may be given on.  p->order, *entry: which one it is */
-static pin_rc_t relay_pin(unsigned i, const char *name, pin_t *p, uint64_t *entry) {
+static pin_rc_t relay_pin(unsigned i, const char *name, pin_t *p, uint64_t *entry, bool *taken) {
   const char *const view = T.view[T.feed[i].view].name;
   memset(p, 0, sizeof(*p));
   p->o.apex = name;
   p->when = CTL_WHEN_NEVER;
   *entry = 0;
+  *taken = false;
   rcu_aux_read_lock();
   server_config_t *const cfg = acquire_config_snapshot();
   zone_db_snapshot_t *const snap = acquire_zone_snapshot();
   pin_rc_t rc = cfg && snap && cfg->generation == T.gen && snap->built_gen == T.gen ? PIN_NONE : PIN_LATER;
   zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, view, name) : NULL;
   const char *const feed = e && e->source == ZONE_SRC_REPLICA ? atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire) : NULL;
-  if (feed && strcasecmp(feed, T.feed[i].relay) == 0 && zone_expiry_state(cfg, e) != ZX_EXPIRED) {
+  *taken = e && !(feed && strcasecmp(feed, T.feed[i].relay) == 0);
+  if (e && !*taken && zone_expiry_state(cfg, e) != ZX_EXPIRED) {
     if (pthread_mutex_trylock(&e->writer_lock) != 0) {      /* (its next version is being installed; the settings and the data belong together) */
       rc = PIN_LATER;
     } else {
@@ -1200,9 +1221,10 @@ static bool relay_look(unsigned i, rel_zone_t *z) {
   char name[DNS_NAME_TEXT_SIZE];
   size_t next;
   uint64_t entry;
+  bool taken = false;
   pin_t p = { 0 };
   diff_t *d = NULL;
-  const pin_rc_t pr = expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, sizeof(name)) > 0 ? relay_pin(i, name, &p, &entry) : PIN_NONE;
+  const pin_rc_t pr = expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, sizeof(name)) > 0 ? relay_pin(i, name, &p, &entry, &taken) : PIN_NONE;
   if (pr == PIN_LATER) return false;
   if (pr == PIN_OK && !(z->has && z->entry == entry && z->order == p.order)) {
     const krs_rc_t rc = zone_write(&p, id_sink, z->id, &z->size);
@@ -1218,6 +1240,7 @@ static bool relay_look(unsigned i, rel_zone_t *z) {
   }
   if (pr == PIN_OK) pin_drop(&p);
   z->due = false;
+  z->taken = taken;
   G[i].ndue--;
   /* an older version than that of the manifest is given to nobody: whoever has the newer one would go back */
   G[i].there -= z->there;
@@ -1414,7 +1437,8 @@ static pin_rc_t relay_want(char name[DNS_NAME_TEXT_SIZE], pin_t *p) {
   uint64_t entry;
   rel_zone_t *const z = relay_find(L.feed, L.zone, L.zone_len);
   if (!z || !z->there || expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, DNS_NAME_TEXT_SIZE) <= 0) return PIN_NONE;
-  const pin_rc_t pr = relay_pin(L.feed, name, p, &entry);
+  bool taken;
+  const pin_rc_t pr = relay_pin(L.feed, name, p, &entry, &taken);
   if (pr != PIN_OK || (entry == z->entry && p->order == z->order)) return pr;
   pin_drop(p);
   relay_due(L.feed, z);
@@ -1581,11 +1605,81 @@ static void sets_look(void) {
       if (nq) snprintf(query, sizeof(query), "; %zu of them %s an allow-query of %s own, which does not go with %s", nq, nq == 1 ? "has" : "have", nq == 1 ? "its" : "their", nq == 1 ? "it" : "them");
       syslog(LOG_NOTICE, "[CTRL] feed '%s' has %s complete set%s: %zu zone%s, %zu of them unavailable%s", f->name, f->told ? "a" : "its first", f->told ? " again" : "", n, n == 1 ? "" : "s", no, query);
     }
+    if (f->owed) f->whole = time(NULL);
     f->owed = false;
     f->told = true;
     f->said = 0;
     f->since = 0;
   }
+}
+
+/* ---- karictl replstatus ---- */
+
+#define STATUS_SHARE 50                    /* it takes that part of the time at most, however many zones there are */
+#define STALE_AGE 120                      /* seconds: an upstream that is there confirms a feed every 30 s */
+
+static void first_name(char out[256], const char *name) { if (!out[0]) snprintf(out, 256, "%s", name); }
+
+static void status_note(int64_t now, bool link) {
+  static repl_status_t s[KARIDNS_FEEDS_MAX];
+  static char bad[KARIDNS_FEEDS_MAX][256], ours[KARIDNS_FEEDS_MAX][256];      /* an example of the unavailable ones, and of those whose name something else has */
+  static int64_t next;
+  if (link && now < next) return;
+  memset(s, 0, sizeof(s));
+  memset(bad, 0, sizeof(bad));
+  memset(ours, 0, sizeof(ours));
+  for (size_t k = 0; k < T.n; k++) {
+    const pub_zone_t *const z = &T.zone[k];
+    for (unsigned i = 0; i < T.nfeeds; i++) {
+      if (!(z->feeds >> i & 1)) continue;
+      s[i].zones++;
+      if (z->set && !(z->off >> i & 1)) continue;
+      s[i].unavailable++;
+      first_name(bad[i], z->name);
+    }
+  }
+  for (unsigned i = 0; i < T.nfeeds; i++) {
+    const pub_feed_t *const f = &T.feed[i];
+    const char *const why = link ? feed_state(&T.feed[i], i, now) : "karidns-ctrl is not connected";
+    repl_status_t *const o = &s[i];
+    snprintf(o->view, sizeof(o->view), "%s", T.view[f->view].name);
+    snprintf(o->feed, sizeof(o->feed), "%s", f->name);
+    o->relay = f->relay[0] != '\0';
+    o->whole = f->whole;
+    o->age = f->aged ? 1 : 0;
+    for (size_t k = 0; o->relay && k < G[i].n; k++) {
+      const rel_zone_t *const z = &G[i].z[k];
+      char name[DNS_NAME_TEXT_SIZE];
+      size_t at;
+      o->zones++;
+      if (z->there) continue;
+      o->unavailable++;
+      o->refused += z->taken;
+      if ((z->taken ? ours[i] : bad[i])[0] || expand_wire_name_to_buffer(z->name, z->name_len, 0, &at, name, sizeof(name)) <= 0) continue;
+      first_name(z->taken ? ours[i] : bad[i], name);
+    }
+    if (o->relay) o->age = G[i].have ? ctl_age(now, G[i].r.confirmed) : CTL_AGE_NONE;
+    if (why || (o->relay && o->zones && o->unavailable == o->zones)) {
+      o->state = f->told && why && link ? REPL_ST_BEHIND : REPL_ST_NO_LIST;
+      snprintf(o->why, sizeof(o->why), "%s", why ? why : "none of its zones is here");
+    } else if (o->relay && o->age > STALE_AGE) {
+      o->state = REPL_ST_STALE;
+      snprintf(o->why, sizeof(o->why), "its replicate has no upstream that confirms the zones");
+    } else if (o->unavailable > o->refused) {
+      o->state = REPL_ST_BEHIND;
+      snprintf(o->why, sizeof(o->why), "%.180s is unavailable", bad[i]);
+    } else if (o->refused) {
+      o->state = REPL_ST_REFUSED;
+      snprintf(o->why, sizeof(o->why), "%.160s is another zone of this server", ours[i]);
+    }
+  }
+  const int64_t end = dns_mono_ms();
+  next = end + REPL_NEWS_MS + STATUS_SHARE * (end - now);
+  pthread_mutex_lock(&Q.mu);
+  memcpy(Q.s, s, T.nfeeds * sizeof(*s));
+  Q.n = T.nfeeds;
+  Q.at = end;
+  pthread_mutex_unlock(&Q.mu);
 }
 
 /* ---- the zones of the database: a walk over all of them after every batch ---- */
@@ -1916,6 +2010,7 @@ static void step(int64_t *news) {
   if (L.over) return;
   rest();
   if (T.ndue == 0 || !on || tick) sets_look();
+  if (tick) status_note(dns_mono_ms(), true);
   if (!on && !L.over && !L.want) link_wait(REPL_NEWS_MS, false);
   else if (!on && !L.over) link_wait(REPL_NEWS_MS / 10, false);
 }
@@ -1936,6 +2031,7 @@ static void *repl_thread(void *arg) {
     while (!L.over && !TEST_THREADS_STOPPING()) step(&news);
     link_close();
     diffs_free(0xffff);
+    status_note(dns_mono_ms(), false);
   }
   walk_stop();
   for (unsigned i = 0; i < KARIDNS_FEEDS_MAX; i++) relay_free(i);

@@ -1544,6 +1544,49 @@ static void cmd_plugins(const ctrl_cmd_t *x) {
   }
 }
 
+/* One feed as a line for people.  The first three words are for programs too: the side, the feed, and the state (karictl ends with 1 when one is not ok) */
+STATIC_TEST size_t replstatus_line(char *out, size_t cap, const repl_status_t *s, bool take) {
+  static const char *const STATE[] = { "ok", "behind", "stale", "no-list", "refused" };
+  char view[80] = "", age[48] = "", when[32], more[420] = "";
+  struct tm tm;
+  size_t n = 0;
+  if (s->view[0] && strcmp(s->view, "__default__") != 0) snprintf(view, sizeof(view), " (view '%s')", s->view);
+  if (s->age != CTL_AGE_NONE && (take || s->relay)) snprintf(age, sizeof(age), ", confirmed %u s ago", s->age);
+  if (take && s->upstream[0]) n += (size_t)snprintf(more + n, sizeof(more) - n, " from %s (%u of %u),", s->upstream, s->up, s->nup);
+  n += (size_t)snprintf(more + n, sizeof(more) - n, " %llu zone%s", (unsigned long long)s->zones, s->zones == 1 ? "" : "s");
+  if (s->missing) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu missing", (unsigned long long)s->missing);
+  if (s->unavailable) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu unavailable", (unsigned long long)s->unavailable);
+  if (s->refused) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu refused", (unsigned long long)s->refused);
+  if (s->held) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu held over", (unsigned long long)s->held);
+  if (s->expires > 0 && s->state != REPL_ST_OK && localtime_r(&s->expires, &tm) && strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tm))
+    (void)snprintf(more + n, sizeof(more) - n, "; the first zone expires %s (%.200s)", when, s->first);
+  const int k = snprintf(out, cap, "%s %s %s%s%s%s%s%s\n", take ? "take" : "give", s->feed, STATE[s->state], view, more, age, s->why[0] ? ": " : "", s->why);
+  return k < 0 ? 0 : (size_t)k < cap ? (size_t)k : cap - 1;
+}
+
+/* 0.8 B3: `replstatus [feed]`, the feeds that this server takes and gives; a read command.  The two threads have written it down: no zone is looked at here */
+static void cmd_replstatus(const ctrl_cmd_t *x) {
+  static repl_status_t s[2 * REPL_STATUS_MAX];      /* (the control thread is one) */
+  static char text[2 * REPL_STATUS_MAX * 900];
+  const size_t take = repl_sub_status(s), all = take + repl_pub_status(s + take);
+  size_t n = 0;
+  bool ok = true;
+  text[0] = '\0';
+  for (size_t i = 0; i < all; i++) {
+    if (x->arg && strcasecmp(x->arg, s[i].feed) != 0) continue;
+    if (x->remote) ok = ok && ctrl_enc_repl(x->remote->a, &s[i], i < take);
+    n += replstatus_line(text + n, sizeof(text) - n, &s[i], i < take);
+  }
+  if (x->remote) {
+    ctrl_remote_done(x, ok && (n == 0 || ctrl_enc_text(x->remote->a, text)));
+  } else if (n == 0) {
+    static const char none[] = "(no feed is taken or given)\n", no[] = "ERROR no feed of this name\n";
+    (void)ctl_send_all(x->cfd, x->arg ? no : none, (x->arg ? sizeof(no) : sizeof(none)) - 1);
+  } else {
+    (void)ctl_send_all(x->cfd, text, n);
+  }
+}
+
 static void cmd_ipcstats(const ctrl_cmd_t *x) {
   const int cfd = x->cfd;
   /* 0.7: the queries and replies lost between the routers and the workers (ipcd_t), as "ipc.<name>=<n>" lines (a read command) */
@@ -1587,6 +1630,7 @@ uint16_t ctrl_remote_exec(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_
     { CTL_OP_OBSPAGE, "obspage", remote_obspage }, { CTL_OP_DBSTATUS, "dbstatus", cmd_dbstatus }, { CTL_OP_STORE, "store", cmd_store }, { CTL_OP_IPCSTATS, "ipcstats", cmd_ipcstats },
     { CTL_OP_PLUGINS, "plugins", cmd_plugins }, { CTL_OP_RELOAD, "reload", cmd_reload }, { CTL_OP_RELOAD_ZONE, "reload", cmd_reload }, { CTL_OP_RECONFIG, "reconfig", cmd_reconfig },
     { CTL_OP_NOTIFY, "notify", cmd_notify }, { CTL_OP_RETRANSFER, "retransfer", cmd_retransfer }, { CTL_OP_ROLLBACK, "rollback", cmd_rollback },
+    { CTL_OP_REPLSTATUS, "replstatus", cmd_replstatus },
   };
   ctrl_remote_t r = { .q = q, .a = a, .status = CTL_ST_FAILED };
   const char *why;
@@ -1631,6 +1675,7 @@ void ctrl_command(const ctrl_cmd_t *x) {
   else if (strcmp(cmd, "dbstatus") == 0) cmd_dbstatus(x);
   else if (strcmp(cmd, "store") == 0) cmd_store(x);
   else if (strcmp(cmd, "plugins") == 0) cmd_plugins(x);
+  else if (strcmp(cmd, "replstatus") == 0) cmd_replstatus(x);
   else if (strcmp(cmd, "ipcstats") == 0) cmd_ipcstats(x);
   else if (strcmp(cmd, "tlsstats") == 0) cmd_tlsstats(x);
   else if (strcmp(cmd, "storeop") == 0) cmd_storeop(x);

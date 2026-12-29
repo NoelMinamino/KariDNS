@@ -9108,6 +9108,24 @@ static void rx_conf(const char *path, const char *zone_path, const char *ceiling
     }
     fclose(f);
 }
+size_t replstatus_line(char *out, size_t cap, const repl_status_t *s, bool take);
+static void test_replstatus_lines(void) {
+    char l[1000];
+    repl_status_t s = { .view = "__default__", .feed = "customers", .state = REPL_ST_OK, .zones = 1, .upstream = "ns1", .up = 1, .nup = 2, .age = 12, .expires = 86400, .first = "x.test." };
+    assert(replstatus_line(l, sizeof(l), &s, true) == strlen(l) && strcmp(l, "take customers ok from ns1 (1 of 2), 1 zone, confirmed 12 s ago\n") == 0);
+    s = (repl_status_t){ .view = "in", .feed = "partners", .state = REPL_ST_STALE, .zones = 500, .missing = 14, .unavailable = 3, .refused = 2, .held = 1, .age = CTL_AGE_NONE, .expires = 86400 * 400, .first = "x.test.", .why = "no upstream" };
+    assert(replstatus_line(l, sizeof(l), &s, true) == strlen(l) && strncmp(l, "take partners stale (view 'in') 500 zones, 14 missing, 3 unavailable, 2 refused, 1 held over; the first zone expires 1971-02-0", 122) == 0 &&
+           strstr(l, " (x.test.): no upstream\n"));
+    s = (repl_status_t){ .feed = "all", .state = REPL_ST_NO_LIST, .age = 0, .why = "the start is not over" };
+    assert(replstatus_line(l, sizeof(l), &s, false) == strlen(l) && strcmp(l, "give all no-list 0 zones: the start is not over\n") == 0);
+    assert(replstatus_line(l, 10, &s, false) == 9 && strlen(l) == 9);
+    /* the longest one fits */
+    memset(&s, 0, sizeof(s));
+    memset(s.view, 'v', sizeof(s.view) - 1), memset(s.feed, 'f', sizeof(s.feed) - 1), memset(s.why, 'w', sizeof(s.why) - 1), memset(s.first, 'z', sizeof(s.first) - 1), memset(s.upstream, 'u', sizeof(s.upstream) - 1);
+    s.state = REPL_ST_REFUSED, s.zones = s.missing = s.unavailable = s.refused = s.held = UINT64_MAX, s.age = CTL_AGE_MAX, s.expires = 1, s.up = s.nup = 255;
+    assert(replstatus_line(l, 900, &s, true) == strlen(l) && l[strlen(l) - 1] == '\n' && strstr(l, "www\n"));
+}
+
 static void test_remote_operations(void) {
     printf("[TEST] Server Core: the operations for a peer of karidns-ctrl...\n");
     char conf[256], zone[256];
@@ -9169,7 +9187,17 @@ static void test_remote_operations(void) {
         if (o && o->flags & CTL_OPF_BACKEND) { ops++; continue; }
         assert(rx((uint16_t)op, NULL, NULL, 0, 0) == CTL_ST_UNKNOWN_OP);
     }
-    assert(ops == 16 && rx(CTL_OP_REPLSTATUS, NULL, NULL, 0, 0) == CTL_ST_UNKNOWN_OP);           /* (its number is there, and its answer is not yet) */
+    assert(ops == 16 && rx(CTL_OP_REPLSTATUS, NULL, NULL, 0, 0) == CTL_ST_OK);           /* (no feed: an answer without anything in it) */
+    /* `replstatus` for karictl */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    char rcmd[16] = "replstatus", rfeed[16] = "none";
+    ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = rcmd });
+    ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = rcmd, .arg = rfeed });
+    char rb[200] = "";
+    assert(read(sp[1], rb, sizeof(rb) - 1) > 0 && strcmp(rb, "(no feed is taken or given)\nERROR no feed of this name\n") == 0);
+    close(sp[0]);
+    close(sp[1]);
+    test_replstatus_lines();
     const db_reload_result_t none = { .id = 5, .ok = true };
     assert(!ctrl_remote_result(&none));                      /* (nobody waits) */
     ctrl_remote_timeouts(time(NULL) + 100000);

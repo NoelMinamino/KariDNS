@@ -1602,6 +1602,20 @@ static void differences(void) {
     CHECK(full && right(0, V, "d.test.") && right(0, V, "big.test.") && !known(0, "big.test.")->diff && D.diffs[0] <= n + 1 && none_kept());
 }
 
+/* what the thread says of a feed, as soon as it is in this state */
+static repl_status_t *status_is(const char *feed, repl_status_state_t state, const char *why) {
+    static repl_status_t s[REPL_STATUS_MAX];
+    for (int i = 0; i < 400; i++) {
+        const size_t n = repl_pub_status(s);
+        for (size_t k = 0; k < n; k++) if (strcmp(s[k].feed, feed) == 0 && s[k].state == state && strstr(s[k].why, why)) return &s[k];
+        (void)frame(REPL_NEWS_MS);
+    }
+    const size_t n = repl_pub_status(s);
+    for (size_t k = 0; k < n; k++) printf("status %s: %d %s\n", s[k].feed, (int)s[k].state, s[k].why);
+    CHECK(!"the state");
+    return NULL;
+}
+
 /* ---- a relay (docs/kdctl1-spec.md 13.5) ---- */
 #define RELAY(more) RC more "replicate \"from\" { upstreams { \"up\" 192.0.2.9; }; }; publish-feed \"on\" { peers { r1; }; replicated \"from\"; }; publish-feed \"own\" { peers { r1; }; };\n"
 /* a replica with the settings that came with it; the data comes with arrives() */
@@ -1646,6 +1660,10 @@ static void relay(void) {
     CHECK(wait_log("'on' has had no complete set for 0 s: its replicate has not had a whole list since the start", 1));
     settled();
     CHECK(D.whole[0] == 0 && count(0) == 0 && count(1) == 1 && right(1, V, "p.test."));
+    const repl_status_t *st = status_is("on", REPL_ST_NO_LIST, "its replicate has not had a whole list since the start");
+    CHECK(st->relay && st->zones == 0 && st->age == CTL_AGE_NONE && st->whole == 0);
+    st = status_is("own", REPL_ST_OK, "");
+    CHECK(!st->relay && st->zones == 1 && !st->unavailable && st->age == 0 && st->whole && !st->why[0] && strcmp(st->view, V) == 0);
     /* a manifest, and none of its zones is here: all names, and the age that says that nobody may have the list */
     has(&U[0], "a.test.", 250, 0, NULL);
     has(&U[0], "b.test.", 250, 0, NULL);
@@ -1653,6 +1671,8 @@ static void relay(void) {
     y_manifest(7);
     whole(0, 1);
     CHECK(count(0) == 3 && not_there("a.test.") && not_there("b.test.") && not_there("x.test.") && D.age[0] == CTL_AGE_NONE);
+    st = status_is("on", REPL_ST_NO_LIST, "none of its zones is here");
+    CHECK(st->zones == 3 && st->unavailable == 3 && st->refused == 0);
     /* they come: the ids of the upstream.  The age is that of the manifest, and never 0 */
     zone_db_entry_t *const a = replica("a.test.");
     (void)replica("b.test.");
@@ -1663,6 +1683,12 @@ static void relay(void) {
     y_confirmed(0);
     settled();
     CHECK(D.age[0] == 1);
+    st = status_is("on", REPL_ST_BEHIND, "x.test. is unavailable");
+    CHECK(st->unavailable == 1 && st->age <= 5);
+    y_confirmed(500);
+    st = status_is("on", REPL_ST_STALE, "no upstream");
+    CHECK(st->age >= 500 && st->age < 560);
+    y_confirmed(0);
     ask(0, "a.test.");
     CHECK(stream(id) == CTL_KCR_OK && memcmp(id, uz(&U[0], "a.test.")->id, 48) == 0);
     ask(0, "x.test.");
@@ -1727,6 +1753,8 @@ static void relay(void) {
     conf(RELAY("zone \"p.test\" { type master; file \"%s/p\"; }; zone \"b.test\" { type master; file \"%s/b\"; };\n"), g_dir, g_dir);
     settled();
     CHECK(count(0) == 3 && not_there("b.test.") && as_up("a.test.") && D.gone[0] == 0 && count(1) == 2 && right(1, V, "b.test."));
+    st = status_is("on", REPL_ST_REFUSED, "b.test. is another zone of this server");
+    CHECK(st->refused == 1 && st->unavailable == 1 && st->zones == 3);
     /* a name leaves the feed: that one goes */
     has_not(&U[0], "x.test.");
     y_manifest(0);
@@ -1734,6 +1762,7 @@ static void relay(void) {
     CHECK(count(0) == 2 && !known(0, "x.test.") && D.gone[0] == 1 && as_up("a.test."));
     /* a new karidns-ctrl hears of all of them */
     drop();
+    (void)status_is("own", REPL_ST_NO_LIST, "karidns-ctrl is not connected");
     hands();
     send_out(ctl_kcr_put_hello, NULL, 0);
     whole(0, 1);
