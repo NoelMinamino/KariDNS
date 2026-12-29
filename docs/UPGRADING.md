@@ -318,6 +318,10 @@ grep -rnE 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /
 - **ZONEMD is not written through the API** (WebAdmin, any zone, signed or not): a change set, an import, a new zone or a template with a ZONEMD (also `TYPE63`) is
   refused, and no policy lists it. Applying `db/karidns_ext.pgsql.sql` / `db/karidns_auth.sqlite3.sql` of 0.8 takes ZONEMD out of the policies that list it (the
   policy `all-types` of `karidns-webadmin --create-admin` does). A ZONEMD comes from `karidns-signer` (`zonemd`) or from a zone file (`karidns-zone import`).
+- **A record policy without `allow_delegation` also refuses `DELEG`** below the apex, and `TYPE61440` to `TYPE61951`, as it refuses `NS`; 0.7.2 took them as any other type that
+  `allowed_types` lists. The WebAdmin does so when it is upgraded. On PostgreSQL the database decides too: **apply `db/karidns_ext.pgsql.sql` again** ((c) above), or a session that
+  writes to the tables past the API is still held to the rule of 0.7.2. SQLite3 has the rule in the WebAdmin alone. Policies are not changed: who shall write `DELEG` needs a
+  policy with `DELEG` in `allowed_types` and with `allow_delegation`.
 - **The WebAdmin** has three new tables (webhooks): apply `db/karidns_ext.pgsql.sql` and `db/karidns_api_role.pgsql.sql`, or `db/karidns_auth.sqlite3.sql` on the auth file,
   before the new version starts; `karidns-webadmin --check` names a missing table. PostgreSQL: the file also makes the index `audit_log_xid_idx` on
   `karidns_auth.audit_log`, and while it is made, writes to that table wait, and with them every audited change of a zone: a moment, but longer with an audit log of

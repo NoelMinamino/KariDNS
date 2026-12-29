@@ -843,6 +843,19 @@ a_err "...and an rr_policy that lists ZONEMD, TYPE63 or TYPE063 is refused (rr_t
 pf db/karidns_ext.pgsql.sql > "$T/zmdext.out" 2>&1 || fail "karidns_ext.pgsql.sql applied again" "$(head -3 "$T/zmdext.out")"
 oeq "...karidns_ext.pgsql.sql applied again takes ZONEMD and TYPE63 out of the policy that listed them, the other types stay in their order" "A,AAAA,CNAME,MX,TXT,SRV,NS,DNAME,DS,SOA" "SELECT array_to_string(allowed_types, ',') FROM karidns_auth.rr_policies WHERE name = 'all'"
 oq "ALTER TABLE karidns_auth.rr_policies VALIDATE CONSTRAINT rr_policies_allowed_types_check" > /dev/null
+# DELEG and the other Delegation Types, TYPE61440 to TYPE61951 (draft-ietf-dnsop-delext section 3), are a delegation as NS is: a policy that lists them needs allow_delegation too.
+# Fail-before: the rr_ok of 0.7 says t, and the INSERT goes in.
+oq "UPDATE karidns_auth.rr_policies SET allowed_types = allowed_types || ARRAY['DELEG', 'TYPE61440', 'TYPE61951', 'TYPE61952'], allow_delegation = false WHERE name = 'all'" > /dev/null
+for tp in NS DELEG deleg TYPE61440 TYPE61951; do
+    a_eq "rr_ok: without allow_delegation $tp below the apex is refused" f $API $GM "SELECT karidns_auth.rr_ok('public', 'example.com', 'dlg.example.com', '$tp', 300)"
+done
+a_eq "...TYPE61952 is no Delegation Type" t $API $GM "SELECT karidns_auth.rr_ok('public', 'example.com', 'dlg.example.com', 'TYPE61952', 300)"
+a_err "...an INSERT of a DELEG row is refused (row level security)" "$RLSERR" $API $GM "$(ri $EX dlg.example.com DELEG server-ipv4=192.0.2.1 300)"
+a_err "...and of a TYPE61440 row" "$RLSERR" $API $GM "$(ri $EX dlg.example.com TYPE61440 '\\# 0' 300)"
+oq "UPDATE karidns_auth.rr_policies SET allow_delegation = true WHERE name = 'all'" > /dev/null
+a_ok "...with allow_delegation the DELEG row goes in" $API $GM "$(ri $EX dlg.example.com DELEG server-ipv4=192.0.2.1 300)"
+a_n "...and out again" 1 $API $GM "DELETE FROM records WHERE name = 'dlg.example.com'"
+oq "UPDATE karidns_auth.rr_policies SET allowed_types = array_remove(array_remove(array_remove(array_remove(allowed_types, 'DELEG'), 'TYPE61440'), 'TYPE61951'), 'TYPE61952') WHERE name = 'all'" > /dev/null
 # case and trailing dots
 a_eq "rr_ok folds the case of the zone, the name and the type" t $API $DM "SELECT karidns_auth.rr_ok('public', 'EXAMPLE.com', 'WWW.Example.COM', 'a', 300)"
 a_eq "rr_visible folds the case too" t $API $DM "SELECT karidns_auth.rr_visible('public', 'Example.COM', 'Www.EXAMPLE.com', 'A')"

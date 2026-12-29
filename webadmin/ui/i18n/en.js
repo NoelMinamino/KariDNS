@@ -827,7 +827,7 @@ export default {
   'pol.f-types-hint': 'Separated by spaces or commas, for example A AAAA CNAME TXT. The DNSSEC types belong to the signer and cannot be in a policy.',
   'pol.f-allow': 'Allowed',
   'pol.f-wildcard': 'Wildcard names (*)',
-  'pol.f-delegation': 'Delegations (NS below the apex)',
+  'pol.f-delegation': 'Delegations (NS, DELEG below the apex)',
   'pol.f-dname': 'DNAME',
   'pol.f-apex': 'The zone apex',
   'pol.f-ttl-min': 'Lowest TTL',
