@@ -5171,28 +5171,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 18, "Query refused due to access control");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
-    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
-    if (db_entry) {
-        time_t deadline = zone_expire_deadline(db_entry);
-        const time_t qnow = deadline > 0 ? time(NULL) : 0;
-        if (deadline > 0 && qnow > deadline) {
-            /* 0.7 (secondary store D9): serve-stale answers with the data (RFC 8767 §4) until secondary-stale-max, when set, has passed after the deadline (RFC 8767 §5: a bounded
-             * stale period); then SERVFAIL + EDE 24 as without serve-stale.  (Only an expired zone gets here: the lookup of the limit is not on the path of a live zone.) */
-            bool serve_stale = zone_expired_serves_stale(cfg_for_ede, zone_cfg_any, zone_vname(db_entry), deadline, qnow);
-            if (serve_stale) atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
-            if (!serve_stale) {
-                /* R-18: 期限切れのゾーンは答えられない。RFC 8914 §4.25 (24 Invalid Data) が
-                 * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
-                 * 答えたときのもので、下の serve-stale の経路だけで使う。 */
-                add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
-                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
-            } else {
-                add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
-                stale_ede_added = true;
-            }
-        }
-    }
-
     uint16_t qclass = (req[q_offset + 2] << 8) | req[q_offset + 3];
 
     /* An AXFR over UDP (RFC 5936 §4.2: TCP only) is a FORMERR after the checks of a transfer, as BIND's ns_xfr_start() makes them whatever the transport: a
@@ -5274,6 +5252,29 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
+  /* The zone's expiry, after the cookie answers above: ns__query_start() of BIND 9.20 sends BADCOOKIE (and, from the next 9.20, TC=1 to ANY over UDP)
+   * before the zone is looked up, so an expired zone is not a SERVFAIL to a client that does not get its data yet. */
+    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
+    if (db_entry) {
+        time_t deadline = zone_expire_deadline(db_entry);
+        const time_t qnow = deadline > 0 ? time(NULL) : 0;
+        if (deadline > 0 && qnow > deadline) {
+            /* 0.7 (secondary store D9): serve-stale answers with the data (RFC 8767 §4) until secondary-stale-max, when set, has passed after the deadline (RFC 8767 §5: a bounded
+             * stale period); then SERVFAIL + EDE 24 as without serve-stale.  (Only an expired zone gets here: the lookup of the limit is not on the path of a live zone.) */
+            bool serve_stale = zone_expired_serves_stale(cfg_for_ede, zone_cfg_any, zone_vname(db_entry), deadline, qnow);
+            if (serve_stale) atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+            if (!serve_stale) {
+                /* R-18: 期限切れのゾーンは答えられない。RFC 8914 §4.25 (24 Invalid Data) が
+                 * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
+                 * 答えたときのもので、下の serve-stale の経路だけで使う。 */
+                add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
+                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
+            } else {
+                add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
+                stale_ede_added = true;
+            }
+        }
+    }
   if (db_entry && view) {
     const zone_config_t *zcfg = zone_cfg_any;
     const bool fwd_zone = zcfg && zcfg->type && dns_ascii_case_eq(zcfg->type, "forward");

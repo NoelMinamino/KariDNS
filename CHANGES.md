@@ -179,6 +179,7 @@ Differences from 0.7.2.
 - The settings a secondary receives from its primary keep every condition of the primary's `allow-transfer`: the zone's `tsig-key`, `acl-ceiling`, the list of the view the transfer came through; what they cannot say is sent as `none`. Update every server that sends zones, also a secondary that other secondaries take zones from.
 - **Behaviour change:** a secondary with the settings of its primary lets a client in by an address **or** by a key of an `allow-transfer { <address>; key ...; }`, as the primary does (0.7.x: it asked for both); an `allow-transfer` in its own `zone { }` still wins (docs/UPGRADING.md).
 - **Behaviour change:** a secondary with a `tsig-key` and the `allow-transfer` of its primary decides as the primary does once the zone has come from a sender of 0.8; the key it fetches the zone with is then no longer a part of that list (docs/UPGRADING.md).
+- As BIND 9.20.32 and the 9.20 after it: SIG and KEY beside a CNAME are refused (`karicheck`, `karidns-zone import`, dynamic update); BADCOOKIE and the TC=1 to ANY over UDP come before the SERVFAIL of an expired zone; `allow-query-on`, `allow-recursion-on`, `allow-query-cache-on`, `allow-proxy-on` and `inline-signing` are warned about as deprecated.
 
 ## 0.7.2
 

@@ -142,6 +142,16 @@ zone_case a_bad       1 "Syntax error in" 'x A 300.1.1.1'
 zone_case aaaa_bad    1 "Syntax error in" 'x AAAA gggg::1'
 zone_case gpos_bad    1 "Syntax error in" 'g GPOS 1 2'
 zone_case cname_soa   1 "coexists with other record type 'SOA'" '@ CNAME x.z.example.'
+# only RRSIG and NSEC may share the owner of a CNAME (RFC 4035 2.5; BIND 9.20.32): not SIG or KEY. NSEC3 is kept
+# apart from the names of the zone (its owner is a hash)
+zone_case cname_key   1 "coexists with other record type 'KEY'" 'c CNAME x.z.example.
+c KEY 256 3 8 AwEAAcbJ'
+zone_case cname_sig   1 "coexists with other record type 'SIG'" 'c CNAME x.z.example.
+c SIG A 8 3 300 20380101000000 20200101000000 1 z.example. AAAA'
+zone_case cname_nsec  0 "0 error(s)" 'c CNAME x.z.example.
+c NSEC d.z.example. CNAME'
+zone_case cname_nsec3 0 "0 error(s)" '0123456789abcdefghijklmnopqrstuv CNAME x.z.example.
+0123456789abcdefghijklmnopqrstuv NSEC3 1 0 0 - 0123456789abcdefghijklmnopqrstuv A'
 # an RDATA problem that is also unserializable must say so (the server would drop the record)
 zone_case unserial    1 "SRV port '70000' out of range (0-65535)" '_s._tcp SRV 1 2 70000 ns.z.example.'
 

@@ -156,6 +156,8 @@ for t in "-k default|dnssec-policy is not supported" "-l x|dnssec-policy configu
 done
 run kt1 "$SZ" keygen -a 13 -q --stdout -3 example.com; expect "keygen -3 is accepted (every algorithm here does NSEC3)" 0 kt1 'Algorithm: 13'
 run kt2 "$SZ" keygen -a 13 -M 5:3 --stdout example.com; expect "keygen -M with a bad range" 1 kt2 '-M range invalid'
+run kt6 "$SZ" keygen -a 15 -M 1000:1254 --stdout example.com; expect "keygen -M with 255 key tags" 1 kt6 '-M range too small'
+run kt7 "$SZ" keygen -a 15 -M 1000:1255 --stdout example.com; expect "keygen -M with 256 key tags" 0 kt7 'key tag '
 run kt5 "$SZ" keygen -a 15 -M 1000:3000 --stdout example.com
 tg=$(sed -n 's/^key tag \([0-9]*\),.*/\1/p' kt5); [ "$(cat kt5.rc)" = 0 ] && [ -n "$tg" ] && [ "$tg" -ge 1000 ] && [ "$tg" -le 3000 ] && pass "keygen -M 1000:3000: the key tag ($tg) is in the range" || fail "keygen -M: tag $tg"
 run kt3 "$SZ" keygen -a 13 -C -P now --stdout example.com; expect "keygen -C with -P" 1 kt3 'cannot use -C together with'

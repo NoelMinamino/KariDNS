@@ -232,6 +232,22 @@ a 3600 RRSIG AAAA $SIGOF"
 zone ttlsigsame "a 300 A 192.0.2.1
 a 60 RRSIG A $SIGOF
 a 3600 RRSIG A 8 3 300 20380101000000 20200101000000 2 ex.test. AAAA"
+# SIG is a plain type, one RRset at its owner whatever it covers
+zone ttlsigplain "a 300 A 192.0.2.1
+a 60 SIG A $SIGOF
+a 3600 SIG AAAA $SIGOF"
+H=0123456789abcdefghijklmnopqrstuv
+for t in KEY SIG NSEC3; do
+    o=c
+    case $t in
+        KEY) d='256 3 8 AwEAAcbJ' ;;
+        SIG) d="A $SIGOF" ;;
+        NSEC3) d="1 0 0 - $H A"; o=$H ;;
+    esac
+    zone "cname$t" "$o CNAME a
+$o $t $d
+a A 192.0.2.1"
+done
 # data at and below a delegation, targets without an address, aliases by a wildcard: what the options look at in another way than karidns.conf
 zone cut 'c CNAME ns1
 *.w CNAME ns1
@@ -309,6 +325,7 @@ expect "-l 300 names the first record above it" 1 "^\[ERROR\] Zone 'ex\.test\.':
 expect "-l: the first TTL of an RRset counts" 0 "is valid" zone -l 3600 ex.test "$W/ttl.zone"
 expect "-l: the signatures of another type are an RRset of their own" 1 "'a\.ex\.test\.' RRSIG has TTL 3600, which exceeds the maximum TTL 300" zone -l 300 ex.test "$W/ttlsig.zone"
 expect "-l: two signatures of one type are one RRset" 0 "!\(-l\)" zone -l 300 ex.test "$W/ttlsigsame.zone"
+expect "-l: SIG is one RRset, whatever it covers" 0 "!\(-l\)" zone -l 300 ex.test "$W/ttlsigplain.zone"
 expect "-l 0: no limit" 0 "is valid" zone -l 0 ex.test "$W/ttl.zone"
 expect "-l 0x12c is 300" 1 "maximum TTL 300 " zone -l 0x12c ex.test "$W/ttl.zone"
 
@@ -531,6 +548,13 @@ EOF
         same ttlsig -i local -l $v
         same ttlsigsame -i local -l $v
     done
+    # SIG as a plain type, and what may share the owner of a CNAME: changed in 9.20.32
+    if "$NCZ" -v 2>/dev/null | perl -ne 'exit(/^9\.20\.(\d+)/ && $1 >= 32 ? 0 : 1)'; then
+        for t in KEY SIG NSEC3; do same "cname$t" -i local; done
+        for v in 59 60 300 3599 3600; do same ttlsigplain -i local -l $v; done
+    else
+        echo "  SKIP: CNAME beside KEY, SIG and NSEC3, -l with SIG (needs named-checkzone 9.20.32)"
+    fi
     for a in "-q -k warn" "-q -k fail" "-qk fail" "-qkfail"; do
         # shellcheck disable=SC2086
         b=$("$NCZ" $a -i local ex.test "$W/names.zone" 2>&1); bx=$?

@@ -751,7 +751,9 @@ match lists.
 \fIDescription:\fR Which local addresses accept ordinary questions: the address
 the query was sent to (BIND 9.20 ARM "allow-query-on"). A query must be allowed
 by \fBallow\-query\fR \fBand\fR \fBallow\-query\-on\fR. Inherited like
-\fBallow\-query\fR.
+\fBallow\-query\fR. The BIND 9.20 after 9.20.32 calls it deprecated: read and
+applied as before, with the warning \fBoption 'allow\-query\-on' is
+deprecated\fR.
 .TP 8
 \fBallow\-transfer [ port <n> ] [ transport tcp|tls ] { <acl>; ... };\fR
 \fIDefault:\fR none
@@ -3580,7 +3582,8 @@ options whose missing effect an operator can notice (\fBdnssec\-policy\fR,
 \fBallow\-new\-zones\fR, \fBno\-case\-compress\fR, \fBnotify\-defer\fR,
 \fBcheckds\fR, \fBmax\-query\-restarts\fR, \fBauth\-nxdomain yes\fR,
 \fBresponselog yes\fR, ...) and options that BIND 9.20 itself warns about or
-refuses (\fBdnssec\-must\-be\-secure\fR, \fBmanaged\-keys\fR,
+refuses (\fBdnssec\-must\-be\-secure\fR, \fBallow\-recursion\-on\fR,
+\fBallow\-query\-cache\-on\fR, \fBallow\-proxy\-on\fR, \fBmanaged\-keys\fR,
 \fBtrusted\-keys\fR, \fBmax\-validations\-per\-fetch\fR,
 \fBmax\-validation\-failures\-per\-fetch\fR, \fBdialup\fR, \fBsortlist\fR,
 \fBdnskey\-sig\-validity\fR, ...; for an option that BIND 9.20 still reads, the

@@ -887,6 +887,7 @@ static int cmd_keygen(int argc, char **argv) {
             ul = strtoul(e + 1, &e, 10);
             tag_max = (unsigned)ul;
             if (*e != '\0' || ul > 0xffff || tag_max <= tag_min) die("-M range invalid");
+            if (tag_min + 255 > tag_max) die("-M range too small");   /* as the next BIND 9.20: 256 key tags or more, a key and its tag when revoked */
             break;
         }
         case 'm': break;

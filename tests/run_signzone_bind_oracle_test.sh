@@ -1068,6 +1068,11 @@ esac
         "$SZ" keygen -q -K . $bad example.test >/dev/null 2>&1; orc=$?
         nc=$((nc + 1)); [ "$brc" = "$orc" ] && [ "$brc" = 1 ] || cmpfail "bad call '$bad': BIND exit $brc, ours $orc"
     done
+    # -M with fewer than 256 key tags: refused by the next BIND 9.20, compared when this dnssec-keygen is one that refuses it
+    if dnssec-keygen -q -K . -a ED25519 -M 1000:1254 example.test 2>&1 | grep -q 'range too small'; then
+        "$SZ" keygen -q -K . -a ED25519 -M 1000:1254 example.test >/dev/null 2>&1; orc=$?
+        nc=$((nc + 1)); [ "$orc" = 1 ] || cmpfail "-M with 255 key tags: BIND refuses it, ours exit $orc"
+    fi
     rm -f K*
     # a successor key: the key before names it, it names the key before
     mkdir sk
