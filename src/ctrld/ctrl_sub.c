@@ -44,7 +44,10 @@
 #define FRONT_US (60 * CTL_SEC)                  /* the ones in front of the one that is in use are asked this often */
 #define ROOT_MIN (5 * CTL_SEC)                   /* a manifest that the server did not take comes again after this, and then after twice as long each time */
 #define STREAM_US (10 * CTL_MSEC)                /* the stream of the transfer before is not over yet, or there is no memory */
-#define AGES_MOST (64u << 20)                    /* octets of a list of zones that are older than their feed: more than a million of them */
+#ifndef AGES_MOST                                /* (the test build has a smaller one) */
+#define AGES_MOST (128u << 20)                   /* octets of a list of zones that are older than their feed: 1,000,000 of them with names of 60 octets have 67 MiB */
+#endif
+#define STILL_US (120 * CTL_SEC)                 /* the time that the upstream in use says of its zones has not gone on for so long: is there one that knows more? */
 #define PAUSE_MIN CTL_SEC
 #define PAUSE_MAX (60 * CTL_SEC)
 #define VAIN 3                                   /* transfers one after the other without a chunk: that is enough */
@@ -135,7 +138,9 @@ typedef struct {
     bool left;                                   /* it came from an upstream that is not the one in use any more: what the server says of it is no word on this one */
     int result;                                  /* the DONE that came before the END; -1: none */
     need_t *need;                                /* NULL: a manifest */
-    const small_t *src;                          /* NULL: a zone of the batch */
+    const small_t *src;                          /* NULL: a zone of the batch, or a list of ages */
+    ctl_when_t when;                             /* of a zone: how old it is, and whether it is in the list */
+    bool listed;
     size_t at;                                   /* so much of src was written */
     uint8_t id[CTL_KCA_ID];
     uint8_t *data;                               /* the octets of the next DATA of a zone */
@@ -151,7 +156,7 @@ typedef struct {
     char feed[CTL_NAME_LEN];
     unsigned nup, cur;                           /* cur: the upstream that is in use, or tried */
     ctl_kca_up_t to[CTL_KCA_UPSTREAMS];
-    peer_t *up[CTL_KCA_UPSTREAMS];               /* up to cur: no connection is needed to the others */
+    peer_t *up[CTL_KCA_UPSTREAMS];               /* up to cur, or all with `still`: no connection is needed to the others */
     uint64_t served[P_KINDS];                    /* when its last turn began (P_HEAD: ended), for each kind: the one who has waited longest is next */
     /* the manifest */
     bool stated;                                 /* there was a STATE */
@@ -172,12 +177,18 @@ typedef struct {
     says_t says, led;                            /* the last answer of the upstream in use; the one that has led to the last root */
     bool confirmed;                              /* the server has had a FRESH for `says` */
     ctl_when_t when;                             /* of the zones of the manifest in force that are in no list; CTL_WHEN_NEVER: that is not known yet */
+    ctl_when_t went;                             /* the latest `when` of the upstream in use that was later than the one before ... */
+    uint64_t went_at;                            /* ... and when it was said */
+    bool still;                                  /* it has not gone on for STILL_US: the others are asked too, also those behind it */
+    ctl_when_t lost[CTL_KCA_UPSTREAMS];          /* one that was left for that: its `went` then */
     ages_t old, page;                            /* the list of the upstream in use; the one that is read, page by page */
     uint64_t old_no, page_no;                    /* their numbers */
     ask_t expire;
     uint64_t old_at, old_pause;                  /* when a page is asked for again */
-    uint64_t old_since;                          /* when the first page was asked for */
-    small_t times;                               /* the list, on its way to the server ... */
+    uint64_t old_since;                          /* since when there is none that is whole; 0: there is one, or none is needed */
+    ages_t times;                                /* the list, on its way to the server ... */
+    ages_at_t times_pos;
+    int64_t times_ms;                            /* ... with the ages of this moment, which is that of its BEGIN */
     uint64_t times_no, times_at, times_pause;
     bool told, marks;                            /* ... that has the present one, for the manifest in force; that has one that is not empty */
     /* the upstreams in front of the one in use */
@@ -292,9 +303,11 @@ static void link_say(sub_t *x, uint8_t state, const char *text) {
     x->link_due = x->link.up != x->linked.up || x->link.state != x->linked.state || strcmp(x->link.text, x->linked.text) != 0;
 }
 
+static const char STILL[] = "it has not heard of the server where the zones begin for 2 minutes or more, and no other upstream has";
 static void in_use(sub_t *x, uint64_t mono) {
     x->trouble[0] = '\0';
     x->silent[x->cur] = 0;
+    if (x->still) return link_say(x, 0, STILL);
     link_say(x, x->late[0] == '\0', x->late[0] ? x->late : x->cur > 0 && mono < x->alone_until ? x->alone : "in use");
 }
 
@@ -579,7 +592,7 @@ static void given(sub_t *x, uint64_t mono) {
 
 /* The last word on a list of times */
 static void times_over(ctrl_subs_t *s, sub_t *x, int result) {
-    small_drop(&x->times);
+    ages_free(&x->times);
     if (result == CTL_KCA_TAKEN) {
         x->marks = x->times_no != 0;
         x->told = !x->out.left && x->times_no == x->old_no && memcmp(x->out.id, x->in_force, CTL_KCA_ID) == 0;
@@ -657,11 +670,9 @@ static size_t out_frame(ctrl_subs_t *s, sub_t *x, uint8_t *b) {
     if (o->state == O_BEGIN) {
         o->state = o->ended ? O_END : O_OPEN;
         o->token = ++s->token;
-        ctl_when_t when = x->when;
-        ctl_kca_zone_t z = { .kind = o->kind };
-        if (o->object == CTL_KCA_ZONE) z.listed = ages_find(&x->old, d->zone, d->zone_len, &when);
-        z.age = ctl_age(ages_ms(s->now.mono), when);
+        ctl_kca_zone_t z = { .kind = o->kind, .listed = o->listed, .age = ctl_age(ages_ms(s->now.mono), o->when) };
         if (z.age == CTL_AGE_NONE) z.age = CTL_AGE_MAX;          /* (ages_ready() has seen to it that it is known) */
+        x->times_ms = ages_ms(s->now.mono);
         return ctl_kca_put_begin(b, o->token, x->number, d ? d->number : 0, o->object, o->object == CTL_KCA_ZONE ? &z : NULL, o->id, o->object == CTL_KCA_ZONE ? d->zone : NULL, d ? d->zone_len : 0);
     }
     if (o->state == O_OPEN && o->src) {
@@ -670,6 +681,11 @@ static size_t out_frame(ctrl_subs_t *s, sub_t *x, uint8_t *b) {
         memcpy(b + CTL_KCA_HDR + 8, o->src->mem + o->at, n);
         o->at += n;
         if (left == n) o->state = O_END;
+    } else if (o->state == O_OPEN && o->object == CTL_KCA_TIMES) {
+        const uint8_t *last;
+        size_t len;
+        n = ages_write(&x->times, &x->times_pos, x->times_ms, b + CTL_KCA_HDR + 8, CTL_KCA_DATA_MAX, &last, &len);
+        if (ages_end(&x->times, x->times_pos)) o->state = O_END;
     } else if (o->full || (o->state == O_END && o->end == CTL_KCA_OK)) {
         n = o->ndata;
         memcpy(b + CTL_KCA_HDR + 8, o->data, n);
@@ -844,6 +860,8 @@ static bool zone_begin(ctrl_subs_t *s, sub_t *x, const uint8_t *zone, size_t len
     x->zone_is = Z_OUT;
     out_start(s, x, CTL_KCA_ZONE, x->planned_id[i], x->planned[i], NULL);
     x->out.kind = kind;
+    x->out.when = x->when;
+    x->out.listed = ages_find(&x->old, zone, len, &x->out.when);
     x->planned[i] = NULL;
     return x->batch_gave = true;
 }
@@ -1124,10 +1142,18 @@ static bool head_says(const ctl_env_t *e, const uint8_t *body, uint64_t asked, u
     return y->any = y->age != CTL_AGE_NONE;
 }
 
-/* May this manifest take the place of what is here (13.5)? */
-static bool head_takes(const sub_t *x, const says_t *y) {
+/* May this manifest take the place of what is here (13.5)?  using: it is that of the upstream in use */
+static bool head_takes(const sub_t *x, const says_t *y, bool using) {
     const bool bare = ctl_is_zero(x->in_force, CTL_KCA_ID);
-    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare, x->have);
+    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare || using, x->have);
+}
+
+/* ... of one of the others, while there is one in use.  Its other manifest only by that rule.  The same one, which can bring nothing back: when it was not confirmed much earlier than here, or its
+ * server has lost the one where the zones begin; but while the one in use has lost that too, only when it knows more, or everybody would go round and round */
+static bool other_takes(const sub_t *x, unsigned k, const says_t *y) {
+    if (!head_takes(x, y, false)) return false;
+    if (y->age && !ctl_when_after(y->when, x->lost[k], CTL_WHEN_SLACK)) return false;            /* (it still hears of nothing) */
+    return y->age == 0 || ctl_when_after(y->when, x->have, x->still ? CTL_WHEN_SLACK : -(int64_t)(STILL_US / CTL_MSEC));
 }
 
 /* what an answer to REPL_HEAD says in place of a manifest */
@@ -1146,7 +1172,7 @@ static void ages_drop(sub_t *x) {
     ages_free(&x->page);
     ages_free(&x->old);
     x->page_no = x->old_no = 0;
-    x->old_at = x->old_pause = 0;
+    x->old_at = x->old_pause = x->old_since = 0;
 }
 
 /* The next page of the list with the number of the last answer */
@@ -1157,22 +1183,23 @@ static bool ages_ask(ctrl_subs_t *s, sub_t *x) {
     (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
     (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_TIMES, no, 8);
     if (x->page.n) {
-        const uint8_t *const last = ages_name(&x->page, x->page.n - 1, &len);
+        const uint8_t *const last = ages_last(&x->page, &len);
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_CURSOR, last, len);
     }
     return conn_of(x->up[x->cur]) && ask(s, &x->expire, x->up[x->cur], CTL_OP_REPL_EXPIRE, t, n, ANSWER_US);
 }
 
-/* 1: the list is whole; 0: there is more; -1: it cannot be had */
+/* 1: the list is whole; 0: there is more; -1: it cannot be had; -2: it is too large */
 static int ages_page(sub_t *x, const ctl_env_t *e, const uint8_t *body, uint64_t asked) {
     ctl_tlv_t no, z, last;
     size_t len;
     if (e->status != CTL_ST_OK) return -1;
     if (!ctl_tlv_find(body, e->body_len, CTL_T_TIMES, &no) || ctl_get64(no.val) != x->page_no || !ctl_tlv_find(body, e->body_len, CTL_T_ENTRIES, &z)) return -1;
-    if (ages_read(&x->page, z.val, z.len, ages_ms(asked)) != 1 || ages_octets(&x->page) > AGES_MOST) return -1;
+    if (ages_read(&x->page, z.val, z.len, ages_ms(asked)) != 1) return -1;
+    if (ages_octets(&x->page) > AGES_MOST) return -2;
     if (!ctl_tlv_find(body, e->body_len, CTL_T_CURSOR, &last)) return 1;
     if (z.len == 0) return -1;
-    const uint8_t *const p = ages_name(&x->page, x->page.n - 1, &len);
+    const uint8_t *const p = ages_last(&x->page, &len);
     return last.len == len && memcmp(last.val, p, len) == 0 ? 0 : -1;
 }
 
@@ -1189,13 +1216,15 @@ static void ages_go_on(ctrl_subs_t *s, sub_t *x) {
     }
     if (!x->owed) x->lack = 0;                   /* it is something that is needed, as a zone */
     x->owed = true;
-    if (x->page_no != x->says.times) {
+    if (x->page_no != x->says.times) {           /* (the list before it is of no use any more, and would only take memory) */
         ask_drop(&x->expire);
         ages_free(&x->page);
+        ages_free(&x->old);
+        x->old_no = 0;
         x->page_no = x->says.times;
         x->old_at = x->old_pause = 0;
     }
-    if (!x->page.n && !x->expire.at) x->old_since = s->now.mono;
+    if (!x->old_since) x->old_since = s->now.mono;
     if (!x->expire.at) {
         if (due(s, x->old_at) && !ages_ask(s, x) && conn_of(x->up[x->cur])) x->old_at = s->now.mono + CTL_SEC;
         return;
@@ -1205,11 +1234,12 @@ static void ages_go_on(ctrl_subs_t *s, sub_t *x) {
     if (r == 0) return;
     const bool some = r > 0;
     r = some ? ages_page(x, &e, body, asked) : -1;
-    if (r < 0) lacks(x, "the ages of its zones: %s", !some ? "nothing comes" : e.status == CTL_ST_OK ? "what comes is no list of them" : ctl_status_name(e.status));
+    if (r == -2) lacks(x, "the ages of its zones: the list has more than %u MiB", AGES_MOST >> 20);
+    else if (r < 0) lacks(x, "the ages of its zones: %s", !some ? "nothing comes" : e.status == CTL_ST_OK ? "what comes is no list of them" : ctl_status_name(e.status));
     if (some) answer_done(&x->expire, &e);
-    if (r >= 0) {                                /* (as a manifest: a list that comes in drops is none) */
+    if (r >= 0) {                                /* (as a manifest: a list that comes in drops is none, nor is one that breaks off again and again) */
         x->quiet = 0;
-        if (r > 0 || s->now.mono - x->old_since < SMALL_US + x->page.len / 65536 * CTL_SEC) x->lack = 0;
+        if (r > 0 || s->now.mono - x->old_since < SMALL_US + x->page.np / 4 * CTL_SEC) x->lack = 0;
         else lacks(x, "the ages of its zones: they come too slowly");
         x->old_pause = 0;
         s->moved = true;
@@ -1224,6 +1254,7 @@ static void ages_go_on(ctrl_subs_t *s, sub_t *x) {
     x->old_no = x->page_no;
     x->page = (ages_t){ .n = 0 };
     x->page_no = 0;
+    x->old_since = 0;
     x->told = false;
     x->owed = x->nneeds > 0;
 }
@@ -1232,37 +1263,63 @@ static void ages_go_on(ctrl_subs_t *s, sub_t *x) {
 static void fresh_go_on(ctrl_subs_t *s, sub_t *x) {
     if (!x->takes || !x->says.any || x->confirmed || x->old_no != x->says.times || memcmp(x->says.id, x->in_force, CTL_KCA_ID) != 0) return;
     if (!x->told && (x->old_no || x->marks)) {
-        size_t i = 0;
         if (x->out.state != O_NONE || x->root_is == R_READY || !due(s, x->times_at)) return;
-        x->times.mem = malloc(x->old.len + 1);   /* (an entry has 4 octets behind its name there, and 9 in front of it here) */
-        if (!x->times.mem) {
+        if (!ages_copy(&x->old, &x->times)) {
             x->times_at = s->now.mono + CTL_SEC;
             return;
         }
-        x->times.len = ages_write(&x->old, &i, ages_ms(s->now.mono), x->times.mem, x->old.len);
+        x->times_pos = (ages_at_t){ 0, 0 };
         x->times_no = x->old_no;
-        out_start(s, x, CTL_KCA_TIMES, x->in_force, NULL, &x->times);
+        out_start(s, x, CTL_KCA_TIMES, x->in_force, NULL, NULL);
         return;
     }
     x->confirmed = x->fresh = true;
     x->times_pause = 0;
     memcpy(x->fresh_id, x->says.id, CTL_KCA_ID);
-    x->fresh_when = x->when = x->says.when;
+    x->fresh_when = x->when = ctl_when_later(x->when, x->says.when);     /* (both are of this manifest) */
     x->have = ctl_when_later(x->have, x->says.when);
     s->moved = true;
 }
 
+static void peers_match(ctrl_subs_t *s);
+static void front_end(sub_t *x);
 static void use(ctrl_subs_t *s, sub_t *x, unsigned k);
 static unsigned next_up(const ctrl_subs_t *s, const sub_t *x, bool heard);
 
-/* What it has is older than what is here.  Another one that is not known to be like that is tried at once; else this one is asked again, and left after a minute */
+/* What it has is older than what is here.  Another one that is not known to be like that is tried at once; else this one is asked again, and left after a minute.  When it was in use until now,
+ * nothing more of what it has is taken: it can have begun again with an older state */
 static void head_older(ctrl_subs_t *s, sub_t *x) {
-    trouble(x, "it has an older state than this server");
+    static const char WHY[] = "it has an older state than this server";
+    const bool used = x->takes;
+    trouble(x, WHY);
     x->silent[x->cur] = s->now.mono + FRONT_US;
-    const unsigned k = next_up(s, x, true);
+    const unsigned k = next_up(s, x, true), was = x->cur;
     s->moved = true;
-    if (k != x->cur) use(s, x, k);
-    else head_vain(s, x);
+    if (k != was || used) use(s, x, k);
+    if (k != was) return;
+    trouble(x, WHY);
+    head_vain(s, x);
+}
+
+/* The time that the upstream in use says of its zones goes on, or it does not: then it has lost the server where they begin, or somebody between them has.  It gives its list all the same, and
+ * would do so until every zone here has expired.  So the others are asked, those behind it too, and the first one that knows more is used.  While there is none everything stays as it is: to
+ * change between servers that have all lost the same one helps nobody */
+static void still_look(ctrl_subs_t *s, sub_t *x, const says_t *y, bool first) {
+    if (first || y->age == 0 || ctl_when_after(y->when, x->went, CTL_WHEN_SLACK)) {
+        x->went = y->when;
+        x->went_at = s->now.mono;
+        if (!x->still) return;
+        front_end(x);
+        x->still = false;
+    } else if (!x->still && s->now.mono - x->went_at >= STILL_US - CTL_SEC) {         /* (the fourth answer is a moment before it) */
+        front_end(x);
+        x->still = true;
+        x->front_at = s->now.mono;
+    } else {
+        return;
+    }
+    s->moved = true;
+    peers_match(s);
 }
 
 static void head_go_on(ctrl_subs_t *s, sub_t *x) {
@@ -1282,7 +1339,7 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
     }
     if (!head_says(&e, body, since, s->now.mono, &y)) {
         trouble(x, head_no(e.status));
-    } else if (!x->takes && !head_takes(x, &y)) {
+    } else if (!head_takes(x, &y, x->takes)) {
         answer_done(&x->head, &e);
         return head_older(s, x);
     } else {
@@ -1291,6 +1348,7 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
         x->says = y;
         x->confirmed = false;
         if (!news && !x->owed && memcmp(y.id, x->in_force, CTL_KCA_ID) == 0) x->late[0] = '\0';
+        still_look(s, x, &y, first);
         in_use(x, s->now.mono);
         if (news) {
             x->led = y;
@@ -1347,7 +1405,7 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     ask_drop(&x->head);
     ask_drop(&x->changes);
     ages_drop(x);
-    x->takes = x->told = false;
+    x->takes = x->told = x->still = false;
     x->says = x->led = (says_t){ .any = false };
     fetch_drop(&x->root.f);
     if (x->root_is == R_AGAIN) memcpy(x->base, x->in_force, CTL_KCA_ID);                    /* (the next one is not asked with a manifest that the server has not taken) */
@@ -1382,6 +1440,7 @@ static void use(ctrl_subs_t *s, sub_t *x, unsigned k) {
     leave(s, x);
     front_end(x);
     x->cur = k;
+    x->lost[k] = CTL_WHEN_NEVER;
     x->front_at = s->now.mono + FRONT_US;
     peers_match(s);
 }
@@ -1397,9 +1456,12 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
         memcpy(m.f.id, x->front_root.f.id, CTL_HASH_LEN);
         x->front_root.mem = NULL;
     }
+    if (x->still) x->lost[x->cur] = x->went;
     use(s, x, x->front);
     x->takes = true;
     x->says = x->led = x->front_says;
+    x->went = x->says.when;
+    x->went_at = s->now.mono;
     x->confirmed = false;
     in_use(x, s->now.mono);
     if (m.whole && x->root_is == R_OUT) {        /* (the server is about to say something of the one before: this one comes with the next answer) */
@@ -1412,19 +1474,20 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
     }
 }
 
-/* The ones in front, one after the other, once a minute, until one of them gives a manifest.  One that gave nothing else is not used while the one in use gives what is needed: a transfer
+/* The ones in front, and with x->still all others, one after the other, once a minute, until one of them gives a manifest.  One that gave nothing else is not used while the one in use gives what is needed: a transfer
  * that takes longer than SHUN_US would never end */
 static void front_go_on(ctrl_subs_t *s, sub_t *x) {
     ctl_env_t e;
     const uint8_t *body;
-    if (x->cur == 0) return;
+    if (x->cur == 0 && !x->still) return;
     if (!x->fronting) {
         if (!due(s, x->front_at)) return;
         x->fronting = true;
         x->front = 0;
         x->front_at = s->now.mono + FRONT_US;
     }
-    for (; x->front < x->cur; x->front++) {
+    for (; x->front < (x->still ? x->nup : x->cur); x->front++) {
+        if (x->front == x->cur) continue;
         peer_t *const p = x->up[x->front];
         if (s->now.mono < x->shunned[x->front] || (x->shunned[x->front] && x->owed && !x->late[0])) continue;
         if (x->front_root.f.state == F_NONE) {
@@ -1435,14 +1498,14 @@ static void front_go_on(ctrl_subs_t *s, sub_t *x) {
             const int r = answer(s, &x->front_ask, &e, &body);
             if (r == 0) return;
             if (r < 0) continue;
-            const bool some = head_says(&e, body, x->front_ask.since, s->now.mono, &x->front_says) && head_takes(x, &x->front_says), same = some && memcmp(x->front_says.id, x->in_force, CTL_KCA_ID) == 0;
+            const bool some = head_says(&e, body, x->front_ask.since, s->now.mono, &x->front_says) && other_takes(x, x->front, &x->front_says), same = some && memcmp(x->front_says.id, x->in_force, CTL_KCA_ID) == 0;
             if (some && !same) small_start(s, &x->front_root, p, REPL_OBJ_ROOT, x->front_says.id);
             answer_done(&x->front_ask, &e);
             if (same) return front_use(s, x);
             if (!some) continue;
         }
         const int r = small_go_on(s, &x->front_root);
-        if (r > 0) return front_use(s, x);
+        if (r > 0 && other_takes(x, x->front, &x->front_says)) return front_use(s, x);          /* (what is here can have become newer in the meantime) */
         if (r == 0 && !due(s, x->front_root.f.began + SMALL_US)) return;
         small_drop(&x->front_root);
     }
@@ -1452,7 +1515,7 @@ static void front_go_on(ctrl_subs_t *s, sub_t *x) {
 /* It is the turn of the server here: the pipe is full, or it has the word on an object */
 static bool server_turn(const ctrl_subs_t *s, const sub_t *x) {
     const out_t *const o = &x->out;
-    return ctrl_subs_waiting(s) || (o->state != O_NONE && !(o->state == O_OPEN && !o->src && !o->full));
+    return ctrl_subs_waiting(s) || (o->state != O_NONE && !(o->state == O_OPEN && !o->src && !o->full && o->object != CTL_KCA_TIMES));
 }
 
 /* It waits for a place that other feeds of this server have there, and those go on */
@@ -1562,7 +1625,7 @@ static void sub_free(sub_t *x) {
 static void sub_end(ctrl_subs_t *s, sub_t *x) {
     leave(s, x);
     small_drop(&x->root);
-    small_drop(&x->times);
+    ages_free(&x->times);
     front_end(x);
     x->gone = true;
     x->fresh = x->link_due = false;
@@ -1588,18 +1651,19 @@ static peer_t *peer_get(ctrl_subs_t *s, const ctl_kca_up_t *to) {
     return place->u ? place : NULL;
 }
 
-/* The connections that are needed: to the upstream in use and to those in front of it.  The others end */
+/* The connections that are needed: to the upstream in use and to those in front of it, and with x->still to all.  The others end */
 static void peers_match(ctrl_subs_t *s) {
     for (unsigned i = 0; i < PEERS; i++) s->peer[i].wanted = false;
     for (int make = 0; make < 2 && !s->over; make++) {                   /* what is there first, so that there are places for the new ones */
         for (unsigned i = 0; i < s->nsub; i++) {
             sub_t *const x = s->sub[i];
             for (unsigned k = 0; k < x->nup && !x->gone; k++) {
+                const bool need = k <= x->cur || x->still;
                 peer_t *p = NULL;
-                if (k <= x->cur && make) p = peer_get(s, &x->to[k]);
-                for (unsigned j = 0; j < PEERS && k <= x->cur && !make; j++) if (s->peer[j].u && ctrl_up_is(s->peer[j].u, x->to[k].name, &x->to[k].addr)) p = &s->peer[j];
+                if (need && make) p = peer_get(s, &x->to[k]);
+                for (unsigned j = 0; j < PEERS && need && !make; j++) if (s->peer[j].u && ctrl_up_is(s->peer[j].u, x->to[k].name, &x->to[k].addr)) p = &s->peer[j];
                 if (p) p->wanted = true;
-                else if (k <= x->cur && make) return broken(s, "no memory");
+                else if (need && make) return broken(s, "no memory");
                 x->up[k] = p;
             }
         }
@@ -1626,6 +1690,7 @@ static void sub_change(ctrl_subs_t *s, sub_t *x, const coming_t *c) {
     x->alone_until = 0;
     memset(x->shunned, 0, sizeof(x->shunned));
     memset(x->silent, 0, sizeof(x->silent));
+    for (unsigned i = 0; i < CTL_KCA_UPSTREAMS; i++) x->lost[i] = CTL_WHEN_NEVER;
     x->link_due = false;
     x->linked.up = UINT8_MAX;                    /* (the numbers have changed: it is said again with the next answer) */
 }
@@ -1642,6 +1707,7 @@ static bool sub_new(ctrl_subs_t *s, const coming_t *c) {
     memcpy(x->to, c->up, sizeof(x->to));
     x->linked.up = UINT8_MAX;
     x->have = x->when = CTL_WHEN_NEVER;
+    for (unsigned i = 0; i < CTL_KCA_UPSTREAMS; i++) x->lost[i] = CTL_WHEN_NEVER;
     s->sub[s->nsub++] = x;
     return true;
 }

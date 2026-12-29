@@ -43,6 +43,7 @@ ctl_now_t w_now(void) { return g_now; }
 extern const ctrl_repl_t *w_full;                /* the one whose file system has less than 10 % left (ctrl_repl_clock.c) */
 const ctrl_repl_t *w_full;
 bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);      /* (there as well) */
+void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]);
 
 /* === zones ============================================================================================================================================ */
 

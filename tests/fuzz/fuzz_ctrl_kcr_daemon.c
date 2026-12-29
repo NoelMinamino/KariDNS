@@ -135,7 +135,12 @@ static size_t server_says(uint8_t s, uint8_t *b) {
         }
         case 3: case 4: return ctl_kcr_put_zone(b, x >> 7, z, zn, x, x & 0x40 ? 2000000 : 100, x & 0x20 ? NULL : id);
         case 5: return ctl_kcr_put_gone(b, x >> 7, z, zn);
-        case 6: return s & 0x40 ? ctl_kcr_put_age(b, x >> 7, x * 1000u) : s & 0x20 ? ctl_kcr_put_old(b, x >> 7, z, zn, x & 0x40 ? CTL_AGE_NONE : x * 1000u) : ctl_kcr_put_diff(b, x >> 7, z, zn, id, id2, x + 1u);
+        case 6: {
+            const uint8_t v = next();
+            if (v % 4 == 0) return ctl_kcr_put_age(b, x >> 7, v & 0x10 ? CTL_AGE_NONE : x * 1000u);
+            if (v % 4 == 3) return ctl_kcr_put_diff(b, x >> 7, z, zn, id, id2, v & 0x10 ? 0 : x + 1u);
+            return ctl_kcr_put_old(b, x >> 7, z, zn, x & 0x40 ? CTL_AGE_NONE : x * 1000u);
+        }
         default: return ctl_kcr_put_complete(b, x >> 7);
     }
 }
@@ -197,7 +202,9 @@ static void ask(uint8_t s, uint64_t mono) {
         const uint8_t y = next();
         size_t zn;
         const uint8_t *const z = zone_of(next(), &zn);
-        ctl_put64(t, y & 0x80 ? y : R->age[x % 3].list[y & 3].number);
+        const struct old_list *o = R->age[x % 3].old;
+        for (int k = y & 3; o && k > 1; k--) o = o->next;
+        ctl_put64(t, y & 0x80 ? y : y & 3 && o ? o->number : R->age[x % 3].number);
         MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_TIMES, t, 8) == CTL_OK);
         if (y & 0x10) MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_CURSOR, z, zn - (y >> 5 & 1)) == CTL_OK);
     }

@@ -38,6 +38,8 @@ static int t_openat(int dir, const char *path, int flags, ...) {
 }
 
 #define REPL_SPOOL_MAX 3000000ull
+#define AGES_ROOM 600000u
+#define AGES_SLICE 50
 #include "../src/ctrld/ctrl_repl.h"
 #include "../src/ctrld/ctrl_state.h"
 static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len);
@@ -1782,7 +1784,7 @@ static void ages(void) {
     say_age(0, 7);
     look(1);
     CHECK(H.age == 7 && !H.times);               /* (the other feed has its own) */
-    CHECK(!R->age[1].aged);
+    CHECK(!R->age[1].now.aged);
     /* a zone that is older: a list, at once; the next one a minute later */
     CHECK(list(0, NULL, 0, &a) == CTL_ST_BAD_REQUEST && list(1, NULL, 0, &a) == CTL_ST_PRECONDITION);
     old(0, 3, 50);
@@ -1792,11 +1794,12 @@ static void ages(void) {
     g_mono += 10 * CTL_SEC;
     old(0, 4, 90);
     old(0, 3, 70);
+    say_age(0, 1);                               /* (the feed is confirmed again, but for these two: not before it is known which they are) */
     look(0);
-    CHECK(H.times == first && age_of(first, 3) == 60 && ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + 50 * CTL_SEC);
+    CHECK(H.age == 17 && H.times == first && age_of(first, 3) == 60 && ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + 50 * CTL_SEC);
     g_mono += 50 * CTL_SEC;
     look(0);
-    CHECK(H.times == first + 1 && age_of(first + 1, 3) == 120 && age_of(first + 1, 4) == 140 && age_of(first, 3) == 110 && age_of(first, 4) == -1);
+    CHECK(H.age == 51 && H.times == first + 1 && age_of(first + 1, 3) == 120 && age_of(first + 1, 4) == 140 && age_of(first, 3) == 110 && age_of(first, 4) == -1);
     /* with a manifest at once: a zone that comes with its age, one that goes, one without data */
     zone(0, 5, 2, 1000);
     old(0, 5, 33);
@@ -1813,12 +1816,38 @@ static void ages(void) {
     old(0, 5, CTL_AGE_NONE);
     old(0, 6, 1);
     old(0, 6, CTL_AGE_NONE);
-    g_mono += 60 * CTL_SEC;
+    say_age(0, CTL_AGE_NONE);                    /* that nobody knows it any more waits for nothing */
     look(0);
-    CHECK(!H.times && list(first, NULL, 0, &a) == CTL_ST_PRECONDITION && age_of(first + 1, 4) == 200);
+    CHECK(!H.there);
+    say_age(0, 1);
+    look(0);
+    CHECK(!H.there);                             /* (the older zones in front of it come with the next list) */
+    g_mono += 30 * CTL_SEC;
+    look(0);
+    CHECK(!H.there && list(first + 1, NULL, 0, &a) == CTL_ST_PRECONDITION);
+    g_mono += 30 * CTL_SEC;
+    look(0);
+    CHECK(H.there && H.age == 61);
+    CHECK(!H.times && list(first, NULL, 0, &a) == CTL_ST_PRECONDITION && list(first + 3, NULL, 0, &a) == CTL_ST_OK);
+    ages_free(&a);
+    old(0, 5, 10);
+    look(0);
+    const uint64_t sixth = H.times;
+    CHECK(!sixth);
+    g_mono += 59 * CTL_SEC;
+    look(0);
+    CHECK(list(first + 3, NULL, 0, &a) == CTL_ST_OK);              /* 60 s from the last page of it */
+    ages_free(&a);
+    g_mono += 59 * CTL_SEC;
+    look(0);
+    CHECK(H.times == first + 4 && list(first + 3, NULL, 0, &a) == CTL_ST_OK);
+    ages_free(&a);
+    g_mono += 61 * CTL_SEC;
+    look(0);
+    CHECK(list(first + 3, NULL, 0, &a) == CTL_ST_PRECONDITION && !R->age[0].old);
     /* cursors: one behind the end, a name that is none; a peer without the feed */
     const nm_t z = nm(9999);
-    CHECK(list(first + 1, z.w, z.n, &a) == CTL_ST_OK && a.n == 0 && !got(6, CTL_T_CURSOR, NULL) && list(first + 1, z.w, z.n - 1u, &a) == CTL_ST_BAD_REQUEST);
+    CHECK(list(first + 4, z.w, z.n, &a) == CTL_ST_OK && a.n == 0 && !got(6, CTL_T_CURSOR, NULL) && list(first + 4, z.w, z.n - 1u, &a) == CTL_ST_BAD_REQUEST);
     call(5, 2, CTL_OP_REPL_EXPIRE);
     CHECK(status(5) == CTL_ST_NOT_FOUND);
     /* a list of many pages, while newer ones come */
@@ -1831,18 +1860,54 @@ static void ages(void) {
     size_t n = 0;
     do {
         CHECK(list(large, pages ? at : NULL, n, &a) == CTL_ST_OK);
+        n = 0;
         const uint8_t *const c = got(6, CTL_T_CURSOR, &n);
         if (c) memcpy(at, c, n);
-        if (pages < 2) {
+        for (int s = 0; s < 40; s++) {           /* a manifest and a list every second, on a slow way to the peer */
+            zone(0, 17, 4 + (unsigned)s, 1000);
             old(0, 17, 5);
-            g_mono += 60 * CTL_SEC;
+            complete(0);
+            g_mono += CTL_SEC;
             look(0);
-            CHECK(H.times == large + pages + 1);
         }
+        CHECK(H.times == large + 40 * (pages + 1));
         pages++;
-    } while (n && got(6, CTL_T_CURSOR, NULL));
+    } while (n);
     CHECK(pages > 2 && a.n == 9000);
     ages_free(&a);
+    /* lists that have nothing in common take much more room: the ones go that nobody reads */
+    const uint64_t read = H.times;
+    for (unsigned k = 0; k < 8; k++) {
+        for (unsigned i = 0; i < 9000; i++) old(0, i, 1 + 3 * k);
+        zone(0, 17, 100 + k, 1000);
+        complete(0);
+        g_mono += CTL_SEC;
+        CHECK(list(read, NULL, 0, &a) == CTL_ST_OK);
+        ages_free(&a);
+    }
+    look(0);
+    CHECK(H.times == read + 8 && list(read + 1, NULL, 0, &a) == CTL_ST_PRECONDITION && list(read + 7, NULL, 0, &a) == CTL_ST_OK);
+    ages_free(&a);
+    /* a set comes while a list is made of what was said before it: the list of its manifest has all of it */
+    for (int k = 0; k < 3; k++) {                /* (k: so many slices of it are made) */
+        ctl_when_t w = 0;
+        const nm_t x = nm(20);
+        g_mono += 61 * CTL_SEC;
+        turn();
+        g_mono += 61 * CTL_SEC;
+        for (unsigned i = 0; i < 300; i++) old(0, i, 3000 + i + (unsigned)k * 10000);
+        for (int c = 0; c <= k; c++) {
+            ctrl_repl_read(R);
+            (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+        }
+        CHECK(R->age[0].working && R->age[0].cut == 300 - 50u * (unsigned)(k + 1));
+        zone(0, 20, 300 + (unsigned)k, 1000);
+        old(0, 20, 77);
+        uint8_t b[32];
+        raw(b, ctl_kcr_put_age(b, 0, 5));        /* (without a turn) */
+        complete(0);
+        CHECK(!R->age[0].working && ages_find(&R->age[0].zones, x.w, x.n, &w) && w == ctl_when(ages_ms(g_mono), 77) && R->age[0].now.when == ctl_when(ages_ms(g_mono), 5));
+    }
     /* another definition is another feed */
     g_def++;
     feed(0, "one", 0, 2);

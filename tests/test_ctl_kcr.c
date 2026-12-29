@@ -191,6 +191,10 @@ static void moments(void) {
     CHECK(ctl_age(now, now) == 0 && ctl_age(now, now + 5000) == 0 && ctl_age(now, now - 1) == 1 && ctl_age(now, now - 1000) == 1 && ctl_age(now, now - 1001) == 2);
     CHECK(ctl_age(INT64_MAX, CTL_WHEN_NEVER + 1) == CTL_AGE_MAX);
     CHECK(ctl_when_later(CTL_WHEN_NEVER, -5) == -5 && ctl_when_later(7, -5) == 7);
+    /* the order of two moments: never is not later than anything, and is no number */
+    CHECK(ctl_when_after(5001, 2000, 3000) && !ctl_when_after(5000, 2000, 3000) && ctl_when_after(-1000, 2000, -3001) && !ctl_when_after(-1001, 2000, -3001));
+    CHECK(ctl_when_after(-5, CTL_WHEN_NEVER, 3000) && !ctl_when_after(CTL_WHEN_NEVER, -5, 3000) && !ctl_when_after(CTL_WHEN_NEVER, -5, -3001) && !ctl_when_after(CTL_WHEN_NEVER, ctl_when(now, CTL_AGE_MAX), -3001));
+    CHECK(!ctl_when_after(CTL_WHEN_NEVER, CTL_WHEN_NEVER, 3000) && ctl_when_after(CTL_WHEN_NEVER, CTL_WHEN_NEVER, -3001));
     /* it stops only when nobody makes it anew: a chain of three, and each one waits half a second longer than a second */
     ctl_when_t w = ctl_when(0, 0);
     for (int i = 1; i <= 3; i++) w = ctl_when(i * 1500, ctl_age(i * 1500, w));
