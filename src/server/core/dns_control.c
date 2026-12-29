@@ -1065,7 +1065,7 @@ STATIC_TEST void control_zone_notify_queue(time_t now) {
   else if (!since) since = now;
   if (since && now - since >= 30 && dns_said_once_per(&said, dns_mono_ms(), 60000))
     syslog(LOG_WARNING, "[Notify] the NOTIFYs of %u zones wait: for %lld s zones have changed faster than notify-rate (%u a second) or the answers of the secondaries allow; each is sent when its turn comes",
-           (unsigned)dbreg_notify_backlog(), (long long)(now - since), (unsigned)notify_rate_now());
+           (unsigned)dbreg_notify_backlog() + (unsigned)g_nmarked, (long long)(now - since), (unsigned)notify_rate_now());
 }
 
 typedef struct { time_t now; } manual_notify_walk_t;

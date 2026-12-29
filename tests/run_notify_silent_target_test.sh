@@ -85,6 +85,14 @@ T5="notify-tcp-timeout 5;"; TO="}; server ::1 { tcp-only yes; };"
 ZONES=2000; RATE=500
 begin "::1 port $A;" "$TO" 90 "a=slow100:::1:$A"
 whole "notify-rate 500, over TCP, a target that answers after 100 ms" 15; stop
+# zones that wait for longer than 30 s are told in the log, with their number: 200 at one a second (some 30 have gone then, and 32 more are made already)
+ZONES=200; RATE=1
+begin "127.0.0.1 port $H;" "};" 1 "h=good:127.0.0.1:$H"
+wait_for 50 grep -q '\[Notify\] the NOTIFYs of [0-9]* zones wait' "$W/s.log"
+n=$(sed -n 's/.*\[Notify\] the NOTIFYs of \([0-9]*\) zones wait.*/\1/p' "$W/s.log" | head -1)
+[ "${n:-0}" -ge 100 ] && [ "$n" -le 200 ] && pass "zones that wait for notify-rate: the log says how many ($n of $ZONES)" || fail "zones that wait for notify-rate: the log says '$n' of $ZONES"
+stop
+RATE=200
 ZONES=600
 begin "::1 port $A; 127.0.0.1 port $H;" "notify-retries 1; notify-retry-interval 1; };" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
 healthy "beside one that is silent over UDP" 2 h; stop
