@@ -236,7 +236,7 @@ EOF
 "$BIN_DIR/karictl" -f karictl.conf reload catalog2.example.com
 kari_wait_log karidns.log "Name collision for 'coo-test.test.' between 'catalog1.example.com.' and 'catalog2.example.com.'" 30 || true
 
-# RFC 9432 §5.3.1: without a coo property in catalog1 pointing to catalog2, the claim is
+# RFC 9432 §4.3.1: without a coo property in catalog1 pointing to catalog2, the claim is
 # ignored and the member stays with catalog1 (same unique-id, still served)
 grep "Name collision for 'coo-test.test.' between 'catalog1.example.com.' and 'catalog2.example.com.'. Ignoring." karidns.log || { echo "Failed: collision without coo not reported"; cat karidns.log; kill $SERVER_PID; exit 1; }
 if grep -q "CoO transfer: .*'coo-test.test.'" karidns.log; then
