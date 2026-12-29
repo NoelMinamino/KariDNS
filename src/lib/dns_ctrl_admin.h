@@ -10,7 +10,7 @@
  *     CODE <enrollment code>            of `enroll`, at once
  *     PENDING name=N fpr=HEX from=ADDRESS port=N suggested=NAME       a client has connected; the client of this socket answers "APPROVE HEX\n" or "REJECT\n"
  *     NOTE text                         of `enroll`, at any time before PENDING: for the eyes of root
- *     ROW key=value ...                 of `peers` and `show`
+ *     ROW key=value ...                 of `peers`, `feeds` and `show`
  *     OK text                           the end: done
  *     ERROR code text                   the end: not done; the code is a word of the list below
  * Every octet that is not a printing ASCII character, a space or a '%' in a value is written as %XX.

@@ -2097,7 +2097,7 @@ static void test_control_keys(void) {
     CHECK(control_command_perm("status", false) == CTLP_READ && control_command_perm("zonestatus", true) == CTLP_READ);
     CHECK(control_command_perm("observatory", false) == CTLP_READ && control_command_perm("dbstatus", false) == CTLP_READ);
     CHECK(control_command_perm("stats", false) == CTLP_READ && control_command_perm("obspage", true) == CTLP_READ);   /* karictl stats (0.6.1) */
-    CHECK(control_command_perm("plugins", false) == CTLP_READ && control_command_perm("plugins", true) == CTLP_READ && control_command_perm("ipcstats", false) == CTLP_READ);   /* 0.8 A2: karictl plugins is read-only */
+    CHECK(control_command_perm("plugins", false) == CTLP_READ && control_command_perm("plugins", true) == CTLP_READ && control_command_perm("ipcstats", false) == CTLP_READ && control_command_perm("replstatus", false) == CTLP_READ && control_command_perm("replstatus", true) == CTLP_READ);   /* 0.8 A2: karictl plugins is read-only */
     CHECK(control_command_perm("evict", true) == CTLP_OTHER && control_command_perm("xfr-fail", true) == CTLP_OTHER);
     CHECK(control_command_perm("", false) == CTLP_OTHER && control_command_perm("bogus", true) == CTLP_OTHER && control_command_perm(NULL, false) == CTLP_OTHER);
     CHECK(control_command_perm("RELOAD", false) == CTLP_OTHER);          /* the server compares the command case-sensitively: so does the permission */

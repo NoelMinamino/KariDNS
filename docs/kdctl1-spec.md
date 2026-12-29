@@ -1409,10 +1409,10 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 
 **Roots.** Nobody asks for them:
 
-- `karidns-ctrl` asks REPL_HEAD with the id of the last root that it has brought and that got a DONE 0, or with that of a STATE that came later. So the request waits at the upstream also while the buckets of this root are fetched, and a newer root comes at once. When the id in the answer is another one, it brings that root.
+- `karidns-ctrl` asks REPL_HEAD with the id of the last root that it has brought and that got a DONE 0, or with that of a STATE that came later; an upstream that was not in use before is asked without an id, so that it says at once what it has. The request waits at the upstream also while the buckets of this root are fetched, and a newer root comes at once. When the id in the answer is another one, it brings that root.
 - After another DONE for a root it asks with the id of this root all the same, and brings the root again after 5 s, then after twice as long each time, 60 s at most.
 - **A manifest that cannot come into force** (a bucket that cannot be had, no memory, too many zones): the Backend says STATE again with the id that is in force, when it is ready to try again, after 1 s to 60 s or when there is room. The root comes again then.
-- FRESH is what an answer with the same id means. It can be about a manifest that is not in force yet; then it confirms no zone.
+- FRESH is about the manifest of the last STATE only. One that crosses the next STATE confirms no zone.
 
 **Changes** (object 4) take the place of a root and its buckets when little has changed. The id is that of the new manifest; the content is the id of the one that it starts from (48), then the ZONES of REPL_CHANGES as they came. The Backend makes the buckets and the root new and compares the hash of the root with the id, so the manifest is as whole as one that came in buckets. DONE 1: the hash is another one. DONE 3: the manifest in force is not the one that it starts from, or too much of it would have to be made new. After both `karidns-ctrl` brings the root at once, and neither says anything against the upstream. Manifests between the two are never brought.
 
@@ -1420,7 +1420,7 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 
 - **Only FRESH confirms.** Neither a manifest that comes into force nor a zone that is installed does. `karidns-ctrl` says FRESH as soon as a STATE names the manifest that the upstream has just given: it has the answer already.
 - The order is always STATE, the times of the list that belongs to the answer, FRESH. After every STATE the list is brought again, when there is one, because the manifest is another one. When it cannot be had, FRESH is not said.
-- The Backend marks the zones of the list, and FRESH goes past them until the next object 5. The ages in it count from its BEGIN. A zone that arrives has its age, and whether it is in the list, in its BEGIN; so no zone comes before the list is here.
+- The Backend marks the zones of the list, and FRESH goes past them until the next object 5. The ages in it count from its BEGIN. With a new connection there are no marks. A zone that arrives has its age, and whether it is in the list, in its BEGIN; so no zone comes before the list is here.
 - STATE, FRESH and BEGIN are made at the moment when they are sent: both sides keep moments, never ages.
 - DONE 1: the entries are not in order, or a name is no name. DONE 3: no memory. After both the same list is brought again with the pauses of a root.
 
@@ -1449,6 +1449,8 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 **How `karidns-ctrl` asks** (src/ctrld/ctrl_sub.c, ctrl_up.c):
 
 - **REPL_HEAD** has WAIT 30 s. After an answer that is no news and comes before its time, or no answer, the next one goes out after 1 s, then after twice as long each time, 30 s at most. An upstream lets six wait (13.5): with *n* > 6 feeds from one they take turns, each is asked for about once in 30 s, and WAIT is chosen so that a place becomes free every 30/*n* s.
+- **REPL_EXPIRE** is asked page by page as soon as an answer to REPL_HEAD has a new TIMES, and the next REPL_HEAD goes out only when the last answer has led to a FRESH, or cannot: with a feed that changes all the time nothing would ever be confirmed otherwise. A list that cannot be had counts as something that is needed and does not come.
+- **REPL_CHANGES** is asked first when REPL_HEAD names another manifest and one is in force at the Backend, with the id of that one. The answer goes to the Backend as object 4 when it leads to the manifest that REPL_HEAD has named. In every other case (no answer within 15 s, another status, another manifest) the root is fetched.
 - **REPL_PLAN** can take minutes, when a zone is large or others are before this one. After 120 s without an answer the same plan is asked for again, beside the first request, and so on with pauses of 1 s to 60 s. An upstream that still works at the first one says BUSY to the second; it would throw its work away if the first one were given up. One that has lost it answers the second. The first one ends after 600 s.
 - **REPL_BUCKETS** is how every bucket is asked for first, up to 128 at once and two requests at a time at an upstream, over all feeds. Each bucket of the answer is hashed, and only one with the id that is wanted, which is the one that the root has, is given to the Backend. One that is not in the answer, or is not what its id says, is asked for with BULK_GET; so are all of them after an answer that is no answer. BUSY means later (1 s to 60 s). An answer counts as a chunk does for the 120 s above, as long as something of it is on its way to the Backend.
 - **Two transfers at a time** at an upstream, over all feeds: manifests first, then the one that has waited longest. One that breaks off goes on behind its last chunk, also in another session; after three without a chunk the object cannot be had. BUSY, for a plan or an object, means later (1 s to 60 s) and never that something is not there.

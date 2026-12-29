@@ -58,6 +58,9 @@ typedef struct {
     bool fresh;
     uint64_t since;                              /* feed_files_t.clock when it was fresh no more ... */
     uint64_t logged;                             /* ... and the place of the manifest of that time among all entries of the log */
+    /* for the administrator: when it has asked REPL_HEAD the last time, 0: never; which manifest it had then; when it had the present one the last time, 0: never */
+    uint64_t asked, right;
+    uint8_t has[KRM_ID_LEN];
 } feed_peer_t;
 
 typedef struct {
@@ -68,6 +71,7 @@ typedef struct {
     unsigned npeers;
     bool admit;                                  /* the manifest that is made is that of a whole set that was said after the last list of peers */
     bool have;                                   /* there is a manifest */
+    bool unsaid;                                 /* nobody knows how old its zones are: nothing of it is given out */
     uint8_t id[KRM_ID_LEN];
     uint8_t *root;                               /* its octets */
     size_t root_len;
@@ -95,6 +99,8 @@ void feed_free(ctrl_feed_t *f);
 /* the peers of a FEED frame.  false: no memory */
 bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame);
 bool feed_has_peer(const ctrl_feed_t *f, const char *peer);
+/* It has asked for news, and has this manifest (zero: none) */
+void feed_heard(ctrl_feed_t *f, const char *peer, const uint8_t has[KRM_ID_LEN], uint64_t mono);
 /* ... and there is a manifest that this peer may see.  Everything that a peer gets of the content of a feed has to ask this */
 bool feed_serves(const ctrl_feed_t *f, const char *peer);
 /* ... and this has been so since before `at` (feed_files_t.clock) */

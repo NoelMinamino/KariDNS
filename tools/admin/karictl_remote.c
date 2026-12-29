@@ -42,6 +42,8 @@ void karictl_remote_usage(FILE *fp) {
         "  remote approve NAME FPR | remote cancel\n"
         "                              decide about an enrollment whose terminal was lost\n"
         "  remote peers | remote show  the peers; the state of the remote control channel and its counters\n"
+        "  remote feeds                which peers have the present list of the zones that this server gives (publish-feed); the exit\n"
+        "                              status is 1 when one of them does not\n"
         "  remote revoke NAME          a peer is out at once and for good.  Always this when its key may be known to somebody\n"
         "                              else, never a rotation: who holds the key could rotate it first\n"
         "  remote remove NAME          a peer is out at once, but its key is not revoked: with a new code it can be enrolled again.\n"
@@ -157,19 +159,53 @@ static void print_peer(const char *l) {
     if (strcmp(value(l, "server-key", v), "current") != 0) printf("  new server key %s\n", v);
 }
 
+static const char *ago(const char *seconds, char out[40]) {
+    const unsigned long long s = strtoull(seconds, NULL, 10);
+    if (s < 120) snprintf(out, 40, "%llu s ago", s);
+    else if (s < 7200) snprintf(out, 40, "%llu min ago", s / 60);
+    else if (s < 172800) snprintf(out, 40, "%llu h ago", s / 3600);
+    else snprintf(out, 40, "%llu days ago", s / 86400);
+    return out;
+}
+
+/* false: this peer does not have what it should */
+static bool print_feed(const char *l) {
+    char peer[512], feed[512], state[512], v[512], t[40];
+    (void)value(l, "peer", peer);
+    (void)value(l, "feed", feed);
+    (void)value(l, "state", state);
+    printf("peer  %-16s %-8s ", peer, strcmp(state, "no-list") == 0 ? "no list" : state);
+    if (strcmp(state, "ok") == 0) printf("has the present list of '%s', asked %s", feed, ago(value(l, "asked", v), t));
+    else if (strcmp(state, "behind") == 0 && strcmp(value(l, "right", v), "-") == 0) printf("does not have the list of '%s' yet", feed);
+    else if (strcmp(state, "behind") == 0) printf("does not have the present list of '%s', the one before it had %s", feed, ago(v, t));
+    else if (strcmp(state, "silent") == 0) printf("asked for '%s' %s, and not since then", feed, ago(value(l, "asked", v), t));
+    else if (strcmp(state, "never") == 0 && strcmp(value(l, "enrolled", v), "no") == 0) printf("is in the peers of '%s', and is no peer of this server: enroll it", feed);
+    else if (strcmp(state, "never") == 0) printf("has not asked for '%s' since karidns-ctrl was started", feed);
+    else printf("there is no whole list of '%s' for it yet", feed);
+    if (strtoul(value(l, "fetches", v), NULL, 10) > 0) printf(", transfers: %s", v);
+    printf("\n");
+    return strcmp(state, "ok") == 0;
+}
+
 /* The lines of an answer up to its end; the exit status */
-static int finish(conn_t *c, int timeout_ms, bool peers) {
+typedef enum { ROWS_ITEMS = 0, ROWS_PEERS, ROWS_FEEDS } rows_t;
+static int finish(conn_t *c, int timeout_ms, rows_t rows) {
     char v[512], w[512];
+    bool all = true;
+    unsigned n = 0;
     for (char *l; (l = next_line(c, timeout_ms)) != NULL;) {
         if (strncmp(l, "ROW ", 4) == 0) {
-            if (peers) print_peer(l);
+            n++;
+            if (rows == ROWS_PEERS) print_peer(l);
+            else if (rows == ROWS_FEEDS) all = print_feed(l) && all;
             else if (strncmp(l, "ROW running=", 12) == 0) printf("Accepted by the DNS process before, and not recalled: %s\n", l + 12);
             else printf("%-24s %s\n", value(l, "item", v), value(l, "value", w));
             continue;
         }
         if (strncmp(l, "OK ", 3) == 0) {
             if (strcmp(l, "OK end") != 0) printf("%s\n", l + 3);
-            return 0;
+            if (rows == ROWS_FEEDS && n == 0) printf("this server gives no feed (publish-feed)\n");
+            return all ? 0 : 1;
         }
         if (strncmp(l, "ERROR ", 6) == 0) {
             const char *const text = strchr(l + 6, ' ');
@@ -381,7 +417,7 @@ static int run_enroll(const char *path, int argc, char **argv) {
 }
 
 /* a command with one answer */
-static int run(const char *path, int timeout_s, const char *cmd, const char *name, const char *fpr, bool peers) {
+static int run(const char *path, int timeout_s, const char *cmd, const char *name, const char *fpr, rows_t rows) {
     static conn_t c;
     char line[1024];
     size_t n = (size_t)snprintf(line, sizeof(line), CTRL_ADMIN_VERSION " %s", cmd);
@@ -395,7 +431,7 @@ static int run(const char *path, int timeout_s, const char *cmd, const char *nam
     c.fd = remote_connect(path);
     if (c.fd < 0) return 2;
     signal(SIGPIPE, SIG_IGN);
-    const int rc = send_all(c.fd, line, n) ? finish(&c, timeout_s * 1000, peers) : 1;
+    const int rc = send_all(c.fd, line, n) ? finish(&c, timeout_s * 1000, rows) : 1;
     close(c.fd);
     return rc;
 }
@@ -411,16 +447,16 @@ int karictl_remote(const char *path, int timeout_s, int argc, char **argv) {
         if (!key) return bad("rotate needs --server-key (the key of a peer is rotated on its own host: karidns-ctrl rotate)", NULL);
         if (drop && end) return bad("--drop-pending belongs to the start of a rotation, not to --finish", NULL);
         if (force && !end) return bad("--force belongs to --finish", NULL);
-        return run(path, timeout_s, end ? force ? "rotate server-key=1 finish=1 force=1" : "rotate server-key=1 finish=1" : drop ? "rotate server-key=1 drop-pending=1" : "rotate server-key=1", NULL, NULL, false);
+        return run(path, timeout_s, end ? force ? "rotate server-key=1 finish=1 force=1" : "rotate server-key=1 finish=1" : drop ? "rotate server-key=1 drop-pending=1" : "rotate server-key=1", NULL, NULL, ROWS_ITEMS);
     }
     const bool one = strcmp(cmd, "revoke") == 0 || strcmp(cmd, "remove") == 0;
-    if (one) return argc == 2 && argv[1][0] != '-' && argv[1][0] ? run(path, timeout_s, cmd, argv[1], NULL, false) : bad("one NAME is needed", cmd);
+    if (one) return argc == 2 && argv[1][0] != '-' && argv[1][0] ? run(path, timeout_s, cmd, argv[1], NULL, ROWS_ITEMS) : bad("one NAME is needed", cmd);
     if (strcmp(cmd, "approve") == 0) {
         if (argc != 3 || !argv[1][0] || !fingerprint(argv[2], fpr)) return bad("approve needs NAME and the whole fingerprint (32 digits; in quotes when it has spaces)", NULL);
-        return run(path, timeout_s, cmd, argv[1], fpr, false);
+        return run(path, timeout_s, cmd, argv[1], fpr, ROWS_ITEMS);
     }
-    const bool none = strcmp(cmd, "peers") == 0 || strcmp(cmd, "show") == 0 || strcmp(cmd, "cancel") == 0;
-    if (none && argc == 1) return run(path, timeout_s, cmd, NULL, NULL, strcmp(cmd, "peers") == 0);
-    bad(none ? "this command has no arguments" : "a command is needed: enroll, approve, cancel, peers, show, revoke, remove or rotate", none ? cmd : NULL);
+    const bool feeds = strcmp(cmd, "feeds") == 0, none = feeds || strcmp(cmd, "peers") == 0 || strcmp(cmd, "show") == 0 || strcmp(cmd, "cancel") == 0;
+    if (none && argc == 1) return run(path, timeout_s, cmd, NULL, NULL, feeds ? ROWS_FEEDS : strcmp(cmd, "peers") == 0 ? ROWS_PEERS : ROWS_ITEMS);
+    bad(none ? "this command has no arguments" : "a command is needed: enroll, approve, cancel, peers, feeds, show, revoke, remove or rotate", none ? cmd : NULL);
     return 2;
 }

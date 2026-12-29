@@ -24,6 +24,7 @@
 #include "ctl_fake_pq.h"
 #include "ctl_test.h"
 #include "ctl_txrec.h"
+#include "ctrl_ages.h"
 #include "ctrl_client.h"
 #include "ctrl_repl.h"
 #include "ctrl_sub.h"
@@ -41,6 +42,7 @@ ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and c
 ctl_now_t w_now(void) { return g_now; }
 extern const ctrl_repl_t *w_full;                /* the one whose file system has less than 10 % left (ctrl_repl_clock.c) */
 const ctrl_repl_t *w_full;
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);      /* (there as well) */
 
 /* === zones ============================================================================================================================================ */
 
@@ -63,7 +65,7 @@ static void w_content(unsigned i, unsigned version, uint8_t *p, size_t n) {
     uint64_t x = (uint64_t)i << 32 | version;
     for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60);      /* (it can be packed, but not to nothing) */
 }
-typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; } wz_t;             /* bad: the server there cannot read it to its end */
+typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; bool old; ctl_when_t when; size_t diff; uint8_t before[48]; } wz_t;             /* bad: the server there cannot read it to its end; old: it is older than its feed; diff: the server there has a difference of so many octets from the version `before` */
 static void wz_set(wz_t *z, unsigned i, unsigned version, size_t size) {
     uint8_t *const p = malloc(size + 1);
     w_content(i, version, p, size);
@@ -79,9 +81,11 @@ static pkt_t g_q[W_QUEUE];
 static unsigned g_qh, g_qn;
 static uint64_t g_delay = 1000;                  /* one way */
 static unsigned g_loss;                          /* per 1,000 */
+static uint64_t g_octets;                        /* of all datagrams, both ways */
 static uint64_t g_moved;                         /* datagrams and frames: something has gone on */
 
 static void net_put(int up, bool to_server, const uint8_t *d, size_t len) {
+    g_octets += len;
     if (t_rand() % 1000 < g_loss || g_qn == W_QUEUE) return;
     pkt_t *const p = &g_q[(g_qh + g_qn++) % W_QUEUE];
     *p = (pkt_t){ .at = g_now.mono + g_delay, .up = up, .to_server = to_server, .len = (uint16_t)len };
@@ -90,7 +94,7 @@ static void net_put(int up, bool to_server, const uint8_t *d, size_t len) {
 
 /* === the upstreams ========================================================================================================================================= */
 
-typedef struct { bool on; char name[16]; uint64_t def; wz_t z[W_ZONES]; bool dirty, incomplete; } wfeed_t;
+typedef struct { bool on; char name[16]; uint64_t def; wz_t z[W_ZONES]; bool dirty, incomplete, aged; ctl_when_t when; } wfeed_t;       /* aged: its zones do not begin there */
 typedef struct wup {
     int no;
     char name[8], dir[220];                       /* the name of its profile; its state directory */
@@ -110,6 +114,7 @@ typedef struct wup {
     bool greeted;
     bool holds;                                  /* a zone that is asked for has to wait */
     int sock;                                    /* the other end of the socket to it; -1: none */
+    uint64_t changes;                            /* REPL_CHANGES; not in rpcs */
     uint64_t cancels;                            /* a zone that was asked for, and that nobody waits for any more */
     uint64_t rpcs, gets, plans, roots, let_go;   /* roots: of the gets; let_go: manifests and buckets whose transfer did not come to its end */
     wfeed_t *f;
@@ -118,12 +123,14 @@ typedef struct wup {
     int (*open)(struct wup *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len);      /* CTL_ERR_AGAIN: the real one; CTL_OK: the packed octets at *p, of malloc() */
     int many;                                    /* how REPL_BUCKETS is answered, W_MANY_* */
     uint64_t manys;                              /* how many of them there were */
+    uint64_t wants_has;                          /* zones that karidns-ctrl there has asked its server for as a difference */
     ctrl_bulk_type_t type[3];
     const ctrl_bulk_type_t *real[3];
 } wup_t;
 /* as it is; every bucket is to be fetched by itself; then what is wrong, or no answer */
 enum { W_MANY_REAL = 0, W_MANY_ALONE, W_MANY_BIT, W_MANY_OTHER, W_MANY_CUT, W_MANY_LONG, W_MANY_BEHIND, W_MANY_NONE, W_MANY_NO_TLV, W_MANY_BUSY, W_MANY_FAILED, W_MANY_SILENT, W_MANY_N };
 static wup_t U[W_UPS];
+static bool g_changes;                           /* the upstreams answer REPL_CHANGES; else they do not know what has changed, and a root comes each time */
 static ctl_sigkey_t g_me;                        /* the key of the one that is tested */
 static uint8_t g_seed[32];
 
@@ -184,7 +191,12 @@ static void w_many(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, 
 }
 static void u_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     wup_t *const u = arg;
-    u->rpcs++;
+    if (k->op->op == CTL_OP_REPL_CHANGES) {
+        u->changes++;
+        if (!g_changes) return ctl_rpc_finish(&u->r->rpc, k, now.mono, CTL_ST_PRECONDITION, NULL, 0);
+    } else {
+        u->rpcs++;
+    }
     u->manys += k->op->op == CTL_OP_REPL_BUCKETS;
     if (u->many && k->op->op == CTL_OP_REPL_BUCKETS) return w_many(u, k, now, body, len);
     u->plans += k->op->op == CTL_OP_REPL_PLAN;
@@ -260,12 +272,45 @@ static void u_zone(wup_t *u, unsigned feed, unsigned i) {
     const nm_t x = nm(i);
     u_raw(u, b, z->there ? ctl_kcr_put_zone(b, (uint16_t)feed, x.w, x.n, z->version, z->size, z->id) : ctl_kcr_put_gone(b, (uint16_t)feed, x.w, x.n));
 }
+static int64_t w_ms(void) { return (int64_t)(g_now.mono / 1000); }
+static void u_old(wup_t *u, unsigned feed, unsigned i) {
+    uint8_t b[100];
+    const wz_t *const z = &u->f[feed].z[i];
+    const nm_t x = nm(i);
+    u_raw(u, b, ctl_kcr_put_old(b, (uint16_t)feed, x.w, x.n, z->old ? ctl_age(w_ms(), z->when) : CTL_AGE_NONE));
+}
+static void u_age(wup_t *u, unsigned feed) {
+    uint8_t b[32];
+    const uint32_t age = u->f[feed].aged ? ctl_age(w_ms(), u->f[feed].when) : 0;
+    u_raw(u, b, ctl_kcr_put_age(b, (uint16_t)feed, u->f[feed].aged && age == 0 ? 1 : age));              /* (0 is said only where the zones begin) */
+}
+/* A new version of a zone, and the difference from the one before.  What it says is of no matter here: "KRD1", both ids, and any octets */
+static void u_diff(wup_t *u, unsigned feed, unsigned i, unsigned version, size_t size, size_t diff) {
+    uint8_t b[400];
+    wz_t *const z = &u->f[feed].z[i];
+    const nm_t x = nm(i);
+    const wz_t was = *z;
+    CHECK(was.there && (diff == 0 || diff >= 100));
+    wz_set(z, i, version, size);
+    z->diff = diff;
+    memcpy(z->before, was.id, 48);
+    if (u->up) u_zone(u, feed, i);
+    if (u->up && diff) u_raw(u, b, ctl_kcr_put_diff(b, (uint16_t)feed, x.w, x.n, was.id, z->id, diff));
+    u->f[feed].dirty = true;
+}
+static void u_no_diff(wup_t *u, unsigned feed, unsigned i) {
+    uint8_t b[400];
+    const nm_t x = nm(i);
+    u_raw(u, b, ctl_kcr_put_diff(b, (uint16_t)feed, x.w, x.n, NULL, NULL, 0));
+}
 static void u_complete(wup_t *u, unsigned feed) {
     uint8_t b[32];
+    if (u->f[feed].aged) u_age(u, feed);
     u_raw(u, b, ctl_kcr_put_complete(b, (uint16_t)feed));
 }
 static void u_all(wup_t *u, unsigned feed) {
     for (unsigned i = 0; i < W_ZONES; i++) if (u->f[feed].z[i].there) u_zone(u, feed, i);
+    for (unsigned i = 0; i < W_ZONES; i++) if (u->f[feed].z[i].there && u->f[feed].z[i].old) u_old(u, feed, i);
     if (!u->f[feed].incomplete) u_complete(u, feed);
 }
 
@@ -358,16 +403,24 @@ static void u_want(wup_t *u, const ctl_kcr_t *f) {
         return;
     }
     const wz_t now = *z;                         /* (a turn below can change it) */
-    uint8_t *const c = malloc(now.size + 1);
-    w_content((unsigned)i, now.version, c, now.size);
-    u_raw(u, h, ctl_kcr_put_begin(h, token, CTL_KCR_WHOLE));
-    for (size_t at = 0, n; at < now.size; at += n) {
-        n = now.size - at < CTL_KCR_DATA_MAX ? now.size - at : CTL_KCR_DATA_MAX;
+    const bool diff = now.diff && memcmp(f->has, now.before, 48) == 0;
+    u->wants_has += !ctl_is_zero(f->has, 48);
+    const size_t size = diff ? now.diff : now.size;
+    uint8_t *const c = malloc(size + 1);
+    w_content((unsigned)i, now.version, c, size);
+    if (diff) {
+        memcpy(c, "KRD1", 4);
+        memcpy(c + 4, now.before, 48);
+        memcpy(c + 52, now.id, 48);
+    }
+    u_raw(u, h, ctl_kcr_put_begin(h, token, diff ? CTL_KCR_KRD1 : CTL_KCR_WHOLE));
+    for (size_t at = 0, n; at < size; at += n) {
+        n = size - at < CTL_KCR_DATA_MAX ? size - at : CTL_KCR_DATA_MAX;
         memcpy(b + CTL_KCR_HDR + 8, c + at, n);
         (void)ctl_kcr_put_data(b, token, n);
         u_raw(u, b, CTL_KCR_HDR + 8 + n);
     }
-    u_raw(u, h, now.bad ? ctl_kcr_put_end(h, token, CTL_KCR_FAILED, 0, NULL) : ctl_kcr_put_end(h, token, CTL_KCR_OK, now.size, now.id));
+    u_raw(u, h, now.bad ? ctl_kcr_put_end(h, token, CTL_KCR_FAILED, 0, NULL) : ctl_kcr_put_end(h, token, CTL_KCR_OK, size, now.id));
     free(c);
 }
 
@@ -420,7 +473,15 @@ typedef struct {
     /* zones */
     bool listed[W_ZONES], held[W_ZONES];
     uint8_t want[W_ZONES][48], id_of[W_ZONES][48];
+    bool whole[W_ZONES];                         /* the difference did not fit: the next need names no version */
+    unsigned krd1, misfits;                      /* differences that were taken; that did not fit */
+    uint8_t kind;                                /* of the zone that comes */
     uint64_t retry;
+    /* how old they are: when each version was known to be the present one, for all that it was told; and the marks of the last list */
+    ctl_when_t known, when[W_ZONES], zwhen;      /* zwhen: of the zone that comes */
+    bool marked[W_ZONES], zmarked;
+    int64_t begun;                               /* when the object began: the ages in a list count from there */
+    unsigned lists;
     /* the object that comes */
     uint64_t token;                              /* 0: none */
     bool done;                                   /* its DONE went out before its END */
@@ -432,6 +493,7 @@ typedef struct {
     size_t len, cap;
     /* what was said */
     unsigned fresh, links, roots, taken, broke, not_there, deleted, buckets;
+    unsigned diffs;                              /* of the roots: those that came as changes */
     unsigned moves;                              /* from one upstream to another */
     char no_text[201];                           /* the last LINK 0 */
     uint8_t fresh_id[48];
@@ -452,6 +514,8 @@ static struct {
     unsigned roots_later, zones_wrong, zones_refused;
     bool refuse;                                 /* the next manifest, whenever it comes */
     uint8_t refused[48];
+    unsigned no_changes;                         /* it does not take the next ones: DONE 3 */
+    unsigned changes_wrong;                      /* how often they did not lead where their id says */
     unsigned at_begin;                           /* it says DONE 3 when a manifest begins */
     unsigned crossed;                            /* END 0 behind such a DONE */
     size_t enough;                               /* DONE after so many octets of a zone; 0: never */
@@ -494,7 +558,7 @@ static void b_list(void) {
 }
 static void b_state(const bsub_t *x) {
     uint8_t b[128];
-    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, x->have ? 0 : CTL_AGE_NONE));
+    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), x->known)));
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
@@ -504,6 +568,7 @@ static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
     x->on = true;
     x->number = ++B.subs;
     x->link_state = -1;
+    x->known = CTL_WHEN_NEVER;
     snprintf(x->feed, sizeof(x->feed), "%s", feed);
     for (; ups[x->nup] >= 0; x->nup++) {
         snprintf(x->up[x->nup].name, sizeof(x->up[0].name), "%s", U[ups[x->nup]].name);
@@ -592,7 +657,7 @@ static void b_want(bsub_t *x) {
     for (unsigned k = 0; k < W_ZONES && x->nopen < CTL_KCA_NEEDS; k++) {
         const unsigned z = (k * 7 + 3) % W_ZONES;                         /* (in any order) */
         if (!x->listed[z] || (x->held[z] && memcmp(x->want[z], x->id_of[z], 48) == 0) || ctl_is_zero(x->want[z], 48) || x->zone_open[z]) continue;
-        b_need(x, CTL_KCA_ZONE, (int)z, x->want[z], x->held[z] ? x->id_of[z] : NULL);
+        b_need(x, CTL_KCA_ZONE, (int)z, x->want[z], x->held[z] && !x->whole[z] ? x->id_of[z] : NULL);
     }
 }
 static void b_done(bsub_t *x, uint8_t result) {
@@ -601,10 +666,90 @@ static void b_done(bsub_t *x, uint8_t result) {
     x->taken += result == CTL_KCA_TAKEN;
 }
 
+/* The manifest in force with these changes (13.5) is the pending one, and it is whole.  false: it is not the one with this id */
+static int by_name(const void *a, const void *b) {
+    const krm_entry_t *const x = a, *const y = b;
+    const int c = memcmp(x->name, y->name, x->name_len < y->name_len ? x->name_len : y->name_len);
+    return c ? c : (int)x->name_len - (int)y->name_len;
+}
+static bool b_changes(bsub_t *x, const uint8_t *p, size_t len) {
+    static krm_entry_t e[W_ZONES + 1];
+    static uint8_t root[KRM_ROOT_MAX], b[KRM_BUCKET_MAX];
+    const char *why;
+    uint8_t id[48];
+    x->pend = x->root;
+    for (unsigned i = 0; i < KRM_BUCKETS; i++) {
+        krm_bucket_t k;
+        unsigned n = 0;
+        bool touched = false;
+        CHECK(!krm_root_has(&x->root, i) || krm_bucket_open(&k, i, x->bucket[i], x->bucket_len[i], &why));
+        while (krm_root_has(&x->root, i) && krm_bucket_next(&k, &e[n])) n++;
+        for (size_t at = 0, l; at < len; at += l) {
+            krm_entry_t c;
+            unsigned j = 0;
+            if ((l = feed_change_get(p + at, len - at, &c)) == 0) return false;
+            if (krm_bucket_of(c.name, c.name_len) != (int)i) continue;
+            touched = true;
+            while (j < n && by_name(&e[j], &c) != 0) j++;
+            if (c.state != FEED_GONE) e[j] = c, n += j == n;
+            else if (j < n) e[j] = e[--n];
+        }
+        free(x->pend_bucket[i]);
+        x->pend_bucket[i] = NULL;
+        x->got[i] = false;
+        if (!touched) continue;
+        qsort(e, n, sizeof(e[0]), by_name);
+        size_t bl = 0;
+        if (n && (!krm_bucket_encode(i, e, n, b, sizeof(b), &bl, &why) || !krm_bucket_id(b, bl, id))) return false;
+        x->pend.used[i >> 3] &= (uint8_t)~(0x80 >> (i & 7));
+        memset(x->pend.id[i], 0, 48);
+        if (!n) continue;
+        krm_root_set(&x->pend, i, id);
+        CHECK((x->pend_bucket[i] = malloc(bl)) != NULL);
+        memcpy(x->pend_bucket[i], b, x->pend_len[i] = bl);
+        x->got[i] = true;
+    }
+    const size_t rl = krm_root_encode(&x->pend, root);
+    return krm_manifest_id(root, rl, id) && memcmp(id, x->oid, 48) == 0;
+}
+
 /* END 0: what is it? */
 static void b_whole(bsub_t *x) {
     const char *why;
     uint8_t id[48];
+    if (x->object == CTL_KCA_CHANGES) {
+        x->root_at = g_now.mono;
+        CHECK(x->len > 48);
+        if (B.no_changes || !x->have || memcmp(x->mem, x->id, 48) != 0) {
+            B.no_changes -= B.no_changes > 0;
+            return b_done(x, CTL_KCA_LATER);
+        }
+        x->pending = b_changes(x, x->mem + 48, x->len - 48);
+        if (!x->pending) {
+            B.changes_wrong++;
+            return b_done(x, CTL_KCA_WRONG);
+        }
+        memcpy(x->pend_id, x->oid, 48);
+        x->retry = 0;
+        x->diffs++;
+        return b_done(x, CTL_KCA_TAKEN);
+    }
+    if (x->object == CTL_KCA_TIMES) {
+        ages_t a = { .n = 0 };
+        const int r = ages_read(&a, x->mem, x->len, x->begun);
+        CHECK(r == 1);
+        x->lists++;
+        memset(x->marked, 0, sizeof(x->marked));
+        for (unsigned z = 0; z < W_ZONES; z++) {
+            ctl_when_t w;
+            const nm_t n = nm(z);
+            if (!ages_find(&a, n.w, n.n, &w)) continue;
+            x->marked[z] = true;
+            if (x->held[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], w);
+        }
+        ages_free(&a);
+        return b_done(x, memcmp(x->oid, x->id, 48) == 0 ? CTL_KCA_TAKEN : CTL_KCA_LATER);
+    }
     if (x->object == CTL_KCA_ROOT) {
         x->root_at = g_now.mono;
         CHECK(krm_manifest_id(x->mem, x->len, id) && memcmp(id, x->oid, 48) == 0);           /* (that is what the other side has to see to) */
@@ -640,7 +785,18 @@ static void b_whole(bsub_t *x) {
         x->cap = 0;
         return b_done(x, CTL_KCA_TAKEN);
     }
-    CHECK(ctl_hash1(C, x->mem, x->len, id) == CTL_OK);
+    if (x->kind == CTL_KCA_KRD1) {               /* (the other side has seen to it that it is no longer than that, and nothing else) */
+        CHECK(x->len >= 100 && x->len <= 1u << 20 && memcmp(x->mem, "KRD1", 4) == 0 && x->held[n->what]);
+        if (memcmp(x->mem + 4, x->id_of[n->what], 48) != 0) {
+            x->misfits++;
+            x->whole[n->what] = true;
+            return b_done(x, CTL_KCA_MISFIT);
+        }
+        memcpy(id, x->mem + 52, 48);
+        x->krd1 += memcmp(id, x->oid, 48) == 0;
+    } else {
+        CHECK(ctl_hash1(C, x->mem, x->len, id) == CTL_OK);
+    }
     if (memcmp(id, x->oid, 48) != 0) {
         x->retry = g_now.mono + CTL_SEC;
         B.zones_wrong++;
@@ -652,6 +808,9 @@ static void b_whole(bsub_t *x) {
         return b_done(x, CTL_KCA_REFUSED);
     }
     if (!x->listed[n->what]) return b_done(x, CTL_KCA_REFUSED);
+    x->when[n->what] = x->held[n->what] && memcmp(x->id_of[n->what], id, 48) == 0 ? ctl_when_later(x->when[n->what], x->zwhen) : x->zwhen;
+    x->marked[n->what] = x->zmarked;
+    x->whole[n->what] = false;
     x->held[n->what] = true;
     memcpy(x->id_of[n->what], id, 48);
     b_done(x, CTL_KCA_TAKEN);
@@ -688,7 +847,13 @@ static void b_frame(const ctl_kca_t *f) {
             memcpy(x->oid, f->id, 48);
             x->len = 0;
             x->need = NULL;
-            if (f->object == CTL_KCA_ROOT) {
+            CHECK(f->kind == CTL_KCA_WHOLE || f->object == CTL_KCA_ZONE);
+            x->kind = f->kind;
+            x->begun = w_ms();
+            x->zwhen = ctl_when(w_ms(), f->age);
+            x->zmarked = f->listed;
+            if (f->object == CTL_KCA_TIMES) return;
+            if (f->object == CTL_KCA_ROOT || f->object == CTL_KCA_CHANGES) {
                 x->roots++;
                 if (B.at_begin == 0) return;
                 B.at_begin--;
@@ -740,6 +905,9 @@ static void b_frame(const ctl_kca_t *f) {
             x->fresh++;
             x->fresh_at = g_now.mono;
             memcpy(x->fresh_id, f->id, 48);
+            if (!x->have || memcmp(x->id, f->id, 48) != 0) return;
+            x->known = ctl_when_later(x->known, ctl_when(w_ms(), f->age));
+            for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && x->listed[z] && !x->marked[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], ctl_when(w_ms(), f->age));
             return;
         default:
             x->links++;
@@ -987,6 +1155,7 @@ static void world(unsigned n) {
     memset(&B, 0, sizeof(B));
     CHECK((B.in = malloc(2 * CTL_KCA_MAX)) != NULL);
     w_full = NULL;
+    g_changes = false;
     g_loss = 0;
     g_delay = 1000;
     g_qn = 0;
