@@ -127,7 +127,7 @@ void syslog(int priority, const char *format, ...) {
     va_start(ap, format);
     vsnprintf(b, sizeof(b), format, ap);
     va_end(ap);
-    if (!strstr(b, "[CTRL]") && !strstr(b, "another server's feed")) return;
+    if (!strstr(b, "[CTRL]") && !strstr(b, "another server's feed") && !strstr(b, "store.damaged")) return;
     pthread_mutex_lock(&g_log_mu);
     const size_t n = strlen(g_log);
     snprintf(g_log + n, sizeof(g_log) - n, "%s\n", b);
@@ -219,7 +219,6 @@ static void take(void) {
         case CTL_KCA_SUB: {
             csub_t *const p = &D.pend[D.npend++];
             memset(p, 0, sizeof(*p));
-            if (s) *p = *s;                      /* (it goes on) */
             p->num = f->sub;
             p->nup = f->nup;
             snprintf(p->feed, sizeof(p->feed), "%s", f->feed);
@@ -228,6 +227,15 @@ static void take(void) {
         }
         case CTL_KCA_SUBS_ARE:
             CHECK(f->sub == D.npend);
+            for (unsigned i = 0; i < D.npend; i++) {      /* one that was there goes on as it is now: something can have been given to it since its SUB */
+                csub_t *const p = &D.pend[i];
+                if (!(s = sub_by(p->num))) continue;
+                csub_t was = *s;
+                was.nup = p->nup;
+                memcpy(was.up, p->up, sizeof(was.up));
+                memcpy(was.feed, p->feed, sizeof(was.feed));
+                *p = was;
+            }
             memcpy(D.s, D.pend, sizeof(D.s));
             D.nsub = D.npend;
             D.npend = 0;
@@ -749,10 +757,10 @@ static void long_name(void) {
 
 /* The most zones that the server takes: a list that leads above that is not used, and costs no more memory than there is room for; what is in force goes on in every view, and a name that found no room
  * comes when there is some */
-static char t_file[] = "/tmp/repl_sub_zone.XXXXXX";
+static char t_file[200];
 static void zone_file(void) {                    /* a zone for a zone { } that is held over */
     const char *const text = "$TTL 300\n@ IN SOA ns h 77 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
-    memcpy(t_file + strlen(t_file) - 6, "XXXXXX", 6);
+    t_template(t_file, sizeof(t_file), "repl_sub_zone");
     const int fd = mkstemp(t_file);
     CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && close(fd) == 0);
 }
@@ -762,7 +770,7 @@ static void no_room(void) {
     zone_file();
     #define IN "view \"in\" { match-clients { 192.0.2.0/24; }; replicate \"one\" { " UP " }; %s };\n"
     #define OUT "view \"out\" { match-clients { any; }; replicate \"two\" { " UP " }; %s };\n"
-    char held[200];
+    char held[300];
     snprintf(held, sizeof(held), "zone \"h.test\" { type master; file \"%s\"; };", t_file);
     conf(RC IN OUT, "zone \"taken.test\" { type master; };", held);
     UNTIL(D.nsub == 2 && sub_named("one") && sub_named("two"));
@@ -1224,7 +1232,8 @@ static bool hidden(const char *zone) {
 }
 static bool member(const char *zone) { return zone_is(VIEW, zone).source == ZONE_SRC_CATALOG; }
 static void databases(void) {
-    static char path[] = "/tmp/repl_sub_cat.XXXXXX";
+    char path[200];
+    t_template(path, sizeof(path), "repl_sub_cat");
     const int fd = mkstemp(path);
     const char *const cat = "$ORIGIN cat.test.\n$TTL 300\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.9\nversion IN TXT \"2\"\nuid1.zones IN PTR m1.test.\nuid2.zones IN PTR m2.test.\n";
     CHECK(fd >= 0 && write(fd, cat, strlen(cat)) == (ssize_t)strlen(cat) && close(fd) == 0);
@@ -1331,7 +1340,8 @@ static bool zone_feed_is(const char *zone, const char *feed) {
 }
 static void without_other(void) { conf(HCONF); }
 static void held_over(void) {
-    static char path[] = "/tmp/repl_sub_held.XXXXXX";
+    char path[200];
+    t_template(path, sizeof(path), "repl_sub_held");
     const int fd = mkstemp(path);
     const char *const text = "$TTL 300\n@ IN SOA ns h 77 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
     CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && close(fd) == 0);
@@ -1467,7 +1477,7 @@ static void held_over(void) {
 }
 
 /* --- the stored copies: lives of a server on one store, each a process that ends without a word (as with kill -9); the next one is the restart ----------------------------- */
-static char t_dir[] = "/tmp/repl_sub_store.XXXXXX";
+static char t_dir[200];
 #define RS "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; zone-store \"%s\"; };\n"
 #define ONE "replicate \"one\" { " UP " };\n"
 static void life(const char *conf) {
@@ -1696,6 +1706,90 @@ static void life_known(void) {
     root(s);
     UNTIL(served("x.test.", 1));
 }
+/* A copy that a start cannot use, because the limits are others now, stays on the disk.  What is said of it has to be true all the same: it is not the version of the feed any more when the feed has said so, and a start
+ * that can use it again takes it with the time that it had.  A version that comes takes its place, and with its feed it goes */
+#define LIMIT "options { max-records %d; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; zone-store \"%s\"; };\n"
+static void life_limit(int most, const char *rest) {
+    char c[1000];
+    snprintf(c, sizeof(c), LIMIT "%s", most, "%s", rest);
+    life(c);
+}
+static bool status_has(const char *zone, const char *what) {
+    char b[1000];
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    const bool has = e && xfr_store_zonestatus(e, acquire_config_snapshot(), b, sizeof(b)) && strstr(b, what);
+    rcu_aux_read_unlock();
+    return has;
+}
+static void life_useful(void) {
+    atomic_store(&t_now, 10000);
+    life_limit(1000, ONE);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "big.test.", 7, 50, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(stored("big.test.", 7, false) && sub_time("one") == 10000 && records('r') == 1);
+    CHECK(status_has("big.test.", "Store: copy serial 7") && !status_has("big.test.", "the feed has"));
+}
+static void life_useless(void) {
+    atomic_store(&t_now, 10100);
+    life_limit(20, ONE);
+    CHECK(zone_is(VIEW, "big.test.").in && !zone_is(VIEW, "big.test.").data && status_has("big.test.", "Store: a copy that could not be used"));
+    go(700);                                     /* (it is not tried again and again) */
+    CHECK(logged("store.damaged") == 1);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "big.test.", 8, 60, NULL);        /* the feed has another version, which is over the limit too */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && D.done[CTL_KCA_REFUSED] == 1);
+    fresh(s);
+    UNTIL(sub_time("one") == 10100);
+    xfr_repl_copy_t c;
+    CHECK(copy_of("big.test.", &c) && c.image && c.useless && c.still && c.serial == 7 && c.last_ok == 10000);
+}
+static void life_useful_again(void) {
+    atomic_store(&t_now, 10200);
+    life_limit(1000, ONE);
+    CHECK(served("big.test.", 7) && zone_is(VIEW, "big.test.").ok == 10000 && status_has("big.test.", "the feed has not said yet since the start whether this is its version"));
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "big.test.", 9, 70, NULL);
+    manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "big.test.";
+    root(s);
+    UNTIL(in_force(s));
+    CHECK(status_has("big.test.", ", not the version that the feed has now"));
+}
+static void life_replaced(void) {
+    atomic_store(&t_now, 10300);
+    life_limit(20, ONE);
+    CHECK(!zone_is(VIEW, "big.test.").data);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "big.test.", 7, 5, NULL);         /* (the serial of the copy, another content) */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("big.test.", 7) && stored("big.test.", 7, false) && sub_time("one") == 10300);
+    CHECK(status_has("big.test.", "Store: copy serial 7") && !status_has("big.test.", "the feed has"));
+}
+static void life_replaced_after(void) {
+    atomic_store(&t_now, 10400);
+    life_limit(20, ONE);
+    CHECK(served("big.test.", 7) && zone_is(VIEW, "big.test.").ok == 10300 && logged("store.damaged") == 0);
+}
+static void life_useless_goes(void) {            /* the copy cannot be used, and the feed goes from the configuration: with another feed that does not have the zone, and at once when there is none */
+    life_limit(4, "replicate \"two\" { " UP " };\n");
+    CHECK(zone_is(VIEW, "big.test.").in && !zone_is(VIEW, "big.test.").data && records('r') == 1);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "big.test.").in && records('r') == 0);
+}
 static void life_none(void) {                    /* no feed is taken any more: nothing of them stays in the store */
     life(RS "zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n");
     UNTIL(records('r') == 0 && records('s') == 0);
@@ -1703,7 +1797,10 @@ static void life_none(void) {                    /* no feed is taken any more: n
 }
 static void stores(void) {
     static const struct { const char *name; void (*fn)(void); } LIFE[] = { { "first", life_first }, { "second", life_second }, { "third", life_third }, { "local", life_local }, { "damaged", life_damaged },
-                                                                              { "known", life_known }, { "held", life_held }, { "not held", life_not_held }, { "none", life_none } };
+                                                                              { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
+                                                                              { "none", life_none }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
+                                                                              { "after that", life_replaced_after }, { "useless and gone", life_useless_goes } };
+    t_template(t_dir, sizeof(t_dir), "repl_sub_store");
     CHECK(mkdtemp(t_dir));
     zone_file();
     has(&U[0], "a.test.", 5, 3, NULL);
@@ -1725,7 +1822,7 @@ static void stores(void) {
         CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
     for (int u = 0; u < 2; u++) for (int i = 0; i < U[u].n; i++) U[u].z[i].in = false;
-    char cmd[100];
+    char cmd[450];
     snprintf(cmd, sizeof(cmd), "rm -rf %s %s", t_dir, t_file);
     CHECK(system(cmd) == 0);
 }
@@ -1800,12 +1897,12 @@ static void crashes(void) {
     manifest(&U[0]);
     int stop = 1;
     for (int end = 42; end == 42; stop++) {
-        snprintf(t_dir, sizeof(t_dir), "/tmp/repl_sub_store.XXXXXX");
+        t_template(t_dir, sizeof(t_dir), "repl_sub_store");
         CHECK(mkdtemp(t_dir));
         end = in_child(crash_scene, stop);
         CHECK(end == 42 || end == 0);
         CHECK(in_child(crash_after, 0) == 0);
-        char cmd[100];
+        char cmd[220];
         snprintf(cmd, sizeof(cmd), "rm -rf %s", t_dir);
         CHECK(system(cmd) == 0);
     }

@@ -91,8 +91,9 @@ bool xfr_store_replicas_tried(void);
 /* the records of the feeds that the start found: *n of them, valid from xfr_store_replicas_tried() on, for one caller */
 typedef struct { uint32_t tag; time_t last_ok; char feed[64]; } xfr_repl_sub_t;
 xfr_repl_sub_t *xfr_store_replica_subs(size_t *n);
-/* what there is of the zone.  mine: by its identity the copy is of the feed that has the entry (or the entry has none).  false: nothing */
-typedef struct { bool image, still, mine; uint32_t serial; time_t last_ok; } xfr_repl_copy_t;
+/* what there is of the zone.  mine: by its identity the copy is of the feed that has the entry (or the entry has none).  useless: the restore could not use the image (a limit, another version of KariDNS): it stays for a
+ * start that can, so what is said of it has to be true all the same.  false: nothing */
+typedef struct { bool image, still, mine, useless; uint32_t serial; time_t last_ok; } xfr_repl_copy_t;
 bool xfr_store_replica_look(struct zone_db_entry_s *e, xfr_repl_copy_t *o);
 /* the version that the entry serves, with its last_successful_transfer; 0 or a negative errno: the copy is as it was (-EFBIG: this version has no room in a store) */
 int  xfr_store_replica_put(struct zone_db_entry_s *e, bool still);

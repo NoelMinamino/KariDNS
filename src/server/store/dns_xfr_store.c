@@ -1858,7 +1858,8 @@ bool xfr_store_replica_look(zone_db_entry_t *e, xfr_repl_copy_t *o) {
   xfr_state_t s;
   if (!repl_store(&st, &vid) || !entry_info_now(e, &xi) || rec_get(st, vid, &xi, &z) != 0) return false;
   const bool mine = repl_mine(&z, &xi, &s);
-  *o = (xfr_repl_copy_t){ .image = z.state == STORE_STATE_STORED, .still = s.flags & XFR_SF_STILL, .mine = mine, .serial = z.serial, .last_ok = (time_t)s.last_ok };
+  *o = (xfr_repl_copy_t){ .image = z.state == STORE_STATE_STORED, .still = s.flags & XFR_SF_STILL, .mine = mine, .useless = atomic_load_explicit(&zone_xr(e)->xfr_copy_unread, memory_order_relaxed),
+                          .serial = z.serial, .last_ok = (time_t)s.last_ok };
   return true;
 }
 
@@ -2239,6 +2240,14 @@ void xfr_restore_note_timeouts(uint64_t n) {
 /* zonestatus, counters                                                                                            */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+/* The copy of a zone of a feed and what the feed has now */
+static const char *replica_copy_is(const zone_db_entry_t *e, uint32_t serial) {
+  if (e->source != ZONE_SRC_REPLICA || atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_acquire)) return "";
+  const uint8_t is = atomic_load_explicit(&zone_xr(e)->replica_is, memory_order_relaxed);
+  if (is == REPLICA_IS_UNKNOWN) return "; the feed has not said yet since the start whether this is its version";
+  return is == REPLICA_IS_OLD || serial != atomic_load_explicit(&e->serial, memory_order_relaxed) ? ", not the version that the feed has now" : "";
+}
+
 size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char *out, size_t cap) {
   if (!e || !cap || !e->is_secondary) return 0;
   size_t o = 0;
@@ -2265,7 +2274,7 @@ size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char
       const zone_x_t *const ux = zone_x(e);
       if (ux && atomic_load_explicit(&ux->xfr_copy_unread, memory_order_relaxed))      /* (restore_do(): never a copy that was stored since) */
         APP("Store: a copy that could not be used (the log says why), serial %u, %u bytes, saved %s; kept until the zone is stored again\n", z.serial, z.img_len, ts);
-      else APP("Store: copy serial %u, %u bytes, saved %s%s%s\n", z.serial, z.img_len, ts, rx, sok && (rs.flags & XFR_SF_STILL) ? ", not the version that the feed has now" : "");
+      else APP("Store: copy serial %u, %u bytes, saved %s%s%s\n", z.serial, z.img_len, ts, rx, replica_copy_is(e, z.serial));
     }
   }
   char a[40], b[40], c[40];

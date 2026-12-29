@@ -581,6 +581,7 @@ struct zone_x_s {
   char *owning_catalog_domain;                  /* S5: malloc, the same */
   _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone, or had it last; NULL: none did, it was a zone { } (zone_view_name() keeps the text) */
   _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
+  _Atomic uint8_t replica_is;                   /* ... what the feed says of the version that is served: REPLICA_IS_*, for karictl zonestatus */
   int catalog_member_count;
   int group_count;
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR v3).  rxcfg is the zone configuration in force: a copy of the zone's own block (karidns.conf zone {}, or dbcfg) in which the
@@ -819,6 +820,7 @@ static inline uint32_t zone_expire_option_value(zone_db_entry_t *e, time_t now) 
  * when the store core runs (NULL: no copies).  g_xfr_store_mode says whether a restore will run: XFRM_WANTED while the supervisor loads the configuration (a store is
  * configured; the core start clears the bits when it does not open), XFRM_ACTIVE once the restore thread runs with the reserved view, XFRM_OFF otherwise. */
 enum { XFRM_OFF = 0, XFRM_WANTED = 1, XFRM_ACTIVE = 2 };
+enum { REPLICA_IS_UNKNOWN = 0, REPLICA_IS_ITS, REPLICA_IS_OLD };      /* zone_x_t.replica_is: no list of the feed has come since the start; it is the one that the list names; it is another one */
 enum { XFR_ORIGIN_NONE = 0, XFR_ORIGIN_FILE, XFR_ORIGIN_XFR, XFR_ORIGIN_STORE, XFR_ORIGIN_STORE_FILE };
 enum { XFR_OUT_NONE = 0, XFR_OUT_TRANSFERRED, XFR_OUT_UPTODATE, XFR_OUT_FAILED };
 typedef struct {

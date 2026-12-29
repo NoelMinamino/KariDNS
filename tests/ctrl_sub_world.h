@@ -35,7 +35,7 @@
 
 static ctl_crypto_t *C;
 static ctl_now_t g_now;
-static char g_top[] = "/tmp/ctrl_sub.XXXXXX";
+static char g_top[200];
 
 ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and ctrl_repl.c (tests/ctrl_up_clock.c, ctrl_repl_clock.c) */
 ctl_now_t w_now(void) { return g_now; }
@@ -93,7 +93,7 @@ static void net_put(int up, bool to_server, const uint8_t *d, size_t len) {
 typedef struct { bool on; char name[16]; uint64_t def; wz_t z[W_ZONES]; bool dirty, incomplete; } wfeed_t;
 typedef struct wup {
     int no;
-    char name[8], dir[80];                       /* the name of its profile; its state directory */
+    char name[8], dir[220];                       /* the name of its profile; its state directory */
     ctl_addr_t addr, client;
     uint8_t seed[32], loc[CTL_LOCATOR_LEN];
     uint8_t replay[CTL_REPLAY_FILE];
@@ -939,7 +939,7 @@ static void profile_make(const wup_t *u, profile_t *p) {
 }
 static void profile_store_to(const profile_t *p) {
     cj_out_t o;
-    char path[100];
+    char path[260];
     snprintf(path, sizeof(path), "%s/me/servers", g_top);
     const int d = open(path, O_RDONLY | O_DIRECTORY);
     cj_out_init(&o, PROFILE_MAX);
@@ -960,8 +960,9 @@ static void all_gone(void) { (void)nftw(g_top, gone_one, 16, FTW_DEPTH | FTW_PHY
 /* n upstreams that know the one that is tested, and that it knows; none of them runs */
 static void world(unsigned n) {
     static bool first = true;
-    char path[100];
+    char path[260];
     if (first) {
+        t_template(g_top, sizeof(g_top), "ctrl_sub");
         CHECK(mkdtemp(g_top) && atexit(all_gone) == 0 && ctl_crypto_new(&C) != CTL_ERR);
         signal(SIGPIPE, SIG_IGN);
         t_fake_pq = true;
@@ -996,7 +997,7 @@ static void world(unsigned n) {
         wup_t *const u = &U[i];
         wfeed_t *const f = u->f;
         const int d = u->dirfd;
-        char dir[80];
+        char dir[220];
         memcpy(dir, u->dir, sizeof(dir));
         memset(f, 0, W_FEEDS * sizeof(*f));
         memset(u, 0, sizeof(*u));

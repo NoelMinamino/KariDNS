@@ -516,8 +516,9 @@ of another server (\fBreplicate\fR) has no \fBLast\-attempt\fR, and adds
 not answer: <reason>\fR; \fBHeld\-over: since <UTC>, ...\fR when no feed has it
 any more or yet; \fBDatabase: ...\fR when the database has a zone of this name
 that it cannot serve yet; and after \fBStore: copy ...\fR, \fBnot the version
-that the feed has now\fR when that is so. \fBkarictl store\fR lists the copies
-as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
+that the feed has now\fR when that is so, or, after a start and before the feed
+has given its list of zones, that this is not known yet. \fBkarictl store\fR
+lists the copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
 .TP 8
 \fBobservatory [zone [view]]\fR
 Display per-zone statistics for all zones, or only for the given zone (and

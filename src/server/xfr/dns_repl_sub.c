@@ -119,7 +119,7 @@ typedef struct zone {
   uint64_t refused;                        /* the first octets of the id that a rule of this server refused, and the configuration that had this rule */
   uint64_t refused_gen;
   int64_t at;                              /* it waits until then */
-  int64_t over;                            /* held over: since then */
+  uint64_t over;                           /* held over: since then (moment()) */
   uint32_t hash;
   uint32_t need;                           /* the number of the need that is open; 0: none.  Until it has ended nothing is asked for this name */
   uint16_t bucket;                         /* of a manifest, where the name belongs */
@@ -176,7 +176,7 @@ typedef struct {
   int64_t bucket_at;                       /* no bucket is asked for before then */
   unsigned bucket_tries;
   bool confirm, fresh;                     /* the manifest in force was called the present one; by a FRESH */
-  int64_t spoke;                           /* the last time when it was, or came into force */
+  uint64_t spoke;                          /* the last time when it was, or came into force (moment()) */
   time_t said;                             /* the same by the clock of the wall: of the time in the stored record of the feed */
   time_t pass_said, written;               /* when the pass began; what the record has */
   size_t clash, odd;                       /* names of it that something else has here, and that no zone can have here */
@@ -197,6 +197,7 @@ static struct {
   uint8_t order[CTL_KCA_SUBS];             /* their places, as the configuration has them */
   uint32_t last;                           /* the last number that was given to one */
   uint32_t need;                           /* the same for the needs */
+  uint64_t moment;                         /* moment() */
   bool full;                               /* names that a manifest in force lists have found no room */
   bool look;                               /* every view has to be looked at ... */
   int64_t look_at;                         /* ... but not before then */
@@ -374,6 +375,9 @@ static void zone_reap(zone_t *z) {
   if (z->wait == WAIT_NOT) free(z);
 }
 
+/* What came first: a clock can stand still between two things that follow each other */
+static uint64_t moment(void) { return ++T.moment; }
+
 static know_t know(const zone_t *z, const zone_db_entry_t *e) { return e && z->k.of == e->id ? z->k : (know_t){ .of = e ? e->id : 0 }; }
 static void know_set(zone_t *z, know_t k) {
   T.unread += (size_t)k.unread - (size_t)z->k.unread;
@@ -383,6 +387,8 @@ static void know_ok(zone_t *z, know_t k, bool ok) {
   k.ok = ok;
   know_set(z, k);
 }
+
+static void entry_is(zone_db_entry_t *e, uint8_t is) { atomic_store_explicit(&zone_x(e)->replica_is, is, memory_order_relaxed); }
 
 static zone_db_entry_t *zone_entry(const zone_t *z);
 static void zone_link(zone_t *z, unsigned owner) {
@@ -395,10 +401,11 @@ static void zone_link(zone_t *z, unsigned owner) {
   s->nzones++;
   Z.live++;
   z->dead = false;
-  if (owner == NOBODY) z->over = dns_mono_ms();
+  if (owner == NOBODY) z->over = moment();
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
   know_ok(z, know(z, e), false);
+  if (e) entry_is(e, s->now ? REPLICA_IS_OLD : REPLICA_IS_UNKNOWN);      /* (sub_match() follows a manifest) */
   if (e && owner != NOBODY) replica_entry_feed(e, s->feed);
   else if (e && !atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_relaxed)) replica_entry_feed(e, NULL);
   rcu_aux_read_unlock();
@@ -709,7 +716,7 @@ static void zone_id(zone_t *z) {
   const bool copy = xfr_store_replica_look(e, &c) && c.image && c.mine, lost = x && atomic_exchange(&x->xfr_axfr_once, false);
   know_t k = know(z, e);
   k.stored = v && copy && c.serial == atomic_load_explicit(&e->serial, memory_order_relaxed);
-  k.unread = !v && copy;
+  k.unread = !v && copy && !c.useless;
   const char *text = NULL, *why;
   size_t len = 0;
   if (v && !lost && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &text, &len) == 1) {
@@ -908,6 +915,11 @@ static void zone_whole(sub_t *s) {
   know_ok(z, z->k, zone_listed(z, &S[z->owner], &e) && e.state == KRM_PRESENT && memcmp(e.id, id, KRS_ID_LEN) == 0);
   z->tries = 0;
   z->refused = 0;
+  zone_db_entry_t *const en = zone_entry_held(z);
+  if (en) {
+    entry_is(en, z->k.ok ? REPLICA_IS_ITS : REPLICA_IS_OLD);
+    xfr_entry_release(en);
+  }
   if (xfr_store_replicas_on()) (void)copy_write(z);      /* (at once, as a secondary does it after a transfer: a restart in the next minute has the zone.  What fails is tried again by the pass) */
   object_done(s, CTL_KCA_TAKEN, z->k.ok ? AFTER_OK : AFTER_NEWER);      /* (the manifest that names it follows) */
 }
@@ -934,7 +946,7 @@ static void root_whole(sub_t *s) {
     s->pend = NULL;
     s->pend_since = 0;
     s->confirm = true;
-    s->spoke = dns_mono_ms();
+    s->spoke = moment();
   }
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
@@ -1079,7 +1091,7 @@ static void frame_fresh(const ctl_kca_t *f) {
   sub_t *const s = sub_of(f->sub);
   if (!s || !s->now || memcmp(repl_manifest_id(s->now), f->id, CTL_KCA_ID) != 0) return;
   s->confirm = s->fresh = true;
-  s->spoke = dns_mono_ms();
+  s->spoke = moment();
 }
 
 /* one line for a change, and not for the same said again */
@@ -1372,9 +1384,12 @@ static void sub_match(sub_t *s) {
   for (zone_t *z = s->zones; z; z = z->next) {
     const bool there = zone_listed(z, s, &e) && e.state == KRM_PRESENT;
     rcu_aux_read_lock();
-    const know_t k = know(z, zone_entry(z));
+    zone_db_entry_t *const en = zone_entry(z);
+    const know_t k = know(z, en);
+    const bool ok = there && k.known && memcmp(k.held, e.id, KRS_ID_LEN) == 0;
+    if (en) entry_is(en, ok ? REPLICA_IS_ITS : REPLICA_IS_OLD);
     rcu_aux_read_unlock();
-    know_ok(z, k, there && k.known && memcmp(k.held, e.id, KRS_ID_LEN) == 0);
+    know_ok(z, k, ok);
     if (there) zone_want(z);
   }
 }
@@ -1442,7 +1457,7 @@ static void sub_apply(sub_t *s, int64_t now) {
   s->applied = now;
   s->apply_tries = s->state_tries = 0;
   s->state = s->confirm = true;
-  s->spoke = now;
+  s->spoke = moment();
   P.want = true;
 }
 
