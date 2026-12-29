@@ -2408,6 +2408,14 @@ point as the RRSIG question. An MQTYPE-Query option that lists NXNAME is FORMERR
 (RFC 10029 section 3.3). Forward and program zones relay an NXNAME question as
 they relay every other one, and return the answer they get.
 .IP \(bu 2
+\fBA question for another meta-type\fR, as BIND 9.20 (\fBlib/ns/query.c\fR
+\fBns_query_start()\fR): OPT (41), TKEY, TSIG and the unassigned types 129 to
+248 are FORMERR, MAILB (253) and MAILA (254) NOTIMP, in every class that is
+answered, with the question echoed, before the zone, \fBallow\-query\fR and
+BADCOOKIE. (IXFR, AXFR and ANY are answered as described for them; KariDNS has
+no TKEY.) Types 0 and 65535 are answered as any type a name does not have, as
+named does. Forward and program zones get these questions too.
+.IP \(bu 2
 \fB\fBnocookie\-udp\-size\fB\fR (BIND 9.20): a UDP answer to a query without a
 valid server cookie is no larger than this value (RFC 7873 section 5.2); a
 larger one is truncated (TC=1). See the options table.
@@ -3870,16 +3878,16 @@ malformed request, <reason> (FORMERR)\fR).
 .PP
 \fBThe class of a transfer request (RFC 5936 \[u00A7]2.1.2, RFC 1995
 \[u00A7]3).\fR QCLASS is the class of the zone requested, and every zone KariDNS
-serves is of class IN. An AXFR or IXFR of class CH or ANY is a request for a
-zone this server is not authoritative for: REFUSED with AA=0 and EDE 20 (Not
+serves is of class IN. An AXFR or IXFR of class CH is a request for a zone this
+server is not authoritative for: REFUSED with AA=0 and EDE 20 (Not
 Authoritative, RFC 8914 \[u00A7]4.21), as for a zone that does not exist, before
 \fBallow\-transfer\fR and the shape check, over TCP and for an IXFR over UDP,
 and a database zone that is out of memory is not read for it. (EDE 18
 Prohibited, \[u00A7]4.19, is for a client that \fBallow\-transfer\fR refuses; a
 client that no view matches gets EDE 18 too, as a query does.) One of class
-NONE, HS or of any other class is answered as every query of that class is (see
-"The class of a query" below), before a view is chosen, and has no
-\fBxfer\-out\fR line. A CH or ANY one is logged with the class of the request:
+NONE, ANY, HS or of any other class is answered as every query of that class is
+(see "The class of a query" below), before a view is chosen, and has no
+\fBxfer\-out\fR line. A CH one is logged with the class of the request:
 \fBtransfer of 'zone/CH': bad zone transfer request: non\-authoritative zone
 (REFUSED)\fR (\fBCLASSnnn\fR for a class without a mnemonic, RFC 3597
 \[u00A7]5). A transfer question for a \fBforward\fR zone is a request for a zone
@@ -3890,26 +3898,28 @@ non-authoritative zone, see below); one for a \fBprogram\fR zone goes to the
 plugin after the same checks of the class and of the shape of the request
 (REFUSED / FORMERR, logged as above). BIND looks a CH request's zone up in the
 views of class CH and answers "non-authoritative zone" with NOTAUTH (RFC 5936
-\[u00A7]2.2.1 note e: SHOULD NotAuth), and a class ANY request FORMERR; KariDNS
-answers every non-authoritative transfer REFUSED.
+\[u00A7]2.2.1 note e: SHOULD NotAuth); KariDNS answers every non-authoritative
+transfer REFUSED.
 .PP
 \fBThe class of a query.\fR As BIND 9.20 (\fBlib/ns/client.c\fR
-\fBns__client_request()\fR), the class is looked at before a view is chosen, so
-before \fBallow\-query\fR, \fBallow\-transfer\fR, the cookie answers (BADCOOKIE)
-and any zone: class 0 and NONE are a FORMERR; no view has class HS: REFUSED with
-EDE 18 Prohibited; any other class than IN, CH and ANY is NOTIMP. These answers
-carry the question and, to a request with an OPT, an OPT. Classes IN and CH are
-answered. \fBClass ANY\fR is answered from the data of the IN zones, where named
-answers FORMERR. (NOTIFY and UPDATE: below.)
+\fBns__client_request()\fR), the class of a request is looked at after the check
+of a TSIG and before a view is chosen, so before \fBallow\-query\fR,
+\fBallow\-transfer\fR, the cookie answers (BADCOOKIE) and any zone: class 0,
+NONE and ANY are a FORMERR; no view has class HS: REFUSED with EDE 18
+Prohibited; any other class than IN and CH is NOTIMP. These answers carry the
+question and, to a request with an OPT, an OPT. (named does not look at the TSIG
+for class 0, NONE or an unknown class and answers unsigned.) NOTIFY and UPDATE
+follow the same rule (below).
 .PP
 \fBThe class and type of a NOTIFY or an UPDATE.\fR A NOTIFY or an UPDATE of a
-class other than IN (CH, HS, ...; ANY and NONE are a FORMERR, below) is answered
-NOTIMP with the question and the OPT, before the zone, the ACLs or the keys are
-looked at, as named 9.20 does (it has no view of that class); also for a zone
-that is out of memory. A NOTIFY whose question is not an SOA (RFC 1996
-\[u00A7]4.5, \[u00A7]4.7: QTYPE=SOA) is a FORMERR with the question, the OPT and
-EDE 0, and does not start a refresh of a secondary. An UPDATE whose zone section
-is not an SOA stays a FORMERR (RFC 2136 \[u00A7]3.1.1).
+class other than IN is answered as named 9.20 answers it, before the zone, the
+ACLs or the keys are looked at, also for a zone that is out of memory: class CH
+or an unknown one NOTIMP, class HS REFUSED with EDE 18, class 0 FORMERR (each
+with the question and the OPT); ANY and NONE are a FORMERR without the zone
+section (below). A NOTIFY whose question is not an SOA (RFC 1996 \[u00A7]4.5,
+\[u00A7]4.7: QTYPE=SOA) is a FORMERR with the question, the OPT and EDE 0, and
+does not start a refresh of a secondary. An UPDATE whose zone section is not an
+SOA stays a FORMERR (RFC 2136 \[u00A7]3.1.1).
 .PP
 \fBRefusals of a transfer for a reason of the server.\fR A transfer request that
 the client may make but that the server cannot serve now is answered SERVFAIL,
@@ -3970,13 +3980,13 @@ none for any other opcode.
 .PP
 \fBAn AXFR over UDP\fR (RFC 5936 \[u00A7]4.2: not defined) is a FORMERR only
 after the checks of a transfer, in BIND's order (\fBns_xfr_start()\fR): a name
-that is not a zone here -- a \fBforward\fR zone, a name inside a zone, a class
-other than IN -- is REFUSED with EDE 20 (BIND: NOTAUTH, see above), a client
-that \fBallow\-transfer\fR refuses is REFUSED with EDE 18, and only then the
-FORMERR (logged \fBbad zone transfer request: attempted AXFR over UDP
-(FORMERR)\fR); a database zone that is out of memory is not read for it. A UDP
-IXFR of a name inside a zone is REFUSED with EDE 20 as well (it was answered
-with the zone's SOA).
+that is not a zone here -- a \fBforward\fR zone, a name inside a zone, class CH
+-- is REFUSED with EDE 20 (BIND: NOTAUTH, see above), a client that
+\fBallow\-transfer\fR refuses is REFUSED with EDE 18, and only then the FORMERR
+(logged \fBbad zone transfer request: attempted AXFR over UDP (FORMERR)\fR); a
+database zone that is out of memory is not read for it. A UDP IXFR of a name
+inside a zone is REFUSED with EDE 20 as well (it was answered with the zone's
+SOA).
 .PP
 \fBRepeated FORMERRs are answered.\fR A FORMERR to the same client address, port
 and message ID as one sent a moment before is sent again, over UDP and TCP, as

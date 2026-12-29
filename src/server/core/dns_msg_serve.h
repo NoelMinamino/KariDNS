@@ -239,7 +239,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
   bool xfr_recheck = false;           /* the settings of the zone that is not in memory were not known: the thread checks the zone's own allow-transfer against the real entry before it streams (H2) */
   if (xfr_view && (qtype == 252 || qtype == 251) && qclass != 1) {
     /* RFC 5936 §2.1.2 (QCLASS: "the class of the zone requested"), RFC 1995 §3: every zone of KariDNS is of class IN, so a transfer of class CH
-     * or ANY has no zone: it is answered as a zone this server is not authoritative for (REFUSED, AA=0, below), before the ACL and the
+     * has no zone: it is answered as a zone this server is not authoritative for (REFUSED, AA=0, below), before the ACL and the
      * shape of the request, and nothing is read.  BIND looks the zone up in the views of the request's class and answers "non-authoritative
      * zone" (xfrout.c ns_xfr_start()).  Any other class takes this branch too and is answered by the query engine, as every query of it */
     zcfg = NULL;
@@ -299,7 +299,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     apply_zone_tcp_opts(env->tcp->fd, env->tcp, tcp_zcfg);
   }
 
-  if ((qtype == 252 || qtype == 251) && !is_synthetic_zone && (qclass == 1 || qclass == 3 || qclass == 255)) {      /* (any other class: the query engine's answer for it) */
+  if ((qtype == 252 || qtype == 251) && !is_synthetic_zone && (qclass == 1 || qclass == 3)) {      /* (any other class: the query engine's answer for it) */
     /* R-07, R-10: TSIG を先に検証する (鍵は要求の鍵名とアルゴリズムで決める。RFC 8945 §5.2)。
      * TSIG のエラーは NOTAUTH、解釈できない TSIG は FORMERR。その後に allow-transfer を調べ、
      * 拒否は REFUSED。応答は tsig_finish_response() で署名する (検証できた要求には同じ鍵で)。 */

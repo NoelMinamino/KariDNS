@@ -10,9 +10,9 @@
 #
 #   - TCP, a zone in memory: the good requests are transferred (plain, with OPT, signed); every malformed one is a FORMERR with no record for a client that may
 #     transfer the zone (one that may not, or a zone that does not exist, is REFUSED as before); a malformed request with a good TSIG gets a signed FORMERR, one with a bad TSIG NOTAUTH
-#   - a transfer of a class other than IN (CH, ANY; RFC 5936 §2.1.2: QCLASS is the class of the zone) has no zone: REFUSED, AA=0, before the ACL
-#     and the shape check, over TCP and for a UDP IXFR, for a zone in memory and one of the database that is not (nothing is fetched).  A transfer of
-#     class NONE is a FORMERR and one of class HS REFUSED + EDE 18, as every query of those classes (run_formerr_bind_compat_test.sh)
+#   - a transfer of class CH (RFC 5936 §2.1.2: QCLASS is the class of the zone) has no zone: REFUSED, AA=0, before the ACL and the shape check, over
+#     TCP and for a UDP IXFR, for a zone in memory and one of the database that is not (nothing is fetched).  A transfer of class NONE or ANY is a FORMERR
+#     and one of class HS REFUSED + EDE 18, as every query of those classes (run_formerr_bind_compat_test.sh)
 #   - UDP IXFR (RFC 1995 §4.2) answers the same malformed requests with FORMERR
 #   - EDE (RFC 8914): 20 Not Authoritative for a zone or a class that is not here, 18 Prohibited for a client the ACL refuses, the same over TCP and UDP
 #   - a query with two OPT records (RFC 6891 §6.1.1): FORMERR without OPT, the question echoed, UDP and TCP
@@ -172,16 +172,17 @@ sleep 1   # (the xfer-out lines are limited to 50 a second, dns_log_front.c loge
 echo "== QCLASS other than IN (RFC 5936 §2.1.2: the class of the zone): no such zone, REFUSED without a transfer"
 NA='^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 '
 t "AXFR of class CH"                            "$NA" --name ax.test --type AXFR --class 3
-t "AXFR of class ANY"                           "$NA" --name ax.test --type AXFR --class 255
+FANY='^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 '
+t "AXFR of class ANY: FORMERR"                  "$FANY" --name ax.test --type AXFR --class 255
 t "AXFR of class NONE: FORMERR"                 '^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 ' --name ax.test --type AXFR --class 254
 t "AXFR of class HS"                            "$NA" --name ax.test --type AXFR --class 4
 t "AXFR of class CH with OPT"                   "$NA" --name ax.test --type AXFR --class 3 --edns-version 0
 t "IXFR of class CH"                            "$NA" --name ax.test --type IXFR --ixfr-serial 1 --class 3
-t "IXFR of class ANY from the current serial"   "$NA" --name ax.test --type IXFR --ixfr-serial 5 --class 255
+t "IXFR of class ANY from the current serial: FORMERR" "$FANY" --name ax.test --type IXFR --ixfr-serial 5 --class 255
 t "malformed AXFR of class CH: REFUSED, not FORMERR" "$NA" --name ax.test --type AXFR --class 3 --opcode 4
 t "signed AXFR of class CH: REFUSED, signed"    '^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 .* tsig=ok' --name kz.test --type AXFR --class 3 --key "k1:$SECRET"
 t "UDP IXFR of class CH"                        "$NA" --udp --name ax.test --type IXFR --ixfr-serial 5 --class 3
-t "UDP IXFR of class ANY, old serial (no TC)"   "$NA" --udp --name ax.test --type IXFR --ixfr-serial 1 --class 255
+t "UDP IXFR of class ANY, old serial (no TC): FORMERR" "$FANY" --udp --name ax.test --type IXFR --ixfr-serial 1 --class 255
 t "UDP IXFR of class HS"                        "$NA" --udp --name ax.test --type IXFR --ixfr-serial 5 --class 4
 t "the same AXFR of class IN is transferred"    "$XFER" --name ax.test --type AXFR
 
@@ -206,7 +207,7 @@ EDE18='^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 .* ede=18$'
 t "TCP AXFR, no such zone: EDE 20"              "$EDE20" --name nx.test --type AXFR --edns-version 0 --show-ede
 t "TCP IXFR, no such zone: EDE 20"              "$EDE20" --name nx.test --type IXFR --ixfr-serial 1 --edns-version 0 --show-ede
 t "TCP AXFR of class CH: EDE 20"                "$EDE20" --name ax.test --type AXFR --class 3 --edns-version 0 --show-ede
-t "TCP IXFR of class ANY: EDE 20"               "$EDE20" --name ax.test --type IXFR --ixfr-serial 1 --class 255 --edns-version 0 --show-ede
+t "TCP IXFR of class ANY: FORMERR, no EDE"      '^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 .* ede=-$' --name ax.test --type IXFR --ixfr-serial 1 --class 255 --edns-version 0 --show-ede
 t "TCP AXFR of class HS: EDE 18"                "$EDE18" --name ax.test --type AXFR --class 4 --edns-version 0 --show-ede
 t "TCP AXFR, the client may not transfer: EDE 18" "$EDE18" --name kz.test --type AXFR --edns-version 0 --show-ede
 t "UDP IXFR of class CH: EDE 20"                "$EDE20" --udp --name ax.test --type IXFR --ixfr-serial 5 --class 3 --edns-version 0 --show-ede
@@ -225,7 +226,7 @@ t "forward zone: IXFR is REFUSED, AA=0"         "$NA" --name fw.test --type IXFR
 t "forward zone: UDP IXFR is REFUSED, EDE 20"   "$EDE20" --udp --name fw.test --type IXFR --ixfr-serial 1 --edns-version 0 --show-ede
 t "forward zone: a malformed AXFR is REFUSED (not ours: before the shape check)" "$NA" --name fw.test --type AXFR --hdr-an 1
 t "forward zone: AXFR of class CH: REFUSED"     "$NA" --name fw.test --type AXFR --class 3
-t "forward zone: UDP IXFR of class ANY: REFUSED, EDE 20" "$EDE20" --udp --name fw.test --type IXFR --ixfr-serial 1 --class 255 --edns-version 0 --show-ede
+t "forward zone: UDP IXFR of class ANY: FORMERR" "$FANY" --udp --name fw.test --type IXFR --ixfr-serial 1 --class 255 --edns-version 0 --show-ede
 t "program zone: a malformed AXFR is a FORMERR (not given to the plugin)" "$FE1" --name pg.test --type AXFR --hdr-an 1
 t "program zone: AXFR with octets after it"     "$FE1" --name pg.test --type AXFR --trailing 16
 t "program zone: a malformed UDP IXFR is a FORMERR" "$FE1" --udp --name pg.test --type IXFR --ixfr-serial 1 --hdr-ns 2
@@ -262,13 +263,13 @@ done
 # two OPT records: the OPT cannot be used, found before the ACL as in the query path (edns_request_opt_check(); tests/run_xfr_badvers_test.sh)
 lg "transfer of 'ax.test/IN': bad zone transfer request: the OPT record cannot be used (owner name, section, number or RDATA) (FORMERR)" \
     && pass "logged: two OPT records" || fail "not logged: two OPT records"
-for c in CH ANY; do
+for c in CH; do
     lg "transfer of 'ax.test/$c': bad zone transfer request: non-authoritative zone (REFUSED)" && pass "a transfer of class $c is logged as a non-authoritative zone of class $c" || fail "the transfer of class $c was not logged as 'ax.test/$c'"
 done
 ! grep -q "transfer of 'ax.test/IN': bad zone transfer request: non-authoritative" "$T/logs/xfer.log" && pass "no transfer of ax.test of another class is logged as IN" || fail "a transfer of another class was logged as 'ax.test/IN'"
 lg "transfer of 'nx.test/IN': bad zone transfer request: non-authoritative zone (REFUSED)" && pass "a zone that does not exist (class IN) is logged as IN" || fail "nx.test/IN not logged"
 lg "zone transfer 'kz.test/AXFR/IN' denied" && pass "the ACL refusal names the class (security)" || fail "no 'zone transfer 'kz.test/AXFR/IN' denied'"
-lg "transfer of 'fw.test/ANY': bad zone transfer request: non-authoritative zone (REFUSED)" && pass "forward zone: an IXFR of class ANY is logged with its class" || fail "fw.test/ANY not logged"
+lg "transfer of 'fw.test/CH': bad zone transfer request: non-authoritative zone (REFUSED)" && pass "forward zone: a transfer of class CH is logged with its class" || fail "fw.test/CH not logged"
 lg "transfer of 'fw.test/IN': bad zone transfer request: non-authoritative zone (REFUSED)" && pass "forward zone: a transfer is logged as a non-authoritative zone" || fail "fw.test/IN not logged as non-authoritative"
 lg "transfer of 'pg.test/IN': bad zone transfer request: malformed request, ANCOUNT is not 0 (FORMERR)" && pass "program zone: the malformed AXFR is logged" || fail "pg.test malformed AXFR not logged"
 ! grep -q "transfer of 'nx.test/IN': bad zone transfer request: malformed" "$T/logs/xfer.log" && pass "a malformed request for a zone that does not exist is logged as a refusal, not as malformed" || fail "nx.test was logged as malformed"
@@ -386,7 +387,7 @@ EOF
     t "DB: UDP IXFR from the current serial, RCODE 1" "$FE1" --udp --name a.test --type IXFR --ixfr-serial 5 --req-rcode 1
     t "DB: UDP IXFR from the current serial, trailing" "$FE1" --udp --name a.test --type IXFR --ixfr-serial 5 --trailing 16
     t "DB: AXFR of class CH: REFUSED"                "$NA" --name a.test --type AXFR --class 3
-    t "DB: IXFR of class ANY from an old serial: REFUSED" "$NA" --name a.test --type IXFR --ixfr-serial 1 --class 255
+    t "DB: IXFR of class ANY from an old serial: FORMERR" "$FANY" --name a.test --type IXFR --ixfr-serial 1 --class 255
     t "DB: UDP IXFR of class CH from the current serial: REFUSED" "$NA" --udp --name a.test --type IXFR --ixfr-serial 5 --class 3
     t "DB: AXFR of class CH: EDE 20, as for a zone in memory" "$EDE20" --name a.test --type AXFR --class 3 --edns-version 0 --show-ede
     t "DB: UDP IXFR of class CH: EDE 20"             "$EDE20" --udp --name a.test --type IXFR --ixfr-serial 5 --class 3 --edns-version 0 --show-ede

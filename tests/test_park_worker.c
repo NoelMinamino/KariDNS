@@ -1912,8 +1912,8 @@ int main(void) {
         CHECK_MSG(r3 != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: NOTIFY is not dropped (%d)", r3);
         int r3b = ASK_NOZONE(0x7508, 1, 5);                                              /* (UPDATE) */
         CHECK_MSG(r3b != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: UPDATE is not dropped (%d)", r3b);
-        int r3c = ASK_NOZONE_C(0x7509, 1, 0, 255);                                       /* (class ANY: not an IN query, REFUSED; the other classes are refused before the gate, CH after it) */
-        CHECK_MSG(r3c > 12 && (rb3[3] & 0x0F) == 5 && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: class ANY is REFUSED, not dropped (%d)", r3c);
+        int r3c = ASK_NOZONE_C(0x7509, 1, 0, 255);                                       /* (class ANY: a FORMERR, answered before the gate as every class but IN and CH) */
+        CHECK_MSG(r3c > 12 && (rb3[3] & 0x0F) == 1 && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: class ANY is a FORMERR, not dropped (%d)", r3c);
         cfg.not_ready_answer = NOT_READY_SERVFAIL;
         int r4 = ASK_NOZONE(0x7505, 1, 0);
         bool ede14 = false;

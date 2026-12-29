@@ -4442,7 +4442,7 @@ static void test_key_sig_bind_rules(void) {
         if (r != rr[i].r || pt != rr[i].pt) printf("  case %zu (type %u %s): result %d part %d\n", i, rr[i].type, rr[i].rd, (int)r, (int)pt);
         CHECK(r == rr[i].r && pt == rr[i].pt);
         const char *why = NULL;
-        CHECK((dns_rdata_structure_check(rr[i].type, rd, (size_t)n, &why) == DNS_RDF_OK) == (rr[i].r == DNS_BW_OK || rr[i].type == 24 && rr[i].pt == DNS_BWP_NAME));
+        CHECK((dns_rdata_structure_check(rr[i].type, rd, (size_t)n, &why) == DNS_RDF_OK) == (rr[i].r == DNS_BW_OK || (rr[i].type == 24 && rr[i].pt == DNS_BWP_NAME)));
         CHECK((dns_generic_rdata_check(rr[i].type, rd, (size_t)n) == NULL) == (rr[i].r == DNS_BW_OK));
     }
     /* a SIG from the wire may have a compressed signer (the decoder decompresses it, RFC 3597 4): the structure check lets it end at its pointer */

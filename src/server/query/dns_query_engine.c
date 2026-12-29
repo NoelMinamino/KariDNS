@@ -4636,17 +4636,18 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
-  /* The class of a query, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the cookie answers,
-   * the question count and every zone.  0 and NONE are a FORMERR; HS is a class with no view here: REFUSED, EDE 18 Prohibited; any other than IN, CH and
-   * ANY is NOTIMP.  (ANY is answered from the IN data, where BIND says FORMERR.  NOTIFY and UPDATE have their rule below.) */
-  if (((req[2] >> 3) & 0x0F) == 0 && qdcount > 0) {
+  /* The class of a QUERY, NOTIFY or UPDATE, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the
+   * cookie answers, the question count and every zone.  0, NONE and ANY are a FORMERR (a NOTIFY / UPDATE of class NONE or ANY was one above); HS is a class
+   * with no view here: REFUSED, EDE 18 Prohibited; any other than IN and CH is NOTIMP.  (CH: a NOTIFY or UPDATE has its rule below.) */
+  const uint8_t cls_opcode = (req[2] >> 3) & 0x0F;
+  if ((cls_opcode == 0 || cls_opcode == 4 || cls_opcode == 5) && qdcount > 0) {
     const size_t c_end = qs.n_read == 1 ? qs.read_end : get_question_end_offset(req, req_len, 1);
     const uint16_t cls = c_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[c_end - 2] << 8) | req[c_end - 1]) : 1;
-    if (__builtin_expect(cls != 1 && cls != 3 && cls != 255, 0)) {
+    if (__builtin_expect(cls != 1 && cls != 3, 0)) {
       t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (no view is chosen: as for BADVERS above) */
       qe_why("the query class is not supported");
       if (cls == 4) add_ede(&edns, send_ede, 18, "Query refused due to access control (no view matched)");
-      const uint8_t rc = cls == 4 ? 5 : cls == 0 || cls == 254 ? 1 : 4;
+      const uint8_t rc = cls == 4 ? 5 : cls == 0 || cls == 254 || cls == 255 ? 1 : 4;
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, &edns, is_tcp, cfg);
     }
   }
@@ -4727,8 +4728,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
   }
 
-  /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: a class other than IN
-   * (ANY and NONE were a FORMERR above) has no view here -- NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
+  /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: class CH (the other classes
+   * than IN were answered above) is NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
    * §4.7: QTYPE=SOA; named answers FORMERR), the question echoed with the OPT.  (An UPDATE whose zone section is not an SOA is the FORMERR of the UPDATE code below.) */
   if (opcode == 4 || opcode == 5) {
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
@@ -4749,6 +4750,14 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why("a question for the meta-type NXNAME (RFC 9824 3.5)");
     add_ede(&edns, send_ede, 30, "NXNAME queries are not allowed");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+  }
+
+  /* The other meta-types in a question, as BIND 9.20 (lib/ns/query.c ns_query_start()): MAILB and MAILA are NOTIMP; OPT, TKEY, TSIG and the unassigned types
+   * of 129-248 are FORMERR (NXNAME above; IXFR, AXFR and ANY have answers of their own).  Before the zone, as NXNAME, and as there a forward or program zone
+   * gets the question. */
+  if (opcode == 0 && qdcount == 1 && __builtin_expect(qtype == 41 || (qtype > 128 && qtype < 255 && qtype != 251 && qtype != 252), 0) && !qe_relayed_zone(zone_cfg_any)) {
+    qe_why("a question for a meta-type");
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, qtype == 253 || qtype == 254 ? 4 : 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
 
   /* 0.7: a question for type RRSIG alone is a FORMERR with EDE 30 Invalid Query Type (IANA EDE registry), whatever the name, the class, the

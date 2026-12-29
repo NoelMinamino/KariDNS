@@ -283,6 +283,7 @@ out=$("$KC" zone z.example. "$TMP/zero.zone" 2>&1); rc=$?
 check "raw:zero-bytes" 1 "No records found in zone 'z.example.'" "$out" "$rc"
 : > "$TMP/nothing.inc"
 printf '$ORIGIN z.example.\n$TTL 300\n@ SOA ns h 1 7200 3600 1209600 300\n@ NS ns\nns A 192.0.2.1\n$INCLUDE nothing.inc\n' > "$TMP/emptyinc.zone"
+chmod 755 "$TMP"; chmod 644 "$TMP/nothing.inc"     # (as root, karicheck opens an $INCLUDE as nobody)
 out=$("$KC" zone z.example. "$TMP/emptyinc.zone" 2>&1); rc=$?
 check "raw:empty-include" 0 "0 error(s), 0 warning(s)" "$out" "$rc"
 out=$("$KC" zone z.example. /nonexistent/x.zone 2>&1); rc=$?
