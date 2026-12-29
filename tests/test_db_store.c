@@ -15294,6 +15294,7 @@ static void kv_quiet(bool gone) {
     const int64_t so = kc_new(xar, 1);
     CHECK(kc_scan_over(10000));
     db_ingest_test_fill_max = F;
+    pace_hold(true);                                                     /* (the first zones of B are asked for now, and nobody answers for A before the loop below: on a busy host these 80 zones took longer than the 4 s of a silence, and B was away at once) */
     for (int i = 0; i < N; i++) {                                        /* (by turns: the scan finds them in this order) */
         snprintf(zn[i], sizeof(zn[i]), "xb%c%02d.test.", gone ? 'g' : 'q', i);
         snprintf(an[i], sizeof(an[i]), "xa%c%02d.test.", gone ? 'g' : 'q', i);
@@ -15304,6 +15305,7 @@ static void kv_quiet(bool gone) {
         as[i] = ++g_ksid;
         kc_pri(an[i], as[i], 1);
     }
+    pace_hold(false);
     log_count("the database of view 'other' cannot be read");
     const int64_t was_gone = g_ing_fetch_gone_ms;
     g_ing_fetch_timeout_ms = 1000;
@@ -15378,6 +15380,7 @@ static void kv_back(void) {
     kv_view(0);
     CHECK(kc_scan_over(10000));
     db_ingest_test_fill_max = F;
+    pace_hold(true);                                                     /* (as in kv_quiet(); here B was near its 20 s, or past them, when the loop below began: 210 zones) */
     for (int i = 0; i < NB + NA; i++) {                                  /* in the order of the scan: B0 zones of B, A1 of A, B1 of B, A2 of A */
         const bool b = i < B0 || (i >= B0 + A1 && i < B0 + A1 + B1);
         char *const n = b ? bn[nb] : an[na];
@@ -15393,6 +15396,7 @@ static void kv_back(void) {
     kv_view(0);
     kc_send_pri(first, as[0], 1);
     db_ingest_test_fill_max = F;
+    pace_hold(false);
     g_ing_fetch_timeout_ms = 1000;
     const int64_t t0 = mono_ms();
     int64_t tb = 0;
@@ -15458,10 +15462,12 @@ static void kv_anew(void) {
     CHECK_MSG(left == 0 && kc_scan_over(10000), "%d zones are not stored, or the scan did not end", left);
     db_ingest_test_fill_max = F;
     g_ing_fetch_timeout_ms = 1500;                                       /* (B is quiet after 6 s, away after 30 s) */
+    pace_hold(true);                                                     /* (as in kv_quiet()) */
     for (int i = E; i < NB + NA; i++) {
         kv_view(i < NB);
         kc_pri(zn[i], s[i], ser[i] = 2);
     }
+    pace_hold(false);
     for (int i = 0; i < E; i++) e0[i] = kc_count(zn[i]);
     const int64_t t0 = mono_ms();
     int64_t t1 = 0, tb = 0, te = 0;
