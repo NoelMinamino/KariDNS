@@ -23,9 +23,9 @@ static bool update_type_is_meta(uint16_t type) {
     return type == 0 || type == 41 || (type >= 128 && type <= 255);
 }
 
-/* RFC 4035 §2.5: CNAME と同じ名前に置けるのは RRSIG と NSEC、および KEY (RFC 3007) だけ。*/
+/* RFC 4035 §2.5: CNAME と同じ名前に置けるのは RRSIG と NSEC だけ (BIND 9.20.32。KEY は含まない)。*/
 static bool type_may_coexist_with_cname(uint16_t type) {
-    return type == 46 || type == 47 || type == 25;
+    return type == 46 || type == 47;
 }
 
 static int update_bucket_head(const zone_arena_t *arena, const char *name) {

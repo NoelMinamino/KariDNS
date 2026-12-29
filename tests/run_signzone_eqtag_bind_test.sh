@@ -364,12 +364,14 @@ echo "[5] dsfromkey, keygen"
 for f in $KA $KB $SA $SB; do dnssec-dsfromkey $f; done >1 2>&1; for f in $KA $KB $SA $SB; do "$SZ" dsfromkey $f; done >2 2>&1
 dnssec-dsfromkey -f z.kk $ZONE >>1 2>&1; "$SZ" dsfromkey -f z.kk $ZONE >>2 2>&1
 cmp -s 1 2 && pass "dsfromkey of the keys and of the zone is BIND's" || fail "dsfromkey differs from BIND"
-# -M 1000:1130 leaves a ZSK three key tags (its tag and the tag it gets when it is revoked, 128 more, are in the range): three keys take all of them, whoever makes them
+# -M 1000:1255 (256 key tags, the least the next BIND 9.20 takes) leaves a ZSK 128 of them (its tag and the tag it gets when it is revoked, 128
+# more, are in the range): 40 keys would share one almost surely without the check, whoever makes them
 for who in "dnssec-keygen" "$SZ keygen"; do
     rm -rf kg; mkdir kg
-    for i in 1 2 3; do $who -q -a ED25519 -K kg -M 1000:1130 $ZONE >/dev/null 2>&1 || fail "$who: key $i of 3 was not made"; done
+    i=0
+    while [ $i -lt 40 ]; do i=$((i + 1)); $who -q -a ED25519 -K kg -M 1000:1255 $ZONE >/dev/null 2>&1 || fail "$who: key $i of 40 was not made"; done
     c=$(ls kg/*.private | wc -l | tr -d ' ')
-    [ "$c" = 3 ] && pass "${who##*/}: no key with the key tag of a key of the directory ($(ls kg/*.key | sed 's/.*+//; s/\.key//' | tr '\n' ' '))" || fail "${who##*/}: $c keys of 3"
+    [ "$c" = 40 ] && pass "${who##*/}: no key with the key tag of a key of the directory (40 keys)" || fail "${who##*/}: $c keys of 40"
 done
 [ $FAILED -eq 0 ] && echo "[+] PASS: karidns-signzone: keys with the same algorithm and key tag" || echo "[-] FAIL: karidns-signzone: keys with the same algorithm and key tag"
 exit $FAILED

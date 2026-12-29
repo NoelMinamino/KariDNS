@@ -2395,6 +2395,13 @@ static void conf_warn_loc(const char *loc, const char *what, const char *fmt, ..
   dns_diag_at(DIAG_WARNING, DC_CONF_WARNING, loc, "%s: %s: %s\n", loc, what, msg);
 }
 
+/* The statement allow-query-on (read, and applied): the next BIND 9.20 calls it deprecated, in options, view and zone, in these words. */
+static void warn_allow_query_on(token_ctx_t *ctx, const char *what) {
+  char loc[300];
+  ctx_location(ctx, loc, sizeof(loc));
+  conf_warn_loc(loc, what, "option 'allow-query-on' is deprecated");
+}
+
 /* 0.7.1: something BIND accepts silently and the operator of an authoritative server loses nothing by: category config at debug 1, for a channel of
  * the `logging` statement that asks for it (severity debug 1) or karidns -d 1.  karicheck says nothing. */
 static void conf_debug_loc(const char *loc, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -5750,7 +5757,7 @@ static const char *const k_bind_view_options[] = {
  * longer takes.  Four are here for one of their values only (k_bind_loud_values).  trust-anchors is a top-level statement too. */
 static const char *const k_bind_quiet_options[] = {
   /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
-  "allow-query-cache", "allow-query-cache-on", "allow-recursion", "allow-recursion-on", "attach-cache", "auth-nxdomain", "bindkeys-file",
+  "allow-query-cache", "allow-recursion", "attach-cache", "auth-nxdomain", "bindkeys-file",
   "clients-per-query", "deny-answer-addresses", "deny-answer-aliases", "disable-algorithms", "disable-ds-digests", "disable-empty-zone",
   "dnssec-accept-expired", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
   "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders", "ipv4only-contact", "ipv4only-enable",
@@ -5787,10 +5794,11 @@ static const struct { const char *name; bool loud; } k_bind_loud_values[] = {
 };
 
 /* What BIND 9.20 (named-checkconf 9.20.32) says itself about an option it still reads: the end of our warning, "" for the others.  The lists are the clauses of
- * lib/isccfg/namedconf.c 9.20.32 with CFG_CLAUSEFLAG_DEPRECATED, _OBSOLETE and _EXPERIMENTAL, without max-zone-ttl, which this server has. */
+ * lib/isccfg/namedconf.c 9.20.32 with CFG_CLAUSEFLAG_DEPRECATED, _OBSOLETE and _EXPERIMENTAL, without max-zone-ttl, which this server has, and what the
+ * next 9.20 deprecates (allow-*-on, inline-signing).  allow-query-on, which this server has, is warn_allow_query_on(). */
 static const char *bind_stance(const char *key) {
-  static const char *const k_deprecated[] = { "avoid-v4-udp-ports", "avoid-v6-udp-ports", "dialup", "dnssec-must-be-secure", "heartbeat-interval", "managed-keys",
-    "nxdomain-redirect", "sortlist", "tkey-gssapi-credential", "trusted-keys", "use-v4-udp-ports", "use-v6-udp-ports", NULL };
+  static const char *const k_deprecated[] = { "allow-proxy-on", "allow-query-cache-on", "allow-recursion-on", "avoid-v4-udp-ports", "avoid-v6-udp-ports", "dialup",
+    "dnssec-must-be-secure", "heartbeat-interval", "inline-signing", "managed-keys", "nxdomain-redirect", "sortlist", "tkey-gssapi-credential", "trusted-keys", "use-v4-udp-ports", "use-v6-udp-ports", NULL };
   static const char *const k_obsolete[] = { "dnskey-sig-validity", "dnssec-dnskey-kskonly", "dnssec-secure-to-insecure", "dnssec-update-mode", "keep-response-order",
     "sig-validity-interval", "tkey-domain", "update-check-ksk", NULL };
   static const char *const k_experimental[] = { "allow-proxy", "allow-proxy-on", "max-validation-failures-per-fetch", "max-validations-per-fetch",
@@ -6456,6 +6464,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       snprintf(awhat, sizeof(awhat), "zone '%.255s' %s", zone->domain ? zone->domain : "", key);
       aml_t **slot = strcmp(key, "allow-query") == 0 ? &x->acl.query
                      : strcmp(key, "allow-query-on") == 0 ? &x->acl.query_on : &x->acl.notify;
+      if (slot == &x->acl.query_on) {
+        char zwhat[DNS_NAME_TEXT_SIZE + 16];
+        snprintf(zwhat, sizeof(zwhat), "zone '%.255s'", zone->domain ? zone->domain : "");
+        warn_allow_query_on(ctx, zwhat);
+      }
       if (parse_aml_slot(ctx, awhat, slot, NULL) != 0) {
         free(key); free_zone_config(zone); return -1;
       }
@@ -10752,6 +10765,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
                          : strcmp(key, "allow-query-on") == 0 ? &config->acl.query_on
                          : strcmp(key, "allow-transfer") == 0 ? &config->acl.transfer
                          : strcmp(key, "allow-update") == 0 ? &config->acl.update : &config->acl.notify;
+          if (slot == &config->acl.query_on) warn_allow_query_on(ctx, "options");
           if (parse_aml_slot(ctx, owhat, slot, slot == &config->acl.transfer ? &config->acl.transfer_only : NULL) != 0) {
             free(key);
             return -1;
@@ -10890,6 +10904,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
                          : strcmp(tok.value, "allow-query-on") == 0 ? &view->acl.query_on
                          : strcmp(tok.value, "allow-transfer") == 0 ? &view->acl.transfer
                          : strcmp(tok.value, "allow-update") == 0 ? &view->acl.update : &view->acl.notify;
+          if (slot == &view->acl.query_on) {
+            char qwhat[KARIDNS_VIEW_NAME_MAX + 16];
+            snprintf(qwhat, sizeof(qwhat), "view '%s'", view->name);
+            warn_allow_query_on(ctx, qwhat);
+          }
           free_token(&tok);
           if (parse_aml_slot(ctx, vawhat, slot, slot == &view->acl.transfer ? &view->acl.transfer_only : NULL) != 0) {
             free_partial_view(view);

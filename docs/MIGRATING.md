@@ -46,7 +46,7 @@ For the `named.conf` of section 3 it prints:
 [WARNING] named.conf:3: controls: inet 127.0.0.1 port 953: rndc is not supported; karictl and control-channel are the control interface of KariDNS. The entry is accepted and has no effect
 [WARNING] named.conf:4: statistics-channels: KariDNS has no statistics channel; the statement is accepted and ignored
 [WARNING] zone 'signed.example.': option 'dnssec-policy' is a BIND option that KariDNS does not implement; it is ignored
-[WARNING] zone 'signed.example.': option 'inline-signing' is a BIND option that KariDNS does not implement; it is ignored
+[WARNING] zone 'signed.example.': option 'inline-signing' is a BIND option that KariDNS does not implement; it is ignored (BIND 9.20 calls it deprecated)
 [OK] Config file named.conf is valid.
 ```
 

@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -328,11 +328,12 @@ active when it does, and the two files name each other (\fBSuccessor\fR,
 no new key is left. A private file of another user that may be written becomes
 the file of the user who runs \fBkeygen\fR (with a warning). \fB\-f KSK\fR sets
 the SEP flag, \fB\-f REVOKE\fR the REVOKE bit. \fB\-L TTL\fR is the TTL of the
-DNSKEY RR in the \fB.key\fR file. \fB\-M MIN:MAX\fR keeps the key tag in the
-range, as does a collision check against the keys of the zone in the directory
-(a key tag that could collide with the tag of a revoked key is made
-again). Dates are \fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR, \fB+offset\fR (\fB30d\fR,
-\fB1y\fR, \fB2h\fR, \fBmi\fR minutes, \fBmo\fR months), \fBnone\fR.
+DNSKEY RR in the \fB.key\fR file. \fB\-M MIN:MAX\fR (256 key tags or more, as
+the BIND 9.20 after 9.20.32) keeps the key tag in the range, as does a collision
+check against the keys of the zone in the directory (a key tag that could
+collide with the tag of a revoked key is made again). Dates are
+\fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR, \fB+offset\fR (\fB30d\fR, \fB1y\fR, \fB2h\fR,
+\fBmi\fR minutes, \fBmo\fR months), \fBnone\fR.
 .PP
 Karidns extensions: \fB\-\-stdout\fR writes the key text to standard output
 instead of files (the line \fBkey tag N, algorithm A, flags F\fR goes to

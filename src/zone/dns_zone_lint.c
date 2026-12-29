@@ -651,11 +651,11 @@ static bool lint_is_cname(const dns_record_t *r, const void *ctx) { (void)ctx; r
 static bool lint_is_ns(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 2; }
 static bool lint_is_ptr(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 12; }
 static bool lint_is_address(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 1 || r->type_code == 28; }
-/* a type that may not share its owner with a CNAME: not CNAME and not RRSIG, NSEC, NSEC3, SIG, KEY (RFC 2181 10.1, RFC 4035 2.5) */
+/* a type that may not share its owner with a CNAME, as BIND 9.20.32: all but CNAME, RRSIG and NSEC (RFC 4035 2.5; SIG and KEY were let through before), and
+ * NSEC3, which BIND keeps apart from the names of the zone */
 static bool lint_not_beside_cname(const dns_record_t *r, const void *ctx) {
     (void)ctx;
-    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50 && r->type_code != 24 &&
-           r->type_code != 25;
+    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
 }
 /* R3-Z1 (review of 2026-12-11): lint_first_at() of a name with a predicate and no skip, remembered per name.  A check that asks it for each of N records
  * (N TXT at one owner and "is there an NS here", N MX with one target and "is that a CNAME") walks the owner's chain N times, M records long each:
@@ -797,7 +797,7 @@ static void lint_cname_coexistence(const char *domain, const zone_arena_t *arena
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r1 = &arena->records[i];
         if (r1->type_code != 5) continue; // CNAME
-        // Exceptions: RRSIG (46), NSEC (47), NSEC3 (50), SIG (24), KEY (25)
+        // Exceptions: RRSIG (46), NSEC (47), NSEC3 (50)
         long j = lint_memo_first(&memo, arena, r1->name, lint_not_beside_cname);
         if (j >= 0) {
             const dns_record_t *r2 = &arena->records[j];
@@ -1760,12 +1760,12 @@ void zone_lint_ttl(const zone_arena_t *arena_in, const char *what, kc_tally_t *t
     }
 }
 
-/* a record and the type its signature covers (RRSIG, SIG; 0 for the other types): BIND keeps the RRSIG records of one owner as an RRset for each covered
- * type (lib/dns/master.c; RFC 2181 section 5.2 and RFC 4034 section 3) */
+/* a record and the type its signature covers (RRSIG; 0 for the other types): BIND keeps the RRSIG records of one owner as an RRset for each covered
+ * type (lib/dns/master.c; RFC 2181 section 5.2 and RFC 4034 section 3).  SIG is a plain type, one RRset at its owner (BIND 9.20.32) */
 typedef struct { const dns_record_t *r; uint16_t covers; } lint_rrset_ref_t;
 
 static uint16_t lint_covered_type(const dns_record_t *r) {
-    if (r->type_code != 46 && r->type_code != 24) return 0;
+    if (r->type_code != 46) return 0;
     if (r->generic_data) return r->generic_len >= 2 ? (uint16_t)((r->generic_data[0] << 8) | r->generic_data[1]) : 0;
     return r->rdata_count >= 1 && r->rdata[0] ? get_type_code(r->rdata[0]) : 0;
 }

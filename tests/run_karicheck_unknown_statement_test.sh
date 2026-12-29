@@ -49,7 +49,24 @@ done
 for s in "zone-statistics yes" "max-journal-size 1m" "max-ixfr-ratio 50%" "journal \"a.jnl\"" "masterfile-style full"; do   # 0.7.1: the server logs it at debug 1
     check "an option an operator loses nothing by: $s" "zone \"a.test\" { type primary; file \"$T/a.zone\"; $s; };" ok
 done
-check "allow-query in a zone is implemented (no warning)" "zone \"a.test\" { type primary; file \"$T/a.zone\"; allow-query { 192.0.2.0/24; }; allow-query-on { any; }; allow-notify { none; }; };" ok
+check "allow-query in a zone is implemented (no warning)" "zone \"a.test\" { type primary; file \"$T/a.zone\"; allow-query { 192.0.2.0/24; }; allow-notify { none; }; };" ok
+# what the next BIND 9.20 deprecates: said in named-checkconf's words for the one that is applied, and at the end of the warning for the others
+ON="options { allow-query-on { any; }; allow-recursion-on { any; }; allow-query-cache-on { any; }; allow-proxy-on { any; }; };
+zone \"a.test\" { type primary; file \"$T/a.zone\"; inline-signing yes; };"
+check "allow-query-on is deprecated" "$ON" warn "options: option 'allow-query-on' is deprecated"
+for o in allow-recursion-on allow-query-cache-on allow-proxy-on inline-signing; do
+    check "$o is deprecated" "$ON" warn "'$o' is a BIND option that KariDNS does not implement; it is ignored (BIND 9.20 calls it deprecated)"
+done
+# the same options in named-checkconf, when it is one that says so (the 9.20 after 9.20.32)
+printf '%s\n' "$ON" > "$T/c.conf"
+if command -v "${NAMED_CHECKCONF:-named-checkconf}" > /dev/null 2>&1 &&
+   "${NAMED_CHECKCONF:-named-checkconf}" "$T/c.conf" 2>&1 | grep -q "option 'allow-query-on' is deprecated"; then
+    B=$("${NAMED_CHECKCONF:-named-checkconf}" "$T/c.conf" 2>&1 | sed -n "s/.*option '\([^']*\)' is deprecated.*/\1/p" | sort -u | tr '\n' ' ')
+    K=$(./karicheck conf "$T/c.conf" 2>&1 | sed -n -e "s/.*option '\([^']*\)' is deprecated.*/\1/p" -e "s/.*'\([^']*\)' is a BIND option.*calls it deprecated.*/\1/p" | sort -u | tr '\n' ' ')
+    [ "$B" = "$K" ] && pass "the options named-checkconf calls deprecated: $K" || fail "deprecated: named-checkconf '$B', karicheck '$K'"
+else
+    echo "  [SKIP] comparison with named-checkconf: none that deprecates allow-query-on (9.20.32 does not yet)"
+fi
 check "BIND option with a block""zone \"a.test\" { type primary; file \"$T/a.zone\"; server-addresses { 192.0.2.7; }; };" warn "option 'server-addresses' is a BIND option"
 check "BIND option and a known one together" "zone \"a.test\" { type primary; file \"$T/a.zone\"; also-notify { 192.0.2.9; }; inline-signing yes; };" warn "option 'inline-signing' is a BIND option"
 

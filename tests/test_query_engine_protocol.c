@@ -492,6 +492,32 @@ static void test_expired_secondary_zone(void) {
     g_gr.cfg.serve_stale = false;
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
     CHECK(&r, r.rcode == 2 && r.counts[0] == 0);                                          /* RFC 1035 3.3.13 */
+    /* as BIND 9.20: the cookie answers come before the zone is looked at, so before the SERVFAIL of an expired zone */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 255, 1);
+    ask(&q, "www.example.", 255, "192.0.2.100", false, &r);
+    CHECK(&r, r.rcode == 0 && (r.msg[2] & 0x02) && r.counts[0] == 0);                       /* ANY over UDP: TC=1 */
+    ask(&q, "www.example.", 255, "192.0.2.100", true, &r);
+    CHECK(&r, r.rcode == 2);
+    uint8_t opt_cc[12] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, opt_cc, sizeof(opt_cc));
+    ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+    size_t clen = 0; uint32_t ottl = 0;
+    const uint8_t *ck = gr_find_cookie(&r, &clen, &ottl);
+    CHECK(&r, r.rcode == 2 && ck && clen == 24);
+    if (ck && clen == 24) {
+        uint8_t opt_full[28] = { 0, 10, 0, 24 };
+        memcpy(opt_full + 4, ck, 24);
+        put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, opt_full, sizeof(opt_full));
+        ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+        CHECK(&r, r.rcode == 2);                                                           /* a valid cookie: SERVFAIL */
+        ask(&q, "www.example.", 1, "192.0.2.101", false, &r);
+        CHECK(&r, r.rcode == 7 && r.counts[0] == 0);                                       /* another's cookie: BADCOOKIE (23) */
+    }
+    /* a class this server has nothing of is REFUSED, expired zone or not (BIND refuses it before any zone too) */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 1, 4);
+    ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+    CHECK(&r, r.rcode == 5);
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 1, 1);
     g_gr.cfg.serve_stale = true;                                                          /* RFC 8767 serve-stale */
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
     CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 1) == 1);

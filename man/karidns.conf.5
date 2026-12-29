@@ -751,7 +751,9 @@ match lists.
 \fIDescription:\fR Which local addresses accept ordinary questions: the address
 the query was sent to (BIND 9.20 ARM "allow-query-on"). A query must be allowed
 by \fBallow\-query\fR \fBand\fR \fBallow\-query\-on\fR. Inherited like
-\fBallow\-query\fR.
+\fBallow\-query\fR. The BIND 9.20 after 9.20.32 calls it deprecated: read and
+applied as before, with the warning \fBoption 'allow\-query\-on' is
+deprecated\fR.
 .TP 8
 \fBallow\-transfer [ port <n> ] [ transport tcp|tls ] { <acl>; ... };\fR
 \fIDefault:\fR none
@@ -3684,7 +3686,8 @@ options whose missing effect an operator can notice (\fBdnssec\-policy\fR,
 \fBallow\-new\-zones\fR, \fBno\-case\-compress\fR, \fBnotify\-defer\fR,
 \fBcheckds\fR, \fBmax\-query\-restarts\fR, \fBauth\-nxdomain yes\fR,
 \fBresponselog yes\fR, ...) and options that BIND 9.20 itself warns about or
-refuses (\fBdnssec\-must\-be\-secure\fR, \fBmanaged\-keys\fR,
+refuses (\fBdnssec\-must\-be\-secure\fR, \fBallow\-recursion\-on\fR,
+\fBallow\-query\-cache\-on\fR, \fBallow\-proxy\-on\fR, \fBmanaged\-keys\fR,
 \fBtrusted\-keys\fR, \fBmax\-validations\-per\-fetch\fR,
 \fBmax\-validation\-failures\-per\-fetch\fR, \fBdialup\fR, \fBsortlist\fR,
 \fBdnskey\-sig\-validity\fR, ...; for an option that BIND 9.20 still reads, the
@@ -3971,26 +3974,37 @@ malformed request, <reason> (FORMERR)\fR).
 .PP
 \fBThe class of a transfer request (RFC 5936 \[u00A7]2.1.2, RFC 1995
 \[u00A7]3).\fR QCLASS is the class of the zone requested, and every zone KariDNS
-serves is of class IN. An AXFR or IXFR of any other class (CH, ANY,
-NONE, ...) is a request for a zone this server is not authoritative for: REFUSED
-with AA=0 and EDE 20 (Not Authoritative, RFC 8914 \[u00A7]4.21), as for a zone
-that does not exist, before \fBallow\-transfer\fR and the shape check, over TCP
-and for an IXFR over UDP, and a database zone that is out of memory is not read
-for it. (EDE 18 Prohibited, \[u00A7]4.19, is for a client that
-\fBallow\-transfer\fR refuses; a client that no view matches gets EDE 18 too, as
-a query does.) It is logged with the class of the request: \fBtransfer
-of 'zone/CH': bad zone transfer request: non\-authoritative zone (REFUSED)\fR
-(\fBCLASSnnn\fR for a class without a mnemonic, RFC 3597 \[u00A7]5). A transfer
-question for a \fBforward\fR zone is a request for a zone this server is not
-authoritative for: REFUSED with AA=0 and EDE 20, before the shape check, logged
-as \fBbad zone transfer request: non\-authoritative zone (REFUSED)\fR (it is not
-relayed to the forwarders; BIND answers it as a non-authoritative zone, see
-below); one for a \fBprogram\fR zone goes to the plugin after the same checks of
-the class and of the shape of the request (REFUSED / FORMERR, logged as
-above). BIND looks the zone up in the views of the request's class and answers
-such a request "non-authoritative zone" with NOTAUTH (RFC 5936 \[u00A7]2.2.1
-note e: SHOULD NotAuth); KariDNS answers every non-authoritative transfer
-REFUSED.
+serves is of class IN. An AXFR or IXFR of class CH or ANY is a request for a
+zone this server is not authoritative for: REFUSED with AA=0 and EDE 20 (Not
+Authoritative, RFC 8914 \[u00A7]4.21), as for a zone that does not exist, before
+\fBallow\-transfer\fR and the shape check, over TCP and for an IXFR over UDP,
+and a database zone that is out of memory is not read for it. (EDE 18
+Prohibited, \[u00A7]4.19, is for a client that \fBallow\-transfer\fR refuses; a
+client that no view matches gets EDE 18 too, as a query does.) One of class
+NONE, HS or of any other class is answered as every query of that class is (see
+"The class of a query" below), before a view is chosen, and has no
+\fBxfer\-out\fR line. A CH or ANY one is logged with the class of the request:
+\fBtransfer of 'zone/CH': bad zone transfer request: non\-authoritative zone
+(REFUSED)\fR (\fBCLASSnnn\fR for a class without a mnemonic, RFC 3597
+\[u00A7]5). A transfer question for a \fBforward\fR zone is a request for a zone
+this server is not authoritative for: REFUSED with AA=0 and EDE 20, before the
+shape check, logged as \fBbad zone transfer request: non\-authoritative zone
+(REFUSED)\fR (it is not relayed to the forwarders; BIND answers it as a
+non-authoritative zone, see below); one for a \fBprogram\fR zone goes to the
+plugin after the same checks of the class and of the shape of the request
+(REFUSED / FORMERR, logged as above). BIND looks a CH request's zone up in the
+views of class CH and answers "non-authoritative zone" with NOTAUTH (RFC 5936
+\[u00A7]2.2.1 note e: SHOULD NotAuth), and a class ANY request FORMERR; KariDNS
+answers every non-authoritative transfer REFUSED.
+.PP
+\fBThe class of a query.\fR As BIND 9.20 (\fBlib/ns/client.c\fR
+\fBns__client_request()\fR), the class is looked at before a view is chosen, so
+before \fBallow\-query\fR, \fBallow\-transfer\fR, the cookie answers (BADCOOKIE)
+and any zone: class 0 and NONE are a FORMERR; no view has class HS: REFUSED with
+EDE 18 Prohibited; any other class than IN, CH and ANY is NOTIMP. These answers
+carry the question and, to a request with an OPT, an OPT. Classes IN and CH are
+answered. \fBClass ANY\fR is answered from the data of the IN zones, where named
+answers FORMERR. (NOTIFY and UPDATE: below.)
 .PP
 \fBThe class and type of a NOTIFY or an UPDATE.\fR A NOTIFY or an UPDATE of a
 class other than IN (CH, HS, ...; ANY and NONE are a FORMERR, below) is answered

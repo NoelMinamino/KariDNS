@@ -1447,13 +1447,21 @@ static void test_update_cname_dname_rules(void) {
     assert(strcasecmp(upd_get(&z, "alias." UZ, 5)->rdata[0], "ns1." UZ) == 0);
     zone_arena_destroy(&z);
 
-    /* KEY may coexist with a CNAME (RFC 4035 §2.5) */
+    /* KEY beside a CNAME: ignored, and a CNAME beside a KEY (BIND 9.20.32; KEY was let through before) */
     upd_load(&z);
     upd_begin(&m);
     const uint8_t key_rd[] = { 0x02, 0x00, 3, 8, 0xAA, 0xBB, 0xCC, 0xDD };
     upd_rr(&m, false, "alias." UZ, 25, 1, 300, key_rd, sizeof(key_rd));
+    assert(upd_run(&z, &m, &ur) == 0 && !ur.changed);
+    assert(upd_count(&z, "alias." UZ, 25) == 0 && upd_count(&z, "alias." UZ, 5) == 1);
+    zone_arena_destroy(&z);
+
+    upd_load(&z);
+    upd_begin(&m);
+    upd_rr(&m, false, "key." UZ, 25, 1, 300, key_rd, sizeof(key_rd));
+    upd_named(&m, "key." UZ, 5, 1, "ns1." UZ);
     assert(upd_run(&z, &m, &ur) == 0 && ur.changed);
-    assert(upd_count(&z, "alias." UZ, 25) == 1 && upd_count(&z, "alias." UZ, 5) == 1);
+    assert(upd_count(&z, "key." UZ, 25) == 1 && upd_count(&z, "key." UZ, 5) == 0);
     zone_arena_destroy(&z);
 
     /* DNAME coexists with other data, also at the apex (RFC 6672 §2.3); a second DNAME replaces it (§5.2) */
