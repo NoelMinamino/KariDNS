@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../lib/dns_krm.h"
@@ -33,7 +34,9 @@
 #define BATCH_MAX (512ull << 20)                 /* packed */
 #define LEAVE_US (60 * CTL_SEC)                  /* nothing is heard of the upstream: the next one */
 #define LACK_US (120 * CTL_SEC)                  /* something that its manifest names is needed, and nothing of it comes: the next one */
+#ifndef SHUN_US                                  /* (the test build has a shorter one) */
 #define SHUN_US (600 * CTL_SEC)                  /* ... and so long this one is not used again */
+#endif
 #define NEEDED_US (70 * CTL_SEC)                 /* the server asks again for what it could not have, after 60 s at most: as long as that it is still needed */
 #define SMALL_US (60 * CTL_SEC)                  /* a manifest or a bucket has to be here in this time, and a second more for each 64 KiB: else it is not on its way */
 #define SAY_US (10 * CTL_SEC)                    /* so long there may be no session before it is said */
@@ -181,6 +184,8 @@ typedef struct {
     uint64_t idle, chunk;                        /* so long there was no chunk of what is under way; when the last one came */
     bool refused;                                /* the server has not taken its manifest */
     uint64_t shunned[CTL_KCA_UPSTREAMS], silent[CTL_KCA_UPSTREAMS];       /* until when: it did not give what its manifest names, 0: it has since; nothing was heard of it */
+    char alone[CTL_KCA_TEXT_MAX + 1];            /* the last one that was left for that, until when, and why */
+    uint64_t alone_until;
     char late[CTL_KCA_TEXT_MAX + 1];             /* it gives nothing, and there is no other one to go to: this is said until it does */
     char trouble[CTL_KCA_TEXT_MAX + 1];          /* what the one in use said instead of a manifest */
     char lacks[100];                             /* what it did not give, and what it said */
@@ -254,10 +259,10 @@ static void link_say(sub_t *x, uint8_t state, const char *text) {
     x->link_due = x->link.up != x->linked.up || x->link.state != x->linked.state || strcmp(x->link.text, x->linked.text) != 0;
 }
 
-static void in_use(sub_t *x) {
+static void in_use(sub_t *x, uint64_t mono) {
     x->trouble[0] = '\0';
     x->silent[x->cur] = 0;
-    link_say(x, x->late[0] == '\0', x->late[0] ? x->late : "in use");
+    link_say(x, x->late[0] == '\0', x->late[0] ? x->late : x->cur > 0 && mono < x->alone_until ? x->alone : "in use");
 }
 
 static void trouble(sub_t *x, const char *text) {
@@ -531,12 +536,12 @@ static void lacks(sub_t *x, const char *fmt, ...) {
 }
 
 /* Something that was needed has come, and the server has read it to its end */
-static void given(sub_t *x) {
+static void given(sub_t *x, uint64_t mono) {
     x->lack = 0;
     x->owed = x->nneeds > 1;                     /* (this one counts still) */
     x->shunned[x->cur] = 0;
     x->late[0] = '\0';
-    in_use(x);
+    in_use(x, mono);
 }
 
 /* The last word on a manifest */
@@ -570,7 +575,7 @@ static void out_over(ctrl_subs_t *s, sub_t *x, int result) {
     if (counts && result == CTL_KCA_TAKEN) x->quiet = 0;
     if (!n) return root_over(s, x, result);
     if (counts && result == CTL_KCA_WRONG) lacks(x, "%s that is not what the id says", x->out.object == CTL_KCA_ZONE ? "a zone" : "a part of its manifest");
-    else if (counts) given(x);
+    else if (counts) given(x, s->now.mono);
     for (int i = 0; i < FETCHES; i++) {
         if (x->bucket_need[i] != n) continue;
         small_drop(&x->bucket[i]);
@@ -1027,7 +1032,7 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
     } else {
         news = memcmp(id, x->head_id, CTL_KCA_ID) != 0;
         if (!news && !x->owed && memcmp(id, x->in_force, CTL_KCA_ID) == 0) x->late[0] = '\0';
-        in_use(x);
+        in_use(x, s->now.mono);
         if (!news) {
             x->quiet = 0;
             x->fresh = true;
@@ -1130,7 +1135,7 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
         x->front_root.mem = NULL;
     }
     use(s, x, x->front);
-    in_use(x);
+    in_use(x, s->now.mono);
     if (m.whole && x->root_is == R_OUT) {        /* (the server is about to say something of the one before: this one comes with the next answer) */
         free(m.mem);
     } else if (m.whole) {
@@ -1216,7 +1221,15 @@ static void give_up(ctrl_subs_t *s, sub_t *x) {
     s->moved = true;
     x->shunned[x->cur] = s->now.mono + SHUN_US;
     const unsigned k = next_up(s, x, true);
-    if (k != x->cur) return use(s, x, k);
+    if (k != x->cur) {
+        char at[24] = "";
+        struct tm tm;
+        const time_t until = (time_t)((s->now.wall + SHUN_US) / CTL_SEC);
+        if (gmtime_r(&until, &tm)) (void)strftime(at, sizeof(at), "%Y-%m-%d %H:%M:%S", &tm);
+        x->alone_until = x->shunned[x->cur];
+        (void)snprintf(x->alone, sizeof(x->alone), "%s is left alone until %s UTC: %s", x->to[x->cur].name, at, t);
+        return use(s, x, k);
+    }
     memcpy(x->late, t, sizeof(x->late));         /* it stays, and what is under way goes on */
     x->refused = false;
     x->lack = 0;
@@ -1343,6 +1356,7 @@ static void sub_change(ctrl_subs_t *s, sub_t *x, const coming_t *c) {
     x->nup = c->nup;
     memcpy(x->to, c->up, sizeof(x->to));
     x->front_at = s->now.mono + FRONT_US;
+    x->alone_until = 0;
     memset(x->shunned, 0, sizeof(x->shunned));
     memset(x->silent, 0, sizeof(x->silent));
     x->link_due = false;

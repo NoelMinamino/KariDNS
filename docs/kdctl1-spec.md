@@ -1377,7 +1377,7 @@ Three numbers name what a frame is about, and **none is used again on a connecti
 | 9 DONE | Backend | token (8), result (1): 0 taken, 1 it is not what its id says, 2 refused by a rule of this server, 3 not now (no memory, a reload); reserved (3) |
 | 10 NOT_THERE | `karidns-ctrl` | need (4), sub (4): the upstream does not give it now |
 | 11 FRESH | `karidns-ctrl` | sub (4), reserved (4), id of a manifest (48): the upstream has just said that this is the present one |
-| 12 LINK | `karidns-ctrl` | sub (4), upstream (1), state (1): 1 it is in use, 0 it does not answer, or does not give what is needed; reserved (2), at most 200 printable ASCII characters, for the log and `zonestatus` |
+| 12 LINK | `karidns-ctrl` | sub (4), upstream (1), state (1): 1 it is in use, 0 it does not answer, or does not give what is needed; reserved (2), at most 200 printable ASCII characters, for the log and `zonestatus`: with 1 "in use", or which upstream in front of it is left alone, until when and why |
 
 Names of zones are in wire form and lower case, and stand in a frame only when the object is a zone.
 

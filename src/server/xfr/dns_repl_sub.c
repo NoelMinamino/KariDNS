@@ -67,7 +67,7 @@ size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   int n;
   if (!feed) n = snprintf(out, cap, "Feed: none, it was a zone of karidns.conf\n");
   else if (!l.view) n = snprintf(out, cap, "Feed: '%s'\n", feed);
-  else if (l.in_use) n = snprintf(out, cap, "Feed: '%s', from upstream '%s'\n", feed, l.up);
+  else if (l.in_use) n = snprintf(out, cap, "Feed: '%s', from upstream '%s'%s%s\n", feed, l.up, strcmp(l.text, "in use") == 0 ? "" : "; ", strcmp(l.text, "in use") == 0 ? "" : l.text);
   else n = snprintf(out, cap, "Feed: '%s', nothing comes from upstream '%s' now: %s\n", feed, l.up, l.text);
   if (dbreg_own_zone(view, e->domain, false) == DBREG_OWN_KNOWN && n > 0 && (size_t)n < cap)
     n += snprintf(out + n, cap - (size_t)n, "Database: it has a zone of this name too, and no version yet that can be served\n");

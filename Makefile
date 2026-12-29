@@ -397,7 +397,7 @@ $(CTRL_TARGET): $(CTRL_SRCS) $(CTRL_HDRS)
 	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) $(CTRL_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) $(CTRL_SERVE_LIBS)
 
 $(CTRL_TARGET)-test: $(CTRL_SRCS) $(CTRL_HDRS)
-	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) -DKARIDNS_CTRL_TEST $(CTRL_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) $(CTRL_SERVE_LIBS)
+	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) -DKARIDNS_CTRL_TEST '-DSHUN_US=(90*CTL_SEC)' $(CTRL_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) $(CTRL_SERVE_LIBS)
 
 # ... and with a clock window of 3 s, so that a server that has lost its replay record waits 16 s and not 250 (docs/kdctl1-spec.md 7.3)
 $(CTRL_TARGET)-short: $(CTRL_SRCS) $(CTRL_HDRS)

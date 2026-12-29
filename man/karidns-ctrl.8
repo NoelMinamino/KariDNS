@@ -1,4 +1,4 @@
-.TH KARIDNS\-CTRL 8 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-CTRL 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-ctrl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-ctrl \- the remote control channel of KariDNS
@@ -209,7 +209,8 @@ connection, which is tried 1, 2, 4 ... 60 s after the last one. \fBrotate\fR and
 \fBSeveral upstreams\fR of a feed are used in their order. The next one is used
 when nothing has come from the one before for 60 s, and also when that one gives
 its list of zones, but for two minutes nothing of the zones that are needed, for
-example because its disk is full: then it is left alone for ten minutes. The
+example because its disk is full: then it is left alone for ten minutes, and
+\fBkarictl zonestatus\fR of a zone of the feed says until when, and why. The
 ones in front are asked once a minute, and are used again as soon as one of them
 gives its list of zones. An upstream that is slow, or is busy now and then,
 stays in use. When all of them have the same trouble, the one in use stays, and

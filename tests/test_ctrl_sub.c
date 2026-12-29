@@ -1439,6 +1439,11 @@ static void lacking(void) {
         CHECK(since(t) >= 115 * CTL_SEC && strstr(x->no_text, "it gives its manifest, but not what is in it") && strstr(x->no_text, LACK[c].says));
         UNTIL(x->link_up == 1 && x->link_state == 1, 2);
         CHECK(x->moves == 1);
+        char say[24];                            /* the first one is left alone, and until when: that is said beside the one in use */
+        struct tm tm;
+        const time_t in10 = (time_t)(g_now.wall / CTL_SEC) + 600;
+        CHECK(gmtime_r(&in10, &tm) && strftime(say, sizeof(say), "until %Y-%m-%d %H:%M", &tm));
+        CHECK(strncmp(x->link_text, "ns1 is left alone until ", 24) == 0 && strstr(x->link_text, LACK[c].says) && (strstr(x->link_text, say) || g_now.wall / CTL_SEC % 60 < 10));
         const unsigned minutes = c == 0 || !(LACK[c].type || LACK[c].plan) ? 120 : 30;
         for (const uint64_t t0 = g_now.mono; since(t0) < minutes * 60 * CTL_SEC;) {
             change(2, ++v);

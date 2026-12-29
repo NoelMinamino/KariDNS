@@ -690,6 +690,11 @@ static void times(void) {
     const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, "c.test.");
     CHECK(e && repl_sub_zonestatus(e, b, sizeof(b)) == strlen(b) && strcmp(b, "Feed: 'one', nothing comes from upstream 'ns1' now: it is out\n") == 0 && repl_sub_zonestatus(e, b, 10) == 9);
     rcu_aux_read_unlock();
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "ns0 is left alone until 2027-01-01 00:00:00 UTC: busy"));
+    UNTIL(logged("have an upstream in use: 1, for example 'one' (view '" VIEW "'): 'ns1'") == 2);
+    rcu_aux_read_lock();
+    CHECK(repl_sub_zonestatus(snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, "c.test."), b, sizeof(b)) && strcmp(b, "Feed: 'one', from upstream 'ns1'; ns0 is left alone until 2027-01-01 00:00:00 UTC: busy\n") == 0);
+    rcu_aux_read_unlock();
 }
 
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
