@@ -218,7 +218,7 @@ sub work_queue {
     $o->{dirty} = 0;
     if ($o->{kind} eq 'named') { kill 'HUP', $o->{pid}; return }
     $o->{loading} = 1;
-    karictl($o, ['reload'], sub { $o->{loading} = 0; $o->{dirty} = 1 if $_[0] });        # (it has ended meanwhile, or is starting: once more)
+    karictl($o, ['reload'], sub { $o->{loading} = 0; $o->{dirty} = 1 if $_[0] && slurp("$o->{dir}/karictl.out") !~ /configuration applied/ });        # (it has ended meanwhile, or is starting: once more.  A broken file is no reason)
 }
 
 # ---- the configurations
@@ -524,7 +524,7 @@ sub fault {
         [ 5, 'router', 'kill -9 of a router or the connect broker', sub { kill9($s, 'router', $pause, $r[4]) } ], [ 6, 'stop', 'a stop', sub { stop($s, $pause) } ],
         [ 12, 'ctrl', 'kill -9 of karidns-ctrl', sub { kill_part($s, 'karidns-ctrl') } ], [ 6, 'tx', 'kill -9 of karidns-ctrl-tx', sub { kill_part($s, 'karidns-ctrl-tx') } ],
         [ 8, 'loader', 'kill -9 of a loader', sub { $d && kill_part($d, 'karidns-dbloader') } ], [ 8, 'away', 'a database that is away', sub { $d && !$m->{S}{ $d->{name} }{empty} && away($d, 3 + $r[3] * 15) } ],
-        [ 5, 'disk', 'a new disk', sub { $d && new_disk($d, $pause, $r[4] < 0.6) } ], [ 14, 'cut', 'a way that is cut', sub { cut($w, $long || 1 + $r[3] * 25) } ],
+        [ 12, 'disk', 'a new disk', sub { $d && new_disk($d, $pause, $r[4] < 0.6) } ], [ 14, 'cut', 'a way that is cut', sub { cut($w, $long || 1 + $r[3] * 25) } ],
         [ 14, 'bad', 'a bad way', sub { poor($w, 5 + $r[3] * 30, loss => int(1 + $r[4] * 12), delay => int($r[5] * 120), dup => int($r[6] * 5), late => int($r[7] * 8)) } ],
         [ 8, 'full', 'a full disk', sub { fill($s, $r[4] < 0.6 ? 'state' : 'store', 5 + $r[3] * 25) } ],
         [ 8, 'clock', 'a clock that jumps', sub { jump($s, ($r[4] < 0.5 ? -1 : 1) * int(60 * 43200 ** $r[5]), 2 + $r[3] * 30) } ],
@@ -670,15 +670,25 @@ sub outage {
     for (@S{@origins}) { $_->{hold} = 0; $_->{restart} //= now() unless $_->{ending} }
     return rest(300, 'the origins are back');
 }
-# the way to the first upstream of a server is cut, and stays so: after a minute it has everything from the next one
+# the way to the first upstream of a server is cut, and stays so: after a minute it has everything from the next one.  If that has its zones from files, it has started without being able to read one of
+# them: its list says so, and nobody loses the zone for it
 sub elsewhere {
     my ($s) = grep { @{ $_->{up} } > 1 } reverse @S{@names} or return 1;
     my $w = "$s->{name}_$s->{up}[0]";
+    my $next = $S{ $s->{up}[1] };
+    my $not = $next->{kind} eq 'file' ? 'c1.test' : '';
+    if ($not) {
+        made($not)->{broken} = 1;
+        edit('a broken file', 0, [ $not, 'broken' ]);
+        turns(30, sub { !busy_origins() });
+        kill9($next, 'all', 0, 0);
+        turns(30, sub { $next->{answers} });
+    }
     cut($w, 1e6);
     $_->{serial}++ for map { made($_) } 'b1.test', @short;
     my $t = now();
     edit("$s->{name} cannot reach $s->{up}[0]", 0, map { [ $_, 'data' ] } 'b1.test', @short);
-    my $ok = turns(130, sub { return !busy_origins() && !$m->behind($t) });
+    my $ok = turns(130, sub { return !busy_origins() && !grep { $_->[1] ne $not } $m->behind($t) });
     $ok ? pass(sprintf('%s has it from %s after %.0f s', $s->{name}, $s->{up}[1], now() - $t)) : fail("$s->{name} does not go to $s->{up}[1] within 130 s: " . tail($s));
     return rest(300, "$w is open again");
 }

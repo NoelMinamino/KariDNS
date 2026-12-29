@@ -70,7 +70,7 @@ sh tests/perf/t3_long_run.sh --hours 24 --out /var/tmp/t3_long
 sh tests/perf/t3_long_run.sh --hours 0 --zones 100,1000,10000
 ```
 
-Output: a line for each run, and in `--out` a log of each with every edit and fault. After a failure the log has the short history of the zone, the seed to do it once more, and where the directories of the servers are, which stay.
+Output: a line for each run, and in `--out` a log of each with every edit and fault. After a failure the log has the short history of the zone, the seed to do it once more, and where the directories of the servers are, which stay. When it happens is up to the host, so a seed gives the same plan and not always the same result; `T3_PLAN` (see `tests/t3/t3_run.pl`) gives the steps that lead to it by hand.
 
 ## t4_long_run.sh
 
