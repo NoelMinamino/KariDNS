@@ -244,6 +244,7 @@ The same content has the same id on every machine and in every version that know
    - Validates DS digest types (warning on deprecated digests) and, for the known types, the length of the DS / CDS digest (SHA-1 20, SHA-256 32, GOST 32, SHA-384 48 octets: RFC 4034 §5.1.4, RFC 4509 §2, RFC 6605 §5; an error, as BIND refuses it); SSHFP fingerprints are checked the same way (SHA-1 20, SHA-256 32 octets: RFC 4255 §3.1.2, RFC 6594 §5), in a zone file and in a tinydns `_` line
    - The algorithm numbers of the IANA registry are known: 17 (SM2SM3), 19 (MTLMLDSA44), 23 (ECC-GOST12) and the private 252-254 draw no "unknown algorithm" warning; SSHFP algorithm 6 (Ed448, RFC 8709) is assigned; CAA `issuemail` (RFC 9495) and `issuevmc` are known tags
    - The address records that another delegation of the zone names as an NS target (sibling glue, RFC 9471) are not reported as occluded; BIND does not report them either
+   - Delegations with `DELEG` (draft-ietf-deleg-13, draft-ietf-dnsop-delext-14; karidns(8) "DELEG: extensible delegations") are delegations for every check: records below them are occluded. Errors: a `DELEG` at the apex or at a wildcard, or a type that only goes with a delegation where there is none (`zone.deleg.place`); a record that resolvers do not use, for two kinds of server keys, a `mandatory` key that is missing or a server name at or below the delegated name (`zone.deleg.keys`); in a signed zone an RRset without RRSIG or missing in the NSEC3 record of its name (`zone.deleg.unsigned`: a tool that does not know the types has signed the zone). Warnings: a record that names no server (`zone.deleg.no-server`), a signed zone without the ADT flag in a DNSKEY (`zone.deleg.adt`). A child zone that only `DELEG` delegates may lack NS records at its apex by draft-ietf-deleg section 6.2; that stays an error here (`zone.ns.missing`), as in named-checkzone: BIND and other servers without DELEG do not load such a zone, while KariDNS does
    - ML-DSA-44 (algorithm 18, draft-westerbaan-dnssec-mldsa): warns when a DNSKEY/CDNSKEY public key is not 1312 octets or an RRSIG signature is not 2420 octets
    - Recognizes RFC 8078 CDS and CDNSKEY delete signals (Algorithm=0 / DigestType=0) without false-positive warnings
 5. **RFC 8976 ZONEMD Message Digest Verification**:
@@ -706,6 +707,12 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.meta-type` | error | a meta-type appears as a standalone RRset |
 | `zone.dsync.type-unknown` | warning | a DSYNC record names an unknown RR type |
 | `zone.svcb.params` | error | the SvcParams of an SVCB or HTTPS record break RFC 9460 (order, mandatory, a value of a known key) |
+| `zone.deleg.rdata` | error | the DelegInfos of a DELEG or DELEGPARAM record are malformed (draft-ietf-deleg section 3: order, a value of a known key) |
+| `zone.deleg.keys` | error | a DELEG or DELEGPARAM record that resolvers do not use: server keys that may not be together, a missing mandatory key, a name below the delegation |
+| `zone.deleg.no-server` | warning | a DELEG or DELEGPARAM record without a server-ipv4, server-ipv6, server-name or include-delegparam key |
+| `zone.deleg.place` | error | a Delegation Type (DELEG, TYPE61440-61951) at the zone apex, at a wildcard, or one that makes no delegation where there is none |
+| `zone.deleg.unsigned` | error | a Delegation Type of a signed zone has no RRSIG or is missing in the NSEC3 record of its name: the zone was signed by a tool that does not know it |
+| `zone.deleg.adt` | warning | a signed zone with Delegation Types has no DNSKEY with the ADT flag (draft-ietf-dnsop-delext section 6.1) |
 | `zone.svcb.param-value` | warning | an SVCB / HTTPS ohttp (key8) that is not empty, or tls-supported-groups (key9) that is no list of unique groups (the zone loads, as in BIND) |
 | `zone.svcb.alias-params` | error | an SVCB record in AliasMode (SvcPriority 0) has SvcParams (RFC 9460 section 2.4.2; BIND check-svcb) |
 | `zone.svcb.dns-params` | error | an SVCB record of a DNS server (_dns) has no alpn, or no dohpath with an alpn that names HTTP (RFC 9461 sections 4.1 and 5; BIND check-svcb) |

@@ -267,6 +267,15 @@ zfix zone.caa.tag-length cal.test '' 'x CAA 0 abcdefghijklmnop "v"'
 # an NSEC3 whose owner is no base32hex hash (BIND 9.20 checkowner_nsec3(): bad owner name)
 zfix zone.nsec3.owner n3o.test '' 'zzzz NSEC3 1 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A'
 zfix zone.svcb.dns-params svd.test '' '_dns SVCB 1 h.example. alpn=h2'
+zfix zone.deleg.rdata dgr.test '' 'x DELEG server-ipv4=192.0.2'
+zfix zone.deleg.keys dgk.test '' 'x DELEG mandatory=server-ipv6 server-ipv4=192.0.2.1'
+zfix zone.deleg.no-server dgn.test '' 'x DELEG key65280=a'
+zfix zone.deleg.place dgp.test '' '@ DELEG server-ipv4=192.0.2.1'
+DGK="@ DNSKEY 256 3 13 $(printf 'A%.0s' $(seq 1 86))=="      # (no key of anybody: the zone counts as signed)
+zfix zone.deleg.unsigned dgu.test '' "$DGK
+x DELEG server-ipv4=192.0.2.1"
+zfix zone.deleg.adt dga.test '' "$DGK
+x DELEG server-ipv4=192.0.2.1"
 ZM='AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899'
 zfix zone.zonemd.mismatch zm.test '' "@ ZONEMD 1 1 1 $ZM"
 zfix zone.zonemd.duplicate zmd.test '' "@ ZONEMD 1 1 1 $ZM

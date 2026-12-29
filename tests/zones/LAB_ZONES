@@ -2,6 +2,9 @@ bad_a.zone
 catalog_duplicate_ptr.zone
 catalog_duplicate_target.zone
 catalog_valid.zone
+deleg_nsec.zone
+deleg_optout.zone
+deleg_unsigned.zone
 dnssec_alg.zone
 dynamic_update.test.zone
 dynupdate.test.zone

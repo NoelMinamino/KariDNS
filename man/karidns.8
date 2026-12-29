@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -1807,6 +1807,18 @@ draft-ietf-tls-key-share-prediction-05 \[u00A7]3.1; written by name by PowerDNS
 writer writes \fBkey8\fR and \fBkey9="<wire>"\fR (the form BIND 9.20 reads),
 while PowerDNS database rows receive \fBohttp\fR and
 \fBtls\-supported\-groups=<list>\fR.
+.IP \(bu 2
+\fBDELEG and DELEGPARAM\fR (draft-ietf-deleg-13 \[u00A7]3) have a list of
+\fBkey=value\fR items in the form of the SvcParams, in any order:
+\fBserver\-ipv4\fR and \fBserver\-ipv6\fR (addresses), \fBserver\-name\fR and
+\fBinclude\-delegparam\fR (domain names; relative ones get the origin), with
+commas between the values, \fBmandatory\fR (keys) and \fBkeyNNNNN\fR. A comma or
+a dot inside a label is written \fB\e,\fR and \fB\e.\fR, with one backslash, as
+in the example of the draft and in Knot DNS. An empty list is allowed and
+written \fB\e# 0\fR. Values that break the format are an error of the line
+(\fBzone.deleg.rdata\fR); a list that resolvers will not use (two kinds of
+server keys, a missing mandatory key, a server name below the delegation) is
+served, and \fBkaricheck\fR reports it (\fBzone.deleg.keys\fR).
 .IP \(bu 2
 \fBSVCB checks of BIND's \fBcheck\-svcb\fB\fR (on in named-checkzone by default)
 are zone file errors unless \fBcheck\-svcb no;\fR is configured for the zone (in

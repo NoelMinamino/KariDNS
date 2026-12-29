@@ -124,8 +124,9 @@ static void test_fi_dag_formatters_and_helpers(void) {
     dns_base32hex_encode(raw_data, sizeof(raw_data), buf, sizeof(buf));
     format_rrsig_time(1700000000, buf, sizeof(buf));
 
-    format_edns_flags(true, true, buf, sizeof(buf));
-    format_edns_flags(false, false, buf, sizeof(buf));
+    format_edns_flags(true, true, true, buf, sizeof(buf));
+    assert(strcmp(buf, " do co de") == 0);
+    format_edns_flags(false, false, false, buf, sizeof(buf));
 
     char rev[256];
     assert(make_reverse_name("192.0.2.1", rev, sizeof(rev)));
@@ -176,6 +177,7 @@ static void test_fi_dag_formatters_and_helpers(void) {
 
     char search_doms[4][256];
     (void)get_system_search_domains(search_doms, 4);
+    assert(dag_system_resolver(AF_UNSPEC)[0] != 0);
 
     char cand[8][512];
     int cand_count = 0;

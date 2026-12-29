@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -971,6 +971,21 @@ algorithm" warning; SSHFP algorithm 6 (Ed448, RFC 8709) is assigned; CAA
 The address records that another delegation of the zone names as an NS target
 (sibling glue, RFC 9471) are not reported as occluded; BIND does not report them
 either
+.IP \(bu 2
+Delegations with \fBDELEG\fR (draft-ietf-deleg-13, draft-ietf-dnsop-delext-14;
+karidns(8) "DELEG: extensible delegations") are delegations for every check:
+records below them are occluded. Errors: a \fBDELEG\fR at the apex or at a
+wildcard, or a type that only goes with a delegation where there is none
+(\fBzone.deleg.place\fR); a record that resolvers do not use, for two kinds of
+server keys, a \fBmandatory\fR key that is missing or a server name at or below
+the delegated name (\fBzone.deleg.keys\fR); in a signed zone an RRset without
+RRSIG or missing in the NSEC3 record of its name (\fBzone.deleg.unsigned\fR: a
+tool that does not know the types has signed the zone). Warnings: a record that
+names no server (\fBzone.deleg.no\-server\fR), a signed zone without the ADT
+flag in a DNSKEY (\fBzone.deleg.adt\fR). A child zone that only \fBDELEG\fR
+delegates may lack NS records at its apex by draft-ietf-deleg section 6.2; that
+stays an error here (\fBzone.ns.missing\fR), as in named-checkzone: BIND and
+other servers without DELEG do not load such a zone, while KariDNS does
 .IP \(bu 2
 ML-DSA-44 (algorithm 18, draft-westerbaan-dnssec-mldsa): warns when a
 DNSKEY/CDNSKEY public key is not 1312 octets or an RRSIG signature is not 2420
@@ -2940,6 +2955,44 @@ its fingerprint type
 .br
 \fIMeaning:\fR the SvcParams of an SVCB or HTTPS record break RFC 9460 (order,
 mandatory, a value of a known key)
+.TP 8
+\fBzone.deleg.rdata\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the DelegInfos of a DELEG or DELEGPARAM record are malformed
+(draft-ietf-deleg section 3: order, a value of a known key)
+.TP 8
+\fBzone.deleg.keys\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a DELEG or DELEGPARAM record that resolvers do not use: server
+keys that may not be together, a missing mandatory key, a name below the
+delegation
+.TP 8
+\fBzone.deleg.no\-server\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR a DELEG or DELEGPARAM record without a server-ipv4, server-ipv6,
+server-name or include-delegparam key
+.TP 8
+\fBzone.deleg.place\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a Delegation Type (DELEG, TYPE61440-61951) at the zone apex, at a
+wildcard, or one that makes no delegation where there is none
+.TP 8
+\fBzone.deleg.unsigned\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a Delegation Type of a signed zone has no RRSIG or is missing in
+the NSEC3 record of its name: the zone was signed by a tool that does not know
+it
+.TP 8
+\fBzone.deleg.adt\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR a signed zone with Delegation Types has no DNSKEY with the ADT
+flag (draft-ietf-dnsop-delext section 6.1)
 .TP 8
 \fBzone.svcb.param\-value\fR
 \fISeverity:\fR warning

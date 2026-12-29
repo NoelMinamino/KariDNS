@@ -145,10 +145,10 @@ gen_queries() {   # gen_queries DB APEX: the query list on stdout
     id=$(sqlite3 "$db" "SELECT id FROM domains WHERE name = '$apex'")
     sqlite3 -separator ' ' "$db" "SELECT DISTINCT name, type FROM records WHERE domain_id = $id AND type IS NOT NULL AND disabled = 0 ORDER BY name, type" |
     awk -v apex="$apex" '
-        { n[$1] = 1; for (m = 1; m <= 3; m++) print $1 ". " $2 " " substr("ped", m, 1) }
+        { n[$1] = 1; for (m = 1; m <= 5; m++) print $1 ". " $2 " " substr("pedxy", m, 1) }
         END {
             for (nm in n) {
-                for (m = 1; m <= 3; m++) print nm ". ANY " substr("ped", m, 1)
+                for (m = 1; m <= 5; m++) print nm ". ANY " substr("pedxy", m, 1)
                 split("A AAAA MX TXT CNAME NS SOA", ts, " ")
                 for (t = 1; t <= 7; t++) print nm ". " ts[t] " e"
                 print "zzz-probe." nm ". A e"
@@ -156,10 +156,10 @@ gen_queries() {   # gen_queries DB APEX: the query list on stdout
                 print "deeper.zzz-probe." nm ". TXT p"
             }
             split("SOA NS MX TXT AAAA A DNSKEY DS NSEC NSEC3PARAM CAA ZONEMD SRV", at, " ")
-            for (t = 1; t <= 13; t++) for (m = 1; m <= 3; m++) print apex ". " at[t] " " substr("ped", m, 1)
-            for (m = 1; m <= 3; m++) {
-                print "nxd-probe." apex ". A " substr("ped", m, 1)
-                print "a.b.c.nxd-probe." apex ". TXT " substr("ped", m, 1)
+            for (t = 1; t <= 13; t++) for (m = 1; m <= 5; m++) print apex ". " at[t] " " substr("pedxy", m, 1)
+            for (m = 1; m <= 5; m++) {
+                print "nxd-probe." apex ". A " substr("pedxy", m, 1)
+                print "a.b.c.nxd-probe." apex ". TXT " substr("pedxy", m, 1)
             }
             print toupper("www." apex) ". A e"
             print toupper(apex) ". SOA d"

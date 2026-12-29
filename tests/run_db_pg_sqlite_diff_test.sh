@@ -180,10 +180,10 @@ gen_queries() {   # gen_queries DB APEX: the query list on stdout
     id=$(sqlite3 "$db" "SELECT id FROM domains WHERE name = '$apex'")
     sqlite3 -separator ' ' "$db" "SELECT DISTINCT name, type FROM records WHERE domain_id = $id AND type IS NOT NULL AND disabled = 0 ORDER BY name, type" |
     awk -v apex="$apex" '
-        { n[$1] = 1; t0 = $2; if (t0 == "ALIAS") t0 = "TYPE65401"; if (t0 == "LUA") t0 = "TYPE65402"; if (t0 !~ /^(A|NS|CNAME|SOA|PTR|HINFO|MINFO|MX|RP|AFSDB|RT|PX|KX|LP|TXT|AAAA|LOC|SRV|NAPTR|DNAME|DS|SSHFP|RRSIG|NSEC|DNSKEY|NSEC3|NSEC3PARAM|TLSA|CDS|CDNSKEY|ZONEMD|SVCB|HTTPS|URI|CAA|TYPE[0-9]+)$/) next; for (m = 1; m <= 3; m++) print $1 ". " t0 " " substr("ped", m, 1) }
+        { n[$1] = 1; t0 = $2; if (t0 == "ALIAS") t0 = "TYPE65401"; if (t0 == "LUA") t0 = "TYPE65402"; if (t0 !~ /^(A|NS|CNAME|SOA|PTR|HINFO|MINFO|MX|RP|AFSDB|RT|PX|KX|LP|TXT|AAAA|LOC|SRV|NAPTR|DNAME|DS|SSHFP|RRSIG|NSEC|DNSKEY|NSEC3|NSEC3PARAM|TLSA|CDS|CDNSKEY|ZONEMD|SVCB|HTTPS|URI|CAA|DELEG|DELEGPARAM|TYPE[0-9]+)$/) next; for (m = 1; m <= 5; m++) print $1 ". " t0 " " substr("pedxy", m, 1) }
         END {
             for (nm in n) {
-                for (m = 1; m <= 3; m++) print nm ". ANY " substr("ped", m, 1)
+                for (m = 1; m <= 5; m++) print nm ". ANY " substr("pedxy", m, 1)
                 split("A AAAA MX TXT CNAME NS SOA TYPE65401 TYPE65402", ts, " ")
                 for (t = 1; t <= 9; t++) print nm ". " ts[t] " e"
                 print "zzz-probe." nm ". A e"
@@ -191,10 +191,10 @@ gen_queries() {   # gen_queries DB APEX: the query list on stdout
                 print "deeper.zzz-probe." nm ". TXT p"
             }
             split("SOA NS MX TXT AAAA A DNSKEY DS NSEC NSEC3PARAM CAA ZONEMD SRV", at, " ")
-            for (t = 1; t <= 13; t++) for (m = 1; m <= 3; m++) print apex ". " at[t] " " substr("ped", m, 1)
-            for (m = 1; m <= 3; m++) {
-                print "nxd-probe." apex ". A " substr("ped", m, 1)
-                print "a.b.c.nxd-probe." apex ". TXT " substr("ped", m, 1)
+            for (t = 1; t <= 13; t++) for (m = 1; m <= 5; m++) print apex ". " at[t] " " substr("pedxy", m, 1)
+            for (m = 1; m <= 5; m++) {
+                print "nxd-probe." apex ". A " substr("pedxy", m, 1)
+                print "a.b.c.nxd-probe." apex ". TXT " substr("pedxy", m, 1)
             }
             print toupper("www." apex) ". A e"
             print toupper(apex) ". SOA d"

@@ -949,9 +949,9 @@ static void val_targeted(const zone_image_t *img) {
     MUT("total_size+8", 0, H->total_size += 8);
     MUT("total_size-8", 0, H->total_size -= 8);
     MUT("reserved", 0, H->reserved_ = 1);
-    MUT("unknown flag", 0, H->flags |= 0x200);
+    MUT("unknown flag", 0, H->flags |= 0x400);
     MUT("unknown flag 31", 0, H->flags |= 0x80000000u);
-    for (unsigned b = 1; b < 9; b++) MUT("image flag toggled", b, H->flags ^= 1u << b);
+    for (unsigned b = 1; b < 10; b++) MUT("image flag toggled", b, H->flags ^= 1u << b);
     {
         uint32_t *cnt[] = { &H->n_names, &H->n_rrs, &H->n_ext, &H->n_canon, &H->n_n3chains, &H->hash_size, &H->zattr_len };
         for (size_t i = 0; i < sizeof(cnt) / sizeof(cnt[0]); i++) {
@@ -1002,7 +1002,7 @@ static void val_targeted(const zone_image_t *img) {
         MUT("name count+1", i, N[i].rr_count_flags += 1);
         MUT("name count 0", i, N[i].rr_count_flags &= ~ZONE_IMAGE_NAME_COUNT_MASK);
         MUT("name count huge", i, N[i].rr_count_flags |= ZONE_IMAGE_NAME_COUNT_MASK);
-        MUT("name flag 31", i, N[i].rr_count_flags |= 0x80000000u);
+        MUT("name flag 31", i, N[i].rr_count_flags ^= 0x80000000u);
         for (unsigned b = 24; b < 31; b++)
             if (b != 29) MUT("name flag toggled", i * 100 + b, N[i].rr_count_flags ^= 1u << b);
         if (!(N[i].rr_count_flags & ZONE_IMAGE_NAME_GLUE) ) {

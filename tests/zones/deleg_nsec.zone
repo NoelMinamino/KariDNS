@@ -1,0 +1,401 @@
+; tests/deleg_client.pl zone, signed with karidns-signzone (nsec)
+; File written on Wed Dec 30 02:29:41 2026
+; karidns-signzone version 0.7.1
+deleg-nsec.test.	300	IN SOA	ns1.deleg-nsec.test. hostmaster.deleg-nsec.test. (
+					1          ; serial
+					3600       ; refresh (1 hour)
+					600        ; retry (10 minutes)
+					86400      ; expire (1 day)
+					60         ; minimum (1 minute)
+					)
+			300	RRSIG	SOA 13 2 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					ZnzICcpUYJDTNaht00HYNrO+s/IQFbIXOdW2
+					Rn5ndmloAsWHT+/PyvKrIXO6168o59hOPNdn
+					2BAUz7aSMh1wtg== )
+			300	NS	ns1.deleg-nsec.test.
+			300	RRSIG	NS 13 2 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					9/x0/9NeBSNcp/zM97vU+hErNfl9AecnBRcv
+					85AYbDo7pd4YP0VT0Xxl8DuYKmlhEwzcJ2wG
+					pavwDYOvPeHAxg== )
+			60	NSEC	all.deleg-nsec.test. NS SOA RRSIG NSEC DNSKEY
+			60	RRSIG	NSEC 13 2 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					G2tGTUBqjW/D2r04oFveZpeQ+/wAgFg7w+H4
+					y90j1L4Z+10lyLBW5lsWejpifM6Y1zzxTntd
+					1lO0PYh5UyleBQ== )
+			300	DNSKEY	257 3 13 (
+					Yeutrh9zA2qnXI2lIprS6CoqzQHKO6XjPk+m
+					LOzKhN9FaZwyHJx+x+C7VnxgBvyEVn5i+me+
+					MqPiNsgPsBaefg==
+					) ; KSK; alg = ECDSAP256SHA256 ; key id = 31733
+			300	RRSIG	DNSKEY 13 2 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					WkoyuJffxGt5gbJUPMUBe1snYQvYoarHDRc0
+					aL5DHcWHRxBrXyU+JaFERDIUCh++7T2BCaYQ
+					vbBxCkdQgKTDoQ== )
+all.deleg-nsec.test.	300	IN NS	ns1.deleg-nsec.test.
+			300	DS	12345 13 2 (
+					010101010101010101010101010101010101
+					0101010101010101010101010101 )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					9kc6/7l82wicAFpSOTtijx6Sbc8yr3aG/772
+					//IQkGRC/hq7h6qrWykEIFlF8GXMuba4d2OR
+					pRUIGCUQfUxycA== )
+			60	NSEC	both.deleg-nsec.test. NS DS RRSIG NSEC DELEG TYPE61441 TYPE61568 TYPE61696
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					o5Ox02y6Ebu3QvrFBXZ7xQPFiv3J7TmHP9kX
+					4aCzkEvaBeGTS2+KFob6cogPR0kihifWYBRm
+					LRgGjOwLiuTZUQ== )
+			300	DELEG	\# 0
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					RLpb6qNY4wz8cGhUS19mtHO4sUd8nht80aod
+					bIlGjeg4SJA5Kfl4wGjuXk+Dd9VoHdgcSLl4
+					/BTmdVkZK69SeA== )
+			300	TYPE61441 \# 2 ( 0A0B )
+			300	RRSIG	TYPE61441 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					wsDTaZqG3Ale3eXc17DcEXul4RFicyGHnMl1
+					PKFjKVaoNGKo9N3JBAP3h3Q1JTXHviMFw/6h
+					IvWJq5YUd0YqOQ== )
+			300	TYPE61568 \# 3 ( 616263 )
+			300	RRSIG	TYPE61568 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					00nQY/EmCTlcR8gw0uvV59Wi9OKpL9+EfeaG
+					dEWs0IQuR2HqFkU6evNAeYK7VMyQyO/uI6tu
+					Jvzu8laBLE2Ybg== )
+			300	TYPE61696 \# 0
+			300	RRSIG	TYPE61696 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					Pl39KQiGkMUmjzchwo9LCJV4C+QaoTgPjo12
+					aseEFSYrbgzt5IrSmmDjBGsiLHk8olSNYCi+
+					X0IQYIo/RhGYXg== )
+both.deleg-nsec.test.	300	IN NS	ns1.both.deleg-nsec.test.
+			60	NSEC	bothds.deleg-nsec.test. NS RRSIG NSEC DELEG
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					1lHGxC5X20SYaFJ+XKLdivoslF8SttrYDeVv
+					1bo9OHJqjT0Cz/Tj6vW9RooiV4LlJHSJb/5W
+					QxqTCRJEhDlk8g== )
+			300	DELEG	server-ipv4=192.0.2.14 server-ipv6=2001:db8::14
+			300	DELEG	server-name=ns2.example.net.,ns3.example.org.
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					6/kAse/aS8G048tSExCJmiDcqmAvFKk2dN43
+					/s0EcI0GTz6Jg2U7qiMz8i5l4zjGC0RXKhzH
+					3pM4wzasNYBHAQ== )
+ns1.both.deleg-nsec.test. 300	IN A	192.0.2.14
+bothds.deleg-nsec.test.	300	IN NS	ns1.deleg-nsec.test.
+			300	DS	12345 13 2 (
+					CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD
+					CDCDCDCDCDCDCDCDCDCDCDCDCDCD )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					9UAmU76HkCJo5BaQbUvwaopFvpZmLOV3V23g
+					mpEX/o4LsUFWoRxD4y++GdqsmIQ/stYDI9zP
+					uOngUzwbDC5yHg== )
+			60	NSEC	cn.deleg-nsec.test. NS DS RRSIG NSEC DELEG
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					FE1W+XNcXLF1jTHscRUn0U5HdRGwMnvQasnx
+					6oom0s6RV1P9zJ2eBG33twXLdf8P9CKHSx4g
+					btAPpKmKGGgczQ== )
+			300	DELEG	server-ipv4=192.0.2.15
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					LYnylStBi0BBu5b5HiV6vgWk7MORf7dEOwEt
+					W2RdSD61DxDcGzP9trSxsaVj5lLaZqsmVGjE
+					+aIT/+n5YhF4ug== )
+cn.deleg-nsec.test.	300	IN CNAME a.only.deleg-nsec.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					OwHN014j8drTwCBmIJDt3lkx1sgsQk5JSWeq
+					dN1m/0XXb4lUEcvC1UTfIj/HN7wvfNWt2CU3
+					rpXOwKOanRIx5Q== )
+			60	NSEC	cnat.deleg-nsec.test. CNAME RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					Hwzx4HjvSoyAUZOC5lbDjmqA5yMLU83ralri
+					Cgz2AZ25ozJ4D4n7kL3VmvAAATECx7iRXzg+
+					phuKK96QreKIXQ== )
+cnat.deleg-nsec.test.	300	IN CNAME only.deleg-nsec.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					o0RRGSHjV4tSeqDmO6uw+YOakJJ0M24nN4Hs
+					HnUxQxhKxBB2vBFWgBQJDdvXyu32kz6z8+Bu
+					wTlxIplWteMC2A== )
+			60	NSEC	cnb.deleg-nsec.test. CNAME RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					4CQsyGiqwjBww1c6qofAO9nzmqqRSMaWOP9n
+					j6P3ojjvxQF3AbX/w7l7Aqox2RWtWT4Jh9w0
+					sUZQHCT7Uq6PtA== )
+cnb.deleg-nsec.test.	300	IN CNAME foo.both.deleg-nsec.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					umQ/KaveyTY5llohDdEGsxREY+NKmffb8Om7
+					W0DUgWBOrn3iy2WBkjXrObW8H7f3DtvOLR2E
+					eVZRGZR3T2Na6Q== )
+			60	NSEC	*.cw.deleg-nsec.test. CNAME RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					oB3CmreW2sfN7sNOVBQtKIOsra7GoP9OmqSH
+					kBGKQgt4qDOF7ZawuFtmUcDjayRjOHjDsNig
+					LwAsv3cXyGKKtg== )
+*.cw.deleg-nsec.test.	300	IN CNAME foo.bothds.deleg-nsec.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					N29BZBWyLdtmlT1nx22n0zMWkHwF9AABCX+c
+					yKv0gbWHMRxpkN9liCRgnqds6trJ7RBM+5Yz
+					EM06y9LkZuVApg== )
+			60	NSEC	*.cx.deleg-nsec.test. CNAME RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					tG30f1k376d0RRhWxMfFYKtf3ADuQBlSVAhx
+					IFyxukpnRQ2jocx1T44eWhtTiDvoxYs4mwgv
+					k8G43RMAlnvWKQ== )
+*.cx.deleg-nsec.test.	300	IN CNAME foo.only.deleg-nsec.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					DKPZBzPZkRp/4Li0HXeUYIRpWR5IBxNptvmt
+					ZxAe4CI9Nh8nblpGGdbkGb+3hmrp6bMIFPeU
+					exk7Ml+b/w+HbQ== )
+			60	NSEC	dem.deleg-nsec.test. CNAME RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					Hbx1VRfk2Ce4f0Tc9gDVZO2Ch0hZEPzddvBr
+					tMnfuHzE1Ce01QgQt74RdZArJDFondbM+di8
+					DkZNMdwvVy9IPw== )
+dem.deleg-nsec.test.	300	IN NS	ns1.dem.deleg-nsec.test.
+			60	NSEC	dn.deleg-nsec.test. NS RRSIG NSEC TYPE61696
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					kuVPfKW6AoatTE2PqTRsS8UgT5cmPN2QrIBn
+					K/DvXxKfleyo2EaVu59Kwm9FzAzyBqXpBui6
+					M23Jt8gSTCnbdA== )
+			300	TYPE61696 \# 1 ( 07 )
+			300	RRSIG	TYPE61696 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					N/4eNEVQjMnpGoOpXm6hziQ/AJDnWF7uRc3I
+					pXCQ6Yr0BJMneYowqWohemg64cK23jCOgsBH
+					OuwxcjTf9xi0SA== )
+ns1.dem.deleg-nsec.test. 300	IN A	192.0.2.20
+dn.deleg-nsec.test.	300	IN DNAME both.deleg-nsec.test.
+			300	RRSIG	DNAME 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					1y7ZWpmE2bG5wfQqtWQAv2oPzPkS8JltTpCe
+					r9VA7PWujvThbuS4IqgCec3i8649bQvSLTGy
+					XrHvgEmWIWmB4w== )
+			60	NSEC	c.ent.deleg-nsec.test. DNAME RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					9h8FPIRThNcp3FyxaPXEBhVbLqJnAyL6K6Bn
+					i9KwUCNGozR7pazrWs2smww4kSINooxHmtRn
+					OHJREEPGhxGSug== )
+c.ent.deleg-nsec.test.	60	IN NSEC	host.deleg-nsec.test. RRSIG NSEC DELEG
+			60	RRSIG	NSEC 13 4 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					X+uuSZJ3txPl2zLWmMmYbgHCqR5M++pB/sy0
+					pA+6PqjvKDPSRgjLSl8saa0UBjl2J+cabQgo
+					ruVewo8pw8GKlw== )
+			300	DELEG	server-ipv4=192.0.2.21
+			300	RRSIG	DELEG 13 4 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					me34XSz9maMFaiCbukSB2qkcSwIiyHJ6j+hN
+					JMlW0pB4NEKMIDGzy1RTPFZ6FQUvB8T0CsF6
+					3DJ3Wc/HcJiVpQ== )
+host.deleg-nsec.test.	300	IN A	192.0.2.2
+			300	RRSIG	A 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					LDOwu72EEv0tF7+VjxmW9ZD/0vtMgZjCcXYb
+					ZGzV0gqSRDTstuW92YRyI5SLtW0e2/a5YtfI
+					5jkVdILdrsCudg== )
+			300	TXT	"x"
+			300	RRSIG	TXT 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					e7RpXtL0mlBVdbTknyorarRG5se3Ach891xz
+					eZiMYhkLpp+NMFhlZMvceGsnzw3KAEOGnFlV
+					e0/jvXruk6yZnA== )
+			60	NSEC	mx.deleg-nsec.test. A TXT RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					nCQUQLvpmDCFwP24LZ5AEMbVxQrHYImFrEjb
+					EEO/pl0BlSYjKHtv+hwS8cLAa95ZKeAJ41aD
+					JNPp2APo8oycLQ== )
+mx.deleg-nsec.test.	300	IN MX	10 g.only.deleg-nsec.test.
+			300	RRSIG	MX 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					qk/B9wnZD+LVzeC9OAlML4qz1lpuvXdLU11L
+					zGoJDA2YNK9sbG4NdbdXAsH4trnvcgSQeq8H
+					AibWgf92GfAtlg== )
+			60	NSEC	ns.deleg-nsec.test. MX RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					Qxg9u0Ts3nNjCYLc+GWiLibvpiv8frbi/RAv
+					Faj+pb/U+VoZzifEqevI4sdj+uNDYNwGamID
+					1DF/GAiarNOQBw== )
+ns.deleg-nsec.test.	300	IN NS	ns1.ns.deleg-nsec.test.
+			60	NSEC	ns1.deleg-nsec.test. NS RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					PPvqg44vFisQU90HBSYDLVHdg9kGJc+BgDq/
+					+4UDjW+dxkltFUpUHOiAKjBA2S1u17NffnCD
+					Oi3yvzptIO9qSw== )
+ns1.ns.deleg-nsec.test.	300	IN A	192.0.2.11
+			300	AAAA	2001:db8::11
+t.ns.deleg-nsec.test.	300	IN TXT	"hidden"
+x.ns.deleg-nsec.test.	300	IN DELEG server-ipv4=192.0.2.12
+ns1.deleg-nsec.test.	300	IN A	192.0.2.1
+			300	RRSIG	A 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					9c7JScB19NYbzyxtwv1RrRupHkpI0nQvTqMv
+					niUpX+NZee59ArdKwMB5rvR3POBh3pZTFLT3
+					c/cTHuJOab0wRA== )
+			60	NSEC	nsds.deleg-nsec.test. A RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					7WflCVQt6u0j+HFF2FHLa7akBMGVRfsy0Q7X
+					Z7VvsFWu1xEJku8FV/sU6HkcTlG2U9kj3VVC
+					qxRUsc+T1VDJBg== )
+nsds.deleg-nsec.test.	300	IN NS	ns1.nsds.deleg-nsec.test.
+			300	DS	12345 13 2 (
+					ABABABABABABABABABABABABABABABABABAB
+					ABABABABABABABABABABABABABAB )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					Xnl5liObiMU2lBaE+1ouATAQHWk9mwcmOYh8
+					0yUhQbrGkBudIQAgpeoBxhFgWbn+MHHW8ekf
+					sd5h1ntJOuBwIg== )
+			60	NSEC	only.deleg-nsec.test. NS DS RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					RBRBc8DNfBwid9ToCC4h7zEXQ8exRicY1GKV
+					gDylGXloofjODUinYDBDwe+04zTCNLrL0mCp
+					6c8ju/HYMHFDOw== )
+ns1.nsds.deleg-nsec.test. 300	IN A	192.0.2.13
+only.deleg-nsec.test.	300	IN TXT	"hidden"
+			60	NSEC	onlyds.deleg-nsec.test. RRSIG NSEC DELEG
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					JHcHYOYmrz9xr7dEgJRB1ZNwExhr4HR6oeET
+					6VIMhw35seftdYW4Chj6mdCsjQsjUfaUssHz
+					a7EAiVqb6om0XQ== )
+			300	DELEG	server-ipv6=2001:db8::33
+			300	DELEG	include-delegparam=cfg.example.org.
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					M+qgd75LN+MMTrYEbjsWcmeJRLRr7yokALxV
+					u1dIxBb+SOTqQJkaXPy4u3gEwpE9tLuSl++I
+					CSD6LKWjDQM2dA== )
+*.only.deleg-nsec.test.	300	IN TXT	"hidden"
+a.only.deleg-nsec.test.	300	IN A	192.0.2.16
+c.only.deleg-nsec.test.	300	IN CNAME host.deleg-nsec.test.
+d.only.deleg-nsec.test.	300	IN DNAME host.deleg-nsec.test.
+g.only.deleg-nsec.test.	300	IN A	192.0.2.17
+n.only.deleg-nsec.test.	300	IN NS	ns1.deleg-nsec.test.
+onlyds.deleg-nsec.test.	300	IN DS	12345 13 2 (
+					EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF
+					EFEFEFEFEFEFEFEFEFEFEFEFEFEF )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					7a1DY16utLuRw7fLfOz/H4wV3YC6X4QqYM8p
+					Sfduoa3jZ8ri/GKVvcq3Io6J2P+ym0sUHYfO
+					vAhZQ0EL+hqf5w== )
+			60	NSEC	other.deleg-nsec.test. DS RRSIG NSEC DELEG
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					Qgd9jZtlsaRitcm3ljNJ9KmchfZeyI72sDBu
+					OR7cirS70QZy7mi8bLzG5bMk5HCGWdOVxYGE
+					rphzstZiwpSRuA== )
+			300	DELEG	server-ipv4=192.0.2.18
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					w8nu04gQdvxdzjQ0SrzKgN5gHPX9FxXCP1B0
+					lpZrgoF1KTeJ8vhFVIOP9luzo6yROmvCghgA
+					kEdRdKJIx1sAFQ== )
+a.onlyds.deleg-nsec.test. 300	IN A	192.0.2.18
+other.deleg-nsec.test.	300	IN NS	g.only.deleg-nsec.test.
+			60	NSEC	par.deleg-nsec.test. NS RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					3kJLbvYepry4jOHW/J3RFjz7WV/j9fsCyO0y
+					VkI9E3nzIpjkSXh0ugwkuylSJo2tPQAC3ZND
+					XxMYoExMEOQcQQ== )
+par.deleg-nsec.test.	60	IN NSEC	pres.deleg-nsec.test. RRSIG NSEC DELEGPARAM
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					qFZchEkI9F4HPWt9bGiYr3cxwKzNfk/vYXRf
+					5SxSrlkUGXVCBaGRxvEKTJwaoOhASPm2ZnGC
+					u5Lcgm3T2JpyLg== )
+			300	DELEGPARAM server-ipv4=192.0.2.22
+			300	RRSIG	DELEGPARAM 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					LXUhYfFv9Goe2G0WIp7Y2M18n5uJm9MBS9ts
+					7Al+S8Va5rSpMNaZIHBHJt0XPLfSRZVE2yRp
+					b48l+FF19NURxw== )
+pres.deleg-nsec.test.	300	IN NS	ns1.pres.deleg-nsec.test.
+			60	NSEC	two.deleg-nsec.test. NS RRSIG NSEC TYPE61568
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					AptiKaKZLSBxP59Yu/iyOs1gKVwbIKctXb8d
+					dgP6e39/laaFwYNF3N9/v4Cq0nSP87wUNM7E
+					aETfJ2EgrCDb2A== )
+			300	TYPE61568 \# 4 ( 01020304 )
+			300	RRSIG	TYPE61568 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					FzIyaXv4JVxHCYtXuAwKqZ73FUWH2BLidKDZ
+					jyz3YZUIYMRgV2fSQmCuE5Hq627rxyXDO4YV
+					QqenO2GbKLAukw== )
+ns1.pres.deleg-nsec.test. 300	IN A	192.0.2.19
+two.deleg-nsec.test.	60	IN NSEC	*.w.deleg-nsec.test. RRSIG NSEC TYPE61441 TYPE61568 TYPE61696
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					BN7+kgAt1q78Kj8LGewZGk26weebuo6KGZAe
+					ZA6LqcXtqwc/EMhJDE0dgC0B+8LE6fqHVUkv
+					d07sABrro1Di9w== )
+			300	TYPE61441 \# 1 ( FF )
+			300	RRSIG	TYPE61441 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					FEi3n6aIjVf54iB8z++nfEh8FENbxiv+V/x/
+					Iox2Tws6a+GjVINZAw2YPBvxXVCjINjOF+8Z
+					YOCAUG8w/sTZSw== )
+			300	TYPE61568 \# 1 ( FE )
+			300	RRSIG	TYPE61568 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					hB71epSXQEoZKLi6OwUXsSMXSzyMYnPv2xwu
+					f7AFrmnFqyAWKoZ5zWPOd/M62KNi+rn7iWtf
+					jhdGgFtMB0kIRw== )
+			300	TYPE61696 \# 1 ( FD )
+			300	RRSIG	TYPE61696 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					7tFHWCdgGztEwdMWFyAJAZ7ip7/U50pIHbL4
+					7SAc42Pmakre4gdIp+DY08MY5mRyirdU9Eui
+					qyOU+lwZoSefUA== )
+*.w.deleg-nsec.test.	300	IN TXT	"w"
+			300	RRSIG	TXT 13 3 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					zznbL930dmZl+xoMQALqIZa+pvYg1b6kiG4o
+					ZowWX8nEgxG+38JKrTx+Ii9uzPLYMj5UsIbh
+					uP6QEq0i/kBTlQ== )
+			60	NSEC	h.w.deleg-nsec.test. TXT RRSIG NSEC
+			60	RRSIG	NSEC 13 3 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					unTNgjCSZa2wBob/74Okvk5+EO4GLaEuhlxl
+					cfp83LBFikBXFWkRgfYlVEFBisSPrIn0/mij
+					EpjfNU+1Et04Ow== )
+h.w.deleg-nsec.test.	300	IN A	192.0.2.23
+			300	RRSIG	A 13 4 300 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					8TSmDxodXNFhUJpNkigxRR+XGBZxkuZdz81A
+					71GU/T3rMZ7nYvVrd3/41WUmpUATXrTz/1W7
+					50YyV0eJ7oSSlQ== )
+			60	NSEC	deleg-nsec.test. A RRSIG NSEC
+			60	RRSIG	NSEC 13 4 60 (
+					20500101000000 20250101000000 31733 deleg-nsec.test.
+					hyWc1ZBDNdkWIjVKi7FK/taAO8iCKi9i6Lbz
+					MAKuNwM1+juqINuA24RX/nU21JwRliIFJBoo
+					Uudcmtrnhg6x7g== )

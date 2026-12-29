@@ -695,6 +695,32 @@ KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming ch
 - **`nocookie-udp-size`** (BIND 9.20): a UDP answer to a query without a valid server cookie is no larger than this value (RFC 7873 section 5.2); a larger one is truncated (TC=1). See the options table.
 - **Forward and program zones** relay or answer every query as before: ANY over UDP is relayed, RRSIG and NXNAME questions are relayed, and `nocookie-udp-size` does not limit their answers. BIND's refusal of recursive ANY queries (REFUSED with EDE 21) is not followed.
 
+### DELEG: extensible delegations
+
+KariDNS serves the delegations of draft-ietf-deleg (version 13) and draft-ietf-dnsop-delext (version 14): `DELEG` (type 61440) at a zone cut names the servers of the child zone with their addresses, beside `NS` or in its place, and `DELEGPARAM` (type 54) holds such data for several delegations. The numbers are IANA's temporary ones, and an RFC may bring others. There is no option: a zone without such records is answered as before, and so is every client that does not set the EDNS flag DE ("I know DELEG"), at a name that has `NS`.
+
+```text
+sub.example.com.   NS     ns1.sub.example.com.
+sub.example.com.   DELEG  server-ipv4=192.0.2.1 server-ipv6=2001:db8::1
+new.example.com.   DELEG  server-name=ns1.example.net.,ns2.example.net.
+```
+
+| the zone has at the name | query without DE | query with DE |
+|---|---|---|
+| `NS` | referral with `NS` | the same |
+| `NS` and `DELEG` | referral with `NS` | referral with `DELEG`, without `NS` and glue |
+| `DELEG` alone | no delegation: the name has no data of other types, names below it do not exist (NXDOMAIN), both with EDE 34 (New Delegation Only) | referral with `DELEG` |
+
+- **Records at and below such a name are hidden**, as they are below `NS`: also when `DELEG` stands there alone, a client without DE gets no address and no `TXT` from there. Only `DS`, the Delegation Types, and `NSEC` and `RRSIG` are answered at the name itself.
+- **A question for `DELEG`** with DE is answered by the parent zone, as one for `DS` is, also when this server has the child zone too. Without DE the parent zone answers when it has a `DELEG` there: with its referral, or with the record where it has no `NS`.
+- **In a signed zone** a referral to a client that sets DE and DO always has the NSEC or NSEC3 record of the name, also beside a `DS`: it proves which types the name has. Sign such a zone with `karidns-signzone` or `karidns-signer`; `dnssec-signzone` of BIND 9.20 takes a `DELEG` without `NS` for an ordinary record and signs what is below it. The DNSKEY flag ADT is described in [karidns-signzone(8)](karidns-signzone.md).
+- **The other Delegation Types** have no names yet and are written `TYPEnnn`: 61440 to 61567 take the place of `NS` as `DELEG` does, 61568 to 61695 are sent beside `NS` or `DELEG`, and 61696 to 61951 only when they are asked for.
+- **At the apex, at a wildcard, or (above 61567) at a name that is no delegation** such a record delegates nothing. It is served as data, `karicheck` reports it, and a dynamic update that adds one is REFUSED.
+- **Every server of the zone has to know the types.** An older one (KariDNS 0.7, BIND 9.20) keeps the records and transfers them, but answers from a zone with `DELEG` alone as if there were no delegation.
+- **A child zone that only `DELEG` delegates** may lack `NS` at its apex by the draft. The server loads it; `karicheck` reports an error, as `named-checkzone` does, because BIND does not load such a zone, and `karidns-zone import` does not write it into a database. Give it `NS` records as long as other servers or resolvers without DELEG have to read it.
+
+How the values are written is in ZONE FILE FORMAT; `dag +deflag` asks as a client that knows DELEG.
+
 ### `rate-limit { ... }` (in `options`, `view` or `zone`)
 
 A `rate-limit` block in a view replaces the one of `options` for the clients of that view, and a block in a zone replaces both for that zone; a block replaces the other as a whole, nothing is merged. `rate-limit { };` in a view means no limit there. **Every view counts apart**, as in BIND (`bin/named/server.c`: one table per view), also when it uses the block of `options` or of a zone: a flood that reaches one view does not use up the budget of the same client prefix in another. A reload keeps the counts of a view as long as its name stays the same. `0` means no limit for that class. Only UDP responses are limited.
@@ -2450,6 +2476,10 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   draft-ietf-tls-key-share-prediction-05 §3.1; written by name by PowerDNS 5.1) are accepted by name as well as
   `key8` / `key9`; the zone-file writer writes `key8` and `key9="<wire>"` (the form BIND 9.20 reads), while PowerDNS
   database rows receive `ohttp` and `tls-supported-groups=<list>`.
+- **DELEG and DELEGPARAM** (draft-ietf-deleg-13 §3) have a list of `key=value` items in the form of the SvcParams, in any order: `server-ipv4` and `server-ipv6` (addresses), `server-name` and
+  `include-delegparam` (domain names; relative ones get the origin), with commas between the values, `mandatory` (keys) and `keyNNNNN`. A comma or a dot inside a label is written `\,` and `\.`, with one
+  backslash, as in the example of the draft and in Knot DNS. An empty list is allowed and written `\# 0`. Values that break the format are an error of the line (`zone.deleg.rdata`); a list
+  that resolvers will not use (two kinds of server keys, a missing mandatory key, a server name below the delegation) is served, and `karicheck` reports it (`zone.deleg.keys`).
 - **SVCB checks of BIND's `check-svcb`** (on in named-checkzone by default) are zone file errors unless
   `check-svcb no;` is configured for the zone (in `options`, `view` or `zone`, honoured by both the server and
   `karicheck`): an SVCB (not HTTPS) in AliasMode (SvcPriority 0) with SvcParams (RFC 9460 §2.4.2,

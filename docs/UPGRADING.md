@@ -234,6 +234,12 @@ grep -rnE 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /
 - A dynamic update that `update-policy` denies is REFUSED, whatever its prerequisites say.
 - With `store none;`, a name that no zone covers is not answered while the database is starting (0.7: REFUSED).
 - `blackhole` also closes TCP connections that are open already.
+- **`DELEG` records are delegations** ([karidns(8)](karidns.md) "DELEG: extensible delegations"). This concerns you only when a zone has records of type 61440 to 61951 (0.7 wrote them
+  `TYPE61440` and served them as data of an unknown type):
+  - a zone that has `DELEG` without `NS` at a name now hides what is below the name, and a client that knows DELEG gets a referral;
+  - upgrade **all** servers of the zone before you publish such records, and sign the zone again with the tools of 0.8: the NSEC chain of an older signer still has the hidden names;
+  - the stored copy of such a zone of 0.7 is not used: a database zone is read again, a secondary transfers it again. `karidns-dbloader` has to be the one of 0.8 too;
+  - a type 61440 or 54 whose data are no DelegInfos is refused from every source.
 - Program zones: at most `program-max-waiting` (default 4) queries wait for one plugin; more are dropped, also in `free` mode.
 
 ### Access lists

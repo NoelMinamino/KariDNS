@@ -1,0 +1,480 @@
+; tests/deleg_client.pl zone, signed with karidns-signzone (optout)
+; File written on Wed Dec 30 02:29:41 2026
+; karidns-signzone version 0.7.1
+deleg-optout.test.	300	IN SOA	ns1.deleg-optout.test. hostmaster.deleg-optout.test. (
+					1          ; serial
+					3600       ; refresh (1 hour)
+					600        ; retry (10 minutes)
+					86400      ; expire (1 day)
+					60         ; minimum (1 minute)
+					)
+			300	RRSIG	SOA 13 2 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					7znUybULPkYIswghvtDNEkPMa0cnWUHIBaLb
+					JABgTKgKnnDwVx8lNgtBYiV5A3ME8RlnDpVe
+					xbdF7fna4hJGlg== )
+			300	NS	ns1.deleg-optout.test.
+			300	RRSIG	NS 13 2 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					QGqqDnk3X3r4QAXQZopQ2Sgg5eehzPF+Eu0R
+					EHdH7aIu759zV4oLpwhY/GhBNJT9Xa7MTO6J
+					JlSuvUlaLVTRLA== )
+			300	DNSKEY	257 3 13 (
+					MDyfSxwg4gLdIhKOVyT+4nEO52JphTyz4riw
+					Y8bJfPTCDi8FmXO9C9XSyh6tK/omIsf7sfae
+					DujcdPecSym7cg==
+					) ; KSK; alg = ECDSAP256SHA256 ; key id = 31355
+			300	RRSIG	DNSKEY 13 2 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					t1l1NjwjOSYYniRiB52q3yCj0o9qgXNr2qhw
+					oc9FaXd0vvUuTWG8Pve+GMiPZB8Jj7lQpnrV
+					6VV8Uh36BG+wvg== )
+			0	NSEC3PARAM 1 0 0 -
+			0	RRSIG	NSEC3PARAM 13 2 0 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					sziFK5XLFw5l4RZdBci/sW3t1NxAldz1OPRV
+					gXGzXI7NlSCXwP9hlV67/2IYB6AJ1HelfsNP
+					QcYrYSf3mrCvYA== )
+all.deleg-optout.test.	300	IN NS	ns1.deleg-optout.test.
+			300	DS	12345 13 2 (
+					010101010101010101010101010101010101
+					0101010101010101010101010101 )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					i4rpoo7Ms/huTqyhRS6iViPDLkuJGsZVX6B/
+					bK0ddStfb4OmqQhLiHZphyId74tRJHwvOtvR
+					gLVLZC0SOFC0PQ== )
+			300	DELEG	\# 0
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					LT5jE/uX8yJH4poTqscGJp57jQSR/zDZr/hx
+					5W9beQHAfGTyRDNBhX2i9/heA+Fx7p6Kvn78
+					eZBINxKlUf9IQQ== )
+			300	TYPE61441 \# 2 ( 0A0B )
+			300	RRSIG	TYPE61441 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					d7nJgbTn190WhcqAyrvQItQQAHSjmzq8M0OE
+					I1WdaG6j9SsGYd0qwrzc3ODVTejiyOkLwF+N
+					TiF7DO1WOQ6yGA== )
+			300	TYPE61568 \# 3 ( 616263 )
+			300	RRSIG	TYPE61568 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					aqwZSh9b/cM6iX1z1MNOoGrklxzvBOscfLuY
+					qW/qZsZqt1EBe0buJqUcS+TAsGuAsofIAFWm
+					KPwDkJO9ymTpaw== )
+			300	TYPE61696 \# 0
+			300	RRSIG	TYPE61696 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					XQhGKLMV3p4kJlNrMqEWUOJrwh9JUvWuA/Yq
+					hCYhHvKcKh0dio2frF6y9NocycWA5gDFD9yK
+					NazKdIsGGR1usg== )
+both.deleg-optout.test.	300	IN NS	ns1.both.deleg-optout.test.
+			300	DELEG	server-ipv4=192.0.2.14 server-ipv6=2001:db8::14
+			300	DELEG	server-name=ns2.example.net.,ns3.example.org.
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					zZc/jb4gOGXjhAZeBYA0JokTOqEdWaYO3UAr
+					awRxvI3FFeFszWRHG/FB6qN3z7KzRYuytccm
+					uLfdVcfAO7wQLw== )
+ns1.both.deleg-optout.test. 300	IN A	192.0.2.14
+bothds.deleg-optout.test. 300	IN NS	ns1.deleg-optout.test.
+			300	DS	12345 13 2 (
+					CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD
+					CDCDCDCDCDCDCDCDCDCDCDCDCDCD )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					czAu9ovI78dzS3qa/2ZFI1OJjZCVdt0phzyp
+					BVWdz9yfArqEBDR0zIZ8eqTvl07b20z+Kskp
+					mlTH6qh7r8fc1w== )
+			300	DELEG	server-ipv4=192.0.2.15
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					67P2DLPewRDScBDUUhmtx7zWbtYm/4T21rtr
+					GgZHpb24Lct9vBRBNH+mJu3W9ixSBDVg7dqD
+					jjKtwblJwG+ybA== )
+cn.deleg-optout.test.	300	IN CNAME a.only.deleg-optout.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					XzvisNEFm/Kpiq2Ye/NH7oFTHuYKU8BP0k+s
+					GVTT3itGSHxeUm0tIZ/thY5gTf5jC5C+Q1zb
+					MYhLunu7Te6E7Q== )
+cnat.deleg-optout.test.	300	IN CNAME only.deleg-optout.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					FezzaS0moFkV4ZMdKCMMLeaTXdG0TN9JDCnU
+					Ejea5q2CnZ0jK8IWiWf8OkGtOG6dSldjXhWQ
+					cLfXQfUaCxsMSw== )
+cnb.deleg-optout.test.	300	IN CNAME foo.both.deleg-optout.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					p+uNYi34CgQVQCFCIPB2TuP+H7lSNkGr7YpR
+					n0bkaOwo0oP1lXcDxG5Az1dAwjPwdBONcoWr
+					DmjfA/WF5kGh/Q== )
+*.cw.deleg-optout.test.	300	IN CNAME foo.bothds.deleg-optout.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					ZaKPZduVTC0pRNEAi1FJmkAP1bgtaBI+HrmR
+					sRDE3zKtw01fkdjqjXvcaWFfixdd+eDviQUf
+					ymg5lAYwVxSS2w== )
+*.cx.deleg-optout.test.	300	IN CNAME foo.only.deleg-optout.test.
+			300	RRSIG	CNAME 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					k+ez1Tnq9ysxrmMacnqkFBgTFtSc4+/4890v
+					pppkjUfEBrI2Ni8zu+A2JrDEZ7JCN4u2Tp5m
+					GyP/RPayJMtOJA== )
+dem.deleg-optout.test.	300	IN NS	ns1.dem.deleg-optout.test.
+			300	TYPE61696 \# 1 ( 07 )
+			300	RRSIG	TYPE61696 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					HztWthyDDgjGMCxYNegnocKxT4YDgq4FufLZ
+					Vg++a/RLLF/qLPRBc8Xd+fo6fJPtS7Tda8Y+
+					33Zuvl9MPphZNQ== )
+ns1.dem.deleg-optout.test. 300	IN A	192.0.2.20
+dn.deleg-optout.test.	300	IN DNAME both.deleg-optout.test.
+			300	RRSIG	DNAME 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					itB7HzGja2PRV+WucbklW9Z56t719mqSyRog
+					w47BsJuvlDNOgvATEg41zoRD7LlTU4UZZzuY
+					7G2Z73ehPqK8WQ== )
+c.ent.deleg-optout.test. 300	IN DELEG server-ipv4=192.0.2.21
+			300	RRSIG	DELEG 13 4 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					OLRv7UNOmTvj8wuO6Ij1dS7XDEmK+R3GRr7G
+					Zv9YuXHaLFqSXt/uvNGW2BBRqPQSXSYC7whG
+					Ig9q7ogrwzAf8Q== )
+host.deleg-optout.test.	300	IN A	192.0.2.2
+			300	RRSIG	A 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					iakoDbKJBFnIt8nl9XDl3R9M+6veCV7XRbU2
+					yalhRdfGdcnBPgOq7rPIhJqsBPvy9V9lzfyk
+					OOWR911ig/whPw== )
+			300	TXT	"x"
+			300	RRSIG	TXT 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					W2m0YepCjmHoAuTHZEsl6ERIT0TiXI2cAPnn
+					29uACeX+ZO+tFk3VJta+BDjicvsJxqOvPfCs
+					wlt4ZXvv+1ezDQ== )
+mx.deleg-optout.test.	300	IN MX	10 g.only.deleg-optout.test.
+			300	RRSIG	MX 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					HIuipC2K+ek0Cc+rN8MyIjUMNIwTmZOfah1u
+					2sxdFmG6AJMwY8d2qZ3uJzMv6JD7mY6r2mBv
+					dCEkErhRtG3i5w== )
+ns.deleg-optout.test.	300	IN NS	ns1.ns.deleg-optout.test.
+ns1.ns.deleg-optout.test. 300	IN A	192.0.2.11
+			300	AAAA	2001:db8::11
+t.ns.deleg-optout.test.	300	IN TXT	"hidden"
+x.ns.deleg-optout.test.	300	IN DELEG server-ipv4=192.0.2.12
+ns1.deleg-optout.test.	300	IN A	192.0.2.1
+			300	RRSIG	A 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					vBvug0q9t6u2Hw7/Oh2YLmpyZe/0sFYM/8xJ
+					5eZL/PqQFJoL0ybNG1W22VdRrS+6hbmhY9h5
+					8UPmvnDyHIWA0w== )
+nsds.deleg-optout.test.	300	IN NS	ns1.nsds.deleg-optout.test.
+			300	DS	12345 13 2 (
+					ABABABABABABABABABABABABABABABABABAB
+					ABABABABABABABABABABABABABAB )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					TnDVcn9SuwjgGnwe5p9+tDViz+yNzIZ+omGP
+					iOLSypgvwi9yMhXYI0AhLQud1ryFMJ89wpHv
+					hO95lEnG0h/F9Q== )
+ns1.nsds.deleg-optout.test. 300	IN A	192.0.2.13
+only.deleg-optout.test.	300	IN TXT	"hidden"
+			300	DELEG	server-ipv6=2001:db8::33
+			300	DELEG	include-delegparam=cfg.example.org.
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					UffaNa4aiYmg4ELQYbFxgniAXJDLnTuVAlmI
+					ixTZ+1KQvc8avNDLU0QNGB3I1BZk4IdsZJeI
+					W0UjtVEl8qzklw== )
+*.only.deleg-optout.test. 300	IN TXT	"hidden"
+a.only.deleg-optout.test. 300	IN A	192.0.2.16
+c.only.deleg-optout.test. 300	IN CNAME host.deleg-optout.test.
+d.only.deleg-optout.test. 300	IN DNAME host.deleg-optout.test.
+g.only.deleg-optout.test. 300	IN A	192.0.2.17
+n.only.deleg-optout.test. 300	IN NS	ns1.deleg-optout.test.
+onlyds.deleg-optout.test. 300	IN DS	12345 13 2 (
+					EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF
+					EFEFEFEFEFEFEFEFEFEFEFEFEFEF )
+			300	RRSIG	DS 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					awnuRYH/a3vqAenigbvzZ7dSGEV03P0O+TpD
+					TkjgYvGJ8SSsOaoAj6l86SbC11gcZayY8LdQ
+					0s5JITe4U1vf8Q== )
+			300	DELEG	server-ipv4=192.0.2.18
+			300	RRSIG	DELEG 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					KWx9HFL5Uo6epKq7TlowJOxvKN+gP7MPNrCI
+					fYCHxghIF9HtMCjfYtNJQZR35PFCOwDgy/U7
+					abCP295/ZJ2A9g== )
+a.onlyds.deleg-optout.test. 300	IN A	192.0.2.18
+other.deleg-optout.test. 300	IN NS	g.only.deleg-optout.test.
+par.deleg-optout.test.	300	IN DELEGPARAM server-ipv4=192.0.2.22
+			300	RRSIG	DELEGPARAM 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					0v8TjbUwIklI752DwaaPNKSABtlq2MOYjk6X
+					VL2uzHqIRxfO1osWR6nhKXcFw+/Y02lsJFsk
+					2gxOMHC6Qkbpiw== )
+pres.deleg-optout.test.	300	IN NS	ns1.pres.deleg-optout.test.
+			300	TYPE61568 \# 4 ( 01020304 )
+			300	RRSIG	TYPE61568 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					FtkmVrIVTDg6k7+61ftWIV/UwXCt4411GWn7
+					pzM7nGEpM/4G9H3HxDT80FHVmUb9GTIHuS29
+					MhG/0pROlTmSWg== )
+ns1.pres.deleg-optout.test. 300	IN A	192.0.2.19
+two.deleg-optout.test.	300	IN TYPE61441 \# 1 ( FF )
+			300	RRSIG	TYPE61441 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					zw6Og8QpLi852fW2J/fSjzMisMS41upKcTLs
+					/EYFGhnnBJ5LEZz2se22sKKjD6xwyzSrqbCx
+					ZULNtKbLI2YzEA== )
+			300	TYPE61568 \# 1 ( FE )
+			300	RRSIG	TYPE61568 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					n+XX8eisJ2pOK2sxDENFqMdJxs/n5nrZEmo8
+					oFINOSfTdnqVoNwI/yZn42wUx8iGt7yhMVhl
+					9oBIluatuxoQ0w== )
+			300	TYPE61696 \# 1 ( FD )
+			300	RRSIG	TYPE61696 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					q2qLILlRnAAVL7dH7RjwwmTU49br6OH+pusq
+					hgIr7iKtH3VQNplcZ4injdgSKMVwqItWZ/ZT
+					BRB9ebCy4h/ODA== )
+*.w.deleg-optout.test.	300	IN TXT	"w"
+			300	RRSIG	TXT 13 3 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					YycD9suTMhjXDEclxssl4BJneGUUsNxwNYDv
+					xejKfD8ZX8ACwuVy78xRvVPH8C21U0GopmxS
+					GoQWoKDEUy7/8A== )
+h.w.deleg-optout.test.	300	IN A	192.0.2.23
+			300	RRSIG	A 13 4 300 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					hZFM+6UixBzzKnxBxE6ggETdsS/g1k8p+7tl
+					5r+jueRu1+dCJ8155b6WNA8gt8TFSjtA3Sy0
+					OgBeNhH86DNh4Q== )
+1E5DC9FQE1L8E2U6M26FBA2MOASD24RJ.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					2JE8NS8QLTPCC3GD65FBTGD1QHVNU21M
+					NS RRSIG
+					TYPE61696 )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					0wjhc0A+JOqNC8aQHQ5hVewq7rR5cy/ry2Q1
+					fxq/0e1eOW7WvVNeIDbWEqseEym2fb9v1hjZ
+					7TnhcusejA/HgA== )
+2JE8NS8QLTPCC3GD65FBTGD1QHVNU21M.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					2TEPIJFUVEQI76KMP9Q986A40PN7UN3K
+					RRSIG
+					DELEG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					8P5nl4QuaTFqDdnF4DaEt1A3/0gr61sUpwdc
+					vquglb38kq0VtSdcoXve8Jq2mXPLKnRL7c+V
+					Lr8m1GZnl5LbrQ== )
+2TEPIJFUVEQI76KMP9Q986A40PN7UN3K.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					4E6DT6054GA931OU6QHRKIH5NHKK6UU5
+					CNAME RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					nsEQNnIed029sIRWhfMH+libTCeVSALNdwcp
+					YvojgtzjQypdObbXo/Zub2iTqXwder//W+Js
+					zxbsxxCOa5cdsQ== )
+4E6DT6054GA931OU6QHRKIH5NHKK6UU5.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					4J328GJN6H1VTSL002USAUMJ0IUI5N9H
+					RRSIG
+					TYPE61441 TYPE61568
+					TYPE61696 )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					bZ4gQmZzEYJuE9Et1xcQKey+piiUiqFXikwL
+					eOg3bh2nxWzzNwdirKkMstGuJCRvv/AOYCrt
+					lWwOulyax83Ndg== )
+4J328GJN6H1VTSL002USAUMJ0IUI5N9H.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					9B2EJMQHC1O1ADS49Q6EO4RUEUUHLA01
+					NS RRSIG
+					DELEG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					oonMJLsNPwt8emajTyHe//T08DkIQ4axcHAC
+					85vy0Joa+RvDEAvu9nZ/llyjQM5EoMKI3wRl
+					qDgGslmob/Npuw== )
+9B2EJMQHC1O1ADS49Q6EO4RUEUUHLA01.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					9OIL4NSLHE0AI4CBSHBPGP9F4IK599QR
+					CNAME RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					3xEljRiXRJJ6Zr8Eyp+DSSR55jwfmKmjf4NY
+					taqe0tHhR1TiXdx2aF2SxclBXsKPHypudqPC
+					BvK1RJ6k+yWqJw== )
+9OIL4NSLHE0AI4CBSHBPGP9F4IK599QR.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					BQH2CEJM7MJR3N4B3CRR7TDJKD1OB724
+					CNAME RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					2fvDY7WE8cFT5H0bJ3GwoEJ0FwyJm5zNTUyS
+					a0imrqN6YOBWX1RuNCdRpFaTwNTcvxOfm2BB
+					VZPxuD4yIyK8qw== )
+BQH2CEJM7MJR3N4B3CRR7TDJKD1OB724.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					D2DCUGDO0K6S1AI4MKEL0FSO81FDS0T4
+					A RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					i6g+kmMVzKQt3VfE4EmC+sLbGp8hxOUCahbg
+					KSYZvpFumslR1p0OgmoDghycj1NRD3CFeHqw
+					7n8h3lZ7kRxSTA== )
+D2DCUGDO0K6S1AI4MKEL0FSO81FDS0T4.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					FD5P42BVNGQCO8OT7CLU8JPVS95SEL37
+					DNAME RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					UwA6zTQrbzkRcHFoa/HmLYtiAB4UyzGvdf2x
+					eTEt2G9WI1Pnx8E0+a6T2Q+GFdzyf4jsNYuW
+					3DC6SuiL9WYXEA== )
+FD5P42BVNGQCO8OT7CLU8JPVS95SEL37.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					FFQ8T2B9L8UMHSJJP7VKJKV7O4POH83F
+					CNAME RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					ew2n8nOnPxvPtBdL93ad4HFQyk7y5vNp2rAy
+					O4ERwvxpzAexoETSCor/Ky3vTl1Nv3Qxkb0j
+					55OWi/VRfofpZA== )
+FFQ8T2B9L8UMHSJJP7VKJKV7O4POH83F.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					FVAVUER7FNKJ2MLORE4V9K77138297UM
+					TXT RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					x98/nbVIz8ECXt/EJnq34FWKqqEuJHHaqO+f
+					TvB7+7rH1uHY2wD1YFBZn5mZsy0/DDHQ5U+R
+					LNM90CdhO9XIVg== )
+FVAVUER7FNKJ2MLORE4V9K77138297UM.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					G9S28TQDTGHJ13LK8MNCEAVMHHCHRLP4 )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					hJKrzYvhsX6i8motIWv+szpKS0QvGqs5RPtg
+					oa0nRtWI9eH6AdkaojqEzNodscqwoaIMPkW0
+					eyPWprW4TWW/tQ== )
+G9S28TQDTGHJ13LK8MNCEAVMHHCHRLP4.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					GE76JUEQ1PM6QG1RTIJLDJHMEB746DH1
+					A TXT RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					Iyoc5KjMNBhRQKXe74BAzQeQTwg20JwDi3EM
+					O59k/2xcMQNjrFXFntwkhKhCwvHkV3QNqiWM
+					4yklqtRRhb6QFA== )
+GE76JUEQ1PM6QG1RTIJLDJHMEB746DH1.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					HI4HH7I7948KMCUAVHJQ8PD1LCP0M8BF
+					DS RRSIG
+					DELEG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					idMj2fUMyXKiumXey2q7g4d3ajtfN2pqJrwb
+					YOG42rNKn/sG+fbD1oolqp9OlAFIxIKlN/hg
+					y7i1WYfgyrtuDQ== )
+HI4HH7I7948KMCUAVHJQ8PD1LCP0M8BF.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					ID7KKGLLD9B44EP6HH3G19NOJM44CRIT
+					NS RRSIG
+					TYPE61568 )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					uwJSPhqLRFm4LPZnX+0Y5lmqUuZfbdIDVaNX
+					l58LZPC79WZhTWzgt43bgniNHKbJ6zpIPcJ0
+					AuwQNbufq7HeIQ== )
+ID7KKGLLD9B44EP6HH3G19NOJM44CRIT.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					IS0URD2B8S922DOE94GEOSACFF0MN0RG
+					NS SOA RRSIG DNSKEY NSEC3PARAM )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					FaQ9LK7jF5AuLAnCbQZbmYbBPhdNaEiZ9ygA
+					irGhqVMOZpnjNWAPPA6uYzzUp3AZ3WaeS4M9
+					VRqQ526SKoCfNg== )
+IS0URD2B8S922DOE94GEOSACFF0MN0RG.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					IVG3J8J8SMEGTBQHE1IMMJ9EHFL8VI1N
+					NS DS RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					8LrSg9pJkURIHKkpHoP6xMP6/Y3/wha/4hPq
+					p17MUohAkJr8tMyGEa9E7H1jy3LBwQA6Mg35
+					eCmbTfk5gv1FKw== )
+IVG3J8J8SMEGTBQHE1IMMJ9EHFL8VI1N.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					JAN43N9RGFOSNDVMLGQ114S9SOFBN7OT )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					G6UWxmMjZGHtLeuuK++/uJPD+dR2yybbC5Mf
+					3aFuHtI60qE5JGc2yvUYDL0VII6SjMCvAcPf
+					LhtIVtnDmJOS7A== )
+JAN43N9RGFOSNDVMLGQ114S9SOFBN7OT.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					KGLHHNQI8UEASUCS321LNQ4SMA4Q0HHB )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					3cnHxnW5lE0OW1L06kh6VsZyvzRsAe3I5TYI
+					yOh4F0nJB8DDBZ+0FpUUI8y8dC0i8BydiwuH
+					R6o1NUsQ4zGmIg== )
+KGLHHNQI8UEASUCS321LNQ4SMA4Q0HHB.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					KPP4O52MNMAN07QREF4BRLLKPH3U37L5
+					RRSIG DELEGPARAM )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					odlfq8E8P9p4vcw8/aPgHLEKYUlnJvTV7wHC
+					tZiswlq8nf7xGKlNNOfi7Yeo06HT1NU1Uc5y
+					M9xFNrj70RlHjg== )
+KPP4O52MNMAN07QREF4BRLLKPH3U37L5.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					L2NH9P7V16RK8N1H6HTQA803FGBSRP4H )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					UD+ZzhUD349V8m80od9wwRBG6R339CdvK7cH
+					5KJtVKzuA34kffWBcjqZ2n2ra1Wg84rk2bwq
+					0hFklqHr+ggCjA== )
+L2NH9P7V16RK8N1H6HTQA803FGBSRP4H.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					MFQR78PMQRJUNNRM40KR2AS6SU177KLJ
+					MX RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					mITCd8HOSVLSm0ow7B25dtKsaTKzngNz/q3l
+					xyDemyWhvO5/JWl8f4P36DGVVniLw7NEBSB4
+					rAXAABQP+NbobQ== )
+MFQR78PMQRJUNNRM40KR2AS6SU177KLJ.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					P9DUSK1JTIRF3KUJJFF19J6A05NVUOS0
+					RRSIG
+					DELEG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					0GyEHF0fjnVAXe65eo9DH0Vps76xIzkxUPh+
+					XTKUrytnwtPQ+hrCXpU7c4+Rx32r/09Vzp6j
+					BVz/BKBRYwt3Mw== )
+P9DUSK1JTIRF3KUJJFF19J6A05NVUOS0.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					RLS7F15TFTIA8933LG6HF98FTC8DFPSN
+					NS DS RRSIG
+					DELEG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					5riRdvQNwd4QEDPqXF/dLu08IpHxXCsbWIFL
+					/JgoFJC06qY8ZQO8EweEuKml1b4nqKkIHAZ0
+					/Fq8mkvKWwT3Yw== )
+RLS7F15TFTIA8933LG6HF98FTC8DFPSN.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					V1B21QEL5CLU2494IF07306BHN0QL46Q
+					CNAME RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					lKso+sZE8PN2wxAnmR1Ae35O1oGQrk8FogbT
+					rX0M29dx/q0f2Q9IcAdoDxfLQuXAePsyqVjU
+					NWySUKeTDYLxBg== )
+V1B21QEL5CLU2494IF07306BHN0QL46Q.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					V60EL94UIEMJTSUJ4PDI2T9JK9MVRNNU
+					NS DS RRSIG
+					DELEG TYPE61441 TYPE61568
+					TYPE61696 )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					/Oid0rZqouyBcLMLwQwNlHfYGJ06vvp4Lrqw
+					pCj9BjfRzJXdFRtReRHDI6JU1ewRUfpZfTbB
+					tNRpcKtRK01Lcg== )
+V60EL94UIEMJTSUJ4PDI2T9JK9MVRNNU.deleg-optout.test. 60 IN NSEC3	1 1 0 - (
+					1E5DC9FQE1L8E2U6M26FBA2MOASD24RJ
+					A RRSIG )
+			60	RRSIG	NSEC3 13 3 60 (
+					20500101000000 20250101000000 31355 deleg-optout.test.
+					hTdOCjTKBv0y+KUe+eQr0oheJuhjc8LiURTx
+					3L53uvps5yjZ8ZNuBkqvaZxByykUL0JPjm1C
+					+5y+DpgxOf2Z0Q== )

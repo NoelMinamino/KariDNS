@@ -261,6 +261,11 @@ static const sample_t k_samples[] = {
     { "SVCB", "0 ." },
     { "HTTPS", "1 . alpn=h2" },
     { "HTTPS", "1 www.example.test. alpn=h2" },
+    { "DELEGPARAM", "server-ipv4=192.0.2.1,192.0.2.2 server-ipv6=2001:db8::1" },
+    { "DELEGPARAM", "server-name=\"a\\,b.example.test.,c.example.test.\"" },
+    { "DELEGPARAM", "\\# 0" },
+    { "DELEG", "mandatory=server-ipv4 server-ipv4=192.0.2.1 key65280=\"a b\\\\\"" },
+    { "DELEG", "include-delegparam=a.example.test.,b.example.test." },
     { "DSYNC", "CDS NOTIFY 5359 target.example.net." },
     { "HHIT", B64 },
     { "BRID", B64 },
@@ -321,7 +326,7 @@ static void test_every_type(void) {
     }
     /* every type with a name is in the table (meta types cannot be zone data) */
     int missing = 0;
-    for (unsigned c = 1; c <= 33000; c++) {
+    for (unsigned c = 1; c <= 65535; c++) {
         const char *n = dns_type_to_string((uint16_t)c);
         if (strncmp(n, "TYPE", 4) == 0 || get_type_code(n) != c || is_meta_rrtype((uint16_t)c)) continue;
         if (!sample_listed(n)) {

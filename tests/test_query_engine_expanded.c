@@ -2166,24 +2166,25 @@ static void test_delegation_referral_and_ds_handling(void) {
     uint16_t arcount = 0;
     glue_sibling_ctx_t sib_ctx = { &view, NULL, "127.0.0.1", NULL };
 
-    bool del_res = find_delegation(arena.image, "www.child.example.com.",
+    const char *cut = NULL;
+    cut_result_t del_res = find_delegation(arena.image, "www.child.example.com.",
                                    "example.com.", res, sizeof(res), &offset,
-                                   &comp_ctx, &nscount, &arcount, false /* not DS */,
+                                   &comp_ctx, &nscount, &arcount, 1, false, &cut,
                                    NULL, NULL, NULL, ADDITIONAL_AUTH_YES, &sib_ctx, false, NULL);
-    assert(del_res == true);
+    assert(del_res == CUT_REFERS);
     assert(nscount >= 1); // NS in authority section
     assert(arcount >= 1); // Glue A in additional section
 
-    // 2. DS query directly at delegation point: child.example.com. DS -> Returns false (continues to auth lookup)
+    // 2. DS query directly at delegation point: child.example.com. DS -> CUT_NONE (continues to auth lookup)
     offset = 12;
     compress_ctx_init_packet(&comp_ctx);
     nscount = 0;
     arcount = 0;
     del_res = find_delegation(arena.image, "child.example.com.",
                               "example.com.", res, sizeof(res), &offset,
-                              &comp_ctx, &nscount, &arcount, true /* is DS query */,
+                              &comp_ctx, &nscount, &arcount, 43, false, &cut,
                               NULL, NULL, NULL, ADDITIONAL_AUTH_YES, &sib_ctx, false, NULL);
-    assert(del_res == false); // Must return false so DS is handled as authoritative answer/NODATA
+    assert(del_res == CUT_NONE); // Must return CUT_NONE so DS is handled as authoritative answer/NODATA
 
     zone_arena_destroy(&arena);
     printf("  -> Delegation referral & DS query handling passed.\n");
