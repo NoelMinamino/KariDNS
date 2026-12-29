@@ -104,7 +104,8 @@ typedef struct zone {
   struct zone *prev, *next;                /* of the same owner */
   struct zone *wnext;                      /* of the same list of zones that wait */
   const char *view;                        /* interned (zone_view_name()): compared as a pointer */
-  uint64_t entry;                          /* the entry (zone_db_entry_t.id) whose version is `held`; 0: none */
+  uint64_t of;                             /* the entry (zone_db_entry_t.id) that this is about */
+  uint64_t entry;                          /* the same when `held` is its version; 0: that is not known, or it has none */
   uint64_t refused;                        /* the first octets of the id that a rule of this server refused, and the configuration that had this rule */
   uint64_t refused_gen;
   int64_t at;                              /* it waits until then */
@@ -172,7 +173,7 @@ typedef struct {
   int64_t spoke;                           /* the last time when it was, or came into force */
   time_t said;                             /* the same by the clock of the wall: of the time in the stored record of the feed */
   time_t pass_said, written;               /* when the pass began; what the record has */
-  size_t clash;                            /* names of it that something else has here */
+  size_t clash, odd;                       /* names of it that something else has here, and that no zone can have here */
   zone_t *zones;
   size_t nzones;
   zone_t *due, **due_end, *later;
@@ -190,6 +191,7 @@ static struct {
   uint8_t order[CTL_KCA_SUBS];             /* their places, as the configuration has them */
   uint32_t last;                           /* the last number that was given to one */
   uint32_t need;                           /* the same for the needs */
+  bool full;                               /* names that a manifest in force lists have found no room */
   bool look;                               /* every view has to be looked at ... */
   int64_t look_at;                         /* ... but not before then */
   unsigned look_tries;
@@ -381,6 +383,7 @@ static void zone_link(zone_t *z, unsigned owner) {
   if (owner == NOBODY) z->over = dns_mono_ms();
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
+  z->of = e ? e->id : 0;
   if (e && owner != NOBODY) replica_entry_feed(e, s->feed);
   else if (e && !atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_relaxed)) replica_entry_feed(e, NULL);
   rcu_aux_read_unlock();
@@ -571,11 +574,14 @@ static bool copy_write(zone_t *z) {
   const zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
   const bool data = v && v->image && v->image->n_rrs > 0, still = !z->ok || z->owner == NOBODY;
   rcu_aux_read_unlock();
+  pthread_mutex_lock(&e->writer_lock);
+  const bool fed = zone_xr(e)->rx_sh != NULL;      /* (the version that is served came from a feed, now or before the start) */
+  pthread_mutex_unlock(&e->writer_lock);
   const bool there = xfr_store_replica_look(e, &c) && c.image;
   bool ok = true;
-  if (!there && !atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire)) goto out;      /* (held over from a zone { }: a restart ends that) */
+  if (!there && !fed) goto out;            /* (held over from a zone { }, whichever feed has it by now: a restart ends that, because its settings are in no copy) */
   if (!there || c.serial != atomic_load_explicit(&e->serial, memory_order_relaxed)) z->stored = false;      /* (the store has found it damaged, or lost it) */
-  if (data && !z->stored && !z->big) {
+  if (data && fed && !z->stored && !z->big) {
     const int r = xfr_store_replica_put(e, still);
     z->stored = r == 0;
     z->big = r == -EFBIG;
@@ -631,7 +637,7 @@ static void pass_begin(void) {
 static void pass_end(void) {
   for (unsigned i = 0; P.ok && i < T.n; i++) {
     sub_t *const s = &S[T.order[i]];
-    if (s->pass_said > s->written && subrec_add(s->view, s->feed) && xfr_store_replica_sub(s->view, s->feed, s->pass_said) == 0) s->written = s->pass_said;
+    if (s->pass_said != s->written && subrec_add(s->view, s->feed) && xfr_store_replica_sub(s->view, s->feed, s->pass_said) == 0) s->written = s->pass_said;
     subrec_t *const r = subrec_find(s->view, s->feed);
     if (r) r->used = true;
   }
@@ -798,7 +804,9 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   const uint32_t soa = zone_image_apex_soa(img);
   int rc = soa == ZONE_IMAGE_NONE || zone_image_soa(img, soa, NULL, 0, NULL, 0, &n) != 0 ? -1 : 0;
   if (rc != 0) snprintf(why, sizeof(why), "it has no SOA that can be read");
-  else rc = zone_image_check_limits(img, &lim, why, sizeof(why));
+  const zone_image_policy_t pol = { z->name, n.serial, UINT64_MAX, 0, 0, 0, true, (img->flags & ZONE_IMAGE_F_TINYDNS) != 0, true };      /* (as the restore of its copy looks at it) */
+  if (rc == 0) rc = zone_image_check_policy(img, img->total_size, &pol, why, sizeof(why));
+  if (rc == 0) rc = zone_image_check_limits(img, &lim, why, sizeof(why));
   if (rc == -2) why[0] = '\0';
   zone_ext_shared_t *const sh = rc == 0 ? zone_rx_settings_parse_ex(settings, len, NULL, 0) : NULL;      /* (they are in the canonical form, so NULL is no memory) */
   zone_version_t *const ver = sh ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
@@ -849,6 +857,15 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   return NULL;
 }
 
+/* A rule of this server refuses the zone of the object: not asked for again before the zone or the configuration is another one */
+static void zone_refused(sub_t *s, const uint8_t *id, const char *why) {
+  zone_t *const z = s->what[s->o.need].z;
+  note(N_REFUSED, 1, "%s of feed '%s': %s", z->name, s->feed, why);
+  z->refused = ctl_get64(id);
+  z->refused_gen = T.gen;
+  object_done(s, CTL_KCA_REFUSED, AFTER_OK);
+}
+
 static void zone_whole(sub_t *s) {
   object_t *const o = &s->o;
   zone_t *const z = s->what[o->need].z;
@@ -858,6 +875,7 @@ static void zone_whole(sub_t *s) {
   krm_entry_t e;
   const krs_rc_t rc = krs_build_finish(o->zone, id, &img);
   if (rc == KRS_E_INTERNAL) return object_no_memory(s);
+  if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, krs_build_why(o->zone));
   if (rc != KRS_OK) return object_wrong(s, z->name, krs_build_why(o->zone));
   if (memcmp(id, o->id, KRS_ID_LEN) != 0) {
     free(img);
@@ -869,12 +887,7 @@ static void zone_whole(sub_t *s) {
   }
   const char *const text = krs_build_settings(o->zone, &len), *const why = zone_install(z, img, text, len, id);
   if (why && !why[0]) return object_no_memory(s);
-  if (why) {
-    note(N_REFUSED, 1, "%s of feed '%s': %s", z->name, s->feed, why);
-    z->refused = ctl_get64(id);
-    z->refused_gen = T.gen;
-    return object_done(s, CTL_KCA_REFUSED, AFTER_OK);
-  }
+  if (why) return zone_refused(s, id, why);
   z->ok = zone_listed(z, &S[z->owner], &e) && e.state == KRM_PRESENT && memcmp(e.id, id, KRS_ID_LEN) == 0;
   z->tries = 0;
   z->refused = 0;
@@ -916,9 +929,16 @@ static void bucket_whole(sub_t *s) {
   const unsigned bucket = s->what[o->need].bucket;
   const char *why = "";
   if (!bucket_missing(s, bucket, o->id)) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (a newer root has come between its parts) */
-  const repl_rc_t rc = repl_pending_bucket(s->pend, bucket, o->b, o->len, &why);
+  const repl_rc_t rc = repl_pending_bucket(s->pend, bucket, o->b, o->len, REPL_SUB_ZONES_MAX, &why);
   if (rc == REPL_WRONG) return object_wrong(s, "a part of the manifest", why);
-  if (rc != REPL_OK) return object_no_memory(s);
+  if (rc == REPL_NO_MEMORY) return object_no_memory(s);
+  if (rc == REPL_MANY) {                   /* (as in sub_apply(); what is still on its way for it is of no use when it comes) */
+    note(N_MANY, 1, "'%s'", s->feed);
+    repl_pending_free(s->pend);
+    s->pend = NULL;
+    s->state_at = again(&s->state_tries);
+    return object_done(s, CTL_KCA_TAKEN, AFTER_OK);
+  }
   s->bucket_tries = 0;
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
@@ -974,13 +994,7 @@ static void frame_data(const ctl_kca_t *f) {
   if (o->object == CTL_KCA_ZONE) {
     const krs_rc_t rc = krs_build_add(o->zone, f->data, f->len);
     if (rc == KRS_E_INTERNAL) return object_no_memory(s);
-    if (rc == KRS_E_LIMIT) {
-      zone_t *const z = s->what[o->need].z;
-      note(N_REFUSED, 1, "%s of feed '%s': %s", z->name, s->feed, krs_build_why(o->zone));
-      z->refused = ctl_get64(o->id);
-      z->refused_gen = T.gen;
-      return object_done(s, CTL_KCA_REFUSED, AFTER_OK);
-    }
+    if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, krs_build_why(o->zone));
     if (rc != KRS_OK) object_wrong(s, object_name(s), krs_build_why(o->zone));
     return;
   }
@@ -1178,6 +1192,9 @@ typedef struct {
   bool *left;
   uint8_t *held;
   struct { size_t n; const char *name; uint8_t holder; } clash[CTL_KCA_SUBS];      /* names of each feed that something else has, and the first of them */
+  size_t odd[CTL_KCA_SUBS];                /* ... that are too long to be the name of a zone here, and the first one of all */
+  char odd_name[DNS_NAME_TEXT_SIZE];
+  bool full, many;                         /* names found no room; one of them is of the manifest that shall come into force */
 } look_t;
 
 static void look_clash(look_t *k, unsigned p, const char *name, uint8_t holder) {
@@ -1201,8 +1218,9 @@ static bool look_fates(look_t *k) {
   return true;
 }
 
-/* The names that nobody has here yet; the first feed that lists one gets it.  false: no memory */
-static bool look_new(look_t *k) {
+/* The names that nobody has here yet; the first feed that lists one gets it.  One that has no room is left out, and nothing is made for it.  false: no memory, or k->many: the feed at the place cand
+ * (NOBODY: none) is to get its manifest only as a whole */
+static bool look_new(look_t *k, unsigned cand) {
   for (unsigned i = 0; i < T.n; i++) {
     const sub_t *const s = &S[T.order[i]];
     repl_cursor_t cur = { 0 };
@@ -1212,10 +1230,20 @@ static bool look_new(look_t *k) {
       char name[DNS_NAME_TEXT_SIZE];
       size_t next;
       if (expand_wire_name_to_buffer(e.name, e.name_len, 0, &next, name, sizeof(name)) <= 0) continue;
+      if (strlen(name) > 255) {            /* (what the configuration allows too: the name of an entry has no room for more) */
+        if (k->odd[T.order[i]]++ == 0 && !k->odd_name[0]) snprintf(k->odd_name, sizeof(k->odd_name), "%s", name);
+        continue;
+      }
       zone_t *z = zone_find(k->view, name);
       if (z && (!z->dead || z->to != NOBODY)) {      /* (to: another feed has listed it before) */
         const unsigned has = z->to != NOBODY ? z->to : z->owner;
         if (has != T.order[i] && has != NOBODY) look_clash(k, T.order[i], z->name, REPLICA_NAME_REPLICA);
+        continue;
+      }
+      if (Z.live - k->go.n + k->add.n >= REPL_SUB_ZONES_MAX) {
+        k->full = true;
+        k->many = T.order[i] == cand;
+        if (k->many) return false;
         continue;
       }
       if (!(z = zone_make(k->view, name, (uint16_t)cur.bucket))) return false;
@@ -1263,6 +1291,8 @@ static void look_done(look_t *k) {
     if (S[p].view != k->view) continue;
     if (k->clash[p].n > S[p].clash) note(N_CLASH, k->clash[p].n, "%s of feed '%s' (view '%s'), which %s has", k->clash[p].name, S[p].feed, k->view, HOLDER[k->clash[p].holder]);
     S[p].clash = k->clash[p].n;
+    if (k->odd[p] > S[p].odd) note(N_REFUSED, k->odd[p], "%s of feed '%s' (view '%s'): the name has more than 255 characters when it is written out", k->odd_name, S[p].feed, k->view);
+    S[p].odd = k->odd[p];
   }
   for (size_t i = 0; i < k->go.n; i++) {
     zone_t *const z = k->go.p[i];
@@ -1302,17 +1332,16 @@ static void sub_match(sub_t *s) {
 }
 
 typedef enum { LOOK_OK = 0, LOOK_LATER, LOOK_NO_MEMORY, LOOK_MANY } look_rc_t;
-/* The zones of a view follow the manifests that are in force, all of them in one snapshot; or nothing has changed */
-static look_rc_t view_look(const char *view) {
+/* The zones of a view follow the manifests that are in force, all of them in one snapshot; or nothing has changed.  cand: the place of the feed whose manifest has just been put there and comes into
+ * force only when all of its zones have room; NOBODY: none */
+static look_rc_t view_look(const char *view, unsigned cand) {
   look_t k = { .view = view };
   look_rc_t rc = LOOK_NO_MEMORY;
   if (!T.ready || atomic_load_explicit(&g_reloading, memory_order_acquire)) return LOOK_LATER;
-  if (look_fates(&k) && look_new(&k)) {
+  if (look_fates(&k) && look_new(&k, cand)) {
     k.left = calloc(k.go.n + 1, sizeof(*k.left));
     k.held = calloc(k.add.n + 1, sizeof(*k.held));
-    if (Z.live - k.go.n + k.add.n > REPL_SUB_ZONES_MAX && k.add.n) {
-      rc = LOOK_MANY;
-    } else if (k.left && k.held) {
+    if (k.left && k.held) {
       for (size_t i = 0; i < k.go.n && xfr_store_replicas_on(); i++) {      /* the disk first: what is published as gone is not back after a crash */
         zone_copy_delete(k.go.p[i]);
         if (dns_mono_ms() - g_worked >= WORK_MS) rest();
@@ -1322,9 +1351,14 @@ static look_rc_t view_look(const char *view) {
                                    .add = (zone_db_entry_t *const *)k.entry.p, .nadd = k.add.n, .held = k.held };
       const int r = c.nlook || c.nadd ? snapshot_apply_replicas(&c) : 0;
       rc = r == 0 ? LOOK_OK : r > 0 ? LOOK_LATER : LOOK_NO_MEMORY;
+      if (rc != LOOK_OK && k.go.n) P.want = true;      /* (what stays has its copy again at once) */
     }
   }
-  if (rc == LOOK_OK) look_done(&k);
+  if (k.many) rc = LOOK_MANY;
+  if (rc == LOOK_OK) {
+    look_done(&k);
+    T.full = T.full || k.full;
+  }
   for (size_t i = 0; i < k.move.n && rc != LOOK_OK; i++) ((zone_t *)k.move.p[i])->to = NOBODY;
   look_free(&k);
   for (unsigned i = 0; rc == LOOK_OK && i < T.n; i++) if (S[T.order[i]].view == view) sub_match(&S[T.order[i]]);
@@ -1341,7 +1375,7 @@ static void sub_apply(sub_t *s, int64_t now) {
   if (!s->cand || now < s->apply_at || (s->applied && now - s->applied < REPL_SUB_TICK_MS)) return;
   repl_manifest_t *const old = s->now;
   s->now = s->cand;
-  const look_rc_t rc = view_look(s->view);
+  const look_rc_t rc = view_look(s->view, (unsigned)(s - S));
   if (rc != LOOK_OK) s->now = old;
   if (rc == LOOK_LATER) s->apply_at = now + REPL_SUB_TICK_MS;
   if (rc == LOOK_NO_MEMORY) {
@@ -1517,7 +1551,8 @@ static void subs_renew(const server_config_t *cfg) {
   T.gen = cfg->generation;
 }
 
-/* The rebuild has let go what the configuration or the database has now, and made a new entry for what came back */
+/* The rebuilds since the last time, one or more, have let go what the configuration or the database has now.  Another entry has its name when a zone { } has come and gone meanwhile: that is held over now, and nothing
+ * that was known of the zone is true of it.  zones_adopt() follows, and takes it as it finds it */
 static void zones_sync(void) {
   bool gone = false;
   for (unsigned p = 0; p <= NOBODY; p++) {
@@ -1527,13 +1562,10 @@ static void zones_sync(void) {
       const zone_db_entry_t *const e = zone_entry(z);
       const uint64_t id = e ? e->id : 0;
       rcu_aux_read_unlock();
-      if (!id) {
-        zone_copy_delete(z);
-        zone_drop(z);
-        gone = true;
-      } else if (id != z->entry) {
-        z->entry = 0;
-      }
+      if (id && id == z->of) continue;
+      zone_copy_delete(z);
+      zone_drop(z);
+      gone = true;
     }
   }
   if (gone) (void)xfr_store_replica_commit();
@@ -1545,15 +1577,18 @@ static void zones_sync(void) {
 static void views_look(int64_t now) {
   if (atomic_load_explicit(&g_replica_recheck, memory_order_relaxed) && atomic_exchange(&g_replica_recheck, false)) T.look = true;
   if (!T.old && now - T.start >= REPL_YOUNG_MS) T.old = T.look = true;
+  if (T.full && Z.live < REPL_SUB_ZONES_MAX) T.look = true;
   if (!T.look || now < T.look_at) return;
   look_rc_t rc = LOOK_OK;
-  for (unsigned i = 0; i < T.n && rc == LOOK_OK; i++) {
+  T.full = false;
+  for (unsigned i = 0; i < T.n; i++) {     /* (what one view has to wait for holds up no other one) */
     bool first = true;
     for (unsigned k = 0; k < i; k++) first = first && S[T.order[k]].view != S[T.order[i]].view;
-    if (first) rc = view_look(S[T.order[i]].view);
+    const look_rc_t one = first ? view_look(S[T.order[i]].view, NOBODY) : LOOK_OK;
+    if (one > rc) rc = one;
   }
-  T.look = rc != LOOK_OK && rc != LOOK_MANY;
-  if (rc == LOOK_OK) T.look_tries = 0;
+  T.look = rc != LOOK_OK;
+  if (rc == LOOK_OK && !T.full) T.look_tries = 0;
   else T.look_at = rc == LOOK_LATER ? now + REPL_SUB_TICK_MS : again(&T.look_tries);
 }
 

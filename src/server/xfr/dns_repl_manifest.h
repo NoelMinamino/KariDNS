@@ -17,7 +17,7 @@
 
 typedef struct repl_manifest_s repl_manifest_t;      /* never changes */
 typedef struct repl_pending_s repl_pending_t;        /* a root, and those of its buckets that have come */
-typedef enum { REPL_OK = 0, REPL_WRONG, REPL_NO_MEMORY } repl_rc_t;      /* WRONG: it is not what its id says, or malformed */
+typedef enum { REPL_OK = 0, REPL_WRONG, REPL_NO_MEMORY, REPL_MANY } repl_rc_t;      /* WRONG: it is not what its id says, or malformed; MANY: more zones than are allowed */
 
 /* The root with this id.  Buckets that `now` (the manifest that is in force) or `older` (a root that this one replaces) has under the same id are taken over; both can be NULL, and stay as
  * they are.  Not REPL_OK: *out is NULL, and why says it */
@@ -26,8 +26,9 @@ void repl_pending_free(repl_pending_t *p);
 const uint8_t *repl_pending_id(const repl_pending_t *p);
 /* The first bucket from `from` on that is missing, and its id; -1: there is none */
 int repl_pending_missing(const repl_pending_t *p, unsigned from, const uint8_t **id);
-/* The octets of a bucket (they are copied).  One that is there already, or that the root does not have, is REPL_WRONG */
-repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t *buf, size_t len, const char **why);
+/* The octets of a bucket (they are copied).  One that is there already, or that the root does not have, is REPL_WRONG.  REPL_MANY, before any memory is taken for it: the manifest would name more
+ * than `most` zones, or all buckets that are held, whatever they belong to, more than twice as many: that is room for every feed with all of its zones changed at once */
+repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t *buf, size_t len, uint64_t most, const char **why);
 /* The manifest, when no bucket is missing; p is gone then.  NULL: some are missing, and p stays */
 repl_manifest_t *repl_pending_done(repl_pending_t *p);
 

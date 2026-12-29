@@ -9190,7 +9190,7 @@ static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
     zone_x_t *x = zone_x_need(entry);
     if (!x) return;
     const zone_config_t *base = rx_base_of(entry, cfg);
-    if (entry->source == ZONE_SRC_REPLICA && !base && atomic_load_explicit(&x->rxcfg, memory_order_relaxed)) {      /* (its `replicate` is gone: it has the settings that it had.  From a stored copy: what came with the zone) */
+    if (entry->source == ZONE_SRC_REPLICA && !base && atomic_load_explicit(&x->rxcfg, memory_order_relaxed)) {      /* (its `replicate` is gone: it has the settings that it had) */
         x->rx_base = NULL;
         x->rx_gen = cfg->generation;
         return;
@@ -9199,7 +9199,14 @@ static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
     char note[160];                  /* (0.7 B2: the note is kept in a block of its own, and only when there is one) */
     note[0] = '\0';
     if (x->rx_sh && !(base && zext(base)->primary_settings_off)) {
-        nc = zone_config_with_received_in_view(entry->domain, zone_vname(entry), base, &x->rx_sh->ext, cfg, note, sizeof(note));
+        zone_ext_t rx = x->rx_sh->ext;                       /* (read only: what it points to belongs to rx_sh) */
+        static char none[] = "none", *const nobody[] = { none };
+        if (entry->source == ZONE_SRC_REPLICA && !base) {    /* a stored copy whose `replicate` is gone, or one that went while the first version was installed: nobody knows what its allow-transfer said, so nobody may transfer the zone */
+            rx.allow_transfer = (char **)(uintptr_t)nobody;
+            rx.allow_transfer_count = 1;
+            rx.tsig_keys_count = 0;
+        }
+        nc = zone_config_with_received_in_view(entry->domain, zone_vname(entry), base, &rx, cfg, note, sizeof(note));
         if (!nc && entry->source == ZONE_SRC_REPLICA) return;    /* (never without them: who may transfer the zone is in them.  Tried again by the next tick; a first install fails, dns_repl_sub.c) */
         if (!nc) syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the settings received from the primary; they are not in force", entry->domain);
     }
@@ -9471,6 +9478,12 @@ static bool snapshot_views_reusable(zone_db_snapshot_t *old_snap, server_config_
     return true;
 }
 
+/* The settings of a replica can be those of a zone { } that is gone.  Its allow-query holds in a configuration that has no such statement too, so the query path has to look at them: said before the snapshot is published */
+static void replica_acl_note(server_config_t *cfg, const zone_db_entry_t *e) {
+    const zone_ext_t *const x = zext(atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire));
+    if (x->acl.query || x->acl.query_on) atomic_store_explicit(&cfg->acl_query_active, true, memory_order_relaxed);
+}
+
 /* The view as a copy of the old view (view_reusable() holds): the directory is shared with the old snapshot (O(1): nothing is copied or
  * hashed), the match-clients come from the new configuration.  The ixfr-history depth follows the new configuration: for the zone { }
  * blocks always (cheap), for every entry when options { ixfr-history } changed.  false: out of memory (free_zone_db_snapshot()
@@ -9485,6 +9498,14 @@ static bool view_copy_from_old(zone_db_snapshot_t *snap, view_snapshot_t *vs, co
     vs->dir = ov->dir;
     burst_yield_t by = BURST_YIELD_INIT;
     rcu_aux_read_lock();       /* B7a: a DB zone's settings block can be replaced (and freed after a grace period) meanwhile */
+    if (ov->dir->replicas) {   /* (0.8 B3: as replicas_carry() does for them) */
+        zdir_iter_t it;
+        zdir_iter_init(&it, vs);
+        for (zdir_elem_t *el; (el = zdir_iter_next(&it));) {
+            burst_yield(&by);
+            if (entry_is_replica(zdir_entry(el))) replica_acl_note(cfg, zdir_entry(el));
+        }
+    }
     for (zone_config_t *z = v->zones; z; z = z->next) {                 /* as the full rebuild sets it for a reused entry */
         zone_db_entry_t *e = find_zone_exact_in_view(vs, z->domain);
         if (e) ixfr_history_set_depth(e, ixfr_history_effective(cfg, z));
@@ -9669,12 +9690,6 @@ static zone_db_entry_t *static_entry_to_keep(const zone_config_t *z, zdir_elem_t
     zone_db_entry_t *old = zdir_entry(old_el);
     if (!old || !view_owns_elem(old_el)) return NULL;         /* (it was a zone shared from another view (zone { in-view }): this one is new) */
     return old->kind == zone_kind_from_type(z->type) && !old->is_catalog_member && old->source != ZONE_SRC_DB && old->source != ZONE_SRC_REPLICA ? old : NULL;
-}
-
-/* The settings of a replica can be those of a zone { } that is gone.  Its allow-query holds in a configuration that has no such statement too, so the query path has to look at them: said before the snapshot is published */
-static void replica_acl_note(server_config_t *cfg, const zone_db_entry_t *e) {
-    const zone_ext_t *const x = zext(atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire));
-    if (x->acl.query || x->acl.query_on) atomic_store_explicit(&cfg->acl_query_active, true, memory_order_relaxed);
 }
 
 /* 0.8 B3: the replicas of the old view go into the new directory (a rebuild), in which the zones of the configuration and the members of catalogs are already: they stay, except those whose name the

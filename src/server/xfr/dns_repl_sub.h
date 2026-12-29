@@ -23,8 +23,8 @@ struct zone_db_entry_s;
 #define REPL_SUB_AGAIN_MAX_MS 60000        /* ... and this at most */
 #define REPL_SUB_SAY_MS 60000              /* a line of the log of one kind is written this often at most */
 #define REPL_SUB_PASS_MS 60000             /* the stored copies are looked at this often */
-#endif
 #define REPL_SUB_ZONES_MAX 1000000         /* of the server */
+#endif
 
 /* Before the sandbox: how many CPUs there are for the rests */
 void repl_sub_prepare(void);

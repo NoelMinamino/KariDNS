@@ -24,6 +24,8 @@ struct repl_pending_s {
   repl_manifest_t m;                       /* what has come */
 };
 
+static uint64_t g_named;                   /* the entries of all buckets */
+
 #ifdef KARIDNS_UNIT_TEST
 int repl_test_fail_alloc;                  /* the n-th allocation from now fails */
 static void *t_malloc(size_t n) { return repl_test_fail_alloc > 0 && --repl_test_fail_alloc == 0 ? NULL : malloc(n); }
@@ -35,7 +37,9 @@ static bucket_t *bucket_ref(bucket_t *b) {
   return b;
 }
 static void bucket_unref(bucket_t *b) {
-  if (b && --b->refs == 0) free(b);
+  if (!b || --b->refs) return;
+  g_named -= b->n;
+  free(b);
 }
 
 static repl_rc_t no_memory(const char **why) {
@@ -60,6 +64,7 @@ static bucket_t *bucket_new(const krm_bucket_t *open, const uint8_t *buf, size_t
   memcpy(b->id, id, KRM_ID_LEN);
   memcpy(b->buf, buf, len);
   for (uint32_t i = 0; krm_bucket_next(&it, &e); i++) b->at[i] = (uint32_t)(e.name - buf);
+  g_named += b->n;
   return b;
 }
 
@@ -91,6 +96,7 @@ repl_rc_t repl_pending_new(const uint8_t id[KRM_ID_LEN], const uint8_t *root, si
     if (!krm_root_has(&p->root, i)) continue;
     bucket_t *const b = same(now, i, p->root.id[i]);
     p->m.b[i] = bucket_ref(b ? b : older ? same(&older->m, i, p->root.id[i]) : NULL);
+    p->m.count += p->m.b[i] ? p->m.b[i]->n : 0;
   }
   *out = p;
   return REPL_OK;
@@ -113,7 +119,7 @@ int repl_pending_missing(const repl_pending_t *p, unsigned from, const uint8_t *
   return -1;
 }
 
-repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t *buf, size_t len, const char **why) {
+repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t *buf, size_t len, uint64_t most, const char **why) {
   uint8_t is[KRM_ID_LEN];
   krm_bucket_t open;
   if (bucket >= KRM_BUCKETS || !krm_root_has(&p->root, bucket) || p->m.b[bucket]) {
@@ -126,8 +132,14 @@ repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t 
     return REPL_WRONG;
   }
   if (!krm_bucket_open(&open, bucket, buf, len, why)) return REPL_WRONG;
+  if (p->m.count + open.left > most || g_named + open.left > 2 * most) {
+    *why = "too many zones";
+    return REPL_MANY;
+  }
   p->m.b[bucket] = bucket_new(&open, buf, len, is);
-  return p->m.b[bucket] ? REPL_OK : no_memory(why);
+  if (!p->m.b[bucket]) return no_memory(why);
+  p->m.count += open.left;
+  return REPL_OK;
 }
 
 repl_manifest_t *repl_pending_done(repl_pending_t *p) {
@@ -136,7 +148,6 @@ repl_manifest_t *repl_pending_done(repl_pending_t *p) {
   repl_manifest_t *const m = malloc(sizeof(*m));
   if (!m) return NULL;                     /* (tried again: nothing is lost) */
   *m = p->m;
-  for (unsigned i = 0; i < KRM_BUCKETS; i++) m->count += m->b[i] ? m->b[i]->n : 0;
   free(p);
   return m;
 }

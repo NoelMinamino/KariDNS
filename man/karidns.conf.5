@@ -2397,7 +2397,9 @@ then the zone of the feed stays. (A secondary zone of the database makes its
 first transfer only when it has the name, so it does not answer in between.) A
 member of a catalog zone, or a zone of another feed, keeps a name that it had
 first. What is not taken for that reason is in the log
-(\fBctrl.feed.refused\fR), and comes when the name is free.
+(\fBctrl.feed.refused\fR), and comes when the name is free. A zone whose name
+has more than 255 characters when it is written out (an octet that is no letter,
+digit or hyphen can take four, as in \fB\e001\fR) is not taken either.
 .PP
 \fBWhen a zone goes.\fR Only when the feed says so: a whole list of its zones
 has come, every part of it has the right hash, and the zone is not in it. There
@@ -2410,7 +2412,10 @@ more, not a transfer that breaks off, not a restart of anything. Then a zone
 stays until it \fBexpires\fR, which is the time in its SOA after the upstream
 has last said that this version is the present one; it says so twice a
 minute. All upstreams of a feed have to give the same zones: when the next one
-is used, its list holds.
+is used, its list holds. A zone that is to go from one feed into another has to
+be in both for a minute: taken out of the one and put into the other by one
+reload, it is missing here for a moment, because the lists come one after the
+other.
 .PP
 \fBA \fBzone\fB block that goes, and a \fBreplicate\fB that goes,\fR while the
 view still takes a feed: the zones are \fBheld over\fR. They answer as before,
@@ -2421,7 +2426,9 @@ s. If one of them cannot be reached, for example because its address is wrong,
 the zone stays until it expires. \fBkarictl zonestatus\fR says that a zone is
 held over, and since when. To end it at once: take the \fBreplicate\fR that
 cannot be reached out of the configuration. A zone that was a \fBzone\fR block
-is also gone after a restart.
+is also gone after a restart. One whose \fBreplicate\fR is gone is still there
+after a restart, but nobody may transfer it from this server then, because what
+that statement said about it is not kept.
 .PP
 \fBA restart\fR needs no upstream: the zone store has a copy of each zone, and
 they all answer before the first query is taken. Without a store (\fBzone\-store
