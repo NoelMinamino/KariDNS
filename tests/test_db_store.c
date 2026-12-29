@@ -39,6 +39,7 @@
 #include <stdbool.h>
 #include <syslog.h>
 #include <sys/types.h>
+#include <malloc_np.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -4278,7 +4279,14 @@ static uint32_t g_hot_xzid;
 static _Atomic int g_hot_nseen;
 static int g_hot_delay_us;
 static _Atomic int g_hot_limit_at;                       /* the number of zones after which the hook puts the memory-limit on (0: never) */
+extern bool db_store_test_att_arena(unsigned arena);
+static _Atomic int g_hot_ownar;                          /* the zones that a thread of the list made in an arena that no attach thread has */
 static void hot_order_hook(uint32_t zid) {
+#if defined(__FreeBSD__)
+    unsigned ar = 0;
+    size_t arl = sizeof(ar);
+    if (mallctl("thread.arena", &ar, &arl, NULL, 0) == 0 && !db_store_test_att_arena(ar)) atomic_fetch_add(&g_hot_ownar, 1);
+#endif
     int i = atomic_fetch_add(&g_hot_nseen, 1);
     if (i < 8192) g_hot_seen[i] = zid;
     if (atomic_load(&g_hot_limit_at) && i + 1 == atomic_load(&g_hot_limit_at)) dbreg_cache_set_limit(1);      /* (every zone is above the high mark of a limit of one byte) */
@@ -4422,6 +4430,7 @@ static int run_hot(const char *dir, int phase) {
         printf("  hot: state %llu, attached %llu, skipped %llu of %zu zones by %llu thread(s), %llu zones a second, in memory %zu\n", (unsigned long long)c.hot_state, (unsigned long long)c.hot_attached,
                (unsigned long long)c.hot_skipped, nwant, (unsigned long long)c.hot_threads, (unsigned long long)c.hot_per_s, dbdir()->attach_count());
         const int nseen = atomic_load(&g_hot_nseen);
+        CHECK_MSG(atomic_load(&g_hot_ownar) == 0, "%d of %d zones were made in an arena of the list's own (0.8: their memory is not used again after them)", atomic_load(&g_hot_ownar), nseen);
         /* the batches were taken in the order of the list: the j-th batch that was seen first is the j-th, give or take the threads that took one and were not scheduled yet */
         {
             bool first_ok = true;

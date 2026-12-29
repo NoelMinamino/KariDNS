@@ -8095,7 +8095,13 @@ in during a 60 s hold, \fBtests/run_db_memlimit_reader_test.sh\fR);
 \fBlong_reader=1\fR in the \fBcache:\fR line of \fBkarictl dbstatus\fR shows
 such a reader (sampled every second); the cache manager does not count them and
 does not take zones out or leave a batch's zones out for them, and a version a
-stalled outbound zone transfer pins is counted the same way.
+stalled outbound zone transfer pins is counted the same way. \fBThe resident
+size of the Backend is more than that\fR (the fixed part apart): on FreeBSD it
+also counts memory that was given back and that the kernel has not taken yet,
+because nobody needed it (\fBmadvise(2)\fR, \fBMADV_FREE\fR), and it counts the
+pages of the files of the zone store that were read (about 0.2 KB for each zone
+of the store, also in \fBcopy\fR mode); the kernel takes both when memory is
+short.
 .IP \(bu 2
 \fBOver the hard line: room on demand.\fR The 110% line that keeps the overshoot
 bounded (above) never turns a query away. A query for a zone that is out of
