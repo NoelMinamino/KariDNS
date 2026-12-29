@@ -3510,8 +3510,8 @@ static int bad_image_hook(uint32_t zid, void *ud) {
 /* 0.7: the store was full (zones were kept without an image) and room is back (the tick, no lock of the store held): the ingest thread's scan of the wanted bodies starts again, as when
  * the reconcile finds bodies it wants; without it those zones waited for a reload, or for a query each */
 static void room_again_hook(void *ud) {
-  (void)ud;
-  db_recon_want();
+  if (ud) db_recon_want();
+  xfr_store_room_again();
 }
 
 /* (the control thread, outside any section of its own: the attach table it reads is freed once no section can see it, as in zdetail_fn()) */
@@ -5871,7 +5871,8 @@ static store_t *core_start(const server_config_t *cfg, const char **made_out, bo
   }
   o.validate = zone_image_validate;
   o.bad_image = bad_image_hook;                             /* a zone whose image the scrub or the cleaner found damaged is taken out of memory */
-  if (dbz) o.room_again = room_again_hook;                  /* the store has room again: the zones it kept without an image are fetched again */
+  o.room_again = room_again_hook;                           /* the store has room again: the zones it kept without an image are fetched again */
+  o.room_again_ctx = dbz ? &G : NULL;
   o.create = true;
   o.log = store_log_cb;
 #ifdef KARIDNS_TEST_EVICT
@@ -5997,8 +5998,7 @@ void db_store_bulk_early_cancel(void) {
   (void)store_bulk_end(st, STORE_BULK_END_WAIT);
 }
 
-bool db_store_start(const server_config_t *cfg) {
-  if (!cfg) return true;
+static bool store_start(const server_config_t *cfg) {
   atomic_store_explicit(&g_sec_came, 0, memory_order_release);
   g_scan_out = 0;                                            /* (no ingest thread yet) */
   if (g_dir.dirfd < 0) {                                     /* (no store: the secondaries made restore-pending by the initial load run without a restore) */
@@ -6011,7 +6011,7 @@ bool db_store_start(const server_config_t *cfg) {
   if (refused) return false;
   if (st && cfg->database.enabled && !xfr_store_active()) xfr_store_undo_kept(st);      /* (no restore thread looks at them) */
   {                                                          /* (0.7: secondaries whose copies this store keeps: a first fill keeps its journal, db_recon_begin()) */
-    bool sec = false;
+    bool sec = xfr_store_active() && cfg_has_replicate(cfg);
     for (const view_config_t *v = cfg->views; v && !sec && xfr_store_active(); v = v->next)
       for (const zone_config_t *z = v->zones; z && !sec; z = z->next) sec = zone_kind_from_type(z->type) == ZONE_KIND_SECONDARY;
     atomic_store_explicit(&G.nondb_writers, sec, memory_order_relaxed);
@@ -6161,6 +6161,13 @@ bool db_store_start(const server_config_t *cfg) {
     syslog(LOG_NOTICE, "[Store] the zone store was created%s in %s%s: directory mode %04o (the user the server runs as), %s mode; it is the directory of the database zones: it keeps the zone images, and a zone that is not in memory costs no heap (about as much disk as the zones take in memory; it can be deleted while the server is stopped); `store none;` in the database block turns it off", made, dpath ? dpath : "?",
            dflt ? " (the default directory)" : "", dmode, ss.mode == STORE_MODE_MAP ? "map" : "copy");
   }
+  return true;
+}
+
+bool db_store_start(const server_config_t *cfg) {
+  if (!cfg) return true;
+  if (!store_start(cfg)) return false;
+  xfr_store_replicas_start(cfg);                             /* 0.8 B3: now it is known which names the database has */
   return true;
 }
 

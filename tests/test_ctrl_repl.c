@@ -958,8 +958,17 @@ static void plans(void) {
     want(41, 1);
     plan_call(0, 0, "one");
     CHECK(asked() == CTL_KCR_WANT && R->b.j->len == a.n + 96u && W.zone[3] == '0' && W.zone[4] == '4' && W.zone[5] == '0');
-    end(CTL_KCR_NOT_THERE, 0, 0, 0);
-    turn();
+    /* it cannot be read now: that is not the end of the plan.  Another peer that waits for the same batch can have another plan: it asks again */
+    g_plan_len = 0;
+    want(40, 1);
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    plan_call(1, 1, "one");
+    end(CTL_KCR_FAILED, 0, 0, 0);
+    CHECK(asked() == CTL_KCR_WANT && !A[0].done && W.zone[4] == '4' && W.zone[5] == '1' && status(1) == CTL_ST_BUSY);
+    serve(41, 1, 1000);
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == nm(41).n + 48u);
     g_plan_len = 0;
     want(1, 1);
     want(40, 1);
@@ -971,7 +980,7 @@ static void plans(void) {
         end(CTL_KCR_NOT_THERE, 0, 0, 0);
         n++;
     }
-    CHECK(n == 16 && status(0) == CTL_ST_OK);    /* 1, 41 and fourteen more */
+    CHECK(n == 19 && status(0) == CTL_ST_OK && A[0].len == 0);      /* 1, 41 and fourteen more; 40; the last two.  Only then nothing of the plan is there */
     /* one at a time for a peer; two peers with the same plan wait for one batch; eight wait at most */
     for (unsigned i = 0; i < 10; i++) snprintf(P->peer[i].name, sizeof(P->peer[i].name), "p%u", i);
     static uint8_t f[CTL_KCR_MAX];
@@ -1003,7 +1012,7 @@ static void plans(void) {
     CHECK(status(3) == CTL_ST_BUSY);
     data(3, 10);                                 /* (it was under way) */
     end(CTL_KCR_FAILED, 0, 0, 0);
-    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '4' && files() == 2);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '4' && files() == 3);
     /* one that nobody waits for before it was begun; the feed goes in the middle */
     P->rpc.call[5].s = NULL;
     end(CTL_KCR_NOT_THERE, 0, 0, 0);
@@ -1234,6 +1243,99 @@ static void trouble(void) {
     CHECK(strcmp(t, "a\\046\\001-._9.") == 0);
 }
 
+/* REPL_BUCKETS for the ids at g_plan; the n-th entry of the answer: its length, and where it is */
+static void buckets_call(unsigned c, unsigned peer, const char *f, size_t len) {
+    req(f);
+    with(CTL_T_BUCKETS, g_plan, len);
+    call(c, peer, CTL_OP_REPL_BUCKETS);
+}
+static uint32_t entry(unsigned c, unsigned k, const uint8_t **p) {
+    size_t n, at = 0;
+    const uint8_t *const a = got(c, CTL_T_BUCKETS, &n);
+    CHECK(a);
+    for (;; k--) {
+        if (at == n) return UINT32_MAX;          /* there is none */
+        CHECK(n - at >= 4 && ctl_get32(a + at) <= n - at - 4);
+        *p = a + at + 4;
+        if (!k) return ctl_get32(a + at);
+        at += 4 + ctl_get32(a + at);
+    }
+}
+static unsigned ids(unsigned no, unsigned most) {      /* the first buckets of the feed */
+    unsigned n = 0;
+    for (unsigned k = 0; k < KRM_BUCKETS && n < most; k++) if (krm_root_has(R->feed[no].work, k)) memcpy(g_plan + 48 * n++, R->feed[no].work->id[k], 48);
+    return n;
+}
+static void many_buckets(void) {
+    uint8_t id[48];
+    const uint8_t *p;
+    two_feeds();
+    zone(1, 30, 1, 5);                           /* only in the second one, which p1 does not have */
+    complete(1);
+    /* no list, one that is too long, and octets behind the last id; a feed that the peer does not have */
+    req("one");
+    call(0, 0, CTL_OP_REPL_BUCKETS);
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    for (unsigned k = 0; k < 129; k++) memset(g_plan + 48 * k, (int)k, 48);
+    static const size_t BAD[] = { 0, 1, 47, 49, 129 * 48 };
+    for (unsigned i = 0; i < 5; i++) {
+        buckets_call(0, 0, "one", BAD[i]);
+        CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    }
+    memcpy(g_plan + 127 * 48, g_plan + 48, 48);  /* one of them twice */
+    buckets_call(0, 0, "one", 128 * 48);
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    buckets_call(1, 1, "two", 48);
+    buckets_call(2, 2, "one", 48);
+    CHECK(status(1) == CTL_ST_NOT_FOUND && status(2) == CTL_ST_NOT_FOUND);
+    /* what is there, in the order of the question; an id that nobody has, and a bucket of another feed that the peer may not have: the same answer */
+    const unsigned n = ids(1, 64);
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t l;
+        int rc;
+        if (feed_bucket(&R->feed[0], g_plan + 48 * k, &l, &rc)) continue;
+        memcpy(id, g_plan + 48 * k, 48);
+        k = n;
+    }
+    const unsigned m = ids(0, 64);
+    CHECK(m > 5);
+    memcpy(g_plan + 48, id, 48);
+    memset(g_plan + 96, 7, 48);
+    buckets_call(1, 1, "one", m * 48);
+    turn();
+    CHECK(status(1) == CTL_ST_OK);
+    for (unsigned k = 0; k < m; k++) {
+        const uint32_t l = entry(1, k, &p);
+        CHECK(k == 1 || k == 2 ? l == 0 : l > 0 && krm_bucket_id(p, l, id) && memcmp(id, g_plan + 48 * k, 48) == 0);
+    }
+    CHECK(entry(1, m, &p) == UINT32_MAX);
+    /* a peer has two at a time, and one is answered in a turn; one that nobody waits for any more */
+    (void)ids(0, 64);
+    for (unsigned c = 0; c < 4; c++) buckets_call(c, c == 3 ? 0 : 1, "one", 48);
+    CHECK(!A[0].done && !A[1].done && status(2) == CTL_ST_BUSY && !A[3].done);
+    (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+    CHECK(status(0) == CTL_ST_OK && !A[1].done && !A[3].done);
+    P->rpc.call[1].answered = true;
+    (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+    CHECK(status(1) == CTL_ST_TIMEOUT && status(3) == CTL_ST_OK);
+    /* the feed goes meanwhile; there is no memory; the end comes with one that waits */
+    buckets_call(0, 1, "one", 48);
+    feed(0, "one", 0, 1);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    turn();
+    CHECK(status(0) == CTL_ST_NOT_FOUND);
+    zone(0, 3, 1, 1003);                         /* (a feed with other peers is another feed; this one has its list again) */
+    complete(0);
+    (void)ids(0, 1);
+    t_no_memory = 1;
+    buckets_call(0, 0, "one", 48);
+    CHECK(status(0) == CTL_ST_BUSY && t_no_memory == 0);
+    buckets_call(0, 0, "one", 48);
+    CHECK(!A[0].done);
+    stop();
+}
+
 /* A feed with so many zones that its buckets are in files: they are counted in the spool, batches go for them, and they go with the feed */
 static void many(void) {
     size_t n;
@@ -1280,15 +1382,36 @@ static void many(void) {
     CHECK(status(0) == CTL_ST_OK && A[0].len == 0 && turns > 2);
     turn();
     CHECK(status(1) == CTL_ST_OK && A[1].len == 0);
+    /* buckets from files: as many as there is room for, and never more than that in a turn */
+    const uint8_t *p;
+    unsigned nb = ids(0, 128), have = 0;
+    uint8_t id[48];
+    CHECK(nb == 128);
+    g_opens = 0;
+    buckets_call(1, 1, "one", 128 * 48);
+    CHECK(!A[1].done && g_opens == 0);
+    (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+    CHECK(status(1) == CTL_ST_OK && A[1].len <= CTL_RPC_REQ_MAX - CTL_ENV_LEN && g_opens <= 130);
+    for (uint32_t l; (l = entry(1, have, &p)) != UINT32_MAX; have++) CHECK(krm_bucket_id(p, l, id) && memcmp(id, g_plan + 48 * have, 48) == 0);
+    CHECK(have > 20 && (have == 128 || A[1].len > CTL_RPC_REQ_MAX - 5000));
+    R->feed[0].cached = 0;
+    t_no_open = 1;                               /* no descriptor for a moment: later */
+    buckets_call(1, 1, "one", 128 * 48);
+    turn();
+    CHECK(status(1) == CTL_ST_BUSY && t_no_open == 0);
     zone(0, 4003, 1, 1000 + 4003);
     turn();
     R->feed[0].cached = 0;
     t_no_open = 1;
     complete(0);
     CHECK(R->feed[0].making && t_no_open == 0);
+    (void)ids(0, 1);
+    buckets_call(1, 1, "one", 48);
+    g_plan_len = 0;
+    for (unsigned i = 0; i < 500; i++) want(7000 + i, 1);
     plan_call(0, 0, "one");
     turn();
-    CHECK(R->feed[0].making && !A[0].done);
+    CHECK(R->feed[0].making && !A[0].done && status(1) == CTL_ST_BUSY);
     g_mono += REPL_AGAIN;
     turn();
     CHECK(!R->feed[0].making && status(0) == CTL_ST_OK && A[0].len == 0);
@@ -1512,6 +1635,7 @@ int main(void) {
     RUN(spool);
     RUN(places);
     RUN(trouble);
+    RUN(many_buckets);
     RUN(many);
     RUN(too_many);
     RUN(wrong);

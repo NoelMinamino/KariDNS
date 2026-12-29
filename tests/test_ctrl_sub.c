@@ -1,0 +1,2171 @@
+/*
+ * test_ctrl_sub.c - the zones that a server takes from the feeds of others, in `karidns-ctrl serve` (src/ctrld/ctrl_sub.c, ctrl_up.c, ctrl_obj.c): between upstreams that are the real other side
+ * (src/ctrld/ctrl_repl.c), or hostile, and a stand-in for the server, with a clock that the test moves.  See ctrl_sub_world.h.
+ */
+#include "ctl_fake_pq.h"
+#include "ctl_test.h"
+
+static int t_no_memory;                          /* the n-th allocation from now fails (0: none) */
+static unsigned t_allocations;
+static bool t_none(void) { t_allocations++; return t_no_memory > 0 && --t_no_memory == 0; }
+static void *t_malloc(size_t n) { return t_none() ? NULL : malloc(n); }
+static void *t_calloc(size_t k, size_t n) { return t_none() ? NULL : calloc(k, n); }
+static void *t_realloc(void *p, size_t n) { return t_none() ? NULL : realloc(p, n); }
+#define malloc t_malloc
+#define calloc t_calloc
+#define realloc t_realloc
+#include "../src/ctrld/ctrl_sub.c"
+#undef malloc
+#undef calloc
+#undef realloc
+
+#include "ctrl_sub_world.h"
+
+static const int ONE[] = { 0, -1 }, TWO[] = { 0, 1, -1 }, THREE[] = { 0, 1, 2, -1 };
+
+/* the usual begin: n upstreams that run and have the same feed, and a server that takes it from all of them */
+static bsub_t *simple(unsigned n, unsigned zones, size_t size) {
+    world(n);
+    for (unsigned i = 0; i < n; i++) {
+        u_feed(&U[i], 0, "all", zones, size);
+        u_start(&U[i]);
+    }
+    bsub_t *const x = b_take(0, "all", n == 1 ? ONE : n == 2 ? TWO : THREE);
+    b_begin();
+    return x;
+}
+static uint64_t since(uint64_t t) { return g_now.mono - t; }
+/* until this is so, at most so many seconds */
+#define UNTIL(cond, s) do { const uint64_t end_ = g_now.mono + (s) * CTL_SEC; while (!(cond) && g_now.mono < end_ && r_goes_on()) run(10 * CTL_MSEC); if (!(cond)) dump(); CHECK(cond); } while (0)
+
+/* === one upstream ==================================================================================================================================== */
+
+/* everything comes, and what changes follows at once; FRESH comes twice a minute */
+static void one_feed(void) {
+    bsub_t *const x = simple(1, 300, 700);
+    const uint64_t t0 = g_now.mono;
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    printf("    300 zones: %.2f s, %u buckets, %llu objects\n", (double)since(t0) / 1e6, x->buckets, (unsigned long long)U[0].gets);
+    CHECK(x->roots == 1 && x->not_there == 0 && x->broke == 0 && x->link_state == 1 && x->link_up == 0);
+    run(CTL_SEC);
+    const unsigned fresh = x->fresh;
+    run(120 * CTL_SEC);
+    CHECK(x->fresh >= fresh + 3 && x->fresh <= fresh + 5 && memcmp(x->fresh_id, x->id, 48) == 0 && x->roots == 1);
+    /* a change, a new zone, and one that goes */
+    const uint64_t t1 = g_now.mono, gets = U[0].gets;
+    u_set(&U[0], 0, 7, 2, 90000);
+    u_set(&U[0], 0, 1000, 1, 5);
+    u_set(&U[0], 0, 9, 0, 0);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->roots == 2 && x->deleted == 1);
+    printf("    3 changes: %.3f s, %llu objects\n", (double)since(t1) / 1e6, (unsigned long long)(U[0].gets - gets));
+    CHECK(U[0].gets - gets <= 1 + 3 + 1 && x->broke == 0 && x->not_there == 0);
+    CHECK(r_goes_on());
+    world_end();
+}
+
+/* an empty feed; one without a whole set; a zone of one octet */
+static void small_feeds(void) {
+    world(1);
+    u_feed(&U[0], 0, "all", 0, 0);
+    U[0].f[0].incomplete = true;
+    u_start(&U[0]);
+    bsub_t *const x = b_take(0, "all", ONE);
+    b_begin();
+    run(20 * CTL_SEC);
+    CHECK(!x->have && x->roots == 0 && x->fresh == 0);
+    run(20 * CTL_SEC);                           /* (the answer comes after WAIT) */
+    CHECK(x->link_state == 0 && strstr(x->link_text, "no whole manifest"));
+    U[0].f[0].incomplete = false;
+    U[0].f[0].dirty = true;
+    u_told(&U[0]);
+    UNTIL(x->have, 2);
+    CHECK(x->roots == 1 && x->link_state == 1 && x->buckets == 0);
+    u_set(&U[0], 0, 3, 1, 1);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 2 * CTL_SEC) && x->held[3]);
+    /* one that nobody there can read is left out, and the others come; it comes when it can be read */
+    u_set(&U[0], 0, 4, 1, 100);
+    U[0].f[0].z[4].bad = true;
+    u_set(&U[0], 0, 5, 1, 100);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 2 * CTL_SEC));
+    UNTIL(x->not_there > 0, 2);
+    CHECK(!x->held[4] && x->held[5]);
+    U[0].f[0].z[4].bad = false;
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->held[4]);
+    world_end();
+}
+
+/* 2,000 zones, and one that is a batch of its own.  What is held here stays small, whatever the size */
+static void large(void) {
+    world(1);
+    u_feed(&U[0], 0, "all", 1999, 300);
+    wz_set(&U[0].f[0].z[1999], 1999, 1, 20u << 20);
+    u_start(&U[0]);
+    g_delay = 5000;
+    bsub_t *const x = b_take(0, "all", ONE);
+    b_begin();
+    const uint64_t t0 = g_now.mono;
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC));
+    printf("    2,000 zones and 20 MiB, round trip 10 ms: %.1f s, %llu objects, %llu requests\n", (double)since(t0) / 1e6, (unsigned long long)U[0].gets, (unsigned long long)U[0].rpcs);
+    CHECK(x->broke == 0 && x->not_there == 0 && U[0].rpcs < 20);
+    world_end();
+}
+
+static void lossy(void) {
+    for (unsigned loss = 20; loss <= 150; loss += 65) {
+        bsub_t *const x = simple(1, 200, 3000);
+        g_loss = loss;
+        g_delay = 20000;
+        const uint64_t t0 = g_now.mono;
+        CHECK(until_same(x, &U[0], 0, 300 * CTL_SEC));
+        printf("    %u of 1,000 datagrams lost: %.1f s\n", loss, (double)since(t0) / 1e6);
+        for (unsigned v = 2; v < 6; v++) {
+            for (unsigned i = 0; i < 20; i++) u_set(&U[0], 0, (unsigned)(t_rand() % 200), v, (size_t)(t_rand() % 20000));
+            u_told(&U[0]);
+            CHECK(until_same(x, &U[0], 0, 300 * CTL_SEC));
+        }
+        world_end();
+    }
+    /* The content of a manifest is here, and the word that this was all was lost: it is waited for, because the upstream keeps the place of one that is let go of.  (The size grows by 48
+     * octets each time, so that the end comes in a packet of its own now and then) */
+    bsub_t *const x = simple(1, 200, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    g_loss = 100;
+    for (unsigned i = 200; i < 500; i++) {
+        u_set(&U[0], 0, i, 1, 100);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    }
+    CHECK(U[0].let_go == 0 || U[0].r->handshakes > 1);
+    printf("    %llu manifests and buckets, %llu let go of too early, %llu sessions\n", (unsigned long long)(U[0].gets), (unsigned long long)U[0].let_go, (unsigned long long)U[0].r->handshakes);
+    world_end();
+}
+
+/* === what breaks ====================================================================================================================================================== */
+
+/* Whatever ends, and whenever: nothing is lost, and what was there stays.  `what`: 0 the upstream, 1 this process, 2 the way for a while */
+static void breaks_at(unsigned rounds, int what) {
+    bsub_t *const x = simple(1, 60, 30000);
+    bool held[W_ZONES];
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    for (unsigned i = 0; i < 40; i++) u_set(&U[0], 0, i, 2, 30000);
+    u_set(&U[0], 0, 59, 2, 700000);
+    u_told(&U[0]);
+    for (unsigned i = 0; i < rounds && !same(x, &U[0], 0); i++) run(2 * CTL_MSEC);
+    memcpy(held, x->held, sizeof(held));
+    if (what == 0) {
+        u_stop(&U[0]);
+        run((t_rand() % 40) * CTL_SEC);
+        u_start(&U[0]);
+    } else if (what == 1) {
+        r_stop();
+        run(CTL_SEC);
+        r_start();
+        m_socket(&U[0], true);
+        b_begin();
+    } else {
+        U[0].cut = true;
+        run((1 + t_rand() % 80) * CTL_SEC);
+        U[0].cut = false;
+    }
+    for (unsigned i = 0; i < W_ZONES; i++) CHECK(x->held[i] == held[i] || !held[i]);
+    CHECK(until_same(x, &U[0], 0, 120 * CTL_SEC));
+    CHECK(x->deleted == 0);
+    world_end();
+}
+static void breaks(void) { for (int what = 0; what < 3; what++) for (unsigned r = 0; r < 100; r += 7) breaks_at(r, what); }
+
+/* A transfer that breaks off goes on where it was, over a session that ends: a large zone is not fetched twice, and the server gets it in one piece */
+static void goes_on(void) {
+    bsub_t *const x = simple(1, 1, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    g_delay = 5000;
+    u_set(&U[0], 0, 0, 2, 40u << 20);
+    u_told(&U[0]);
+    const uint64_t before = U[0].gets;
+    UNTIL(x->token && x->object == CTL_KCA_ZONE && x->len > 3u << 20, 20);
+    const uint64_t token = x->token;
+    for (unsigned k = 0; k < 4; k++) {
+        const size_t len = x->len;
+        U[0].cut = true;
+        run((k % 2 ? 5 : 45) * CTL_SEC);         /* (the session survives the shorter one) */
+        U[0].cut = false;
+        UNTIL(!x->token || x->len > len + (2u << 20), 60);
+        CHECK(x->token == token);
+    }
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->broke == 0 && x->not_there == 0 && B.last_token == token);
+    CHECK(U[0].gets - before <= 1 + 1 + 1 + 8);  /* manifest, bucket, batch, and after each break */
+    world_end();
+}
+
+/* The server here has no time: nothing waits for it, and nothing is lost.  Its pipe is full, and so is the other one */
+static void slow_server(void) {
+    bsub_t *const x = simple(2, 700, 2000);
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    for (unsigned i = 0; i < 700; i++) for (int u = 0; u < 2; u++) u_set(&U[u], 0, i, 2, i ? 2000 : 300000);      /* (the first one is more than a pipe holds) */
+    u_told(&U[0]);
+    u_told(&U[1]);
+    B.deaf_at_zone = true;
+    UNTIL(B.deaf, 20);
+    u_set(&U[0], 0, 5, 3, 100);                  /* (a new manifest comes meanwhile, and has to wait: so there is no FRESH either) */
+    u_told(&U[0]);
+    const uint64_t turns = g_turns;
+    run(100 * CTL_SEC);
+    printf("    %llu turns in 100 s of a server that does not read\n", (unsigned long long)(g_turns - turns));
+    CHECK(g_turns - turns < 100000 && ctrl_subs_waiting(R));
+    B.deaf = B.deaf_at_zone = false;
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->link_up == 0 && U[1].rpcs == 0);       /* (an object was on its way all the time: no reason to leave) */
+    world_end();
+}
+
+/* === which upstream ===================================================================================================================================================== */
+
+/* the first one does not answer: the second one after 60 s; the first one again when it has a manifest, and not before */
+static void failover(void) {
+    bsub_t *x = simple(2, 50, 500);
+    u_stop(&U[0]);
+    const uint64_t t0 = g_now.mono;
+    UNTIL(x->roots, 120);
+    CHECK(since(t0) >= 60 * CTL_SEC && since(t0) < 63 * CTL_SEC);
+    CHECK(until_same(x, &U[1], 0, 5 * CTL_SEC) && x->link_up == 1 && x->link_state == 1);
+    /* it answers, and its feed has no whole set: that is no reason to go back */
+    U[0].f[0].incomplete = true;
+    u_start(&U[0]);
+    run(200 * CTL_SEC);
+    CHECK(x->link_up == 1 && x->link_state == 1 && U[0].rpcs >= 2 && U[0].rpcs <= 5);
+    const unsigned fresh = x->fresh;
+    /* the same manifest: used again, and nothing is fetched */
+    U[0].f[0].incomplete = false;
+    U[0].f[0].dirty = true;
+    u_told(&U[0]);
+    const uint64_t t1 = g_now.mono, gets = U[0].gets;
+    UNTIL(x->link_up == 0 && x->link_state == 1, 70);
+    CHECK(since(t1) <= 62 * CTL_SEC && U[0].gets == gets && x->fresh > fresh && x->roots == 1);
+    run(40 * CTL_SEC);
+    CHECK(memcmp(x->fresh_id, x->id, 48) == 0 && since(x->fresh_at) < 35 * CTL_SEC);
+    world_end();
+    /* another one: it is fetched, and comes with the change.  The transfer that was under way ends */
+    x = simple(2, 50, 500);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].cut = true;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 100);
+    u_set(&U[0], 0, 3, 9, 600);
+    u_told(&U[0]);
+    for (unsigned i = 0; i < 2; i++) u_set(&U[1], 0, i, 5, 30u << 20);
+    u_told(&U[1]);
+    UNTIL(x->token && x->object == CTL_KCA_ZONE, 20);
+    U[0].cut = false;
+    UNTIL(x->link_up == 0 && x->link_state == 1, 100);
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    world_end();
+}
+
+/* What does not count as an answer, on an upstream that is up all the time */
+static uint16_t g_status;
+static bool all_status(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    (void)body;
+    (void)len;
+    ctl_rpc_finish(&u->r->rpc, k, now.mono, g_status, NULL, 0);
+    return true;
+}
+static void no_answer(void) {
+    static const struct { uint16_t status; const char *text; } T[] = { { CTL_ST_NOT_FOUND, "no feed of this name" }, { CTL_ST_DENIED, "bulk-get" }, { CTL_ST_OK, "no whole manifest" }, { CTL_ST_BUSY, "" }, { CTL_ST_FAILED, "" } };
+    for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        bsub_t *const x = simple(2, 20, 100);
+        U[0].exec = all_status;
+        g_status = T[i].status;
+        run(5 * CTL_SEC);
+        CHECK(x->link_up == 0 && x->link_state == 0 && strstr(x->link_text, T[i].text));
+        UNTIL(x->link_up == 1 && x->link_state == 1, 70);
+        CHECK(until_same(x, &U[1], 0, 5 * CTL_SEC));
+        CHECK(U[0].rpcs < 15);                   /* 1, 2, 4 ... s between two questions */
+        const uint64_t rpcs = U[0].rpcs;
+        run(300 * CTL_SEC);
+        CHECK(U[0].rpcs - rpcs >= 4 && U[0].rpcs - rpcs <= 6 && x->link_up == 1);
+        world_end();
+    }
+}
+
+/* Three of them: each has its time, and then the first one again.  The needs end with NOT_THERE */
+static void all_down(void) {
+    bsub_t *const x = simple(3, 30, 500);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    B.lazy = true;
+    u_set(&U[0], 0, 1, 2, 100);
+    u_told(&U[0]);
+    UNTIL(x->roots == 2 && !x->pending, 5);
+    for (int i = 0; i < 3; i++) u_stop(&U[i]);
+    B.lazy = false;
+    run(CTL_SEC);
+    CHECK(x->zone_open[1]);
+    const uint64_t t0 = g_now.mono;
+    unsigned seen = 0;
+    int last = 0;
+    while (since(t0) < 400 * CTL_SEC) {
+        run(CTL_SEC);
+        if ((int)R->sub[0]->cur == last) continue;
+        CHECK((int)R->sub[0]->cur == (last + 1) % 3);
+        last = (int)R->sub[0]->cur;
+        seen++;
+    }
+    CHECK(seen >= 6 && seen <= 7 && x->not_there >= seen - 1 && x->link_state == 0 && x->link_text[0]);
+    unsigned held = 0;
+    for (unsigned i = 0; i < W_ZONES; i++) held += x->held[i];
+    CHECK(held == 30 && x->deleted == 0);
+    u_set(&U[2], 0, 1, 2, 100);
+    u_start(&U[2]);
+    CHECK(until_same(x, &U[2], 0, 250 * CTL_SEC));
+    world_end();
+}
+
+/* The only one is away for minutes: a transfer goes on when it is back */
+static void alone(void) {
+    bsub_t *const x = simple(1, 1, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    u_set(&U[0], 0, 0, 2, 20u << 20);
+    u_told(&U[0]);
+    UNTIL(x->token && x->object == CTL_KCA_ZONE && x->len > 3u << 20, 20);
+    const uint64_t token = x->token;
+    U[0].cut = true;
+    const unsigned links = x->links;
+    run(400 * CTL_SEC);
+    CHECK(x->links <= links + 3);                /* (that it is silent, and not every two minutes that it does not give the zone) */
+    CHECK(x->link_state == 0 && strstr(x->link_text, "no answer") && x->held[0] && x->token == token);
+    U[0].cut = false;
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC) && B.last_token == token);
+    world_end();
+}
+
+/* === many feeds from one upstream ============================================================================================================================================ */
+
+/* Six can wait there.  Each of them has its FRESH in time, a change is seen within the time that the manual says, and nobody goes to the other upstream */
+static void many_feeds(void) {
+    static const unsigned N[] = { 6, 7, 16 };
+    for (unsigned c = 0; c < 3; c++) {
+        const unsigned n = N[c];
+        uint64_t most = 0, longest = 0, seen[W_FEEDS] = { 0 };
+        unsigned fresh[W_FEEDS] = { 0 };
+        char name[16];
+        world(2);
+        for (unsigned k = 0; k < n; k++) {
+            snprintf(name, sizeof(name), "f%u", k);
+            for (int u = 0; u < 2; u++) u_feed(&U[u], k, name, 5 + k, 200);
+        }
+        u_start(&U[0]);
+        u_start(&U[1]);
+        for (unsigned k = 0; k < n; k++) {
+            snprintf(name, sizeof(name), "f%u", k);
+            (void)b_take(k, name, TWO);
+        }
+        b_begin();
+        for (unsigned k = 0; k < n; k++) CHECK(until_same(&B.s[k], &U[0], k, 40 * CTL_SEC));
+        for (unsigned k = 0; k < n; k++) seen[k] = g_now.mono;
+        const uint64_t t0 = g_now.mono, rpcs = U[0].rpcs;
+        unsigned version = 1;
+        while (since(t0) < 900 * CTL_SEC) {
+            const unsigned k = (unsigned)(t_rand() % n);
+            u_set(&U[0], k, 2, ++version, 300);
+            u_told(&U[0]);
+            const uint64_t t1 = g_now.mono;
+            while (!same(&B.s[k], &U[0], k)) {
+                run(20 * CTL_MSEC);
+                CHECK(since(t1) < 60 * CTL_SEC);
+            }
+            if (since(t1) > most) most = since(t1);
+            run(3 * CTL_SEC);
+            for (unsigned i = 0; i < n; i++) {
+                bsub_t *const x = &B.s[i];
+                CHECK(x->link_up == 0 && x->link_state == 1);
+                if (x->fresh + x->roots != fresh[i]) {
+                    if (g_now.mono - seen[i] > longest) longest = g_now.mono - seen[i];
+                    fresh[i] = x->fresh + x->roots;
+                    seen[i] = g_now.mono;
+                }
+                CHECK(g_now.mono - seen[i] < 40 * CTL_SEC);
+            }
+        }
+        printf("    %2u feeds: a change is here after %.1f s at most, %.1f s at most between two answers, %.1f requests a minute\n", n, (double)most / 1e6, (double)longest / 1e6, (double)(U[0].rpcs - rpcs) * 60e6 / (double)since(t0));
+        CHECK(U[1].rpcs == 0 && most < (n <= 6 ? 1 : 30 * (n - 5) / n + 1) * CTL_SEC && longest < 50 * CTL_SEC);
+        world_end();
+    }
+}
+
+/* === what the server says ========================================================================================================================================================= */
+
+/* A manifest that is not taken comes again after 5, 10, 20 ... s, and a newer one at once */
+static void not_now(void) {
+    world(1);
+    u_feed(&U[0], 0, "all", 10, 100);
+    u_start(&U[0]);
+    bsub_t *const x = b_take(0, "all", ONE);
+    B.roots_later = 5;
+    b_begin();
+    UNTIL(x->roots == 1, 5);
+    static const unsigned T[] = { 5, 10, 20 };
+    for (unsigned i = 0; i < 3; i++) {
+        const uint64_t t = x->root_at;
+        UNTIL(x->roots == i + 2, 70);
+        CHECK(x->root_at - t >= T[i] * CTL_SEC && x->root_at - t < T[i] * CTL_SEC + CTL_SEC);
+    }
+    CHECK(x->fresh >= 1);                        /* (it is asked with this manifest all the same) */
+    const uint64_t gets = U[0].gets;
+    CHECK(gets == 1);                            /* it is not fetched again */
+    u_set(&U[0], 0, 1, 2, 50);
+    u_told(&U[0]);
+    UNTIL(x->roots == 5, 1);                     /* the last one that is not taken */
+    CHECK(!B.roots_later && U[0].gets == 2);
+    const uint64_t t = x->root_at;
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC) && x->root_at - t >= 5 * CTL_SEC);
+    /* STATE again: the server is ready to try the same one */
+    x->have = false;
+    b_state(x);
+    const unsigned roots = x->roots;
+    UNTIL(x->roots == roots + 1, 2);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    /* ... also before the time for the next try has come: at once, and it is not fetched again */
+    B.roots_later = 1;
+    u_set(&U[0], 0, 1, 3, 50);
+    u_told(&U[0]);
+    UNTIL(!B.roots_later, 2);
+    const uint64_t t2 = g_now.mono, g2 = U[0].roots;
+    const unsigned r2 = x->roots;
+    b_state(x);
+    UNTIL(x->roots == r2 + 1, 2);
+    CHECK(since(t2) < CTL_SEC && U[0].roots == g2);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    world_end();
+}
+
+/* It has seen enough of a zone before the end, or refuses it: the others of the batch come */
+static void enough(void) {
+    bsub_t *x = simple(1, 40, 3000);
+    wz_set(&U[0].f[0].z[20], 20, 2, 900000);
+    u_zone(&U[0], 0, 20);
+    U[0].f[0].dirty = true;
+    u_told(&U[0]);
+    B.enough = 100000;
+    run(10 * CTL_SEC);
+    unsigned held = 0;
+    for (unsigned i = 0; i < 40; i++) held += x->held[i];
+    CHECK(B.early == 1 && held == 39 && !x->held[20] && r_goes_on());
+    world_end();
+    x = simple(1, 40, 3000);
+    B.zones_refused = 7;
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC) && B.zones_refused == 0);
+    world_end();
+}
+
+/* Feeds come and go, and their upstreams change, while something is on its way */
+static void lists(void) {
+    world(3);
+    for (int u = 0; u < 3; u++) {
+        u_feed(&U[u], 0, "all", 40, 60000);
+        u_feed(&U[u], 1, "few", 5, 100);
+        u_start(&U[u]);
+    }
+    bsub_t *x = b_take(0, "all", TWO);
+    b_begin();
+    UNTIL(x->token && x->object == CTL_KCA_ZONE, 5);
+    /* another feed beside it, and the upstreams in another order: what is on its way goes on */
+    const uint64_t token = x->token;
+    const ctl_kca_up_t first_up = x->up[0];
+    x->up[0] = x->up[1];
+    x->up[1] = first_up;
+    bsub_t *const y = b_take(1, "few", ONE);
+    x->link_up = -1;                             /* (what was said is of the old order) */
+    b_list();
+    b_state(y);
+    UNTIL(x->token != token, 5);
+    CHECK(x->broke == 0 && x->not_there == 0 && R->sub[0]->cur == 1);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && until_same(y, &U[0], 1, 5 * CTL_SEC));
+    UNTIL(x->link_up == 1 && x->link_state == 1, 40);
+    /* (ns2 is in front of it now, and has the same manifest) */
+    UNTIL(x->link_up == 0 && x->link_state == 1, 70);
+    CHECK(R->sub[0]->cur == 0 && U[1].rpcs > 0);
+    /* the one in use is not in the list any more: the first of the new list */
+    for (int u = 0; u < 3; u++) for (unsigned i = 0; i < 40; i++) u_set(&U[u], 0, i, 2, 60000);
+    for (int u = 0; u < 3; u++) u_told(&U[u]);
+    UNTIL(x->token && x->object == CTL_KCA_ZONE, 5);
+    x->nup = 1;
+    x->up[0].addr = U[2].addr;
+    snprintf(x->up[0].name, sizeof(x->up[0].name), "%s", U[2].name);
+    const unsigned broke = x->broke + x->not_there;
+    b_list();
+    CHECK(until_same(x, &U[2], 0, 10 * CTL_SEC) && x->broke + x->not_there > broke);
+    run(20 * CTL_SEC);
+    CHECK(ctl_sesstab_count(&U[1].r->sess, -1, 0) == 0 && ctl_sesstab_count(&U[0].r->sess, -1, 0) == 1);    /* (the other feed) */
+    /* it goes in the middle of a zone, and comes again with another number */
+    for (int round = 0; round < 40; round++) {
+        for (unsigned i = 0; i < 40; i++) u_set(&U[2], 0, i, 3 + (unsigned)round, 60000);
+        u_told(&U[2]);
+        UNTIL(x->roots >= 1 && (round % 4 == 3 || x->token), 5);
+        run((t_rand() % 60) * CTL_MSEC);
+        B.gone_ok = true;
+        b_forget(x);
+        b_list();
+        run((t_rand() % 20) * CTL_MSEC);
+        static const int LAST[] = { 2, -1 };
+        x = b_take(0, "all", LAST);
+        b_list();
+        b_state(x);
+        run(CTL_MSEC * 5);
+    }
+    CHECK(until_same(x, &U[2], 0, 20 * CTL_SEC) && same(y, &U[0], 1) && y->broke == 0);
+    /* and without a feed */
+    b_forget(x);
+    b_forget(y);
+    b_list();
+    run(5 * CTL_SEC);
+    CHECK(R->nsub == 0 && r_goes_on());
+    for (int u = 0; u < 3; u++) CHECK(ctl_sesstab_count(&U[u].r->sess, -1, 0) == 0);
+    world_end();
+}
+
+/* What a server may not say: each of these ends the connection, and says why */
+static uint8_t g_bad[70000];
+static void rules(void) {
+    enum { MANY = 17 };
+    for (int c = 0; c < 17; c++) {
+        bsub_t *const x = simple(1, 5, 100);
+        const char *why = NULL, *want = NULL;
+        size_t n = 0;
+        const uint8_t id[48] = { 1 };
+        const nm_t z = nm(1);
+        ctl_kca_up_t up[4];
+        memcpy(up, x->up, sizeof(up));
+        if (c != 0) CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        b_quiet = true;
+        switch (c) {
+            case 0: B.nout = 0; n = ctl_kca_put_hello(g_bad); ctl_put16(g_bad + CTL_KCA_HDR, 2); want = "another version"; break;
+            case 1: memset(g_bad, 'x', n = 20); want = "no frame"; break;
+            case 2: n = ctl_kca_put_subs(g_bad, 3); want = "not whole"; break;
+            case 3: n = ctl_kca_put_sub(g_bad, 1, "all", up, 1); n += ctl_kca_put_sub(g_bad + n, 1, "all", up, 1); want = "twice"; break;
+            case 4: n = ctl_kca_put_sub(g_bad, 1, "other", up, 1); n += ctl_kca_put_subs(g_bad + n, 1); want = "number of another"; break;
+            case 5: n = ctl_kca_put_subs(g_bad, 0); n += ctl_kca_put_sub(g_bad + n, 1, "all", up, 1); n += ctl_kca_put_subs(g_bad + n, 1); want = "used before"; break;
+            case 6: for (unsigned i = 0; i < MANY; i++) n += ctl_kca_put_sub(g_bad + n, 10 + i, "all", up, 1); want = "too many feeds"; break;
+            case 7: n = ctl_kca_put_state(g_bad, 9, id); want = "not there"; break;
+            case 8: n = ctl_kca_put_need(g_bad, 5000, 9, CTL_KCA_BUCKET, id, NULL, NULL, 0); want = "not there"; break;
+            case 9: n = ctl_kca_put_done(g_bad, B.last_token + 1, 0); want = "that there was not"; break;
+            case 10: n = ctl_kca_put_done(g_bad, 0, 0); want = "that there was not"; break;
+            case 11: for (int i = 0; i < 2; i++) n += ctl_kca_put_need(g_bad + n, 5000, 1, CTL_KCA_ZONE, id, NULL, z.w, z.n); want = "number of another"; break;
+            case 12: for (unsigned i = 0; i < CTL_KCA_NEEDS + 1; i++) n += ctl_kca_put_need(g_bad + n, 5000 + i, 1, CTL_KCA_BUCKET, id, NULL, NULL, 0); want = "more needs"; break;
+            case 13: n = ctl_kca_put_done(g_bad, B.last_token, 0); break;                     /* it has ended: this one crossed that */
+            case 14: n = ctl_kca_put_done(g_bad, 1, 3); break;
+            case 15: close(B.wr); B.wr = open("/dev/null", O_WRONLY); break;                  /* the end of a pipe */
+            default: close(B.rd); B.rd = open("/dev/null", O_RDONLY); u_set(&U[0], 0, 1, 7, 10); u_told(&U[0]); break;
+        }
+        b_put(g_bad, n);
+        run(3 * CTL_SEC);
+        const bool over = ctrl_subs_over(R, &why);
+        if (over != (want || c >= 15) || (want && !strstr(why, want))) fprintf(stderr, "case %d: %d, %s\n", c, over, why ? why : "-");
+        CHECK(over == (want || c >= 15) && (want ? why && strstr(why, want) : !why));
+        if (over) CHECK(ctrl_subs_turn(R, g_now) == UINT64_MAX);
+        ctrl_subs_read(R);
+        world_end();
+    }
+}
+
+/* === objects ================================================================================================================================================================================= */
+
+/* all of it in chunks of 1,000 octets, read in pieces of `cap`: how many octets, or OBJ_BAD */
+static long object(uint16_t type, const uint8_t *p, size_t n, size_t cap, uint8_t *out) {
+    obj_in_t o;
+    long len = 0;
+    int k;
+    CHECK(obj_start(&o, type, 1000));
+    while ((k = obj_pull(&o, out + len, cap)) != OBJ_END && k != OBJ_BAD) {
+        len += k;
+        if (k != OBJ_DRY) continue;
+        CHECK(obj_room(&o) && !obj_give(&o, o.have + 1, p, 1, n) && !obj_give(&o, o.have, p, 1001, n));      /* not the next ones; more than a chunk */
+        if (o.have == n) { k = OBJ_BAD; break; }                                    /* (nothing was given at all) */
+        const size_t m = n - o.have < 1000 ? n - (size_t)o.have : 1000;
+        CHECK(obj_give(&o, o.have, p + o.have, m, n) && !obj_room(&o));
+    }
+    if (o.have) CHECK(obj_pull(&o, out, cap) == k);                                 /* it stays so */
+    obj_free(&o);
+    return k == OBJ_BAD ? OBJ_BAD : len;
+}
+static void objects(void) {
+    static uint8_t c[50000], p[120000], out[60000];
+    for (int packed = 0; packed < 2; packed++) for (size_t n = 0; n < 50000; n = n * 5 + 1) {
+        uLongf z = sizeof(p) - 1000;
+        w_content(1, 1, c, n);
+        memcpy(p, "KRO1\0\2\0\0", OBJ_HDR);
+        p[6] = (uint8_t)packed;
+        if (packed) CHECK(compress2(p + OBJ_HDR, &z, c, (uLong)n, 1) == Z_OK);
+        else memcpy(p + OBJ_HDR, c, z = n);
+        const size_t all = OBJ_HDR + z;
+        for (size_t cap = 1; cap < 60000; cap = cap * 40 + 3) {
+            if (cap > sizeof(out) - n) break;
+            CHECK(object(REPL_OBJ_BUCKET, p, all, cap, out) == (long)n && memcmp(out, c, n) == 0);
+        }
+        CHECK(object(REPL_OBJ_ROOT, p, all, 1000, out) == OBJ_BAD && object(REPL_OBJ_BUCKET, p, 0, 1000, out) == OBJ_BAD && object(REPL_OBJ_BUCKET, p, 7, 1000, out) == OBJ_BAD);
+        for (int i = 0; i < 8; i++) {
+            const uint8_t was = p[i];
+            p[i] ^= i == 6 ? 2 : 1;
+            CHECK(object(REPL_OBJ_BUCKET, p, all, 1000, out) == OBJ_BAD);
+            p[i] = was;
+        }
+        if (!packed) continue;
+        for (size_t cut = 1; cut <= z && cut < 3000; cut = cut * 3 + 1) CHECK(object(REPL_OBJ_BUCKET, p, all - cut, 1000, out) == OBJ_BAD);
+        memset(p + all, 0, 1000);                /* something behind the end: in the same chunk, and in another one */
+        CHECK(object(REPL_OBJ_BUCKET, p, all + 1, 1000, out) == OBJ_BAD && object(REPL_OBJ_BUCKET, p, all + 1000, 1000, out) == OBJ_BAD);
+        p[all - 1] ^= 1;                         /* the sum of zlib */
+        CHECK(object(REPL_OBJ_BUCKET, p, all, 1000, out) == OBJ_BAD);
+    }
+}
+
+/* === hostile upstreams ===================================================================================================================================================================== */
+
+/* what they give in place of an object: the unpacked content comes from here, and this is done to it */
+static struct { uint16_t type; int how; unsigned times; size_t len; const uint8_t *data; } H;
+enum { H_RAW, H_PLAIN, H_PACKED, H_NOT_FOUND, H_BUSY, H_FAILED, H_TAIL, H_CUT, H_HEADER, H_EMPTY, H_LONG };
+static int h_open(wup_t *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len) {
+    (void)u;
+    (void)id;
+    if (type != H.type || H.times == 0) return CTL_ERR_AGAIN;
+    H.times--;
+    if (H.how == H_NOT_FOUND) return CTL_ERR_NOT_FOUND;
+    if (H.how == H_BUSY) return CTL_ERR_BUSY;
+    if (H.how == H_FAILED) return CTL_ERR;
+    uLongf n = compressBound((uLong)H.len);
+    *p = malloc(OBJ_HDR + n + H.len + 100);
+    memcpy(*p, "KRO1", 4);
+    ctl_put16(*p + 4, type);
+    (*p)[6] = H.how != H_PLAIN;
+    (*p)[7] = 0;
+    if (H.how == H_PLAIN) memcpy(*p + OBJ_HDR, H.data, n = H.len);
+    else CHECK(compress2(*p + OBJ_HDR, &n, H.data, (uLong)H.len, 1) == Z_OK);
+    if (H.how == H_TAIL) memset(*p + OBJ_HDR + n, 'x', 9), n += 9;
+    if (H.how == H_CUT) n -= 3;
+    if (H.how == H_HEADER) (*p)[t_rand() % 8] ^= 1 << t_rand() % 8;
+    *len = H.how == H_EMPTY ? 0 : OBJ_HDR + n;
+    return CTL_OK;
+}
+static void hostile(uint16_t type, int how, unsigned times, const uint8_t *data, size_t len) {
+    H.type = type;
+    H.how = how;
+    H.times = times;
+    H.data = data;
+    H.len = len;
+    U[0].open = h_open;
+    U[0].many = type == REPL_OBJ_BUCKET ? W_MANY_ALONE : W_MANY_REAL;
+}
+
+/* Manifests and buckets that are not what their id says: the server never sees one, and everything is right as soon as the upstream is */
+static void false_tables(void) {
+    static uint8_t big[KRM_BUCKET_MAX + 100];
+    t_fill(big, sizeof(big));
+    static const struct { int how; size_t len; } T[] = { { H_PLAIN, 0 }, { H_PLAIN, 1 }, { H_PLAIN, 132 }, { H_PACKED, 5000 }, { H_PACKED, KRM_ROOT_MAX }, { H_PACKED, KRM_ROOT_MAX + 1 }, { H_PLAIN, KRM_BUCKET_MAX + 1 }, { H_PACKED, KRM_BUCKET_MAX + 1 },
+        { H_NOT_FOUND, 0 }, { H_BUSY, 0 }, { H_FAILED, 0 }, { H_TAIL, 500 }, { H_CUT, 500 }, { H_HEADER, 500 }, { H_HEADER, 40000 }, { H_EMPTY, 0 } };
+    for (uint16_t type = REPL_OBJ_ROOT; type <= REPL_OBJ_BUCKET; type++) for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        world(1);
+        u_feed(&U[0], 0, "all", 4, 100);
+        u_start(&U[0]);
+        hostile(type, T[i].how, T[i].how == H_FAILED ? 8 : 3, big, T[i].len);       /* (a transfer that fails is tried three times) */
+        bsub_t *const x = b_take(0, "all", ONE);
+        b_begin();
+        if (!until_same(x, &U[0], 0, 40 * CTL_SEC)) fprintf(stderr, "type %u, case %u\n", type, i);
+        CHECK(same(x, &U[0], 0) && H.times == 0 && r_goes_on());
+        CHECK((x->not_there > 0) == (type == REPL_OBJ_BUCKET && T[i].how != H_BUSY));
+        CHECK(x->broke == 0);
+        world_end();
+    }
+    /* the right bucket, but one bit */
+    bsub_t *const x = simple(1, 4, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    unsigned b = 0;
+    while (!x->bucket[b]) b++;
+    uint8_t *const c = malloc(x->bucket_len[b]);
+    memcpy(c, x->bucket[b], x->bucket_len[b]);
+    c[x->bucket_len[b] - 1] ^= 1;
+    x->have = false;
+    hostile(REPL_OBJ_BUCKET, H_PACKED, 4, c, x->bucket_len[b]);
+    b_state(x);
+    UNTIL(x->have, 40);
+    free(c);
+    world_end();
+}
+
+/* Buckets come many in one answer.  Whatever is in place of the right answer: the server never sees a wrong bucket, and what does not come so is fetched by itself */
+static void many_buckets(void) {
+    bsub_t *x = simple(1, 600, 60);
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC) && x->buckets > 300 && x->not_there == 0 && x->broke == 0);
+    CHECK(U[0].manys >= x->buckets / 128 && U[0].manys <= x->buckets / 128 + 4 && U[0].gets == 1 + U[0].plans);      /* (the manifest and the batches) */
+    printf("    %u buckets in %llu answers\n", x->buckets, (unsigned long long)U[0].manys);
+    world_end();
+    for (int how = W_MANY_ALONE; how < W_MANY_N; how++) for (unsigned zones = 1; zones <= 40; zones += 39) {
+        world(1);
+        u_feed(&U[0], 0, "all", zones, 100);
+        u_start(&U[0]);
+        U[0].many = how;
+        x = b_take(0, "all", ONE);
+        b_begin();
+        if (how == W_MANY_BUSY) {                /* later: it is not fetched in another way meanwhile */
+            run(20 * CTL_SEC);
+            CHECK(!x->have && U[0].gets == 1 && U[0].manys >= 4 && U[0].manys <= 6);
+            U[0].many = W_MANY_REAL;
+        }
+        if (!until_same(x, &U[0], 0, (how == W_MANY_SILENT ? 75 : 20) * CTL_SEC)) fprintf(stderr, "answer %d, %u zones\n", how, zones), dump();
+        CHECK(same(x, &U[0], 0) && x->broke == 0 && x->not_there == 0 && r_goes_on());
+        const uint64_t alone = U[0].gets - 1 - U[0].plans;
+        const uint64_t most = how == W_MANY_BIT || how == W_MANY_CUT || how == W_MANY_LONG || (zones == 1 && how == W_MANY_OTHER) ? 1 : how == W_MANY_BUSY || how == W_MANY_BEHIND ? 0 : x->buckets;
+        if (alone > most) fprintf(stderr, "answer %d, %u zones: %llu of %u buckets by themselves\n", how, zones, (unsigned long long)alone, x->buckets);
+        CHECK(alone <= most && (most != x->buckets || zones == 1 || alone > 0));
+        /* the next change finds an upstream that is right */
+        U[0].many = W_MANY_REAL;
+        u_set(&U[0], 0, 0, 2, 100);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+        world_end();
+    }
+    /* it is gone, or leaves the feed, while the answer is waited for */
+    x = simple(1, 40, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].many = W_MANY_SILENT;
+    u_set(&U[0], 0, 0, 2, 100);
+    u_told(&U[0]);
+    run(3 * CTL_SEC);
+    u_stop(&U[0]);
+    run(5 * CTL_SEC);
+    U[0].many = W_MANY_REAL;
+    u_start(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->broke == 0);
+    world_end();
+}
+
+/* a batch that is made by hand */
+static uint8_t g_batch[4u << 20];
+static size_t g_nbatch;
+static void bt(const void *p, size_t n) {
+    CHECK(g_nbatch + n <= sizeof(g_batch));
+    memcpy(g_batch + g_nbatch, p, n);
+    g_nbatch += n;
+}
+static void bt32(uint32_t v) {
+    uint8_t b[4];
+    ctl_put32(b, v);
+    bt(b, 4);
+}
+/* zone i as it is at U[0], in pieces of so many octets, with a tail that can be wrong */
+static void bt_zone(unsigned i, size_t piece, int wrong) {
+    const wz_t *const z = &U[0].f[0].z[i];
+    const nm_t name = nm(i);
+    uint8_t *const c = malloc(z->size + 1), t[60] = { 0 };
+    w_content(i, z->version, c, z->size);
+    bt(name.w, name.n);
+    bt("\0\0\0", 4);
+    for (size_t at = 0, n; at < z->size; at += n) {
+        n = z->size - at < piece ? z->size - at : piece;
+        bt32((uint32_t)n);
+        bt(c + at, n);
+    }
+    bt32(0);
+    ctl_put64(t + 4, z->size + (wrong == 1));
+    memcpy(t + 12, z->id, 48);
+    if (wrong == 2) t[20] ^= 1;
+    if (wrong == 3) t[0] = 1;
+    if (wrong == 4) t[0] = 2;
+    if (wrong == 5) t[2] = 1;
+    bt(t, 60);
+    free(c);
+}
+/* REPL_PLAN is answered by hand: this batch, and this list of zones (n < 0: as the plan has them) */
+typedef struct { unsigned times; const uint8_t *id, *list; long n; uint16_t status; bool none; } answer_t;
+static answer_t A;
+static bool a_plan(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    static uint8_t t[CTL_RPC_REQ_MAX], l[CTL_RPC_REQ_MAX];
+    ctl_tlv_t z;
+    size_t n = 0, m = 0;
+    if (k->op->op != CTL_OP_REPL_PLAN || A.times == 0) return false;
+    A.times--;
+    CHECK(ctl_tlv_find(body, len, CTL_T_ZONES, &z));
+    for (size_t at = 0; at < z.len; at += 12 + 96) {      /* (all names here have 12 octets) */
+        memcpy(l + m, z.val + at, 12 + 48);
+        m += 60;
+    }
+    if (A.id) CHECK(ctl_tlv_put(t, sizeof(t), &n, CTL_T_BATCH, A.id, 48) == CTL_OK);
+    if (!A.none) CHECK(ctl_tlv_put(t, sizeof(t), &n, CTL_T_ZONES, A.n < 0 ? l : A.list, A.n < 0 ? m : (size_t)A.n) == CTL_OK);
+    ctl_rpc_finish(&u->r->rpc, k, now.mono, A.status, t, n);
+    return true;
+}
+/* The batch g_batch for the next plan(s).  Then the real one */
+static uint8_t g_bid[48];
+static bsub_t *false_batch(unsigned times, int how) {
+    CHECK(ctl_hash1(C, g_batch, g_nbatch, g_bid) == CTL_OK);
+    hostile(REPL_OBJ_BATCH, how, times, g_batch, g_nbatch);
+    A = (answer_t){ .times = times, .id = g_bid, .n = -1 };
+    U[0].exec = a_plan;
+    bsub_t *const x = b_take(0, "all", ONE);
+    b_begin();
+    return x;
+}
+static void ups4(size_t size) {
+    world(1);
+    u_feed(&U[0], 0, "all", 4, size);
+    u_start(&U[0]);
+    g_nbatch = 0;
+}
+
+/* g_batch, read by itself: Z a zone begins, T/F it ends and is right by what it says itself/is not, E the end, B it is wrong */
+static const char *walk(const uint8_t id[48]) {
+    static char s[20];
+    static uint8_t out[5000];
+    batch_in_t b;
+    size_t n = 0, k;
+    const uint8_t *z;
+    uint8_t *const p = malloc(OBJ_HDR + g_nbatch);
+    memcpy(p, "KRO1\0\3\0", OBJ_HDR);
+    memcpy(p + OBJ_HDR, g_batch, g_nbatch);
+    CHECK(batch_start(&b, C, CHUNK));
+    CHECK(OBJ_HDR + g_nbatch <= CHUNK && obj_give(&b.in, 0, p, OBJ_HDR + g_nbatch, OBJ_HDR + g_nbatch));
+    free(p);
+    for (int r = 0; r != BATCH_END && r != BATCH_BAD;) {
+        r = batch_next(&b, out, sizeof(out), &k, id);
+        CHECK(r != BATCH_DRY && n < sizeof(s) - 1);
+        if (r == BATCH_DATA) continue;
+        s[n++] = r == BATCH_ZONE ? 'Z' : r == BATCH_END ? 'E' : r == BATCH_BAD ? 'B' : batch_tail(&b, &z) ? 'T' : 'F';
+        if (r == BATCH_BAD) CHECK(batch_next(&b, out, sizeof(out), &k, id) == BATCH_BAD);
+    }
+    s[n] = '\0';
+    batch_free(&b);
+    return s;
+}
+static void batches(void) {
+    static const struct { int wrong; const char *what; } T[] = { { 0, "ZTZTE" }, { 1, "ZTZFE" }, { 2, "ZTZTE" }, { 3, "ZTZFE" }, { 4, "ZTZB" }, { 5, "ZTZB" } };
+    uint8_t id[48];
+    ups4(2000);
+    CHECK(ctl_hash1(C, g_batch, 0, id) == CTL_OK && strcmp(walk(id), "E") == 0);     /* one without a zone */
+    for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        g_nbatch = 0;
+        bt_zone(1, 700, 0);
+        const size_t one = g_nbatch;
+        bt_zone(0, 5000, T[i].wrong);
+        CHECK(ctl_hash1(C, g_batch, g_nbatch, id) == CTL_OK && strcmp(walk(id), T[i].what) == 0);
+        if (i) continue;
+        id[47] ^= 1;
+        CHECK(strcmp(walk(id), "ZTZTB") == 0);   /* it is another batch */
+        for (int k = 0; k < 4; k++) {            /* another kind, and what is reserved */
+            g_batch[one + 12 + (size_t)k] = 1;
+            CHECK(ctl_hash1(C, g_batch, g_nbatch, id) == CTL_OK && strcmp(walk(id), "ZTB") == 0);
+            g_batch[one + 12 + (size_t)k] = 0;
+        }
+        const size_t all = g_nbatch;
+        for (g_nbatch = one + 1; g_nbatch < all; g_nbatch += g_nbatch < one + 30 || g_nbatch > all - 70 ? 1 : 100) {      /* cut off anywhere */
+            CHECK(ctl_hash1(C, g_batch, g_nbatch, id) == CTL_OK);
+            const char *const w = walk(id);
+            CHECK(strcmp(w, "ZTB") == 0 || strcmp(w, "ZTZB") == 0);
+        }
+    }
+    world_end();
+}
+
+static void false_batches(void) {
+    /* pieces of every size, and the server gets the same */
+    static const size_t PIECE[] = { 1, 7, 4096, 65535, 65536, 65537, 1u << 20 };
+    for (unsigned i = 0; i < sizeof(PIECE) / sizeof(PIECE[0]); i++) {
+        ups4(i < 2 ? 3000 : 150000);
+        for (unsigned z = 0; z < 4; z++) bt_zone(z, PIECE[i], 0);
+        bsub_t *const x = false_batch(1, H_PACKED);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->not_there == 0 && x->broke == 0 && B.zones_wrong == 0 && H.times == 0);
+        world_end();
+    }
+    /* in all of these the second zone, or the batch, is wrong; the first one is right.  What the server gets of it ends with an END 1, or is wrong for it */
+    for (int c = 0; c < 25; c++) {
+        ups4(2000);
+        const nm_t two = nm(2);
+        bt_zone(0, 1000, 0);
+        int how = H_PACKED;
+        switch (c) {
+            case 0: case 1: case 2: case 3: case 4: bt_zone(1, 500, c + 1); break;
+            case 5: bt_zone(0, 500, 0); break;                                      /* the same again */
+            case 6: bt_zone(1000, 500, 0); break;                                   /* one that nobody has asked for */
+            case 7: bt_zone(2, 500, 0); bt_zone(1, 500, 0); bt_zone(3, 500, 0); break;                  /* out of order: the first two are taken */
+            case 8: bt(two.w, two.n); bt("\1\0\0", 4); break;                       /* a kind that is not defined */
+            case 9: bt(two.w, two.n); bt("\0\0\1", 4); break;
+            case 10: bt(two.w, two.n - 1); break;                                   /* cut off everywhere */
+            case 11: bt(two.w, two.n); bt("\0\0", 2); break;
+            case 12: bt(two.w, two.n); bt("\0\0\0", 4); break;
+            case 13: bt(two.w, two.n); bt("\0\0\0", 4); bt32(5000); bt(g_batch, 10); break;
+            case 14: bt_zone(1, 500, 0); g_nbatch -= 1; break;
+            case 15: bt_zone(1, 500, 0); g_nbatch -= 60; break;
+            case 16: bt("\100zzzz", 5); break;                                      /* names */
+            case 17: bt("\2ZZ", 4); break;
+            case 18: for (int i = 0; i < 5; i++) { bt32(0x3fffffff); for (int k = 0; k < 15; k++) bt32(0x61616161); } bt32(0); break;
+            case 19: how = H_CUT; bt_zone(1, 500, 0); break;
+            case 20: how = H_TAIL; break;
+            case 21: how = H_HEADER; H.len = 0; break;
+            case 22: how = H_EMPTY; break;
+            case 23: bt_zone(1, 500, 0); break;
+            default: bt_zone(2, 500, 0); bt_zone(3, 500, 0); break;                 /* one of the list is missing: it could not be read there meanwhile */
+        }
+        bsub_t *const x = false_batch(1, how);
+        if (c == 23) g_bid[0] ^= 1;                                                 /* the batch has another id than the answer to the plan said */
+        CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC) && r_goes_on());
+        if (B.zones_wrong || (c <= 2 && x->broke != 1)) fprintf(stderr, "case %d: %u, %u\n", c, B.zones_wrong, x->broke);
+        if (c == 24) CHECK(U[0].plans == 2 && x->not_there == 0 && x->broke == 0 && x->deleted == 0);
+        if (c == 7) CHECK(U[0].plans == 2);      /* the rest of the batch is of no use, and asked for again */
+        if (c <= 2) CHECK(x->broke == 1);        /* the zone is all there, but the upstream says something else of it */
+        CHECK(B.zones_wrong == 0);               /* (the id of the plan was right, and an END 0 comes only when size and id are) */
+        world_end();
+    }
+    /* Content that is not that of the id: the server sees that */
+    ups4(2000);
+    for (unsigned z = 0; z < 4; z++) bt_zone(z, 1000, 0);
+    g_batch[200] ^= 1;
+    bsub_t *const x = false_batch(1, H_PACKED);
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC) && B.zones_wrong == 1);
+    world_end();
+}
+
+/* the packed octets as they are */
+static int raw_open(wup_t *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len) {
+    (void)u;
+    (void)id;
+    if (type != H.type || H.times == 0) return CTL_ERR_AGAIN;
+    H.times--;
+    memcpy(*p = malloc(H.len), H.data, *len = H.len);
+    return CTL_OK;
+}
+
+/* A zone without an end, 1 octet packed for 1,000: the server has had enough, and so has this one.  Nobody waits for it, and the memory stays small */
+static uint64_t g_skipped;
+static void skip_hook(void) { if (R->nsub && R->sub[0]->skipped > g_skipped) g_skipped = R->sub[0]->skipped; }
+static void endless(void) {
+    ups4(500);
+    bt_zone(0, 1000, 0);
+    const nm_t one = nm(1);
+    bt(one.w, one.n);
+    bt("\0\0\0", 4);
+    static uint8_t zeros[3u << 20];
+    bt32(0x7fffffff);
+    bt(zeros, sizeof(zeros));
+    static uint8_t packed[1u << 20];
+    /* the same 3 MiB again and again: one stream of 200 MiB */
+    z_stream z;
+    memset(&z, 0, sizeof(z));
+    CHECK(deflateInit(&z, 9) == Z_OK);
+    memcpy(packed, "KRO1\0\3\1\0", OBJ_HDR);
+    z.next_out = packed + OBJ_HDR;
+    z.avail_out = sizeof(packed) - OBJ_HDR;
+    z.next_in = g_batch;
+    z.avail_in = (uInt)g_nbatch;
+    CHECK(deflate(&z, Z_NO_FLUSH) == Z_OK && z.avail_in == 0);
+    for (int i = 0; i < 66; i++) {
+        z.next_in = zeros;
+        z.avail_in = sizeof(zeros);
+        CHECK(deflate(&z, Z_NO_FLUSH) == Z_OK && z.avail_in == 0);
+    }
+    CHECK(deflate(&z, Z_FINISH) == Z_STREAM_END);
+    const size_t n = OBJ_HDR + z.total_out;
+    deflateEnd(&z);
+    printf("    %zu octets for 200 MiB\n", n);
+    B.enough = 1u << 20;
+    bsub_t *const x = false_batch(1, H_PACKED);
+    H.data = packed;
+    H.len = n;
+    U[0].open = raw_open;
+    g_hook = skip_hook;
+    g_skipped = 0;
+    run(5 * CTL_SEC);
+    CHECK(g_skipped > SKIP_MAX / 2 && g_skipped <= SKIP_MAX + CHUNK && B.early == 1 && x->held[0] && x->held[2] && x->held[3] && !x->held[1] && r_goes_on());
+    world_end();
+}
+
+/* The answers to REPL_PLAN: what is no answer ends the needs, and BUSY does not */
+static void false_plans(void) {
+    static const uint8_t id[48] = { 7 };
+    uint8_t l[400];
+    for (int c = 0; c < 12; c++) {
+        ups4(100);
+        const nm_t z0 = nm(0), z1 = nm(1), z9 = nm(999);
+        size_t n = 0;
+#define ENTRY(z) do { memcpy(l + n, (z).w, (z).n); memset(l + n + (z).n, 5, 48); n += (z).n + 48u; } while (0)
+        A = (answer_t){ .times = 3, .id = id };
+        switch (c) {
+            case 0: A.status = CTL_ST_BUSY; break;
+            case 1: A.status = CTL_ST_FAILED; break;
+            case 2: A.id = NULL; A.none = true; break;                              /* nothing of it is there any more */
+            case 3: A.none = true; break;
+            case 4: A.id = NULL; ENTRY(z0); break;
+            case 5: break;                                                          /* a list without a zone */
+            case 6: ENTRY(z9); break;
+            case 7: ENTRY(z1); ENTRY(z0); break;
+            case 8: ENTRY(z0); ENTRY(z0); break;
+            case 9: ENTRY(z0); n--; break;
+            case 10: ENTRY(z0); memcpy(l + n, z1.w, z1.n); n += 3; break;
+            default: ENTRY(z0); ENTRY(z1); break;                                   /* a list that is right, and no such batch */
+        }
+        A.list = l;
+        A.n = (long)n;
+        U[0].exec = a_plan;
+        bsub_t *const x = b_take(0, "all", ONE);
+        b_begin();
+        const uint64_t t0 = g_now.mono;
+        CHECK(until_same(x, &U[0], 0, 30 * CTL_SEC) && A.times == 0);
+        CHECK(c == 0 ? x->not_there == 0 && since(t0) >= 7 * CTL_SEC && since(t0) < 9 * CTL_SEC : x->not_there >= 3);
+        world_end();
+    }
+    /* BUSY for the batch: later, and it is not asked for with another plan */
+    ups4(100);
+    hostile(REPL_OBJ_BATCH, H_BUSY, 3, NULL, 0);
+    bsub_t *const x = b_take(0, "all", ONE);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 30 * CTL_SEC) && x->not_there == 0 && x->broke == 0 && H.times == 0 && B.last_token == 1 + x->buckets + 4);
+    world_end();
+}
+
+/* An upstream that answers REPL_HEAD at once, again and again: with the same id, with another one each time that does not exist */
+static int g_heads;
+static uint8_t g_long[KRM_ROOT_MAX + 1];
+static bool a_head(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    uint8_t t[64], id[48];
+    size_t n = 0;
+    ctl_tlv_t m;
+    if (k->op->op != CTL_OP_REPL_HEAD) return false;
+    memset(id, 3, sizeof(id));
+    if (g_heads == 0 && ctl_tlv_find(body, len, CTL_T_MANIFEST, &m)) memcpy(id, m.val, 48);
+    if (g_heads == 1) t_fill(id, sizeof(id));
+    if (g_heads == 2) memset(id, 0, sizeof(id));
+    if (g_heads == 3) CHECK(krm_manifest_id(g_long, sizeof(g_long), id));
+    CHECK(ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, id, 48) == CTL_OK);
+    ctl_rpc_finish(&u->r->rpc, k, now.mono, CTL_ST_OK, t, n);
+    return true;
+}
+static void false_heads(void) {
+    bsub_t *x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].exec = a_head;
+    u_set(&U[0], 0, 1, 2, 5);                    /* (the one that waits is answered) */
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    g_heads = 0;
+    const uint64_t rpcs = U[0].rpcs;
+    run(300 * CTL_SEC);
+    printf("    the same id at once, always: %llu requests in 300 s\n", (unsigned long long)(U[0].rpcs - rpcs));
+    CHECK(U[0].rpcs - rpcs < 25 && x->link_up == 0 && x->roots == 2 && since(x->fresh_at) < 40 * CTL_SEC);
+    g_heads = 1;
+    const uint64_t more = U[0].rpcs, gets = U[0].gets;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 150);
+    printf("    manifests that do not exist: %llu requests and %llu objects, then the next upstream\n", (unsigned long long)(U[0].rpcs - more), (unsigned long long)(U[0].gets - gets));
+    CHECK(U[0].rpcs - more < 20 && U[0].gets - gets < 20);
+    CHECK(until_same(x, &U[1], 0, 5 * CTL_SEC));
+    run(300 * CTL_SEC);
+    CHECK(x->link_up == 1 && x->roots <= 3);     /* a manifest that nobody can fetch is no reason to go back */
+    world_end();
+    /* a manifest that is one octet too long, and has the id that was said */
+    x = simple(1, 5, 100);
+    U[0].exec = a_head;
+    g_heads = 3;
+    hostile(REPL_OBJ_ROOT, H_PACKED, 1000, g_long, sizeof(g_long));
+    run(30 * CTL_SEC);
+    CHECK(x->roots == 0 && H.times < 1000 && H.times > 980 && r_goes_on());
+    world_end();
+    /* an id of zeros is none, also when nothing is known here */
+    x = simple(2, 5, 100);
+    U[0].exec = a_head;
+    g_heads = 2;
+    run(40 * CTL_SEC);
+    CHECK(x->fresh == 0 && x->roots == 0 && x->link_state == 0 && strstr(x->link_text, "no whole manifest"));
+    B.lazy = true;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 40);
+    U[1].exec = a_head;
+    x->have = false;
+    b_state(x);
+    run(130 * CTL_SEC);
+    CHECK(x->fresh == 0 && x->link_state == 0);
+    world_end();
+}
+
+/* === sockets, keys and files ====================================================================================================================================================== */
+
+static void sockets(void) {
+    bsub_t *const x = simple(1, 20, 60000);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    /* the address of this host has changed, in the middle of a transfer */
+    for (unsigned i = 0; i < 20; i++) u_set(&U[0], 0, i, 2, 60000);
+    u_told(&U[0]);
+    UNTIL(x->token && x->object == CTL_KCA_ZONE, 5);
+    m_socket(&U[0], true);
+    const uint64_t t0 = g_now.mono;
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->broke == 0);
+    printf("    another socket: %.2f s\n", (double)since(t0) / 1e6);
+    /* none any more, and one again */
+    m_socket(&U[0], false);
+    run(15 * CTL_SEC);
+    CHECK(R->nsock == 0 && x->link_state == 0 && strstr(x->link_text, "no way to its address"));
+    m_socket(&U[0], false);                      /* (one that is not there goes without a word) */
+    run(CTL_SEC);
+    u_set(&U[0], 0, 3, 3, 10);
+    u_told(&U[0]);
+    m_socket(&U[0], true);
+    CHECK(until_same(x, &U[0], 0, 3 * CTL_SEC));
+    /* a datagram that is none, and one that is too long */
+    static uint8_t junk[1500];
+    for (int i = 0; i < 300; i++) {
+        t_fill(junk, sizeof(junk));
+        if (i % 2) junk[0] = CTL_DATA;
+        if (i % 3 == 0) memcpy(junk, "\1\1\1", 3);
+        (void)!send(U[0].sock, junk, (size_t)(t_rand() % sizeof(junk)), 0);
+    }
+    run(CTL_SEC);
+    CHECK(r_goes_on() && !ctrl_subs_dgram(R, 9999, g_now));
+    world_end();
+    /* messages that are none */
+    for (int c = 0; c < 5; c++) {
+        world(1);
+        run(10 * CTL_MSEC);
+        uint8_t b[60] = { 0 };
+        const ctl_upmsg_t m = { .gone = c == 1, .to = U[1].addr };
+        ctl_upmsg_put(b, &m);
+        union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } k;
+        struct iovec v = { b, c == 0 ? 10 : c == 4 ? CTL_UPMSG_LEN + 1 : CTL_UPMSG_LEN };
+        struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = &k, .msg_controllen = sizeof(k) };
+        const int fd = open("/dev/null", O_RDONLY);
+        memset(&k, 0, sizeof(k));
+        k.h.cmsg_len = CMSG_LEN(sizeof(int));
+        k.h.cmsg_level = SOL_SOCKET;
+        k.h.cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(&k.h), &fd, sizeof(fd));
+        if (c == 2) h.msg_control = NULL, h.msg_controllen = 0;                     /* a socket that did not come */
+        if (c == 3) close(g_ups), g_ups = dup(fd);
+        else CHECK(sendmsg(g_ups, &h, 0) > 0);
+        close(fd);
+        const int next = open("/dev/null", O_RDONLY);
+        close(next);
+        CHECK(!ctrl_subs_sockets(R, g_now) && R->nsock == 1);
+        const int after = open("/dev/null", O_RDONLY);
+        close(after);
+        CHECK(after <= next);                    /* what came with it is closed */
+        world_end();
+    }
+}
+
+static int file_at(const char *path) {
+    char p[200];
+    snprintf(p, sizeof(p), "%s/me/%s", g_top, path);
+    return open(p, O_RDWR);
+}
+static void file_gone(const char *path) {
+    char p[200];
+    snprintf(p, sizeof(p), "%s/me/%s", g_top, path);
+    (void)unlink(p);
+}
+/* After each of these there is no session, and the reason is said; and as soon as it is mended there is one, without a new start */
+static void files(void) {
+    profile_t p;
+    uint8_t k[ST_KEY_LEN];
+    for (int c = 0; c < 7; c++) {
+        bsub_t *const x = simple(1, 3, 100);
+        const char *want = "";
+        profile_make(&U[0], &p);
+        profile_t bad = p;
+        int fd = -1;
+        switch (c) {
+            case 0: file_gone("client.key"); want = "karidns-ctrl enroll"; break;
+            case 1: fd = file_at("client.key"); CHECK(pwrite(fd, "xx", 2, 50) == 2); close(fd); want = "damaged"; break;
+            case 2: file_gone("servers/ns1"); want = "no profile"; break;
+            case 3: fd = file_at("servers/ns1"); CHECK(pwrite(fd, "xx", 2, 0) == 2); close(fd); want = "profile cannot be used"; break;
+            case 4: bad.key_fpr[0] ^= 1; profile_store_to(&bad); want = "another key"; break;
+            case 5: bad.locator[0] ^= 1; profile_store_to(&bad); want = "no answer"; break;
+            default: bad.pk[5] ^= 1; profile_store_to(&bad); want = "no answer"; break;
+        }
+        run(45 * CTL_SEC);
+        if (x->link_state != 0 || !strstr(x->link_text, want)) fprintf(stderr, "case %d: \"%s\"\n", c, x->link_text);
+        CHECK(!x->roots && x->link_state == 0 && strstr(x->link_text, want));
+        profile_store_to(&p);
+        CHECK(st_key_put(C, k, ST_CLIENT_KEY, g_seed, NULL) == CTL_OK);
+        file_put(g_dir, "client.key", k, sizeof(k));
+        CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC) && x->link_state == 1);
+        world_end();
+    }
+    /* the directories cannot be used: nothing else is hurt by that */
+    char path[200], away[220];
+    snprintf(path, sizeof(path), "%s/me/seq", g_top);
+    CHECK(chmod(path, 0755) == 0);
+    bsub_t *x = simple(1, 3, 100);
+    run(20 * CTL_SEC);
+    CHECK(x->link_state == 0 && strstr(x->link_text, "mode 0700") && r_goes_on());
+    world_end();
+    CHECK(chmod(path, 0700) == 0);
+    /* seq/ can be read, and has no room for another file */
+    x = simple(1, 3, 100);
+    snprintf(away, sizeof(away), "%s.away", path);
+    CHECK(rename(path, away) == 0 && chmod(away, 0500) == 0);
+    run(20 * CTL_SEC);
+    if (geteuid() != 0) CHECK(x->link_state == 0 && strstr(x->link_text, "lock file"));
+    CHECK(chmod(away, 0700) == 0 && rename(away, path) == 0);
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC));
+    world_end();
+}
+
+/* The way breaks right behind the handshake: a session that says nothing is none */
+static uint64_t g_met;
+static void cut_hook(void) { if (U[0].r && U[0].r->handshakes != g_met) U[0].cut = true; }
+static void no_hello(void) {
+    bsub_t *const x = simple(1, 3, 100);
+    g_met = 0;
+    g_hook = cut_hook;
+    run(18 * CTL_SEC);
+    CHECK(U[0].cut && !x->roots && !ctrl_up_conn(R->peer[0].u));
+    run(12 * CTL_SEC);
+    CHECK(x->link_state == 0 && x->link_text[0]);
+    g_hook = NULL;
+    U[0].cut = false;
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC) && x->link_state == 1);
+    world_end();
+}
+
+/* 7.1: the lock, and the last timestamp */
+static void lock_and_time(void) {
+    bsub_t *x = simple(1, 3, 100);
+    ctl_sigkey_t k;
+    CHECK(ctl_sig_from_seed(C, U[0].seed, &k) == CTL_OK);
+    char path[200];
+    snprintf(path, sizeof(path), "%s/me/seq", g_top);
+    const int seq = open(path, O_RDONLY | O_DIRECTORY), fd = cl_seq_open(C, seq, g_me.h, k.h);
+    CHECK(fd >= 0 && flock(fd, LOCK_EX) == 0);
+    run(17 * CTL_SEC);
+    CHECK(!x->roots && x->link_state == 0 && strstr(x->link_text, "another karidns-ctrl"));
+    run(CTL_SEC);
+    CHECK(flock(fd, LOCK_UN) == 0);
+    CHECK(until_same(x, &U[0], 0, 40 * CTL_SEC));
+    const uint64_t last = cl_seq_read(C, fd);
+    CHECK(last && last <= g_now.wall);
+    CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0 && flock(fd, LOCK_UN) == 0);           /* it is free while a session is there */
+    world_end();
+    /* the clock was wrong when it was stored, or is now */
+    x = simple(1, 3, 100);
+    CHECK(ctl_sig_from_seed(C, U[0].seed, &k) == CTL_OK);
+    const int f2 = cl_seq_open(C, seq, g_me.h, k.h);
+    CHECK(cl_seq_write(C, f2, g_now.wall + 1000 * CTL_SEC) == CTL_OK);
+    run(17 * CTL_SEC);
+    CHECK(!x->roots && x->link_state == 0 && strstr(x->link_text, "ahead of this clock"));
+    CHECK(ftruncate(f2, 0) == 0);                /* karidns-ctrl reset-clock */
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC));
+    close(fd);
+    close(f2);
+    close(seq);
+    world_end();
+}
+
+static void profile_read(const char *name, profile_t *p) {
+    char path[60], err[200];
+    uint8_t *b;
+    size_t n;
+    snprintf(path, sizeof(path), "servers/%s", name);
+    CHECK(st_read(g_dir, path, PROFILE_MAX, &b, &n) == CTL_OK && profile_get(p, (const char *)b, n, err, sizeof(err)));
+    st_free(b, n);
+}
+/* a command stores this profile when the next handshake has been answered */
+static const profile_t *g_store;
+static uint64_t g_store_at;
+static void store_hook(void) {
+    if (!g_store || U[0].r->handshakes == g_store_at) return;
+    profile_store_to(g_store);
+    g_store = NULL;
+}
+/* 10.1 and 10.2: the keys of both sides change while the zones are taken */
+static void rotations(void) {
+    profile_t p, q;
+    bsub_t *x = simple(1, 3, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    /* a new key of the server: the next session hears of it, stores it, and confirms it; then the old one can go */
+    unsigned unconfirmed;
+    CHECK(ctl_resp_rotate_server(U[0].r, false) == CTL_OK && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_ERR_LIMIT);
+    profile_read("ns1", &p);
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    profile_read("ns1", &q);
+    CHECK(!q.have_next && memcmp(q.pk, p.pk, sizeof(p.pk)) != 0 && memcmp(q.locator, p.locator, sizeof(p.locator)) != 0);
+    CHECK(ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_OK);
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    u_set(&U[0], 0, 1, 2, 10);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    /* A command has changed the profile meanwhile: it is not overwritten, and the server is not told that its key is stored */
+    CHECK(ctl_resp_rotate_server(U[0].r, false) == CTL_OK);
+    profile_read("ns1", &p);
+    p.rot_locator[0] = 9;                        /* (a mark: what `karidns-ctrl rotate` stores) */
+    p.have_rotate = true;
+    g_store = &p;
+    g_store_at = U[0].r->handshakes;
+    g_hook = store_hook;
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    g_hook = NULL;
+    CHECK(!g_store);
+    profile_read("ns1", &q);
+    CHECK(q.have_rotate && !q.have_next && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_ERR_LIMIT);
+    world_end();
+    /* the own key: `karidns-ctrl rotate` has stored a next one, and the server knows it.  The old one is gone at the server after the first session with the new one */
+    x = simple(1, 3, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    uint8_t next[32], k[ST_KEY_LEN];
+    ctl_sigkey_t n;
+    t_fill(next, sizeof(next));
+    CHECK(ctl_sig_from_seed(C, next, &n) == CTL_OK);
+    profile_make(&U[0], &p);
+    p.have_rotate = true;
+    t_fill(p.rot_locator, sizeof(p.rot_locator));
+    memcpy(p.rot_fpr, n.h, CTL_FPR_LEN);
+    p.approved = false;
+    profile_store_to(&p);
+    CHECK(st_key_put(C, k, ST_CLIENT_KEY, g_seed, next) == CTL_OK);
+    file_put(g_dir, "client.key", k, sizeof(k));
+    /* the server does not know it: the old one is tried after it */
+    m_socket(&U[0], true);
+    run(20 * CTL_SEC);
+    profile_read("ns1", &q);
+    CHECK(q.have_rotate && q.approved && ctrl_up_conn(R->peer[0].u));
+    /* ... and now it does */
+    memcpy(U[0].loc, p.rot_locator, sizeof(U[0].loc));
+    ctl_sig_free(&g_me);
+    g_me = n;
+    u_stop(&U[0]);
+    U[0].known = false;
+    u_start(&U[0]);
+    u_set(&U[0], 0, 1, 2, 10);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC));
+    profile_read("ns1", &q);
+    CHECK(!q.have_rotate && memcmp(q.locator, p.rot_locator, sizeof(q.locator)) == 0 && memcmp(q.key_fpr, p.rot_fpr, sizeof(q.key_fpr)) == 0);
+    world_end();
+}
+
+/* `karidns-ctrl rotate` is about to write the profile: its file is not touched, and nothing takes its place */
+static void beside_rotate(void) {
+    bsub_t *const x = simple(1, 3, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    char path[260];
+    snprintf(path, sizeof(path), "%s/me/servers", g_top);
+    const int d = open(path, O_RDONLY | O_DIRECTORY);
+    CHECK(d >= 0 && flock(d, LOCK_EX) == 0);
+    const int tmp = openat(d, ".ns1.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(tmp >= 0 && close(tmp) == 0);
+    profile_t p, q;
+    unsigned unconfirmed;
+    profile_read("ns1", &p);
+    CHECK(ctl_resp_rotate_server(U[0].r, false) == CTL_OK);
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    CHECK(unlinkat(d, ".ns1.tmp", 0) == 0);
+    profile_read("ns1", &q);
+    CHECK(memcmp(q.pk, p.pk, sizeof(p.pk)) == 0 && !q.have_next && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_ERR_LIMIT);
+    CHECK(flock(d, LOCK_UN) == 0 && close(d) == 0);
+    /* the other way round: the command has read the profile, and stops; the new key of the server is stored; and then the command writes.  Both are there */
+    static client_t cl;
+    snprintf(path, sizeof(path), "%s/me", g_top);
+    CHECK(cl_open(&cl, path, 10) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK);
+    m_socket(&U[0], true);
+    run(5 * CTL_SEC);
+    cl.p.have_rotate = true;
+    memset(cl.p.rot_locator, 7, sizeof(cl.p.rot_locator));
+    memset(cl.p.rot_fpr, 8, sizeof(cl.p.rot_fpr));
+    CHECK(cl_profile_save(&cl) == CL_OK);
+    CHECK(cl.p.have_rotate && memcmp(cl.p.pk, p.pk, sizeof(p.pk)) != 0);
+    cl_free(&cl);
+    profile_read("ns1", &q);
+    CHECK(q.have_rotate && q.rot_locator[0] == 7 && q.rot_fpr[0] == 8 && memcmp(q.locator, p.locator, sizeof(p.locator)) != 0);
+    profile_read("ns1", &q);
+    CHECK(memcmp(q.pk, p.pk, sizeof(p.pk)) != 0 && ctl_resp_rotate_finish(U[0].r, g_now, false, &unconfirmed) == CTL_OK);
+    world_end();
+}
+
+/* === an upstream that gives its manifest, and not what is in it ==================================================================================================================== */
+
+static bool plan_status(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    if (k->op->op != CTL_OP_REPL_PLAN) return false;
+    if (g_status != CTL_ST_TIMEOUT) return all_status(u, k, now, body, len);
+    /* no answer at all.  Those that nobody waits for any more are ended, as ctrl_repl.c does: a peer has 8 at most */
+    for (int i = 0; i < CTL_CALLS; i++) {
+        ctl_call_t *const o = &u->r->rpc.call[i];
+        if (o->used && o != k && o->op->op == CTL_OP_REPL_PLAN && (!o->s || o->answered)) ctl_rpc_finish(&u->r->rpc, o, now.mono, CTL_ST_TIMEOUT, NULL, 0);
+    }
+    return true;
+}
+static const struct { const char *what, *says; uint16_t type; int how; uint16_t plan; } LACK[] = {
+    { "a bucket: BUSY", "a part of its manifest: busy", REPL_OBJ_BUCKET, H_BUSY, 0 },
+    { "a bucket: NOT_FOUND", "a part of its manifest: not-found", REPL_OBJ_BUCKET, H_NOT_FOUND, 0 },
+    { "a bucket: FAILED", "a part of its manifest: failed", REPL_OBJ_BUCKET, H_FAILED, 0 },
+    { "REPL_PLAN: BUSY", "zones: busy", 0, 0, CTL_ST_BUSY },
+    { "REPL_PLAN: FAILED", "zones: failed", 0, 0, CTL_ST_FAILED },
+    { "REPL_PLAN: no answer", "nothing comes", 0, 0, CTL_ST_TIMEOUT },
+    { "a batch: BUSY", "zones: busy", REPL_OBJ_BATCH, H_BUSY, 0 },
+    { "a batch: NOT_FOUND", "zones: not-found", REPL_OBJ_BATCH, H_NOT_FOUND, 0 },
+    { "a bucket: another one", "a part of its manifest: not what the id says", REPL_OBJ_BUCKET, H_PACKED, 0 },
+    { "a batch: another one", "zones: not what the id says", REPL_OBJ_BATCH, H_PACKED, 0 },
+    { "its disk is nearly full", "zones: busy", 0, 0, 0 },
+};
+static void lack_on(unsigned c, wup_t *u) {
+    H.type = LACK[c].type;
+    H.how = LACK[c].how;
+    H.times = UINT32_MAX;
+    H.data = (const uint8_t *)LACK[c].what;
+    H.len = strlen(LACK[c].what);
+    g_status = LACK[c].plan;
+    u->many = LACK[c].type == REPL_OBJ_BUCKET ? W_MANY_ALONE : W_MANY_REAL;
+    if (LACK[c].type) u->open = h_open;
+    else if (LACK[c].plan) u->exec = plan_status;
+    else w_full = u->rp;
+}
+static void lack_off(wup_t *u) {
+    u->open = NULL;
+    u->exec = NULL;
+    u->many = W_MANY_REAL;
+    w_full = NULL;
+}
+static void change(unsigned n, unsigned version) {
+    for (unsigned i = 0; i < n; i++) {
+        u_set(&U[i], 0, version % 5, version, 70);
+        u_told(&U[i]);
+    }
+}
+static void lacking(void) {
+    for (unsigned c = 0; c < sizeof(LACK) / sizeof(LACK[0]); c++) {
+        unsigned v = 1;
+        const uint64_t back = (LACK[c].plan == CTL_ST_TIMEOUT ? 185 : 125) * CTL_SEC;                    /* (the last REPL_PLAN without an answer has 120 s, and then a pause) */
+        /* the second one is used after two minutes, and the reason is said.  The first one is tried again from time to time, and not more often than that */
+        bsub_t *x = simple(2, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        run(5 * CTL_SEC);
+        lack_on(c, &U[0]);
+        change(2, ++v);
+        uint64_t t = g_now.mono, most = 0;
+        CHECK(until_same(x, &U[1], 0, 130 * CTL_SEC));
+        CHECK(since(t) >= 115 * CTL_SEC && strstr(x->no_text, "it gives its manifest, but not what is in it") && strstr(x->no_text, LACK[c].says));
+        UNTIL(x->link_up == 1 && x->link_state == 1, 2);
+        CHECK(x->moves == 1);
+        char say[24];                            /* the first one is left alone, and until when: that is said beside the one in use */
+        struct tm tm;
+        const time_t in10 = (time_t)(g_now.wall / CTL_SEC) + 600;
+        CHECK(gmtime_r(&in10, &tm) && strftime(say, sizeof(say), "until %Y-%m-%d %H:%M", &tm));
+        CHECK(strncmp(x->link_text, "ns1 is left alone until ", 24) == 0 && strstr(x->link_text, LACK[c].says) && (strstr(x->link_text, say) || g_now.wall / CTL_SEC % 60 < 10));
+        const unsigned minutes = c == 0 || !(LACK[c].type || LACK[c].plan) ? 120 : 30;
+        for (const uint64_t t0 = g_now.mono; since(t0) < minutes * 60 * CTL_SEC;) {
+            change(2, ++v);
+            t = g_now.mono;
+            CHECK(until_same(x, &U[1], 0, 130 * CTL_SEC));
+            if (since(t) > most) most = since(t);
+            run(100 * CTL_SEC);
+        }
+        const unsigned moves = x->moves;
+        CHECK(moves <= 1 + 2 * (minutes / 10));
+        lack_off(&U[0]);
+        UNTIL(x->link_up == 0 && x->link_state == 1, 800);
+        const unsigned now = x->moves;
+        for (unsigned i = 0; i < 12; i++) {
+            change(2, ++v);
+            CHECK(until_same(x, &U[0], 0, 2 * CTL_SEC));
+            run(60 * CTL_SEC);
+        }
+        CHECK(x->moves == now);
+        world_end();
+        /* there is no other one: it says so, goes on trying, and all is well as soon as it is there */
+        x = simple(1, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        lack_on(c, &U[0]);
+        change(1, 2);
+        run(100 * CTL_SEC);
+        CHECK(x->link_state == 1);
+        for (unsigned i = 0; i < 30; i++) {
+            run(30 * CTL_SEC);
+            CHECK(x->link_state == 0 && strstr(x->link_text, LACK[c].says) && !same(x, &U[0], 0));
+        }
+        const unsigned links = x->links;
+        lack_off(&U[0]);
+        CHECK(links <= 5 && until_same(x, &U[0], 0, back));
+        run(CTL_SEC);
+        CHECK(x->link_state == 1);
+        world_end();
+        /* and all of them are the same */
+        x = simple(2, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        lack_on(c, &U[0]);
+        if (w_full) U[0].exec = plan_status, g_status = CTL_ST_BUSY;
+        lack_on(c, &U[1]);
+        change(2, 2);
+        unsigned bad = 0;
+        for (unsigned i = 0; i < 3600; i++) {
+            run(CTL_SEC);
+            bad += x->link_state == 0;
+        }
+        CHECK(x->moves >= 1 && x->moves <= 7 && bad > 2400 && strstr(x->no_text, LACK[c].says));
+        const unsigned both = x->moves;
+        lack_off(&U[0]);
+        lack_off(&U[1]);
+        CHECK(until_same(x, &U[0], 0, back));
+        world_end();
+        printf("    %-24s then a change is here after %5.1f s at most, %2u times to another one in %3u min, %u times in an hour when all are so\n", LACK[c].what, (double)most / 1e6, moves, minutes, both);
+    }
+}
+
+/* The only upstream needs 7 minutes for a large zone.  It is asked again meanwhile, and does not throw away what it has; so the zone comes as soon as it is there */
+static void slow_packer(void) {
+    bsub_t *const x = simple(1, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].holds = true;
+    change(1, 2);
+    const uint64_t plans = U[0].plans;
+    run(420 * CTL_SEC);
+    CHECK(!same(x, &U[0], 0) && x->link_state == 0 && U[0].plans >= plans + 4 && U[0].plans <= plans + 15);
+    U[0].holds = false;
+    CHECK(until_same(x, &U[0], 0, 2 * CTL_SEC) && U[0].cancels == 0);
+    world_end();
+}
+
+/* Zones that the upstream cannot read, and one that has no room beside them in a batch: that one comes at once, wherever it is in the plan */
+static void unreadable(void) {
+    static const struct { unsigned from, to, large; } T[] = { { 1, 1, 2 }, { 1, 5, 6 }, { 4, 4, 2 }, { 1, 40, 20 } };
+    for (unsigned c = 0; c < sizeof(T) / sizeof(T[0]); c++) {
+        bsub_t *const x = simple(1, 50, 200);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        for (unsigned i = T[c].from; i <= T[c].to; i++) {
+            u_set(&U[0], 0, i, 2, 200);
+            U[0].f[0].z[i].bad = true;
+        }
+        u_set(&U[0], 0, T[c].large, 2, 2u << 20);
+        u_set(&U[0], 0, 45, 2, 300);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        const uint64_t plans = U[0].plans;
+        run(60 * CTL_SEC);                       /* (the stand-in for the server asks again every second) */
+        CHECK(U[0].plans - plans <= 62 * (T[c].to - T[c].from + 1));
+        /* they can be read again */
+        for (unsigned i = T[c].from; i <= T[c].to; i++) U[0].f[0].z[i].bad = false;
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->moves == 0);
+        world_end();
+    }
+}
+
+/* The batch is right, and the zone in it is not: DONE 1, again and again, is no progress */
+static void wrong_zones(void) {
+    bsub_t *const x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    u_set(&U[0], 0, 2, 2, 70);
+    u_set(&U[1], 0, 2, 2, 70);
+    g_nbatch = 0;
+    bt_zone(2, 700, 0);
+    g_batch[nm(2).n + 4 + 4 + 10] ^= 1;
+    CHECK(ctl_hash1(C, g_batch, g_nbatch, g_bid) == CTL_OK);
+    hostile(REPL_OBJ_BATCH, H_PACKED, UINT32_MAX, g_batch, g_nbatch);
+    A = (answer_t){ .times = UINT32_MAX, .id = g_bid, .n = -1 };
+    U[0].exec = a_plan;
+    u_told(&U[0]);
+    u_told(&U[1]);
+    const uint64_t t = g_now.mono;
+    CHECK(until_same(x, &U[1], 0, 130 * CTL_SEC));
+    CHECK(since(t) >= 115 * CTL_SEC && B.zones_wrong >= 5 && x->moves <= 1 && strstr(x->no_text, "a zone that is not what the id says"));
+    world_end();
+}
+
+/* The one in use lacks something, and the other one is down: that is looked at from time to time, and no more */
+static void lacking_alone(void) {
+    bsub_t *const x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    u_stop(&U[1]);
+    lack_on(0, &U[0]);
+    change(1, 2);
+    unsigned moves = 0, cur = 0, bad = 0;
+    for (unsigned i = 0; i < 3600; i++) {
+        run(CTL_SEC);
+        bad += x->link_state == 0;
+        moves += R->sub[0]->cur != cur;
+        cur = R->sub[0]->cur;
+    }
+    printf("    %u times to the other one and back in an hour\n", moves);
+    CHECK(moves >= 4 && moves <= 13 && bad > 2400);
+    lack_off(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 125 * CTL_SEC));
+    world_end();
+}
+
+/* A manifest that comes in drops, or not at all: that is not on its way */
+static void slow_root(void) {
+    static const unsigned BITS[] = { 1000, 8 };
+    for (unsigned c = 0; c < 2; c++) {
+        bsub_t *const x = simple(2, 1900, 50);
+        CHECK(until_same(x, &U[0], 0, 30 * CTL_SEC));
+        ctl_pool_set_rate(&U[0].r->pool, BITS[c], g_now.mono);
+        change(2, 2);
+        const uint64_t t = g_now.mono;
+        CHECK(until_same(x, &U[1], 0, 200 * CTL_SEC));
+        printf("    %u bit/s: the other one has given it after %.0f s\n", BITS[c], (double)since(t) / 1e6);
+        CHECK(since(t) < 125 * CTL_SEC && x->moves == 1);
+        world_end();
+    }
+    /* the first one of two in front is like that: the other one is asked all the same */
+    bsub_t *const x = simple(3, 1900, 50);
+    U[0].cut = U[1].cut = true;
+    UNTIL(x->link_up == 2 && x->link_state == 1, 200);
+    CHECK(until_same(x, &U[2], 0, 30 * CTL_SEC));
+    ctl_pool_set_rate(&U[0].r->pool, 1000, g_now.mono);
+    change(1, 2);
+    U[0].cut = U[1].cut = false;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 200);
+    world_end();
+}
+
+/* The server says no to a manifest that came from an upstream which is not in use any more: that is no word on the one that is */
+static void left_behind(void) {
+    bsub_t *const x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].cut = true;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 100);
+    B.refuse = B.deaf = true;
+    u_set(&U[1], 0, 1, 2, 70);
+    u_told(&U[1]);
+    run(CTL_SEC);
+    CHECK(R->sub[0]->out.state == O_DONE);
+    U[0].cut = false;
+    UNTIL(R->sub[0]->cur == 0, 125);
+    const unsigned moves = x->moves;
+    B.deaf = false;
+    run(300 * CTL_SEC);
+    CHECK(!ctl_is_zero(B.refused, 48) && R->sub[0]->cur == 0 && x->moves <= moves + 1 && x->link_up == 0 && x->link_state == 1 && since(x->fresh_at) < 60 * CTL_SEC);
+    world_end();
+}
+
+/* A manifest that the server does not take */
+static void refused(void) {
+    bsub_t *x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    B.refuse = true;
+    change(1, 2);
+    UNTIL(strstr(x->no_text, "did not take its manifest"), 2);
+    UNTIL(x->link_up == 1 && x->link_state == 1, 31);                    /* (it has nothing new: that is its first answer) */
+    CHECK(x->roots == 2);
+    unsigned good = 0;
+    for (unsigned i = 0; i < 3600; i++) {
+        run(CTL_SEC);
+        good += x->link_up == 1 && x->link_state == 1;
+    }
+    printf("    a manifest that is not taken: %u times in an hour, and %u s of it with the other one\n", x->roots - 1, good);
+    CHECK(x->roots <= 8 && x->moves <= 13 && good > 3300);
+    UNTIL(x->link_up == 1 && x->link_state == 1, 31);
+    CHECK(since(x->fresh_at) < 60 * CTL_SEC && memcmp(x->fresh_id, x->id, 48) == 0);
+    /* what the second one has comes at once */
+    u_set(&U[1], 0, 3, 7, 100);
+    u_told(&U[1]);
+    CHECK(until_same(x, &U[1], 0, 2 * CTL_SEC));
+    /* and the first one is used again with the next one that it has */
+    change(1, 9);
+    CHECK(until_same(x, &U[0], 0, 700 * CTL_SEC) && x->link_up == 0 && x->link_state == 1);
+    world_end();
+    /* "not now" once is the trouble of the server here, and no reason to leave; twice for the same one is */
+    for (unsigned n = 1; n <= 2; n++) {
+        x = simple(2, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        B.roots_later = n;
+        change(1, 2);
+        run(60 * CTL_SEC);
+        CHECK(!B.roots_later && x->moves == n - 1 && same(x, &U[n - 1], 0));
+        world_end();
+    }
+    /* ... and once for that of the second one, and then once for that of the first one, which is used again just then, is not twice */
+    x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].cut = true;
+    UNTIL(x->link_up == 1 && x->link_state == 1, 100);
+    change(1, 2);
+    hostile(REPL_OBJ_ROOT, H_NOT_FOUND, UINT32_MAX, NULL, 0);
+    U[0].cut = false;
+    run(100 * CTL_SEC);
+    CHECK(x->link_up == 1 && ctrl_up_conn(R->peer[0].u));
+    while (R->sub[0]->fronting || R->sub[0]->front_at - g_now.mono > 3 * CTL_SEC) run(CTL_SEC / 10);
+    B.roots_later = 2;
+    u_set(&U[1], 0, 3, 3, 90);
+    u_told(&U[1]);
+    U[0].open = NULL;
+    UNTIL(B.roots_later == 1, 2);
+    UNTIL(B.roots_later == 0, 4);
+    const unsigned moves = x->moves;
+    CHECK(R->sub[0]->cur == 0);
+    run(30 * CTL_SEC);
+    CHECK(x->moves <= moves + 1 && x->link_up == 0 && x->link_state == 1 && same(x, &U[0], 0));
+    world_end();
+    x = simple(1, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    B.refuse = true;
+    change(1, 2);
+    run(300 * CTL_SEC);
+    CHECK(x->link_state == 0 && strstr(x->link_text, "did not take its manifest") && x->roots <= 10);
+    /* it goes back to the one that is in force: nothing is needed, and all is well */
+    u_set(&U[0], 0, 2, 1, 100);
+    u_told(&U[0]);
+    UNTIL(x->link_state == 1, 70);
+    CHECK(same(x, &U[0], 0));
+    change(1, 2);
+    run(60 * CTL_SEC);
+    CHECK(x->link_state == 0);
+    B.refuse = false;
+    CHECK(until_same(x, &U[0], 0, 61 * CTL_SEC));
+    run(35 * CTL_SEC);
+    CHECK(x->link_state == 1);
+    world_end();
+}
+
+/* A manifest that cannot be had: the one in front is not used for its id alone; and the one in use is left when it has another one all the time that nobody can get */
+static void not_given(void) {
+    static const int HOW[] = { H_NOT_FOUND, H_BUSY, H_FAILED };
+    for (unsigned c = 0; c < 3; c++) {
+        bsub_t *const x = simple(2, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        hostile(REPL_OBJ_ROOT, HOW[c], UINT32_MAX, NULL, 0);
+        change(2, 2);
+        CHECK(until_same(x, &U[1], 0, 125 * CTL_SEC) && x->moves == 1);
+        change(1, 3);
+        const uint64_t roots = U[0].roots;
+        for (unsigned i = 0; i < 100; i++) {
+            run(6 * CTL_SEC);
+            CHECK(x->link_up == 1 && x->link_state == 1);
+        }
+        CHECK(U[0].roots >= roots + 3 && x->moves == 1);
+        U[0].open = NULL;
+        UNTIL(x->link_up == 0 && x->link_state == 1, 125);
+        world_end();
+    }
+}
+
+/* 64 kbit/s and nothing wrong: a zone that takes much longer than all these times, and nobody leaves; also when the one in front is quick, and gives nothing but manifests */
+static void slow_line(void) {
+    bsub_t *x = simple(2, 300, 200);
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+    ctl_pool_set_rate(&U[0].r->pool, 64000, g_now.mono);
+    for (int u = 0; u < 2; u++) {
+        for (unsigned i = 1; i < 300; i++) u_set(&U[u], 0, i, 2, 300);
+        u_set(&U[u], 0, 0, 2, 8u << 20);
+        u_told(&U[u]);
+    }
+    uint64_t t = g_now.mono;
+    while (!same(x, &U[0], 0)) {
+        run(CTL_SEC);
+        CHECK(since(t) < 2400 * CTL_SEC && x->link_up == 0 && x->link_state == 1);
+    }
+    printf("    8 MiB over 64 kbit/s: %llu s\n", (unsigned long long)(since(t) / CTL_SEC));
+    CHECK(since(t) > 600 * CTL_SEC && x->moves == 0 && U[1].rpcs == 0);
+    const uint64_t took = since(t);
+    world_end();
+    x = simple(2, 5, 200);
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+    ctl_pool_set_rate(&U[1].r->pool, 64000, g_now.mono);
+    U[0].exec = plan_status;
+    g_status = CTL_ST_TIMEOUT;
+    for (int u = 0; u < 2; u++) {
+        u_set(&U[u], 0, 0, 2, 8u << 20);
+        u_told(&U[u]);
+    }
+    t = g_now.mono;
+    CHECK(until_same(x, &U[1], 0, took + 200 * CTL_SEC) && x->moves == 1);
+    world_end();
+}
+
+/* Both serve many others, and have a place for this one now and then only: nobody goes to and fro */
+static unsigned g_free;                          /* of 100 */
+static int busy_open(wup_t *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len) {
+    (void)u;
+    (void)type;
+    (void)id;
+    (void)p;
+    (void)len;
+    return t_rand() % 100 < g_free ? CTL_ERR_AGAIN : CTL_ERR_BUSY;
+}
+static void busy(void) {
+    static const unsigned FREE[] = { 50, 25 };
+    for (unsigned c = 0; c < 2; c++) {
+        bsub_t *const x = simple(2, 5, 100);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        g_free = FREE[c];
+        U[0].open = U[1].open = busy_open;
+        uint64_t most = 0, sum = 0;
+        const uint64_t t0 = g_now.mono;
+        for (unsigned v = 2; v < 27; v++) {
+            change(2, v);
+            const uint64_t t = g_now.mono;
+            CHECK(until_same(x, &U[0], 0, 1200 * CTL_SEC));
+            sum += since(t);
+            if (since(t) > most) most = since(t);
+            run(300 * CTL_SEC);
+        }
+        printf("    %u of 100 have a place: a change is here after %.0f s, %.0f s at most; %u times to another one in %.0f min\n", g_free, (double)sum / 25e6, (double)most / 1e6, x->moves, (double)since(t0) / 60e6);
+        CHECK(x->moves <= 2 + 2 * (since(t0) / (600 * CTL_SEC)));
+        world_end();
+    }
+}
+
+/* 16 feeds from one upstream, which gives two objects at a time to one peer: the ones that wait for the others do not leave it */
+static void own_places(void) {
+    char name[16];
+    world(2);
+    for (unsigned k = 0; k < W_FEEDS; k++) {
+        snprintf(name, sizeof(name), "f%u", k);
+        for (int u = 0; u < 2; u++) u_feed(&U[u], k, name, 3, 100);
+    }
+    u_start(&U[0]);
+    u_start(&U[1]);
+    for (unsigned k = 0; k < W_FEEDS; k++) {
+        snprintf(name, sizeof(name), "f%u", k);
+        (void)b_take(k, name, TWO);
+    }
+    b_begin();
+    for (unsigned k = 0; k < W_FEEDS; k++) CHECK(until_same(&B.s[k], &U[0], k, 40 * CTL_SEC));
+    ctl_pool_set_rate(&U[0].r->pool, 250000, g_now.mono);
+    for (unsigned k = 0; k < W_FEEDS; k++) for (int u = 0; u < 2; u++) u_set(&U[u], k, 1, 2, 1u << 20);
+    for (int u = 0; u < 2; u++) u_told(&U[u]);
+    const uint64_t t = g_now.mono;
+    for (unsigned k = 0; k < W_FEEDS; k++) CHECK(until_same(&B.s[k], &U[0], k, 900 * CTL_SEC));
+    printf("    16 feeds with 1 MiB each over 250 kbit/s: %llu s\n", (unsigned long long)(since(t) / CTL_SEC));
+    CHECK(since(t) > 240 * CTL_SEC && U[1].rpcs == 0);
+    for (unsigned k = 0; k < W_FEEDS; k++) CHECK(B.s[k].moves == 0 && B.s[k].link_state == 1);
+    world_end();
+}
+
+/* === the frames ============================================================================================================================================================== */
+
+/* DONE 3 for a manifest whose END has not been written: it comes again after 5 s, and is not fetched again */
+static void done_at_begin(void) {
+    world(1);
+    u_feed(&U[0], 0, "all", 1900, 50);
+    u_feed(&U[0], 1, "large", 1, 100);
+    u_start(&U[0]);
+    bsub_t *const x = b_take(0, "all", ONE), *const y = b_take(1, "large", ONE);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 30 * CTL_SEC) && until_same(y, &U[0], 1, 5 * CTL_SEC));
+    unsigned seen = 0;
+    for (unsigned v = 2; v < 12 && seen < 3; v++) {
+        u_set(&U[0], 1, 0, v, 3u << 20);         /* (the pipe is full of this one) */
+        u_told(&U[0]);
+        UNTIL(y->token && y->object == CTL_KCA_ZONE && y->len, 20);
+        B.deaf = true;
+        const unsigned roots = x->roots, crossed = B.crossed;
+        const uint64_t gets = U[0].roots;
+        u_set(&U[0], 0, 7, v, 50);
+        u_told(&U[0]);
+        run(3 * CTL_SEC);
+        B.at_begin = 1;
+        B.deaf = false;
+        UNTIL(x->roots == roots + 1 && !x->token, 10);
+        const uint64_t t = g_now.mono;
+        CHECK(!B.at_begin);
+        UNTIL(x->roots == roots + 2, 10);
+        if (B.crossed == crossed) {
+            CHECK(since(t) > 4 * CTL_SEC && since(t) < 6 * CTL_SEC && U[0].roots == gets + 1);
+            seen++;
+        }
+        CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC) && until_same(y, &U[0], 1, 60 * CTL_SEC));
+    }
+    CHECK(seen == 3);
+    world_end();
+}
+
+/* The server here does not read, and the chunk that came last is still there when a new session begins: the transfer has no place at the upstream until there is room for the next one */
+static void unread(void) {
+    bsub_t *const x = simple(1, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    u_set(&U[0], 0, 1, 2, 20u << 20);
+    u_told(&U[0]);
+    B.deaf_at_zone = true;
+    UNTIL(B.deaf, 20);
+    run(5 * CTL_SEC);
+    CHECK(R->sub[0]->batch.state == F_RUN && !obj_room(R->sub[0]->batch.in));
+    const uint64_t gets = U[0].gets, hand = U[0].r->handshakes;
+    m_socket(&U[0], true);
+    run(50 * CTL_SEC);
+    CHECK(U[0].r->handshakes > hand && ctrl_up_conn(R->peer[0].u) && U[0].gets == gets && R->peer[0].fetches == 0);
+    B.deaf = B.deaf_at_zone = false;
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->moves == 0);
+    world_end();
+}
+
+/* What another upstream makes this one do: zones that nobody has asked for, 1 octet for 1,000, one after the other.  The feed from a good one goes on beside that */
+static uint8_t g_packed[4u << 20];
+static bool only_first(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    uint8_t t[200];
+    ctl_tlv_t z;
+    size_t n = 0;
+    if (k->op->op != CTL_OP_REPL_PLAN) return false;
+    CHECK(ctl_tlv_find(body, len, CTL_T_ZONES, &z) && ctl_tlv_put(t, sizeof(t), &n, CTL_T_BATCH, g_bid, 48) == CTL_OK && ctl_tlv_put(t, sizeof(t), &n, CTL_T_ZONES, z.val, 60) == CTL_OK);
+    ctl_rpc_finish(&u->r->rpc, k, now.mono, CTL_ST_OK, t, n);
+    return true;
+}
+static void deflate_all(z_stream *z, const void *p, size_t n) {
+    z->next_in = (uint8_t *)(uintptr_t)p;
+    z->avail_in = (uInt)n;
+    CHECK(deflate(z, Z_NO_FLUSH) == Z_OK && z->avail_in == 0);
+}
+static void pack_begin(z_stream *z) {
+    memset(z, 0, sizeof(*z));
+    CHECK(deflateInit(z, 9) == Z_OK);
+    memcpy(g_packed, "KRO1\0\3\1\0", OBJ_HDR);
+    z->next_out = g_packed + OBJ_HDR;
+    z->avail_out = sizeof(g_packed) - OBJ_HDR;
+}
+static void pack_end(z_stream *z) {
+    CHECK(deflate(z, Z_FINISH) == Z_STREAM_END);
+    H.data = g_packed;
+    H.len = OBJ_HDR + z->total_out;
+    deflateEnd(z);
+}
+static void fair(void) {
+    static const int A1[] = { 0, -1 }, A2[] = { 1, -1 };
+    static uint8_t zeros[1u << 20];
+    z_stream z;
+    world(2);
+    u_feed(&U[0], 0, "bad", 30, 100);
+    u_feed(&U[1], 0, "good", 5, 100);
+    pack_begin(&z);
+    for (unsigned i = 1; i < 30; i++) {
+        const nm_t w = nm(i);
+        uint8_t h[4], tail[64] = { 0 };
+        deflate_all(&z, w.w, w.n);
+        deflate_all(&z, tail, 4);
+        ctl_put32(h, 15u << 20);
+        deflate_all(&z, h, 4);
+        for (int k = 0; k < 15; k++) deflate_all(&z, zeros, sizeof(zeros));
+        tail[4] = 1;
+        deflate_all(&z, tail, 64);
+    }
+    hostile(REPL_OBJ_BATCH, H_RAW, 1, NULL, 0);
+    pack_end(&z);
+    U[0].open = raw_open;
+    U[0].exec = only_first;
+    u_start(&U[0]);
+    u_start(&U[1]);
+    (void)b_take(0, "bad", A1);
+    bsub_t *const x = b_take(1, "good", A2);
+    b_begin();
+    CHECK(until_same(x, &U[1], 0, 5 * CTL_SEC));
+    UNTIL(R->sub[0]->skipped > 0, 5);
+    u_set(&U[1], 0, 1, 2, 5000);
+    u_told(&U[1]);
+    unsigned at = 0;
+    while (!same(x, &U[1], 0) && r_goes_on()) {     /* (run() does not move the clock while there is something to unpack) */
+        g_now.mono += CTL_MSEC;
+        g_now.wall += CTL_MSEC;
+        g_next = UINT64_MAX;
+        r_turn();
+        for (int i = 0; i < 2; i++) (void)u_turn(&U[i]);
+        b_turn();
+        net_turn();
+        CHECK(++at < 100);
+    }
+    CHECK(R->sub[0]->batch.state != F_NONE && !R->sub[0]->batch_over);                             /* (it is still at it) */
+    printf("    a change is here after %u turns\n", at);
+    world_end();
+}
+
+/* The same in pieces of one octet: a turn is not longer for that */
+static uint64_t g_was, g_most;
+static void piece_hook(void) {
+    const uint64_t n = R->nsub ? R->sub[0]->skipped : 0;
+    if (n > g_was && n - g_was > g_most) g_most = n - g_was;
+    g_was = n;
+    if (n > g_skipped) g_skipped = n;
+}
+static void small_pieces(void) {
+    static uint8_t body[5000 * 5];
+    const nm_t one = nm(0);
+    z_stream z;
+    ups4(500);
+    for (size_t i = 0; i < sizeof(body); i += 5) memcpy(body + i, "\0\0\0\1a", 5);
+    pack_begin(&z);
+    deflate_all(&z, one.w, one.n);
+    deflate_all(&z, "\0\0\0", 4);
+    for (int i = 0; i < 200; i++) deflate_all(&z, body, sizeof(body));
+    B.enough = 1000;
+    (void)false_batch(1, H_RAW);
+    pack_end(&z);
+    U[0].open = raw_open;
+    g_was = g_most = g_skipped = 0;
+    g_hook = piece_hook;
+    run(5 * CTL_SEC);
+    g_hook = NULL;
+    printf("    1,000,000 pieces of one octet: %llu in a turn at most\n", (unsigned long long)g_most);
+    CHECK(B.early == 1 && g_skipped > 900000 && g_most <= (1u << 20) / 64 + 1 && r_goes_on());
+    world_end();
+}
+
+/* A session is replaced before it is too old, in the middle of a transfer, and nobody notices: there is one all the time */
+static void session_hook(void) { CHECK(ctrl_up_conn(R->peer[0].u)); }
+static void long_life(void) {
+    bsub_t *const x = simple(2, 10, 500);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    const uint64_t hand = U[0].r->handshakes;
+    g_hook = session_hook;
+    for (unsigned v = 2; since(0) && U[0].r->handshakes < hand + 4; v++) {
+        CHECK(v < 2000);
+        u_set(&U[0], 0, v % 10, v, 30000);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 3 * CTL_SEC));
+        run(9 * CTL_SEC);
+        CHECK(x->link_up == 0 && x->link_state == 1);
+    }
+    CHECK(x->broke == 0 && x->not_there == 0 && U[1].rpcs == 0);
+    g_hook = NULL;
+    /* the upstream starts again: a new session after the silence, and not after the 120 s that a session lives */
+    u_stop(&U[0]);
+    run(CTL_SEC);
+    u_start(&U[0]);
+    u_set(&U[0], 0, 1, 7, 10);
+    u_told(&U[0]);
+    const uint64_t t0 = g_now.mono;
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC));
+    printf("    after a restart of the upstream: %.1f s\n", (double)since(t0) / 1e6);
+    CHECK(since(t0) < 30 * CTL_SEC && x->link_up == 0);
+    world_end();
+}
+
+/* === everything at once ======================================================================================================================================================================= */
+
+/* Hours of changes, losses, starts and ends of everybody, slow servers and other upstreams; then it is quiet, and everything is right */
+static void storm(uint64_t seed, uint64_t steps) {
+    t_seed = seed;
+    world(3);
+    static const char *const NAME[] = { "a", "b", "c" };
+    unsigned version = 1;
+    uint64_t events[12] = { 0 };
+    for (int u = 0; u < 3; u++) {
+        for (unsigned f = 0; f < 3; f++) u_feed(&U[u], f, NAME[f], 30 + 60 * f, 400);
+        u_start(&U[u]);
+    }
+    for (unsigned f = 0; f < 3; f++) (void)b_take(f, NAME[f], f == 0 ? THREE : f == 1 ? TWO : ONE);
+    b_begin();
+    B.gone_ok = true;
+    for (uint64_t i = 0; i < steps; i++) {
+        const unsigned what = (unsigned)(t_rand() % 100), u = (unsigned)(t_rand() % 3), f = (unsigned)(t_rand() % 3);
+        if (what < 40) {                         /* the same change at all of them */
+            const unsigned z = (unsigned)(t_rand() % 200);
+            const size_t size = 1 + (t_rand() % 30 == 0 ? t_rand() % (3u << 20) : t_rand() % 5000);      /* (no zone is empty) */
+            version++;
+            for (int k = 0; k < 3; k++) u_set(&U[k], f, z, t_rand() % 4 ? version : 0, size);
+            for (unsigned k = 1; k < 3; k++) U[k].f[f].z[z] = U[0].f[f].z[z];       /* (the draws above can differ) */
+            for (unsigned k = 0; k < 3; k++) if (U[k].up) u_zone(&U[k], f, z);
+            if (t_rand() % 3 == 0) for (int k = 0; k < 3; k++) u_told(&U[k]);
+            events[0]++;
+        } else if (what < 45) {
+            g_loss = (unsigned)(t_rand() % 4) * 60;
+        } else if (what < 50) {
+            g_delay = 200 + t_rand() % 60000;
+        } else if (what < 53) {
+            u_stop(&U[u]);
+            events[1]++;
+        } else if (what < 60) {
+            if (!U[u].up) u_start(&U[u]);
+        } else if (what < 63) {
+            U[u].cut = !U[u].cut;
+            events[2]++;
+        } else if (what < 65) {
+            r_stop();
+            r_start();
+            for (int k = 0; k < 3; k++) m_socket(&U[k], true);
+            b_begin();
+            events[3]++;
+        } else if (what < 70) {
+            B.deaf = !B.deaf;
+            events[4]++;
+        } else if (what < 73) {
+            B.roots_later = (unsigned)(t_rand() % 3);
+            B.zones_refused = (unsigned)(t_rand() % 5);
+        } else if (what < 76) {
+            m_socket(&U[u], t_rand() % 4 != 0);
+            events[5]++;
+        } else if (what < 78) {
+            U[u].holds = !U[u].holds;
+        } else if (what < 80) {                  /* a feed goes and comes again */
+            b_forget(&B.s[f]);
+            if (t_rand() % 2) b_list();
+            const bsub_t *const x = b_take(f, NAME[f], t_rand() % 2 ? THREE : TWO);
+            b_list();
+            b_state(x);
+            events[6]++;
+        }
+        CHECK(r_goes_on());
+        run(t_rand() % 10 == 0 ? t_rand() % (100 * CTL_SEC) : t_rand() % (300 * CTL_MSEC));
+    }
+    g_loss = 0;
+    g_delay = 1000;
+    B.deaf = false;
+    B.roots_later = B.zones_refused = 0;
+    for (int k = 0; k < 3; k++) {
+        U[k].cut = U[k].holds = false;
+        if (!U[k].up) u_start(&U[k]);
+        if (U[k].sock < 0) m_socket(&U[k], true);
+        u_told(&U[k]);
+        for (unsigned f = 0; f < 3; f++) u_complete(&U[k], f);
+    }
+    const uint64_t t0 = g_now.mono;
+    for (unsigned f = 0; f < 3; f++) CHECK(until_same(&B.s[f], &U[0], f, 400 * CTL_SEC));
+    CHECK(r_goes_on() && B.zones_wrong == 0);
+    printf("    %llu, %llu steps: %llu changes, %llu ends of an upstream, %llu cuts, %llu starts, %llu times deaf, %llu sockets, %llu lists; right %.0f s after the last one\n", (unsigned long long)seed, (unsigned long long)steps, (unsigned long long)events[0],
+           (unsigned long long)events[1], (unsigned long long)events[2], (unsigned long long)events[3], (unsigned long long)events[4], (unsigned long long)events[5], (unsigned long long)events[6], (double)since(t0) / 1e6);
+    world_end();
+}
+
+/* Every allocation of ctrl_sub.c fails once: it goes on, or says that it cannot, and nothing is lost of what the server has */
+static void memory(void) {
+    unsigned ended = 0, right = 0;
+    for (int n = 1;; n++) {
+        world(2);
+        for (int u = 0; u < 2; u++) {
+            u_feed(&U[u], 0, "all", 12, 3000);
+            u_start(&U[u]);
+        }
+        bsub_t *const x = b_take(0, "all", TWO);
+        b_begin();
+        t_no_memory = n;
+        run(2 * CTL_SEC);
+        for (unsigned i = 0; i < 5; i++) u_set(&U[0], 0, i, 2, 80000);
+        u_told(&U[0]);
+        const char *why;
+        for (int i = 0; i < 4000 && !same(x, &U[0], 0) && !ctrl_subs_over(R, &why); i++) run(20 * CTL_MSEC);
+        const bool over = ctrl_subs_over(R, &why), all = t_no_memory > 0;
+        if (over) CHECK(strstr(why, "no memory"));
+        else CHECK(same(x, &U[0], 0));
+        ended += over;
+        right += !over;
+        t_no_memory = 0;
+        world_end();
+        if (all) break;                          /* there were no more */
+    }
+    printf("    %u ended, %u right\n", ended, right);
+    CHECK(ended >= 2 && right >= 10);
+    for (int n = 1; n <= 4; n++) {               /* the start */
+        int p[2];
+        CHECK(pipe(p) == 0);
+        t_no_memory = n;
+        CHECK(ctrl_subs_open(C, g_dir, p[0], p[1], -1, r_watch, &B) == NULL);
+        t_no_memory = 0;
+        close(p[0]);
+        close(p[1]);
+    }
+    ctrl_subs_free(NULL);
+}
+
+static void storms(void) { for (uint64_t i = 1; i <= 4; i++) storm(i, 300); }
+
+/* test_ctrl_sub [NAME ...]: these tests only; `storm FROM TO STEPS`: more of that one, the numbers begin its random sequence */
+int main(int argc, char **argv) {
+#define T(f) { #f, f }
+    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
+        T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(many_buckets), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
+        T(beside_rotate), T(lacking), T(wrong_zones), T(unreadable), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
+    printf("test_ctrl_sub:\n");
+    if (argc == 5 && strcmp(argv[1], "storm") == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        for (uint64_t i = strtoull(argv[2], NULL, 10); i <= strtoull(argv[3], NULL, 10); i++) storm(i, strtoull(argv[4], NULL, 10));
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(TESTS) / sizeof(TESTS[0]); i++) {
+        bool on = argc < 2;
+        for (int k = 1; k < argc; k++) on = on || strcmp(argv[k], TESTS[i].name) == 0;
+        if (!on) continue;
+        printf("  %s\n", TESTS[i].name);
+        fflush(stdout);
+        TESTS[i].f();
+    }
+    printf("test_ctrl_sub: all tests passed\n");
+    return 0;
+}

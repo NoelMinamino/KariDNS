@@ -56,6 +56,12 @@ static struct {
   pthread_cond_t cv;
   uint64_t req_gen, done_gen;
   bool stop, first_done, quarantined;
+  bool repl_known;                                    /* 0.8 B3: the copies of the zones of the feeds have their entries, or there are none */
+  _Atomic bool repl_any;                              /* ... zs_build() has seen records of them */
+  _Atomic bool repl_room;                             /* ... xfr_store_replica_room() */
+  _Atomic uint64_t repl_gen;                          /* ... the configuration that the copies of the start were read for */
+  xfr_repl_sub_t *repl_sub;                           /* ... the records of the feeds, xfr_store_replica_subs() */
+  size_t n_repl_sub;
   int64_t t0_ms;
   pthread_mutex_t zmu;
   zbits_t zs;
@@ -282,6 +288,7 @@ typedef struct {
   uint32_t view_tag;
   bool db;                                            /* a database secondary or catalog consumer (kind 4 / 5, P3) */
   uint32_t settings;                                  /* ... the id of its settings in settings.dat (2.1: the record's settings), set by the writes after a refresh, outside the read section */
+  bool still;                                         /* a write of XFR_K_REPLICA: XFR_SF_STILL */
 } xinfo_t;
 
 static void note_unstorable(const zone_db_entry_t *e, const char *why) {
@@ -303,6 +310,16 @@ static bool entry_info(zone_db_entry_t *e, const server_config_t *cfg, zone_db_s
   if (!e || !e->is_secondary) return false;
   const char *view = zone_vname(e);
   if (view_nokey(view)) return false;                  /* (2.2: the view's tag is another view's: not persisted; the WARNING is the config check's) */
+  if (e->source == ZONE_SRC_REPLICA) {
+    const char *const feed = atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire);
+    const replicate_t *const r = zone_entry_replicate(cfg, e);
+    xi->kind = XFR_K_REPLICA;
+    xi->view_tag = xfr_view_tag(view);
+    xfr_opts_effective(cfg, r ? r->zone : NULL, view, &xi->eff);
+    xi->identity = feed ? xfr_identity(XFR_K_REPLICA, e->domain, view, feed, 0) : 0;      /* (0: a copy whose feed nobody knows any more) */
+    xi->klen = xfr_key_make(view, XFR_K_REPLICA, e->domain, xi->key, sizeof(xi->key));
+    return xi->klen >= 0;                              /* (a name longer than 245 octets: xfr_store_replica_put() says it) */
+  }
   if (e->source == ZONE_SRC_DB) {
     /* P3 (3.3): a database secondary (SLAVE, kind 4) or catalog consumer (CONSUMER, kind 5).  Its kind is the one of its own settings block (dbcfg; the received settings of B8t-2 do not make a
      * zone a catalog), its identity has the domains.id of its row (R1: the record's source id stays 0), its primaries are those the transfer asks (zone_entry_config(): dbcfg, or rxcfg) */
@@ -567,6 +584,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
   if (p.last_ok <= 0) p.last_ok = attempt_at;           /* (a version from a file without mtime: the refresh just confirmed it) */
   xfr_state_t s;
   state_of(xi, &p, rx_id_of(&p), attempt_at, &s);
+  if (xi->still) s.flags |= XFR_SF_STILL;
   store_meta_t m;
   memset(&m, 0, sizeof(m));
   m.flags = img_flags(p.v->image);
@@ -594,7 +612,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
       replaced = !copy_writer(e);
       atomic_fetch_add(&X.putting, 1);
       r = replaced ? -ESTALE : store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
-      if (r == 0) zs_add(zid);
+      if (r == 0 && xi->kind != XFR_K_REPLICA) zs_add(zid);      /* (the GC does not look at those) */
       atomic_fetch_sub(&X.putting, 1);
       pthread_mutex_unlock(cl);
     }
@@ -759,6 +777,19 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
 
 enum { RS_OFF = 0, RS_NOT_PENDING, RS_NONE, RS_IDENTITY, RS_BAD, RS_FILE_WON, RS_HAS_VERSION, RS_RESTORED, RS_NOINFO, RS_MEMORY };
 
+/* 0.8 B3: is the record a copy of this zone, of the feed that has the entry?  *s: its state */
+static bool repl_mine(const store_zone_t *z, const xinfo_t *xi, xfr_state_t *s) {
+  return xfr_state_decode(z->digest, sizeof(z->digest), s) == 0 && s->kind == XFR_K_REPLICA && (s->identity == xi->identity || xi->identity == 0);
+}
+/* the time in the record of a feed; 0: there is none */
+static uint32_t repl_sub_time(store_t *st, uint16_t vid, const char *view, const char *feed) {
+  xinfo_t xi = { .klen = feed ? xfr_key_make(view, XFR_K_REPL_SUB, feed, xi.key, sizeof(xi.key)) : -1 };
+  store_zone_t z;
+  xfr_state_t s;
+  return xi.klen > 0 && rec_get(st, vid, &xi, &z) == 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && s.kind == XFR_K_REPL_SUB ? s.last_ok : 0;
+}
+#define RX_NOBODY "allow-transfer { none; };\n"
+
 /* the record is as it was read: nobody has written a copy or a state since */
 static bool same_copy(const store_zone_t *a, const store_zone_t *b) {
   return a->zid == b->zid && a->state == b->state && a->serial == b->serial && a->stamp_time == b->stamp_time && a->img_len == b->img_len && memcmp(a->digest, b->digest, STORE_DIGEST_LEN) == 0;
@@ -813,7 +844,9 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   }
   /* step 2: the identity (another zone of this key: a tag collision, a view renamed, a member with a new unique-id, RFC 9432 §5.4 / §5.6) */
   xfr_state_t s;
-  if (xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 || s.kind != xi.kind || s.identity != xi.identity) {
+  const bool feed = xi.kind == XFR_K_REPLICA;
+  if (feed && !repl_mine(&z, &xi, &s)) return RS_IDENTITY;      /* (0.8 B3: nothing is deleted here: whether the copy goes is not decided by who finds it) */
+  if (!feed && (xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 || s.kind != xi.kind || s.identity != xi.identity)) {
     store_zone_t now;
     pthread_mutex_t *const cl = copy_lock(xi.key, (size_t)xi.klen);
     if (rec_get(st, vid, &xi, &now) == 0 && same_copy(&now, &z)) (void)rec_delete(st, vid, xi.key, (size_t)xi.klen, z.zid);
@@ -920,6 +953,18 @@ static int restore_do(zone_db_entry_t *e, bool own) {
    * settings were not kept (R2: XFR_SF_RX_LOST), or whose id names no usable text, asks for the whole zone at its first refresh */
   zone_ext_shared_t *rxsh = s.rx_settings ? db_store_rx_settings_get(s.rx_settings) : NULL;
   const bool rx_lost = (s.flags & XFR_SF_RX_LOST) || (s.rx_settings && !rxsh);
+  if (feed) {
+    if (!rxsh) rxsh = zone_rx_settings_parse_ex(RX_NOBODY, sizeof(RX_NOBODY) - 1, NULL, 0);      /* (it is served, and nobody may transfer it until it has been fetched again, unless its `replicate` says who) */
+    if (!rxsh) {
+      zone_version_free(ver);
+      return RS_MEMORY;
+    }
+    rxsh->ext.rx_allow_transfer = true;               /* (a canonical text has every condition of the primary) */
+    if (!(s.flags & XFR_SF_STILL)) {
+      const uint32_t t = repl_sub_time(st, vid, zone_vname(e), atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire));
+      if (t > s.last_ok) s.last_ok = t;
+    }
+  }
   /* steps 4 and 5: under the writer lock, the install rule (4.1): no version, or the version of the `file` that the copy beats (D7); never over a transferred version */
   const time_t now = time(NULL);
   pthread_mutex_lock(&e->writer_lock);
@@ -959,6 +1004,12 @@ static int restore_do(zone_db_entry_t *e, bool own) {
    * (No NOTIFY: the downstream secondaries have this serial, or ask for it at their refresh.)
    * The settings of the primary are in force before the data is installed, as a transfer puts them (handle_axfr_event(): the glue and the response cache of the version read them). */
   zone_ext_shared_t *rxold = rxsh ? zone_rx_settings_apply_locked(e, rxsh) : NULL;
+  if (feed && !atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_relaxed)) {      /* (no memory: never without its settings, who may transfer it is in them) */
+    zone_ext_shared_unref(zone_rx_settings_apply_locked(e, rxold));
+    pthread_mutex_unlock(&e->writer_lock);
+    zone_version_free(ver);
+    return RS_MEMORY;
+  }
   zone_install_version(e, ver, NULL, false);
   const time_t deadline = zone_expire_deadline(e);
   atomic_store_explicit(&e->next_check, xfr_restore_next_check(&s, rt, deadline, now), memory_order_release);
@@ -1146,6 +1197,12 @@ static void ho_post(store_t *st, const store_zone_t *z) {
   }
 }
 
+/* 0.8 B3: is it the key of a zone of another server's feed, or of the feed? */
+static bool repl_key(const char *key) {
+  char kc, zone[STORE_NAME_MAX + 2];
+  return xfr_repl_key_parse(key, strlen(key), NULL, &kc, zone, sizeof(zone)) == 0;
+}
+
 /* the only full scan (W7): the records of the reserved view, by zone id, in chunks (the read section is left between them) */
 static void zs_build(store_t *st, uint16_t vid) {
   uint32_t cur = 0;
@@ -1154,7 +1211,8 @@ static void zs_build(store_t *st, uint16_t vid) {
     int n = 0, r = 1;
     store_read_lock();
     while (n < 4096 && (r = store_iter(st, &cur, &z)) != 0) {
-      if (r == 1 && z.view == vid) zs_add(z.zid);
+      if (r == 1 && z.view == vid && repl_key(z.name)) atomic_store_explicit(&X.repl_any, true, memory_order_relaxed);
+      else if (r == 1 && z.view == vid) zs_add(z.zid);
       else if (r == 1 && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE)) ho_post(st, &z);
       n++;
     }
@@ -1332,7 +1390,9 @@ static uint64_t pass_run(bool *snap_deferred) {
     for (size_t i = 0; i < count; i++) {
       zone_db_entry_t *e = zdir_entry(list[i]);
       if (!e || !view_owns_elem(list[i])) continue;
-      if (e->source == ZONE_SRC_DB) {
+      if (e->source == ZONE_SRC_REPLICA) {
+        /* (0.8 B3: its copy is none of the GC's; a copy of the start is restored below) */
+      } else if (e->source == ZONE_SRC_DB) {
         /* (a database catalog consumer that has not refreshed keeps its members' copies too: M6 per view) */
         const zone_config_t *dz = zone_entry_config((server_config_t *)cfg, e);
         if (dz && dz->is_catalog && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
@@ -1452,6 +1512,7 @@ unsigned xfr_gc_defer_wait_ms(bool deferred, unsigned *cnt) {
 }
 
 static void db_start_scan(store_t *st, uint16_t vid, bool first);
+static void repl_sweep(store_t *st, uint16_t vid);
 static void *restore_thread(void *arg) {
   dns_thread_name("kd-xfrrestore");
   (void)arg;
@@ -1460,6 +1521,11 @@ static void *restore_thread(void *arg) {
   const int vid = xfr_store_vid();
   if (st && vid >= 0) zs_build(st, (uint16_t)vid);
   if (st && vid >= 0) db_start_scan(st, (uint16_t)vid, true);     /* (P3, 4.4: the copies of the database secondaries, restored by jobs of the ingest thread) */
+  pthread_mutex_lock(&X.mu);                          /* (0.8 B3: the zones of the feeds have their entries first, xfr_store_replicas_start()) */
+  while (!X.repl_known && !X.stop) pthread_cond_wait(&X.cv, &X.mu);
+  const bool sweep = !X.stop && atomic_load_explicit(&X.repl_any, memory_order_relaxed);
+  pthread_mutex_unlock(&X.mu);
+  if (st && vid >= 0 && sweep) repl_sweep(st, (uint16_t)vid);
 #ifdef KARIDNS_TEST_EVICT
   /* (the thread is stalled with entries pending, and makes no progress: the tick's skip of pending entries and the 30 s safety net are tested with it) */
   for (unsigned waited = 0; X.hold_ms && waited < X.hold_ms && !X.stop; waited += 50) usleep(50000);
@@ -1762,6 +1828,250 @@ void xfr_store_db_handover(zone_db_entry_t *e) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
+/* 0.8 B3: the zones of the feeds of other servers                                                                  */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+static bool repl_store(store_t **st, uint16_t *vid) {
+  *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  *vid = (uint16_t)xfr_store_vid();
+  return *st && xfr_store_active();
+}
+void xfr_store_room_again(void) { atomic_store_explicit(&X.repl_room, true, memory_order_release); }
+bool xfr_store_replica_room(void) { return atomic_load_explicit(&X.repl_room, memory_order_relaxed) && atomic_exchange(&X.repl_room, false); }
+bool xfr_store_replicas_on(void) { return xfr_store_active(); }
+bool xfr_store_replicas_tried(void) {
+  pthread_mutex_lock(&X.mu);
+  const bool r = !X.thr_started || X.first_done;
+  pthread_mutex_unlock(&X.mu);
+  return r;
+}
+xfr_repl_sub_t *xfr_store_replica_subs(size_t *n) {
+  *n = X.n_repl_sub;
+  return X.repl_sub;
+}
+
+bool xfr_store_replica_look(zone_db_entry_t *e, xfr_repl_copy_t *o) {
+  store_t *st;
+  uint16_t vid;
+  xinfo_t xi;
+  store_zone_t z;
+  xfr_state_t s;
+  if (!repl_store(&st, &vid) || !entry_info_now(e, &xi) || rec_get(st, vid, &xi, &z) != 0) return false;
+  const bool mine = repl_mine(&z, &xi, &s);
+  *o = (xfr_repl_copy_t){ .image = z.state == STORE_STATE_STORED, .still = s.flags & XFR_SF_STILL, .mine = mine, .useless = atomic_load_explicit(&zone_xr(e)->xfr_copy_unread, memory_order_relaxed),
+                          .serial = z.serial, .last_ok = (time_t)s.last_ok };
+  return true;
+}
+
+int xfr_store_replica_put(zone_db_entry_t *e, bool still) {
+  store_t *st;
+  uint16_t vid;
+  xinfo_t xi;
+  if (!repl_store(&st, &vid)) return -ENOENT;
+  if (!entry_info_now(e, &xi)) {
+    if (!view_nokey(zone_vname(e))) note_unstorable(e, "its name is longer than 245 octets");
+    return -EFBIG;
+  }
+  xi.still = still;
+  const int r = put_image(st, vid, e, &xi, time(NULL));
+  if (r == 0) (void)store_journal_wait(st, 4);
+  return r;
+}
+
+int xfr_store_replica_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) {
+  store_t *st;
+  uint16_t vid;
+  xinfo_t xi;
+  store_zone_t z;
+  xfr_state_t s;
+  if (!repl_store(&st, &vid) || !entry_info_now(e, &xi)) return -ENOENT;
+  const int r = rec_get(st, vid, &xi, &z);
+  if (r != 0) return r;
+  if (xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 || s.kind != XFR_K_REPLICA) return -EBADMSG;
+  if (xi.identity) s.identity = xi.identity;
+  s.flags = (uint8_t)(still ? s.flags | XFR_SF_STILL : s.flags & ~XFR_SF_STILL);
+  xfr_state_set_times(&s, last_ok, 0);
+  return put_state(st, vid, e, &xi, serial, &s);
+}
+
+int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok) {
+  store_t *st;
+  uint16_t vid;
+  char k[XFR_KEY_MAX + 1];
+  const int kl = xfr_key_make(view, XFR_K_REPL_SUB, feed, k, sizeof(k));
+  if (!repl_store(&st, &vid) || kl < 0 || view_nokey(view)) return -ENOENT;
+  if (xs_unbulk(st) < 0) return -EAGAIN;
+  if (last_ok == 0) {
+    const int r = store_delete_name(st, vid, k, (size_t)kl);
+    return r == -ENOENT ? 0 : r;
+  }
+  xfr_state_t s = { .kind = XFR_K_REPL_SUB };
+  store_meta_t m = { .flags = STORE_F_XFR, .stamp_time = (uint64_t)time(NULL) };
+  xfr_state_set_times(&s, last_ok, 0);
+  xfr_state_encode(&s, m.digest);
+  return store_set_known(st, vid, k, (size_t)kl, &m, NULL);
+}
+
+/* the delete itself, with the lock of the key: a write comes before the look or after the delete */
+static int repl_delete(store_t *st, uint16_t vid, const char *view, const char *zone, const char *key, size_t klen, bool (*goes)(void *, const char *, bool), void *ud) {
+  if (xs_unbulk(st) < 0) return -EAGAIN;
+  pthread_mutex_t *const cl = copy_lock(key, klen);
+  const bool go = replica_copy_goes(view, zone, goes, ud);
+  const int r = !go ? 0 : XFR_DEL_FAIL() ? -EIO : store_delete_name(st, vid, key, klen);
+  pthread_mutex_unlock(cl);
+  return !go ? 0 : r == 0 || r == -ENOENT ? 1 : r;
+}
+int xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(void *, const char *, bool), void *ud) {
+  store_t *st;
+  uint16_t vid;
+  char k[XFR_KEY_MAX + 1];
+  const int kl = xfr_key_make(view, XFR_K_REPLICA, zone, k, sizeof(k));
+  return repl_store(&st, &vid) && kl > 0 && !view_nokey(view) ? repl_delete(st, vid, view, zone, k, (size_t)kl, goes, ud) : 1;
+}
+int xfr_store_replica_commit(void) {
+  store_t *st;
+  uint16_t vid;
+  return repl_store(&st, &vid) ? store_commit(st) : 0;
+}
+
+bool xfr_store_replica_restore(zone_db_entry_t *e) { return xfr_store_active() && restore_do(e, false) == RS_RESTORED; }
+
+static bool stopping(void) {
+  pthread_mutex_lock(&X.mu);
+  const bool r = X.stop;
+  pthread_mutex_unlock(&X.mu);
+  return r;
+}
+static void repl_sweep(store_t *st, uint16_t vid) {
+  uint32_t cur = 0;
+  uint64_t n = 0;
+  for (int r = 1; r != 0 && !stopping();) {
+    store_zone_t z = { 0 };
+    char kc, zone[STORE_NAME_MAX + 2], view[KARIDNS_VIEW_NAME_MAX] = "";
+    uint32_t tag;
+    bool found = false, feeds = false;
+    store_read_lock();
+    for (int k = 0; k < 4096 && !found && (r = store_iter(st, &cur, &z)) != 0; k++) found = r == 1 && z.view == vid && xfr_repl_key_parse(z.name, strlen(z.name), &tag, &kc, zone, sizeof(zone)) == 0;
+    store_read_unlock();
+    progress_stamp();
+    if (!found) continue;
+    rcu_aux_read_lock();
+    const server_config_t *const cfg = acquire_config_snapshot();
+    for (const view_config_t *v = cfg ? cfg->views : NULL; v && !view[0]; v = v->next) {
+      if (!v->name || xfr_view_tag(v->name) != tag) continue;
+      snprintf(view, sizeof(view), "%s", v->name);
+      feeds = v->replicates;
+    }
+    rcu_aux_read_unlock();
+    if (kc == 's' ? feeds : feeds && !replica_is_local(view, zone)) continue;
+    if (kc == 's' ? store_delete_name(st, vid, z.name, strlen(z.name)) == 0 : repl_delete(st, vid, view, zone, z.name, strlen(z.name), NULL, NULL) == 1) n++;
+  }
+  if (n) syslog(LOG_NOTICE, "[Store] %" PRIu64 " stored record(s) of feeds of other servers are deleted: no `replicate` of this configuration has them, or something else has the name", n);
+}
+
+uint64_t xfr_store_replicas_gen(void) { return atomic_load_explicit(&X.repl_gen, memory_order_acquire); }
+void xfr_store_replicas_sweep(void) {
+  store_t *st;
+  uint16_t vid;
+  if (repl_store(&st, &vid)) repl_sweep(st, vid);
+}
+
+/* One copy, or one record of a feed, as the walk of the start finds it */
+typedef struct { uint32_t tag, last_ok; uint64_t identity; char *zone; } rcopy_t;
+typedef struct { rcopy_t *a; size_t n, cap; xfr_repl_sub_t *s; size_t ns, scap; } rwalk_t;
+
+static bool rwalk_add(rwalk_t *w, uint32_t tag, char kc, const char *zone, const xfr_state_t *s) {
+  if (kc == 's' && s->kind == XFR_K_REPL_SUB && strlen(zone) <= sizeof(w->s->feed)) {
+    if (w->ns == w->scap) {
+      xfr_repl_sub_t *const n = realloc(w->s, (w->scap ? w->scap * 2 : 16) * sizeof(*n));
+      if (!n) return false;
+      w->s = n;
+      w->scap = w->scap ? w->scap * 2 : 16;
+    }
+    xfr_repl_sub_t *const o = &w->s[w->ns++];
+    *o = (xfr_repl_sub_t){ .tag = tag, .last_ok = (time_t)s->last_ok };
+    snprintf(o->feed, sizeof(o->feed), "%.*s", (int)strlen(zone) - 1, zone);
+    return true;
+  }
+  if (kc != 'r' || s->kind != XFR_K_REPLICA) return true;
+  if (w->n == w->cap) {
+    rcopy_t *const n = realloc(w->a, (w->cap ? w->cap * 2 : 1024) * sizeof(*n));
+    if (!n) return false;
+    w->a = n;
+    w->cap = w->cap ? w->cap * 2 : 1024;
+  }
+  w->a[w->n] = (rcopy_t){ .tag = tag, .last_ok = s->last_ok, .identity = s->identity, .zone = strdup(zone) };
+  return w->a[w->n].zone && ++w->n;
+}
+
+/* the feed of a copy: one of the configuration, or one that has a record; NULL: nobody knows it any more */
+static const char *rwalk_feed(const rwalk_t *w, const view_config_t *v, const rcopy_t *c) {
+  for (const replicate_t *r = v->replicates; r; r = r->next) if (xfr_identity(XFR_K_REPLICA, c->zone, v->name, r->name, 0) == c->identity) return r->name;
+  for (size_t i = 0; i < w->ns; i++) if (w->s[i].tag == c->tag && xfr_identity(XFR_K_REPLICA, c->zone, v->name, w->s[i].feed, 0) == c->identity) return w->s[i].feed;
+  return NULL;
+}
+
+/* The copies of a view get their entries, without data and all in one snapshot.  false: no memory */
+static bool rwalk_view(const rwalk_t *w, const server_config_t *cfg, const view_config_t *v, size_t *made) {
+  const uint32_t tag = xfr_view_tag(v->name);
+  zone_db_entry_t **const e = calloc(w->n + 1, sizeof(*e));
+  uint8_t *const held = calloc(w->n + 1, 1);
+  size_t n = 0;
+  bool ok = e && held;
+  for (size_t i = 0; ok && i < w->n; i++) {
+    if (w->a[i].tag != tag) continue;
+    ok = (e[n] = replica_entry_new(cfg, v->name, w->a[i].zone, rwalk_feed(w, v, &w->a[i]))) != NULL;
+    if (ok) zone_restore_pending_mark(e[n++]);
+  }
+  const replica_change_t c = { .view = v->name, .add = e, .nadd = n, .held = held };
+  if (ok && n) ok = snapshot_apply_replicas(&c) == 0;
+  for (size_t i = 0; i < n; i++) {
+    if (!ok || held[i] != REPLICA_NAME_FREE) free_zone_db_entry(e[i]);      /* (its copy is the sweep's) */
+    else (*made)++;
+  }
+  free(e);
+  free(held);
+  return ok;
+}
+
+void xfr_store_replicas_start(const server_config_t *cfg) {
+  store_t *st;
+  uint16_t vid;
+  rwalk_t w = { 0 };
+  bool ok = true;
+  size_t made = 0;
+  if (cfg_has_replicate(cfg) && repl_store(&st, &vid)) {
+    uint32_t cur = 0;
+    for (int r = 1; ok && r != 0;) {
+      store_zone_t z;
+      xfr_state_t s;
+      store_read_lock();
+      for (int k = 0; k < 4096 && ok && (r = store_iter(st, &cur, &z)) != 0; k++) {
+        char kc, zone[STORE_NAME_MAX + 2];
+        uint32_t tag;
+        if (r == 1 && z.view == vid && xfr_repl_key_parse(z.name, strlen(z.name), &tag, &kc, zone, sizeof(zone)) == 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0)
+          ok = rwalk_add(&w, tag, kc, zone, &s);
+      }
+      store_read_unlock();
+    }
+    (void)xfr_store_config_check(cfg);                /* (which views have no copies of their own) */
+    for (const view_config_t *v = cfg->views; ok && v; v = v->next) if (v->name && v->replicates && !view_nokey(v->name)) ok = rwalk_view(&w, cfg, v, &made);
+    if (!ok) syslog(LOG_ERR, "[Store] out of memory for the stored copies of the zones of other servers' feeds: they are fetched again");
+    else if (made) syslog(LOG_NOTICE, "[Store] %zu zone(s) of other servers' feeds have a stored copy", made);
+  }
+  for (size_t i = 0; i < w.n; i++) free(w.a[i].zone);
+  free(w.a);
+  pthread_mutex_lock(&X.mu);
+  free(X.repl_sub);
+  X.repl_sub = w.s;
+  X.n_repl_sub = w.ns;
+  atomic_store_explicit(&X.repl_gen, cfg->generation, memory_order_release);
+  X.repl_known = true;
+  pthread_cond_broadcast(&X.cv);
+  pthread_mutex_unlock(&X.mu);
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
 /* the core                                                                                                        */
 /* ------------------------------------------------------------------------------------------------------------- */
 
@@ -1841,6 +2151,14 @@ bool xfr_store_core_start(store_t *st, bool quarantined) {
   X.quarantined = quarantined;
   X.t0_ms = dns_mono_ms();
   X.stop = false;
+  {
+    rcu_aux_read_lock();
+    server_config_t *const cfg = acquire_config_snapshot();
+    X.repl_known = !cfg_has_replicate(cfg);           /* (else the restore thread waits for xfr_store_replicas_start()) */
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+  }
+  atomic_store_explicit(&X.repl_any, false, memory_order_relaxed);
   X.req_gen = 1;                                      /* (the start pass) */
   X.done_gen = 0;
   progress_stamp();                                   /* R2': the time the open took is not counted */
@@ -1922,6 +2240,14 @@ void xfr_restore_note_timeouts(uint64_t n) {
 /* zonestatus, counters                                                                                            */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+/* The copy of a zone of a feed and what the feed has now */
+static const char *replica_copy_is(const zone_db_entry_t *e, uint32_t serial) {
+  if (e->source != ZONE_SRC_REPLICA || atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_acquire)) return "";
+  const uint8_t is = atomic_load_explicit(&zone_xr(e)->replica_is, memory_order_relaxed);
+  if (is == REPLICA_IS_UNKNOWN) return "; the feed has not said yet since the start whether this is its version";
+  return is == REPLICA_IS_OLD || serial != atomic_load_explicit(&e->serial, memory_order_relaxed) ? ", not the version that the feed has now" : "";
+}
+
 size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char *out, size_t cap) {
   if (!e || !cap || !e->is_secondary) return 0;
   size_t o = 0;
@@ -1948,7 +2274,7 @@ size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char
       const zone_x_t *const ux = zone_x(e);
       if (ux && atomic_load_explicit(&ux->xfr_copy_unread, memory_order_relaxed))      /* (restore_do(): never a copy that was stored since) */
         APP("Store: a copy that could not be used (the log says why), serial %u, %u bytes, saved %s; kept until the zone is stored again\n", z.serial, z.img_len, ts);
-      else APP("Store: copy serial %u, %u bytes, saved %s%s\n", z.serial, z.img_len, ts, rx);
+      else APP("Store: copy serial %u, %u bytes, saved %s%s%s\n", z.serial, z.img_len, ts, rx, replica_copy_is(e, z.serial));
     }
   }
   char a[40], b[40], c[40];
@@ -1968,7 +2294,14 @@ size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char
   fmt_utc(last_ok, a, sizeof(a));
   fmt_utc(attempt, b, sizeof(b));
   fmt_utc(deadline, c, sizeof(c));
-  APP("Last-refresh: %s  Last-attempt: %s%s  Expires: %s\n", a, b, failed ? " (failed)" : "", c);
+  if (e->source == ZONE_SRC_REPLICA) {                /* (0.8 B3: who asks for it is said by repl_sub_zonestatus(); a zone alone has no attempts) */
+    const time_t held = (time_t)atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_acquire);
+    fmt_utc(held, b, sizeof(b));
+    if (held) APP("Held-over: since %s, until a feed has the zone, every feed of the view has said that it does not, or it expires\n", b);
+    APP("Last-refresh: %s  Expires: %s\n", a, c);
+  } else {
+    APP("Last-refresh: %s  Last-attempt: %s%s  Expires: %s\n", a, b, failed ? " (failed)" : "", c);
+  }
   const time_t now = time(NULL);
   if (deadline > 0 && now > deadline) {
     const zone_config_t *zc = e->is_catalog_member ? NULL : zone_entry_config((server_config_t *)cfg, e);

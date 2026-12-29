@@ -27,10 +27,11 @@ static inline int cpus_usable(void) {
   return cpus;
 }
 
-/* ... and then it rests so many times as long: 8 with one CPU, 4 with two, 1 with 5 and more */
+/* ... and then it rests so many times as long: 16 with one CPU, 8 with two, 2 with 4, 1 with 5 and more.  There are two such threads, in two programs that know nothing of each other: together they
+ * take a ninth of a single CPU */
 static inline unsigned cpu_rest_times(void) {
   const int cpus = cpus_usable();
-  return cpus > 8 ? 1 : (unsigned)(8 / cpus);
+  return cpus > 8 ? 1 : (unsigned)((cpus < 4 ? 16 : 8) / cpus);
 }
 
 #endif

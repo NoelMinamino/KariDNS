@@ -12,15 +12,21 @@
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
+static uint64_t t_seed = 20260101;               /* a test can begin another sequence */
 static inline uint64_t t_rand(void) {            /* splitmix64: the same sequence in every run */
-    static uint64_t x = 20260101;
-    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+    uint64_t z = (t_seed += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
 
 static inline void t_fill(void *p, size_t n) { for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = (uint8_t)t_rand(); }
+
+/* a template for mkdtemp() or mkstemp(), below TMPDIR */
+static inline void t_template(char *out, size_t cap, const char *what) {
+    const char *const tmp = getenv("TMPDIR");
+    snprintf(out, cap, "%s/%s.XXXXXX", tmp && *tmp ? tmp : "/tmp", what);
+}
 
 /* a SKIP is a failure where OpenSSL 3.5 is expected */
 static inline void t_no_pq(const char *what) {

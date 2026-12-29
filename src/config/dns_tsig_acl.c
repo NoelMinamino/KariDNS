@@ -929,7 +929,7 @@ int config_transfer_match(const server_config_t *cfg, const zone_config_t *zone,
 
 bool query_acl_permits_sa(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,
                           const void *client_sa, const char *key, const void *local) {
-    if (!cfg || !cfg->acl_query_active) return true;
+    if (!cfg || !cfg_acl_query_active(cfg)) return true;
     acl_chain_t ch;
     acl_chain_of(cfg, zone, view_name, &ch);                                   /* one walk over the views for both statements */
     const aml_t *q = acl_pick(cfg, &ch, AML_ACL_QUERY);

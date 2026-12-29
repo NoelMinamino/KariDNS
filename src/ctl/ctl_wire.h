@@ -156,6 +156,8 @@ void ctl_hdr(uint8_t out[CTL_HDR_LEN], uint8_t type, uint64_t ts, const uint8_t 
 bool ctl_name_ok(const char *name);
 int ctl_name_put(uint8_t out[CTL_NAME_LEN], const char *name);
 int ctl_name_get(const uint8_t in[CTL_NAME_LEN], char out[CTL_NAME_LEN]);
+/* a domain name in wire form that fills all n octets, without an upper case letter */
+bool ctl_zone_name_ok(const uint8_t *p, size_t n);
 
 /* --- params (5.6) ----------------------------------------------------------------------------------------------------------------- */
 typedef struct {
@@ -260,7 +262,7 @@ enum {
     CTL_T_ZONE = 0x8001, CTL_T_VIEW = 0x8002, CTL_T_OPTIONS = 0x8003, CTL_T_IF_SERIAL = 0x8004, CTL_T_IF_INSTANCE = 0x8005,
     CTL_T_CURSOR = 0x8006, CTL_T_PATTERN = 0x8007, CTL_T_LIMIT = 0x8008, CTL_T_QUERY_REQUEST_ID = 0x8010, CTL_T_INSTANCE_ID = 0x8011,
     CTL_T_NEW_PUBKEY = 0x8012, CTL_T_NEW_LOCATOR = 0x8013, CTL_T_SIG_OLD = 0x8014, CTL_T_SIG_NEW = 0x8015,
-    CTL_T_FEED = 0x8020, CTL_T_MANIFEST = 0x8021, CTL_T_WAIT = 0x8022, CTL_T_ZONES = 0x8023, CTL_T_BATCH = 0x8024,
+    CTL_T_FEED = 0x8020, CTL_T_MANIFEST = 0x8021, CTL_T_WAIT = 0x8022, CTL_T_ZONES = 0x8023, CTL_T_BATCH = 0x8024, CTL_T_BUCKETS = 0x8025,
     CTL_T_TEXT = 0x0010, CTL_T_DETAIL_CODE = 0x0011, CTL_T_NAMED_U64 = 0x0020, CTL_T_NAMED_I64 = 0x0021, CTL_T_NAMED_TEXT = 0x0022,
     CTL_T_NAMED_BOOL = 0x0023, CTL_T_RECORD = 0x0030
 };

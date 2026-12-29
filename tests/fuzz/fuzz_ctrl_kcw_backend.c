@@ -18,6 +18,7 @@
 
 #include "ctl_kcw.h"
 #include "dns_ctrl_enc.h"
+#include "dns_ctrl_link.h"
 #include "dns_utils.h"
 #include "tls_msg.h"
 
@@ -47,21 +48,18 @@ static ssize_t f_write(int fd, const void *p, size_t n) {
     g_room -= n;
     return (ssize_t)n;
 }
-static int f_close(int fd) { MUST(fd >= 3 && fd <= 6); return 0; }
+static int f_close(int fd) { MUST(fd >= 3 && fd < 3 + CTRL_LINK_FDS); return 0; }
 static int f_kevent(int kq, const struct kevent *a, int na, struct kevent *b, int nb, const struct timespec *t) { (void)kq; (void)a; (void)na; (void)b; (void)nb; (void)t; return 0; }
 static int g_hand;                               /* messages of the manager that wait */
 static int f_recv(int sock, void *msg, size_t len, int *fds, int max) {
     static uint32_t start;
     const uint32_t m[2] = { 0x4b434c31u, ++start };
-    MUST(sock == 9 && len == sizeof(m) && max == 4);
+    MUST(sock == 9 && len == sizeof(m) && max == CTRL_LINK_FDS);
     if (!g_hand) { errno = EAGAIN; return -1; }
     g_hand--;
     memcpy(msg, m, sizeof(m));
-    fds[0] = 3;
-    fds[1] = 4;
-    fds[2] = 5;                                  /* (nobody takes those of the feeds here: they are closed) */
-    fds[3] = 6;
-    return 4;
+    for (int i = 0; i < CTRL_LINK_FDS; i++) fds[i] = 3 + i;      /* (nobody takes those of the feeds here: they are closed) */
+    return CTRL_LINK_FDS;
 }
 static int f_get(int fd, cap_rights_t *r) { (void)fd; (void)r; errno = ENOSYS; return -1; }
 static void f_syslog(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

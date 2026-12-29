@@ -757,6 +757,34 @@ typedef struct publish_feed {
   struct publish_feed *next;
 } publish_feed_t;
 
+/* One address the server listens on (UDP and TCP), the result of listen-on / listen-on-v6 / bind-address / the defaults (see
+ * config_build_listen()).  Computed once when the configuration is read; the sockets are opened from this list only. */
+#define KARIDNS_LISTEN_MAX 64   /* == MAX_BIND_ADDRS (dns_server_internal.h): the UDP sockets of the Frontend, notify-source pre-binds included */
+typedef struct {
+  uint8_t family;      /* AF_INET / AF_INET6 */
+  bool wildcard;       /* 0.0.0.0 / :: */
+  uint16_t port;
+  uint8_t addr[16];    /* network byte order */
+  char text[48];       /* the address as text (messages, bind()) */
+} listen_addr_t;
+
+/* replicate "name" { upstreams { "server" <address> [port <n>]; ... }; allow-transfer { ... }; };  in a view, or outside every view (0.8 B3): the zones of this feed of another server are served here */
+#define KARIDNS_REPLICATES_MAX 16         /* of the server; as CTL_KCA_SUBS */
+#define KARIDNS_UPSTREAMS_MAX 4           /* as CTL_KCA_UPSTREAMS */
+#define KARIDNS_UPSTREAM_ADDRS_MAX 16     /* different ones in the server: each has a socket */
+typedef struct {
+  char *name;                  /* of its profile (karidns-ctrl enroll), in the characters of a feed */
+  listen_addr_t addr;
+} replicate_upstream_t;
+typedef struct replicate {
+  char *name;                  /* of the feed, as publish_feed_t */
+  replicate_upstream_t up[KARIDNS_UPSTREAMS_MAX];      /* the first one is asked first */
+  int nup;
+  zone_config_t *zone;         /* what the zones of this feed have of their own here: a secondary without a file, and allow-transfer when it is written (base of zone_config_with_received()) */
+  char loc[240];
+  struct replicate *next;
+} replicate_t;
+
 typedef struct view_config {
   char *name;
   char **match_clients;
@@ -791,6 +819,7 @@ typedef struct view_config {
   char *database_schema;       /* "database-schema": postgresql, this view's own schema */
   bool database_none;          /* "database none;": this view takes no DB zones */
   publish_feed_t *feeds;       /* in the order written */
+  replicate_t *replicates;     /* the same */
   struct view_config *next;
 } view_config_t;
 
@@ -923,16 +952,6 @@ typedef struct acl_def {
   struct acl_def *next;
 } acl_def_t;
 
-/* One address the server listens on (UDP and TCP), the result of listen-on / listen-on-v6 / bind-address / the defaults (see
- * config_build_listen()).  Computed once when the configuration is read; the sockets are opened from this list only. */
-#define KARIDNS_LISTEN_MAX 64   /* == MAX_BIND_ADDRS (dns_server_internal.h): the UDP sockets of the Frontend, notify-source pre-binds included */
-typedef struct {
-  uint8_t family;      /* AF_INET / AF_INET6 */
-  bool wildcard;       /* 0.0.0.0 / :: */
-  uint16_t port;
-  uint8_t addr[16];    /* network byte order */
-  char text[48];       /* the address as text (messages, bind()) */
-} listen_addr_t;
 static inline bool listen_addr_same(const listen_addr_t *a, const listen_addr_t *b) { return a->family == b->family && a->port == b->port && memcmp(a->addr, b->addr, sizeof(a->addr)) == 0; }
 
 /* options { remote-control { } } (0.8 B1): the remote control channel, docs/kdctl1-spec.md 14.9 */
@@ -1066,7 +1085,7 @@ typedef struct server_config_s {
   server_stmt_t *servers;       /* top-level server statements, most specific prefix first (a view's own list replaces it) */
   acl_def_t *acls;
   acl_set_t acl;                /* options { allow-query ... }: the default of every view and zone */
-  bool acl_query_active;        /* set when the parse ends: allow-query or allow-query-on is written somewhere (options, a view or a zone); false = the query path does not look at ACLs */
+  _Atomic bool acl_query_active;        /* set when the parse ends: allow-query or allow-query-on is written somewhere (options, a view or a zone); false = the query path does not look at ACLs */
   remote_list_t *remote_lists;  /* top-level remote-servers / primaries / masters lists (also-notify names are expanded after the parse; the lists are kept until the configuration is freed) */
   notify_target_t *also_notify; /* options { also-notify { } }: the default of every zone, view and catalog member */
   int also_notify_count;
@@ -1156,6 +1175,7 @@ typedef struct server_config_s {
   bool require_server_cookie;   /* options { require-server-cookie }: a UDP query with a client cookie but no valid server cookie gets BADCOOKIE (RFC 7873 §5.2.3) */
   char **catz_names; int catz_count;   /* options { catalog-zones { zone "name"; } }: names of zones (of every view) that are catalog zones */
   publish_feed_t *top_feeds;   /* during the parse only: the feeds outside every view, which then belong to the implicit view */
+  replicate_t *top_replicates; /* the same */
   bool any_view_max_udp, any_view_cookie;   /* some view writes max-udp-size / require-server-cookie (set when the parse ends): the query path then looks the view up */
   bool any_view_rrl;            /* some view writes rate-limit (set when the parse ends): the query path then looks the view up */
   bool any_view_nocookie;        /* some view writes nocookie-udp-size (set when the parse ends) */
@@ -1371,6 +1391,10 @@ void zone_cfg_index_free(zone_cfg_index_t *ix);
 zone_config_t *view_find_zone_config(const view_config_t *v, const char *domain);
 /* The zone { in-view } stub of that name in the view (NULL = none; the stubs are not found by view_find_zone_config()) */
 zone_config_t *view_find_in_view(const view_config_t *v, const char *domain);
+const replicate_t *cfg_find_replicate(const server_config_t *cfg, const char *view, const char *feed);      /* NULL: this view has none for the feed */
+bool cfg_has_replicate(const server_config_t *cfg);
+/* (atomic: a zone that is held over brings its allow-query along into a configuration that has none, dns_snapshot_rcu.c) */
+static inline bool cfg_acl_query_active(const server_config_t *cfg) { return atomic_load_explicit(&cfg->acl_query_active, memory_order_relaxed); }
 /* in-view-settings in force for a stub of the view refv: the stub's, else the view's, else options', else IVS_OWNER */
 uint8_t config_in_view_mode(const server_config_t *cfg, const view_config_t *refv, const zone_inview_t *iv);
 /* minimal-responses for the clients of a view: the view's statement, else options' (v may be NULL) */

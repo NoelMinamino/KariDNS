@@ -2079,10 +2079,10 @@ static void job_finish(ing_t *g, ing_job_t *j) {
     g->since_retire++;
     if (g->shadows_logged < ING_REJECTS_LOGGED) {        /* the rest is in the count of the batch summary (on_batch_end) */
       dbreg_info_t si;
-      bool cat = dbreg_find_info(j->view_name, j->zone, &si, 1) > 0 && si.shadow_by == DBREG_SH_CATALOG;
+      const uint8_t by = dbreg_find_info(j->view_name, j->zone, &si, 1) > 0 ? si.shadow_by : DBREG_SH_NONE;
       g->shadows_logged++;
-      syslog(LOG_WARNING, "[DB] zone '%s' (view '%s'): loaded, but hidden by %s", j->zone, j->view_name,
-             cat ? "a catalog member of the same name" : "the zone in karidns.conf");
+      syslog(LOG_WARNING, "[DB] zone '%s' (view '%s'): loaded, but hidden by %s%s", j->zone, j->view_name,
+             dbreg_sh_yields(by) ? dbreg_sh_text(by) : "the zone in karidns.conf", dbreg_sh_yields(by) ? " of the same name" : "");
     }
     break;
   case KDB_ST_UNCHANGED:                                 /* a summary that was not applied (the zone has its data here in the same version) */
@@ -5181,8 +5181,9 @@ static void request_clause(ing_t *g, int i, char *out, size_t cap, bool *ok, boo
     snprintf(out, cap, "applied, serial %u", g->req_serial);
     break;
   case ROUT_SHADOWED:
-    snprintf(out, cap, "loaded, serial %u, but hidden by %s", g->req_serial,
-             n > 0 && info.shadow_by == DBREG_SH_CATALOG ? "a catalog member of the same name" : n > 0 && info.shadow_by == DBREG_SH_VIEW ? "\"database none;\" of the view" : "the zone in karidns.conf");
+    snprintf(out, cap, "loaded, serial %u, but hidden by %s%s", g->req_serial,
+             n > 0 && dbreg_sh_yields(info.shadow_by) ? dbreg_sh_text(info.shadow_by) : n > 0 && info.shadow_by == DBREG_SH_VIEW ? "\"database none;\" of the view" : "the zone in karidns.conf",
+             n > 0 && dbreg_sh_yields(info.shadow_by) ? " of the same name" : "");
     break;
   case ROUT_REJECTED:
     *ok = false;
@@ -8248,7 +8249,8 @@ static void signer_status(status_ctx_t *c, uint16_t flags, bool in_memory) {
 }
 
 static const char *shadow_why(uint8_t by) {
-  return by == DBREG_SH_CATALOG ? " (hidden by a catalog member)" : by == DBREG_SH_VIEW ? " (the view says \"database none;\")" : " (hidden by a zone in karidns.conf)";
+  return by == DBREG_SH_CATALOG ? " (hidden by a catalog member)" : by == DBREG_SH_REPLICA ? " (hidden by a zone of another server's feed)"
+         : by == DBREG_SH_VIEW ? " (the view says \"database none;\")" : " (hidden by a zone in karidns.conf)";
 }
 
 /* The end of what one view says about a zone, which began at `from`: the lines stay when all of them fit, else the view is only counted (db_ingest_status() says how many).  The first one always

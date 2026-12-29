@@ -234,7 +234,7 @@ static void qe_log_update_secondary(const char *client_ip, const char *zone) {
 /* Does allow-query / allow-query-on of the zone `entry` (of this view) let the client in?  For the zone the query was routed to the
  * caller has the configuration; a zone that a CNAME or glue lookup reaches is looked up here.  No allocation. */
 static inline bool zone_query_permitted(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip) {
-  if (!cfg || !cfg->acl_query_active) return true;
+  if (!cfg || !cfg_acl_query_active(cfg)) return true;
   return query_acl_permits_sa(cfg, zcfg, view_name, client_ip, t_qacl.client_valid ? &t_qacl.client : NULL, t_qacl.key,
                               t_qacl.local_valid ? &t_qacl.local : NULL);
 }
@@ -603,7 +603,7 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
       const zone_image_t *sib = sib_arena ? sib_arena->image : NULL;
       if (sib != img || (!t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target))) t_resolve_sibling_glue = true; /* C1: the answer depends on another zone's version: not cached */
       /* allow-query of the sibling zone: no glue from a zone this client may not query */
-      if (sib && sib != img && sib_ctx->cfg && sib_ctx->cfg->acl_query_active &&
+      if (sib && sib != img && sib_ctx->cfg && cfg_acl_query_active(sib_ctx->cfg) &&
           !zone_query_permitted(sib_ctx->cfg, zone_entry_config(sib_ctx->cfg, sib_entry), sib_ctx->view->name, sib_ctx->client_ip))
         return true;
       /* RFC 1034 §4.3.5, RFC 1035 §3.3.13: a sibling secondary whose EXPIRE has passed gives no glue, unless it serves stale (RFC 8767 §4: then the
@@ -2043,7 +2043,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       if (new_db_entry != db_entry) {
         /* allow-query of the zone the CNAME leads into: a client that may not ask that zone gets the chain up to here (BIND stops
          * the same way: the partial answer is returned).  Never stored in the response cache (it depends on the client). */
-        if (cfg && cfg->acl_query_active && view &&
+        if (cfg && cfg_acl_query_active(cfg) && view &&
             !zone_query_permitted(cfg, zone_entry_config(cfg, new_db_entry), view->name, client_ip)) {
           t_resolve_crossed_zone = true;
           WC_PROOFS_AT_STOP();
@@ -4830,7 +4830,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     /* allow-query first, exactly as for a zone in memory (below: once the zone is known, before anything else is done for the query): a client
      * that may not ask is refused, does not wait for the zone, does not make the server read it, and does not learn that the zone is in the
      * database. */
-    if (opcode == 0 && view && cfg && cfg->acl_query_active && !zone_query_permitted(cfg, &zc, view->name, client_ip)) {
+    if (opcode == 0 && view && cfg && cfg_acl_query_active(cfg) && !zone_query_permitted(cfg, &zc, view->name, client_ip)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
     }
@@ -4999,12 +4999,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       const zone_ext_t *zx = zext(zcfg);
       by = "not from a primary of the zone, nor allowed by allow-notify";
       /* from one of the primaries, signed with that primary's key (else the zone's tsig-key) when it has one */
-      if (zcfg && zx->masters_count > 0 && (auth = notify_from_zone_primaries(cfg, view->name, zx, client_ip, tkey))) by = "from a primary of the zone";
+      if (zcfg && zx->masters_count > 0 && db_entry->source != ZONE_SRC_REPLICA && (auth = notify_from_zone_primaries(cfg, view->name, zx, client_ip, tkey))) by = "from a primary of the zone";
       /* a catalog member has no zone { } of its own (or none with primaries): the primaries of its catalog zone */
       if (!auth && db_entry->is_catalog_member && (auth = notify_from_member_primaries(cfg, view, db_entry, client_ip, tkey))) by = "from a primary of its catalog zone";
       /* allow-notify (BIND 9.20 ARM): "in addition to the zone primaries"; it applies to the secondary zones, from the zone, the view
-       * or options.  A `key` element is the TSIG key the NOTIFY was signed with. */
-      if (!auth && db_entry->is_secondary && (auth = zone_notify_acl_allows(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL))) by = "allow-notify";
+       * or options.  A `key` element is the TSIG key the NOTIFY was signed with.  (0.8 B3: not to a zone of another server's feed, for which there is nothing to refresh, as above:
+       * one that is held over still has the primaries of its zone { } in its settings) */
+      if (!auth && db_entry->is_secondary && db_entry->source != ZONE_SRC_REPLICA && (auth = zone_notify_acl_allows(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL))) by = "allow-notify";
       primary = !auth && !db_entry->is_secondary && !db_entry->is_catalog_member && !(zcfg && zx->masters_count > 0);
       if (primary) by = "the zone is a primary: nothing to do (NOERROR, as BIND)";
       if (auth || primary) notify_rcode = 0;
@@ -5167,7 +5168,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
    * gets REFUSED (RFC 1035 §4.1.1) with EDE 18 Prohibited (RFC 8914 §4.19), as for a transfer or an update that is not allowed.  This is
    * the first thing done for a QUERY once the zone is known -- before the zone's expiry, the cached wire answers and every lookup --
    * and the answers in the shared response cache do not depend on the client, so the cache never has to know who may ask. */
-  if (db_entry && view && cfg && cfg->acl_query_active && !zone_query_permitted(cfg, zone_cfg_any, view->name, client_ip)) {
+  if (db_entry && view && cfg && cfg_acl_query_active(cfg) && !zone_query_permitted(cfg, zone_cfg_any, view->name, client_ip)) {
     add_ede(&edns, send_ede, 18, "Query refused due to access control");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }

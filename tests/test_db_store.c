@@ -916,6 +916,7 @@ static bool member_served(const char *zone) {
     rcu_aux_read_unlock();
     return r;
 }
+static bool goes_if_local(void *ud, const char *zone, bool local) { (void)ud; (void)zone; return local; }
 static catalog_member_id_t *one_member(const char *zone) {
     catalog_member_id_t *m = calloc(1, sizeof(*m));
     CHECK(m != NULL);
@@ -2875,6 +2876,71 @@ static int run_mode(const char *mode) {
         atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
         rebuild_zone_db_from_config(&cfg, false);
         CHECK(dbreg_delete("default", "hid1.test.", 171) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+    }
+    /* -- 0.8 B3: the same with a zone of another server's feed.  It is taken out by the thread of the feeds alone (this test, snapshot_apply_replicas()), and the zone of the store, in memory, is back in the
+     *    attach table with that change, not in the index of the heap directory.  Then the other order: a feed does not get a name that the store has, whether the zone is in memory or not */
+    {
+        static server_config_t cfgr;
+        char confr[2048];
+        snprintf(confr, sizeof(confr),
+                 "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; "
+                 "store \"%s\"; store-mode %s; store-threads 2; }; };\n"
+                 "view \"default\" { match-clients { any; }; replicate \"r\" { upstreams { \"ns1\" 192.0.2.7; }; }; zone \"static.test\" { type master; }; };\n", sdir, mode);
+        CHECK(parse_named_conf(confr, &cfgr) == 0);
+        atomic_store_explicit(&g_config_db.active, &cfgr, memory_order_release);
+        rebuild_zone_db_from_config(&cfgr, false);
+        const char *const name = "fd1.test.";
+        zone_db_entry_t *re = replica_entry_new(&cfgr, "default", name, "r");
+        uint8_t held = 0;
+        bool left = false;
+        const replica_change_t come = { .view = "default", .add = &re, .nadd = 1, .held = &held };
+        const replica_change_t look = { .view = "default", .look = &name, .nlook = 1, .left = &left, .goes = goes_if_local };
+        CHECK(re && snapshot_apply_replicas(&come) == 0 && held == REPLICA_NAME_FREE && replica_of_name("default", name, false) == re && !replica_is_local("default", name));
+        CHECK(snapshot_apply_replicas(&look) == 0 && !left);
+        atomic_store(&g_replica_recheck, false);
+        batch_begin(a[0], &e, 30, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, name, 3, 0, 172);
+        batch_end(a[0], &e, &mainc, 30, 1, 0);
+        dbdir_rec_t rr;
+        dbreg_info_t ri;
+        CHECK(dbdir()->rec_get("default", name, &rr) && rr.state == STORE_STATE_STORED);
+        CHECK(atomic_load(&g_replica_recheck) && replica_of_name("default", name, false) == re && dbreg_lookup_entry("default", name) != NULL && dbdir()->attach_get(rr.zid) == NULL);
+        CHECK(dbreg_find_info("default", name, &ri, 1) == 1 && ri.shadowed && ri.shadow_by == DBREG_SH_REPLICA);
+        CHECK(replica_is_local("default", name) && snapshot_apply_replicas(&look) == 0 && left && !replica_of_name("default", name, false));
+        const zdir_elem_t *fe = dbdir()->attach_get(rr.zid);
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        CHECK_MSG(fe && zdir_find_exact(snapshot_find_view(s, "default"), name) == NULL, "the zone of the store that a replica hid: in the attach table %d", fe != NULL);
+        release_zone_snapshot(s);
+        uint8_t outr[1232];
+        const int rl = ask_engine(&g_wctx, &g_cc, "www.fd1.test.", 1, outr);
+        CHECK_MSG(rl > 12 && (outr[3] & 0x0F) == 0 && ((outr[6] << 8) | outr[7]) == 1, "fd1.test. is not answered from the store after the replica left: %d", rl);
+        CHECK(dbreg_find_info("default", name, &ri, 1) == 1 && !ri.shadowed);
+        for (int how = 0; how < 2; how++) {                                  /* in memory, only stored */
+            for (int w = 0; how && w < 500 && !stored_only(name); w++) {
+                (void)dbreg_test_evict("default", name);
+                wait_retired();
+                usleep(10000);
+            }
+            CHECK(!how || stored_only(name));
+            re = replica_entry_new(&cfgr, "default", name, "r");
+            CHECK(re && snapshot_apply_replicas(&come) == 0 && held == REPLICA_NAME_DB && !replica_of_name("default", name, false));
+            free_zone_db_entry(re);
+        }
+        /* it leaves: the feeds are looked at, and one gets the name.  Then the store has the name again and nothing to answer with: a replica without data is in no place to stay */
+        atomic_store(&g_replica_recheck, false);
+        CHECK(dbreg_delete("default", name, 172) == 1 && atomic_load(&g_replica_recheck));
+        re = replica_entry_new(&cfgr, "default", name, "r");
+        CHECK(re && snapshot_apply_replicas(&come) == 0 && held == REPLICA_NAME_FREE);
+        store_t *const rst = db_store_handle();
+        store_meta_t rm = { .source_id = 173, .source = (uint16_t)store_view_id(rst, "default") };
+        CHECK(store_set_known(rst, (uint16_t)store_view_id(rst, "default"), "fd1.test", 8, &rm, NULL) == 0);
+        CHECK(dbreg_find_info("default", name, &ri, 1) == 1 && ri.shadow_by == DBREG_SH_REPLICA);
+        CHECK(replica_is_local("default", name) && snapshot_apply_replicas(&look) == 0 && left && !replica_of_name("default", name, false));
+        CHECK(dbreg_delete("default", name, 173) == 1);
+        atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+        rebuild_zone_db_from_config(&cfg, false);
         snapshot_apply_db_delta();
         wait_retired();
     }
@@ -13217,6 +13283,7 @@ typedef struct { _Atomic bool stop; _Atomic unsigned came; pthread_t th; } rl_t;
 static void *rl_load(void *arg) {
     rl_t *const l = arg;
     for (unsigned k = 0; !atomic_load(&l->stop); k++) {
+        notify_ring_empty();                                             /* (as the control thread: a zone whose NOTIFY waits stays in memory, and here nobody else sends it) */
         zone_retire_process(true);
         (void)dbreg_test_evict("default", "rl.test.");
         const bool out = !in_memory("rl.test.");
@@ -13243,9 +13310,15 @@ static uint64_t rl_key(void) {
     }
     return key;
 }
+/* (the moment between the write of the record and the install into the entry is made longer, or the loads hit it once in some 100,000 versions) */
+static void rl_window(int where, const char *view, const char *name) {
+    (void)view;
+    if (where == 3 && strcmp(name, "rl.test.") == 0) usleep((useconds_t)(mono_ms() * 7919 % 3000));
+}
 static void rl_race(void) {
     rl_t l;
     memset(&l, 0, sizeof(l));
+    atomic_store(&dbreg_test_commit_window_hook, rl_window);
     atomic_store(&g_rf_any, 0);
     zone_published_hook(rf_told);
     const int64_t s = kc_new("rl.test.", 1);
@@ -13273,23 +13346,94 @@ static void rl_race(void) {
         CHECK_MSG(in, "version %u: %s", v, kc_recstr("rl.test."));
         /* as the thread of the feeds does it: it looks after each notice, and not without one.  A notice can come before the registry has the new key; then another one follows */
         uint64_t seen = was;
+        unsigned told = 0;
+        const int64_t t0 = mono_ms();
         for (int w = 0; w < 400 && seen == was; w++) {
-            if (atomic_exchange(&g_rf_any, 0)) seen = rl_key();
+            const int n = atomic_exchange(&g_rf_any, 0);
+            told += (unsigned)n;
+            if (n) seen = rl_key();
             else kc_poll(5);
         }
+        const int64_t t1 = mono_ms();
         const uint64_t is = rl_key();
         CHECK_MSG(was && is && is != was, "version %u: the feeds see no other one (%llx, %llx)", v, (unsigned long long)was, (unsigned long long)is);
-        missed += seen != is;
+        if (seen != is) {                                                /* which of the two is it: no notice after the change, or a look between two versions? */
+            const uint64_t first = seen;
+            const unsigned before = told;
+            int64_t late = -1;
+            for (int w = 0; w < 1000 && seen != is; w++) {
+                const int n = atomic_exchange(&g_rf_any, 0);
+                told += (unsigned)n;
+                if (n) seen = rl_key();
+                else kc_poll(5);
+                if (seen == is) late = mono_ms() - t1;
+            }
+            printf("    version %u: was %llx, after %u notice(s) and %lld ms seen %llx, is %llx; then %u more notice(s), %s after %lld ms\n", v, (unsigned long long)was, before, (long long)(t1 - t0),
+                   (unsigned long long)first, (unsigned long long)is, told - before, seen == is ? "heard" : "NOT HEARD", (long long)(late < 0 ? mono_ms() - t1 : late));
+            missed += seen != is;
+        }
     }
     atomic_store(&l.stop, true);
     pthread_join(l.th, NULL);
     zone_published_hook(NULL);
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
     printf("    came into memory %u times, 119 versions, %d of them not heard of\n", atomic_load(&l.came), missed);
     CHECK_MSG(missed == 0 && atomic_load(&l.came) > quiet + 119, "%d new version(s) that the feeds did not hear of; %u loads meanwhile", missed, atomic_load(&l.came) - quiet);
 }
 
+/* The same moment by moment: the body goes to the store alone, because the zone is not in memory; a query has brought the old version in by then, so the entry has to get the new one too; and the zone leaves memory
+ * again before that.  What the entry gets is no other version any more than what the record says already, and the feeds hear of it all the same */
+static _Atomic int g_rw_step;
+static void rw_window(int where, const char *view, const char *name) {
+    if (strcmp(name, "rw.test.") != 0) return;
+    if (where == 2 && atomic_load(&g_rw_step) == 0) {                      /* directly before the write */
+        db_store_attach_zone(view, name);
+        for (int i = 0; i < 20000 && !in_memory(name); i++) usleep(1000);
+        if (in_memory(name)) atomic_store(&g_rw_step, 1);
+    } else if (where == 3 && atomic_load(&g_rw_step) == 1) {               /* the record is written, and the old version was seen in memory */
+        for (int i = 0; i < 20000 && in_memory(name); i++) {
+            zone_retire_process(true);
+            if (!dbreg_test_evict(view, name)) usleep(1000);
+        }
+        if (!in_memory(name)) atomic_store(&g_rw_step, 2);
+    }
+}
+static void rw_case(void) {
+    zone_ext_shared_t *sh = NULL;
+    uint64_t was = 0, is = 0, seen;
+    zone_published_hook(rf_told);
+    const int64_t s = kc_new("rw.test.", 1);
+    for (int w = 0; w < 200; w++) kc_poll(5);                              /* (the notice of the first version) */
+    CHECK(g_repl_db_ops.one("default", "rw.test.", &was, &sh) == 1);
+    if (sh) zone_ext_shared_unref(sh);
+    seen = was;
+    atomic_store(&g_rf_any, 0);
+    atomic_store(&g_rw_step, 0);
+    atomic_store(&dbreg_test_commit_window_hook, rw_window);
+    kc_pri("rw.test.", s, 2);
+    kc_req_t *const r = kc_want("rw.test.", 10000);
+    CHECK(r != NULL);
+    kc_send_pri(r, s, 2);
+    CHECK_MSG(kw_stored("rw.test.", 2, 10000), "%s", kc_recstr("rw.test."));
+    for (int w = 0; w < 600 && seen == was; w++) {                         /* as the thread of the feeds: it looks after each notice */
+        kc_poll(5);
+        if (!atomic_exchange(&g_rf_any, 0)) continue;
+        sh = NULL;
+        if (g_repl_db_ops.one("default", "rw.test.", &is, &sh) == 1) seen = is;
+        if (sh) zone_ext_shared_unref(sh);
+    }
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
+    zone_published_hook(NULL);
+    sh = NULL;
+    CHECK(g_repl_db_ops.one("default", "rw.test.", &is, &sh) == 1);
+    if (sh) zone_ext_shared_unref(sh);
+    CHECK_MSG(atomic_load(&g_rw_step) == 2, "the moments did not come: %d", atomic_load(&g_rw_step));
+    CHECK_MSG(is != was && seen == is, "a new version that the feeds did not hear of: was %llx, seen %llx, is %llx", (unsigned long long)was, (unsigned long long)seen, (unsigned long long)is);
+}
+
 static void kc_cases(void) {
     store_zone_t z;
+    if (kc_case("change-between", "a zone comes into memory before the write of its new version and leaves it after that: the feeds hear of the version")) rw_case();
     if (kc_case("load-and-change", "queries bring a zone into memory while the database gives it new versions: the feeds hear of each version, and not of a zone that only came into memory")) rl_race();
     if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
         char zn[64];
