@@ -32,6 +32,7 @@ struct krs_build_s {
     size_t first;                         /* its first record in a.records */
     uint16_t *place;                      /* of its records, when they have places */
     size_t n_place, cap_place;
+    char text[400];                       /* why a rule refuses the zone */
     uint8_t rr[RR_MAX], chk[65535];
 };
 
@@ -258,7 +259,11 @@ static krs_rc_t freeze(krs_build_t *b, const uint8_t id[KRS_ID_LEN], zone_image_
     zone_arena_shrink_records(&b->a);
     if (zone_arena_check_soa_set(&b->a, b->apex, err, sizeof(err)) != 0) return fail(b, KRS_E_MALFORMED, "its SOA records are not those of one zone");
     if (!zone_arena_reference_soa(&b->a, b->apex)) return fail(b, KRS_E_MALFORMED, "there is no SOA record at the apex");
-    if (build_zone_index(&b->a, true) != 0 || !(*img = zone_image_freeze(&b->a, b->apex))) return oom(b);
+    if (build_zone_index(&b->a, true) != 0) return oom(b);
+    parse_error_t pe;                     /* what zone_image_freeze() refuses too, without saying whether it was that or no memory */
+    if (validate_zone_pdns_types(&b->a, &pe, b->text, sizeof(b->text)) != 0 || validate_zone_rdata(&b->a, &pe, b->text, sizeof(b->text)) != 0)
+        return strncmp(b->text, "out of memory", 13) == 0 ? oom(b) : fail(b, KRS_E_LIMIT, b->text);
+    if (!(*img = zone_image_freeze(&b->a, b->apex))) return oom(b);
     const char *why = "";
     const krs_rc_t rc = krs_image_id(*img, &o, mine, NULL, &why);
     if (rc == KRS_OK && memcmp(mine, id, KRS_ID_LEN) == 0) return KRS_OK;
