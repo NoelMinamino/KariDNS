@@ -32,6 +32,14 @@ repl_rc_t repl_pending_bucket(repl_pending_t *p, unsigned bucket, const uint8_t 
 /* The manifest, when no bucket is missing; p is gone then.  NULL: some are missing, and p stays */
 repl_manifest_t *repl_pending_done(repl_pending_t *p);
 
+/* The manifest with this id, made of the one in force and of what has changed since: the ZONES of a REPL_CHANGES (docs/kdctl1-spec.md 13.5), in their order; the last word on a name counts.  The buckets that
+ * change are made new, the others are shared.  REPL_WRONG: malformed, or its root has another id.  REPL_MANY, REPL_NO_ROOM as above, NO_ROOM also when more than REPL_CHANGED_MAX octets of buckets would have to be
+ * made new: nothing is wrong with it, but the root and its buckets have to come.  Both are known before memory is taken for a bucket.  Not REPL_OK: *out is NULL; now stays as it is in any case */
+#ifndef REPL_CHANGED_MAX                   /* (the unit test has a smaller one) */
+#define REPL_CHANGED_MAX (8u << 20)
+#endif
+repl_rc_t repl_manifest_changed(const repl_manifest_t *now, const uint8_t id[KRM_ID_LEN], const uint8_t *zones, size_t len, uint64_t most, uint64_t all, repl_manifest_t **out, const char **why);
+
 void repl_manifest_free(repl_manifest_t *m);
 const uint8_t *repl_manifest_id(const repl_manifest_t *m);
 uint64_t repl_manifest_count(const repl_manifest_t *m);      /* its zones, the unavailable ones too */
