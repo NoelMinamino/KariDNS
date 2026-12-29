@@ -1597,7 +1597,7 @@ static void ages(void) {
     hello();
     UNTIL(D.lists == 1 && (s = sub_named("one"))->states == 1);
     s->from = from;
-    CHECK(in_force(s) && about(s->state_age, 700));
+    CHECK(in_force(s) && s->state_age < 100);   /* (that of the newest zone, not of the feed) */
     fresh_age(s, 30);
     UNTIL(OLD("g1.test.", 30) && is_old("g3.test.") < 100);      /* (it was confirmed before, a little later) */
     /* the end: O + expire, whenever the zone came, and whatever arrives after that */
@@ -1769,6 +1769,67 @@ static void never_younger(void) {
     go(60);
 }
 
+/* Steps: a manifest that nothing confirms, with a zone that is newer than the last FRESH.  Only STATE knows of that */
+static bool status_is(const char *feed, repl_status_state_t state, const char *why);
+static repl_status_t g_st;
+static void steps(void) {
+    csub_t *s = sub_named("one");
+    g_age = CTL_AGE_NONE;
+    g_zone = (ctl_kca_zone_t){ .age = 1000 };
+    has(&U[0], "y1.test.", 1, 1, NULL);
+    has(&U[0], "y2.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("y1.test.", 1) && served("y2.test.", 1) && in_force(s));
+    fresh_age(s, 200);
+    UNTIL(OLD("y1.test.", 200) && OLD("y2.test.", 200));
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use, and 7 changes behind"));
+    g_zone.age = 50;
+    for (uint32_t v = 2; v <= 4; v++) {          /* (several, one directly after the other) */
+        has(&U[0], "y1.test.", v, 1, NULL);
+        manifest(&U[0]);
+        root(s);
+        UNTIL(in_force(s) && served("y1.test.", v));
+    }
+    UNTIL(status_is("one", REPL_ST_BEHIND, "its lists come later than they change, not confirmed since 20") && strstr(g_st.why, "'ns1': in use, and 7 changes behind"));
+    up_t *const from = s->from;
+    hello();
+    UNTIL(D.lists == 1 && sub_named("one")->states == 1);
+    s = sub_named("one");
+    s->from = from;
+    CHECK(in_force(s) && s->first_age < 100);      /* (the feed itself: 200) */
+    go(60);
+    CHECK(OLD("y1.test.", 50) && OLD("y2.test.", 200) && status_is("one", REPL_ST_BEHIND, "its lists come later") && about(g_st.age, 200));
+    /* a version that is newer than its manifest: the next FRESH is not said of it, before a manifest names it */
+    has(&U[0], "y2.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "y2.test.";
+    root(s);
+    UNTIL(in_force(s) && s->nwant == 1 && !s->token);
+    has(&U[0], "y2.test.", 3, 1, NULL);
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("y2.test.", 3));
+    fresh(s);
+    UNTIL(OLD("y1.test.", 0));
+    CHECK(OLD("y2.test.", 50));
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    fresh(s);
+    UNTIL(OLD("y2.test.", 0));
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
+    has_not(&U[0], "y1.test.");
+    has_not(&U[0], "y2.test.");
+    manifest(&U[0]);
+    g_zone.age = 0;
+    g_age = 0;
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "y1.test.").in);
+    go(60);
+}
+
 /* What kd-repl is told of a feed that it gives on */
 static uint64_t g_state;
 static ctl_when_t g_confirmed;
@@ -1886,7 +1947,6 @@ static void relay(void) {
 }
 
 /* What karictl replstatus says */
-static repl_status_t g_st;
 static bool status_is(const char *feed, repl_status_state_t state, const char *why) {
     static repl_status_t all[REPL_STATUS_MAX];
     const size_t n = repl_sub_status(all);
@@ -2092,7 +2152,7 @@ static void status(void) {
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
 static void names(void) {
     #define OWN_SAID logged("are not taken, because something else has the name here: 1, for example own.test. of feed 'one' (view '" VIEW "'), which the configuration has")
-    const int said = OWN_SAID;                   /* (other tests have it too) */
+    const unsigned said = OWN_SAID;                 /* (other tests have it too) */
     const unsigned lists = D.lists;
     has(&U[0], "own.test.", 7, 1, NULL);
     manifest(&U[0]);
@@ -3181,6 +3241,7 @@ int main(void) {
     RUN(times);
     RUN(ages);
     RUN(never_younger);
+    RUN(steps);
     RUN(relay);
     RUN(status);
     RUN(names);

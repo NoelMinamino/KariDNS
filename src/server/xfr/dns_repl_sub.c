@@ -1883,6 +1883,12 @@ static void clock_look(void) {
 
 /* How old what a feed has here is.  With a manifest in force that of the manifest, else of the stored copies */
 static uint32_t sub_age(const sub_t *s) { return ctl_age(dns_mono_ms(), s->when); }
+/* ... and what STATE says, which karidns-ctrl compares other lists with: a zone can have come with a step that nothing has confirmed yet, and an older list would take it back */
+static uint32_t sub_newest(const sub_t *s) {
+  ctl_when_t t = s->when;
+  for (const zone_t *z = s->zones; z; z = z->next) t = ctl_when_later(t, z->k.when);
+  return ctl_age(dns_mono_ms(), t);
+}
 
 /* The manifest that is whole now comes into force, or waits */
 static void sub_apply(sub_t *s, int64_t now) {
@@ -2005,7 +2011,12 @@ static void status_of(const sub_t *s, repl_status_t *o) {
     if (off) why_add(o, ", nothing comes from '%s': %s", l->up, l->text);
     else if (s->hurdle[0]) why_add(o, ", '%s': %s", l->up, s->hurdle);
     else if (L.in < 0 || !link) why_add(o, ", karidns-ctrl does not run");
+    else if (strcmp(l->text, "in use") != 0) why_add(o, ", '%s': %s", l->up, l->text);
     else why_add(o, ", '%s' does not reach the server where the zones begin", l->up);
+  } else if (!s->stuck && !s->heard && o->age > REPL_SUB_OFF_S) {      /* (one step after the other comes, and none is the present list: LINK says how far) */
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "its lists come later than they change, not confirmed since %s", since(s->when, t));
+    if (link) why_add(o, ", '%s': %s", l->up, l->text);
   } else if (w->missing || w->away || out) {
     o->state = REPL_ST_BEHIND;
     if (!w->missing && out) why_add(o, "%llu of its zones have no room: this server takes no more zones of feeds", (unsigned long long)out);
@@ -2084,7 +2095,7 @@ static void say(int64_t now) {
       s->state_at = 0;
     }
     if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(L.ob)) {
-      out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, sub_age(s)));
+      out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, sub_newest(s)));
       s->state = false;
     }
     sub_ask(s, now);
