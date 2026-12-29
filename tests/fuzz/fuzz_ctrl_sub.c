@@ -508,6 +508,12 @@ static void answer_one(void) {
         memset(l, y, k);
         if (id) MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, id, 48) == CTL_OK);
         if (!(y & 4)) MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_ZONES, l, k) == CTL_OK);
+        if (y & 8) MUST(ctl_tlv_put_u32(t, sizeof(t), &n, CTL_T_LEFT, next()) == CTL_OK);                 /* it is not the end, or 0: nearly */
+        if (y & 0x10) MUST(ctl_tlv_put_u32(t, sizeof(t), &n, CTL_T_AGE, y & 0x40 ? 0xffffff00u + next() : next()) == CTL_OK);
+        if (y & 0x20) {
+            uint8_t no[8] = { [7] = next() };
+            MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_TIMES, no, 8) == CTL_OK);
+        }
     } else if (a->op == CTL_OP_REPL_BUCKETS) {   /* those that there are, or nearly */
         ctl_tlv_t z;
         size_t k = 0;
@@ -539,7 +545,8 @@ static void answer_one(void) {
             if (v != 3) {
                 memcpy(l + m, name, nl);
                 memcpy(l + m + nl, id, 48);
-                m += nl + 48;
+                ctl_put32(l + m + nl + 48, v == 6 ? CTL_AGE_NONE : v);
+                m += nl + 52;
             }
             memcpy(c + k, name, nl);
             memset(c + k + nl, 0, 4);

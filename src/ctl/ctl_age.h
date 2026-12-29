@@ -36,6 +36,8 @@ static inline uint32_t ctl_age(int64_t now_ms, ctl_when_t when) {
 
 /* What is known of one version from two sides: the later one is true too.  Only for the same version */
 static inline ctl_when_t ctl_when_later(ctl_when_t a, ctl_when_t b) { return a > b ? a : b; }
+/* A moment that must not be later than another one */
+static inline ctl_when_t ctl_when_most(ctl_when_t a, ctl_when_t most) { return a < most ? a : most; }
 
 /* Is a later than b, by more than ms?  With ms < 0: is it at most so much earlier?  Never is earlier than every moment, and not later than itself.  Nothing outside this file adds to a moment or
  * puts two of them in an order */

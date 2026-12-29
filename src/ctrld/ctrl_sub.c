@@ -40,6 +40,7 @@
 #endif
 #define NEEDED_US (70 * CTL_SEC)                 /* the server asks again for what it could not have, after 60 s at most: as long as that it is still needed */
 #define SMALL_US (60 * CTL_SEC)                  /* a manifest or a bucket has to be here in this time, and a second more for each 64 KiB: else it is not on its way */
+#define PART_US (60 * CTL_SEC)                   /* nothing of the manifest that is fetched has come for so long: it is given up, and the present one is asked for */
 #define SAY_US (10 * CTL_SEC)                    /* so long there may be no session before it is said */
 #define FRONT_US (60 * CTL_SEC)                  /* the ones in front of the one that is in use are asked this often */
 #define ROOT_MIN (5 * CTL_SEC)                   /* a manifest that the server did not take comes again after this, and then after twice as long each time */
@@ -104,6 +105,7 @@ typedef struct {
     bool alone;                                  /* a bucket that does not come in an answer with others: by BULK_GET */
     uint64_t order;                              /* as they came */
     uint8_t want[CTL_KCA_ID], has[CTL_KCA_ID], zone[CTL_KCA_NAME_MAX];
+    uint8_t of[CTL_KCA_ID];                      /* the manifest that was in force when it came: `want` is the version of that one */
 } need_t;
 
 /* buckets that are asked for together, and the answer, from which one after the other is taken */
@@ -121,6 +123,7 @@ typedef struct {
 /* what an answer to REPL_HEAD says of the feed */
 typedef struct {
     bool any;                                    /* there was one with a manifest, from this upstream */
+    bool step;                                   /* it is not the present one, but a step on the way there, and not newer than `when`: that confirms nothing */
     uint8_t id[CTL_KCA_ID];
     uint32_t age;
     int64_t at;                                  /* it was so old at this moment, or a little later */
@@ -167,16 +170,24 @@ typedef struct {
     /* ASKED: for what has changed; OUT: on its way to the server; AGAIN: that did not take it, and it comes again at root_at */
     enum { R_NONE = 0, R_ASKED, R_COMING, R_READY, R_OUT, R_AGAIN } root_is;
     ask_t changes;
-    uint8_t root_id[CTL_KCA_ID], root_from[CTL_KCA_ID];                  /* ... the manifest that they have to lead to, and the one that they start from */
+    uint8_t root_id[CTL_KCA_ID], root_from[CTL_KCA_ID];                  /* ... the manifest that the upstream has named, zeros: none, this is the next step; and the one that they start from */
     small_t root;
     bool root_diff;                              /* it is not a root, but the changes from the one in force, which nobody has checked: the server does */
+    uint32_t behind;                             /* so many changes come behind the manifest that they lead to: the next step follows at once */
+    uint64_t behind_since, behind_said;          /* since when the present one was not reached; when that was put into words */
+    bool taken, part_lost;                       /* the server has taken the one with the id `base`, and has not said yet that it is in force; a part of it cannot be had */
+    uint64_t part_at, part_order;                /* when the last part of it came; the needs that came after this one are for it */
+    bool no_way;                                 /* there is none by changes from the manifest in force, or the server does not take it */
     uint64_t root_at, root_pause;
     /* how old it is (13.5, "The age") */
     ctl_when_t have;                             /* what the server has: of the last STATE, or a FRESH since then */
+    ctl_when_t reach;                            /* ... and how far the manifest in force goes, which can be further than what was confirmed: only to compare with what others have */
+    ctl_when_t said;                             /* the latest `when` of the upstream in use, with whatever answer */
     bool takes;                                  /* what the upstream in use has may take the place of that: before, nothing is asked of it but its manifest */
     says_t says, led;                            /* the last answer of the upstream in use; the one that has led to the last root */
     bool confirmed;                              /* the server has had a FRESH for `says` */
     ctl_when_t when;                             /* of the zones of the manifest in force that are in no list; CTL_WHEN_NEVER: that is not known yet */
+    bool sure;                                   /* ... and it is what the upstream in use has said of just this manifest */
     ctl_when_t went;                             /* the latest `when` of the upstream in use that was later than the one before ... */
     uint64_t went_at;                            /* ... and when it was said */
     bool still;                                  /* it has not gone on for STILL_US: the others are asked too, also those behind it */
@@ -211,6 +222,8 @@ typedef struct {
     need_t *planned[CTL_KCA_NEEDS];              /* in the order of KRM1; NULL: it is on its way, or has ended */
     bool listed[CTL_KCA_NEEDS];                  /* the upstream says that it is in the batch, with this id */
     uint8_t planned_id[CTL_KCA_NEEDS][CTL_KCA_ID];
+    ctl_when_t planned_when[CTL_KCA_NEEDS];      /* ... that was last known to be the present one then; CTL_WHEN_NEVER: the server there does not know that */
+    bool plan_aged;                              /* it is known of each of them */
     unsigned nplanned, batch_at;                 /* batch_at: the next one that can come */
     fetch_t batch;
     batch_in_t zones;
@@ -231,6 +244,7 @@ typedef struct {
     uint64_t alone_until;
     char late[CTL_KCA_TEXT_MAX + 1];             /* it gives nothing, and there is no other one to go to: this is said until it does */
     char trouble[CTL_KCA_TEXT_MAX + 1];          /* what the one in use said instead of a manifest */
+    char slow[80];                               /* how far behind it this server is */
     char lacks[100];                             /* what it did not give, and what it said */
     /* what is to be said */
     bool fresh;
@@ -308,7 +322,7 @@ static void in_use(sub_t *x, uint64_t mono) {
     x->trouble[0] = '\0';
     x->silent[x->cur] = 0;
     if (x->still) return link_say(x, 0, STILL);
-    link_say(x, x->late[0] == '\0', x->late[0] ? x->late : x->cur > 0 && mono < x->alone_until ? x->alone : "in use");
+    link_say(x, x->late[0] == '\0', x->late[0] ? x->late : x->slow[0] ? x->slow : x->cur > 0 && mono < x->alone_until ? x->alone : "in use");
 }
 
 static void trouble(sub_t *x, const char *text) {
@@ -529,11 +543,15 @@ static need_t *need_find(sub_t *x, uint32_t number) {
     return NULL;
 }
 
+/* A bucket of the manifest that was taken last cannot be had.  One of a manifest before that is no loss, and is not there any more as a rule */
+static void part_loss(sub_t *x, const need_t *n) { x->part_lost = x->part_lost || (n->object == CTL_KCA_BUCKET && n->order > x->part_order); }
+
 /* FREE: the server has the END or the NOT_THERE of it */
 static void need_is(sub_t *x, need_t *n, int state) {
     x->open[n->object] += (state == N_OPEN) - (n->state == N_OPEN);
     x->not_there += (state == N_NOT_THERE) - (n->state == N_NOT_THERE);
     x->nneeds += (n->state == N_FREE) - (state == N_FREE);
+    if (state == N_NOT_THERE) part_loss(x, n);
     n->state = state;
 }
 
@@ -581,8 +599,9 @@ static void lacks(sub_t *x, const char *fmt, ...) {
     va_end(ap);
 }
 
-/* Something that was needed has come, and the server has read it to its end */
+/* Something that was needed has come, and the server has read it to its end.  A zone is not the list of the ages, without which nothing is ever confirmed */
 static void given(sub_t *x, uint64_t mono) {
+    if (x->says.any && x->old_no != x->says.times) return in_use(x, mono);
     x->lack = 0;
     x->owed = x->nneeds > 1;                     /* (this one counts still) */
     x->shunned[x->cur] = 0;
@@ -615,10 +634,11 @@ static void root_over(ctrl_subs_t *s, sub_t *x, int result) {
     if (x->root_is != R_OUT) return;
     x->root_is = R_NONE;
     if (x->out.left && result != CTL_KCA_TAKEN) return small_drop(&x->root);
-    if (x->root_diff && result > CTL_KCA_TAKEN) {                        /* they do not lead there, or not from what the server has now: that says nothing about the manifest, and it comes whole */
-        uint8_t id[CTL_KCA_ID];
-        memcpy(id, x->out.id, sizeof(id));
-        return root_whole(s, x, id);
+    if (x->root_diff && result > CTL_KCA_TAKEN) {                        /* they do not lead there, or not from what the server has now: that says nothing about the manifest, and the present one comes whole */
+        x->no_way = true;
+        x->behind = 0;
+        if (x->says.any && memcmp(x->says.id, x->in_force, CTL_KCA_ID) != 0) return root_whole(s, x, x->says.id);
+        return small_drop(&x->root);
     }
     if (result >= 0) {                           /* REPL_HEAD asks with this id from now on: so a newer one comes at once, and this one not again and again */
         memcpy(x->base, x->out.id, CTL_KCA_ID);
@@ -632,7 +652,13 @@ static void root_over(ctrl_subs_t *s, sub_t *x, int result) {
         x->root_is = R_AGAIN;
         return;
     }
-    if (result == CTL_KCA_TAKEN) x->root_pause = 0;
+    if (result == CTL_KCA_TAKEN) {
+        x->root_pause = 0;
+        x->taken = true;
+        x->part_lost = false;
+        x->part_at = s->now.mono;
+        x->part_order = x->orders;
+    }
     small_drop(&x->root);
 }
 
@@ -646,6 +672,10 @@ static void out_over(ctrl_subs_t *s, sub_t *x, int result) {
     if (counts && result == CTL_KCA_TAKEN) x->quiet = 0;
     if (x->out.object == CTL_KCA_TIMES) return times_over(s, x, result);
     if (!n) return root_over(s, x, result);
+    if (x->out.object == CTL_KCA_BUCKET) {
+        if (result == CTL_KCA_TAKEN) x->part_at = s->now.mono;
+        else part_loss(x, n);
+    }
     if (counts && result == CTL_KCA_WRONG) lacks(x, "%s that is not what the id says", x->out.object == CTL_KCA_ZONE ? "a zone" : "a part of its manifest");
     else if (counts && result == CTL_KCA_MISFIT) lacks(x, "a difference from a version that this server does not have");     /* (it asks for the whole zone now) */
     else if (counts) given(x, s->now.mono);
@@ -671,7 +701,7 @@ static size_t out_frame(ctrl_subs_t *s, sub_t *x, uint8_t *b) {
         o->state = o->ended ? O_END : O_OPEN;
         o->token = ++s->token;
         ctl_kca_zone_t z = { .kind = o->kind, .listed = o->listed, .age = ctl_age(ages_ms(s->now.mono), o->when) };
-        if (z.age == CTL_AGE_NONE) z.age = CTL_AGE_MAX;          /* (ages_ready() has seen to it that it is known) */
+        if (z.age == CTL_AGE_NONE) z.age = CTL_AGE_MAX;          /* (zone_begin() has seen to it that it is known) */
         x->times_ms = ages_ms(s->now.mono);
         return ctl_kca_put_begin(b, o->token, x->number, d ? d->number : 0, o->object, o->object == CTL_KCA_ZONE ? &z : NULL, o->id, o->object == CTL_KCA_ZONE ? d->zone : NULL, d ? d->zone_len : 0);
     }
@@ -782,14 +812,20 @@ static unsigned plan_place(const sub_t *x, unsigned at, const uint8_t *zone, siz
     return at;
 }
 
-/* What the upstream says that is in the batch: zones of the plan, in its order, with their ids */
-static bool plan_list(sub_t *x, const uint8_t *p, size_t len) {
+/* What the upstream says that is in the batch: zones of the plan, in its order, with their ids, and how old these versions are.  That counts from the moment of the question; and where all zones
+ * begin at the upstream the version that it has is the present one */
+static bool plan_list(sub_t *x, const uint8_t *p, size_t len, uint64_t asked) {
     unsigned at = 0;
-    for (size_t i = 0, l; i < len; i += l + CTL_KCA_ID) {
+    const uint32_t least = x->says.any && x->says.age == 0 ? 0 : CTL_AGE_NONE;
+    x->plan_aged = true;
+    for (size_t i = 0, l; i < len; i += l + CTL_KCA_ID + 4) {
         for (l = 0; i + l < len && l < CTL_KCA_NAME_MAX && p[i + l]; l += 1u + p[i + l]) { }
         l++;
-        if (i + l + CTL_KCA_ID > len || (at = plan_place(x, at, p + i, l)) == x->nplanned) return false;
+        if (i + l + CTL_KCA_ID + 4 > len || (at = plan_place(x, at, p + i, l)) == x->nplanned) return false;
+        const uint32_t age = ctl_get32(p + i + l + CTL_KCA_ID);
         x->listed[at] = true;
+        x->planned_when[at] = ctl_when(ages_ms(asked), age == CTL_AGE_NONE ? least : age);
+        x->plan_aged = x->plan_aged && x->planned_when[at] != CTL_WHEN_NEVER;
         memcpy(x->planned_id[at++], p + i + l, CTL_KCA_ID);
     }
     return len > 0;
@@ -824,7 +860,7 @@ static void plan_go_on(ctrl_subs_t *s, sub_t *x) {
     }
     const bool busy = e.status == CTL_ST_BUSY;   /* later, and not gone */
     const bool none = e.status == CTL_ST_OK && !ctl_tlv_find(body, e.body_len, CTL_T_BATCH, &batch);
-    const bool some = e.status == CTL_ST_OK && !none && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && plan_list(x, zones.val, zones.len);
+    const bool some = e.status == CTL_ST_OK && !none && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && plan_list(x, zones.val, zones.len, a->since);
     if (some) fetch_start(s, &x->batch, x->plan.at, REPL_OBJ_BATCH, batch.val, BATCH_MAX, &x->zones.in);
     if (!some) lacks(x, "zones: %s", e.status == CTL_ST_OK ? "it does not have one, or cannot read it" : ctl_status_name(e.status));
     answer_done(a, &e);
@@ -849,7 +885,11 @@ static void batch_end(ctrl_subs_t *s, sub_t *x) {
     plan_end(s, x, x->batch_gave);
 }
 
-/* A zone begins in the batch.  false: it is none of the plan, or not in its order, or a difference from a version that the plan has not named */
+/* It is known how old each zone of the manifest in force is */
+static bool ages_ready(const sub_t *x) { return x->sure && x->when != CTL_WHEN_NEVER && x->old_no == x->says.times; }
+
+/* A zone begins in the batch.  It has the age that came with it; the word on the manifest in force counts too, when it is the version of that one.  Without both nobody knows how old it is, and it
+ * waits for the next manifest.  false: it is none of the plan, or not in its order, or a difference from a version that the plan has not named */
 static bool zone_begin(ctrl_subs_t *s, sub_t *x, const uint8_t *zone, size_t len, uint8_t kind) {
     const unsigned i = plan_place(x, x->batch_at, zone, len);
     if (i == x->nplanned || (kind == CTL_KCA_KRD1 && ctl_is_zero(x->planned[i]->has, CTL_KCA_ID))) return false;
@@ -857,11 +897,22 @@ static bool zone_begin(ctrl_subs_t *s, sub_t *x, const uint8_t *zone, size_t len
     x->skipped = 0;
     x->zone_is = Z_SKIP;
     if (!x->listed[i]) return true;              /* (it could not be read to its end there) */
+    need_t *const d = x->planned[i];
+    ctl_when_t when = x->when;
+    const bool old = ages_find(&x->old, zone, len, &when);
+    if (!ages_ready(x) || memcmp(d->want, x->planned_id[i], CTL_KCA_ID) != 0 || memcmp(d->of, x->in_force, CTL_KCA_ID) != 0) when = CTL_WHEN_NEVER;
+    /* (a zone can be known to be younger than its feed.  It is not said to be: the server takes no manifest from before the newest of its zones after a start, and that would be every one of a relay) */
+    when = ctl_when_later(when, x->says.any && x->says.age == 0 ? x->planned_when[i] : ctl_when_most(x->planned_when[i], x->said));
+    if (when == CTL_WHEN_NEVER) {
+        need_is(x, d, N_NOT_THERE);
+        x->planned[i] = NULL;
+        return true;
+    }
     x->zone_is = Z_OUT;
-    out_start(s, x, CTL_KCA_ZONE, x->planned_id[i], x->planned[i], NULL);
+    out_start(s, x, CTL_KCA_ZONE, x->planned_id[i], d, NULL);
     x->out.kind = kind;
-    x->out.when = x->when;
-    x->out.listed = ages_find(&x->old, zone, len, &x->out.when);
+    x->out.when = when;
+    x->out.listed = old;
     x->planned[i] = NULL;
     return x->batch_gave = true;
 }
@@ -878,16 +929,13 @@ static void zone_end(ctrl_subs_t *s, sub_t *x) {
     s->moved = true;
 }
 
-/* It is known how old each zone of the manifest in force is */
-static bool ages_ready(const sub_t *x) { return x->when != CTL_WHEN_NEVER && x->old_no == x->says.times; }
-
 /* The next piece of the batch.  0: not now; 1: go on; -1: it is of no use any more */
 static int batch_piece(ctrl_subs_t *s, sub_t *x) {
     out_t *const o = &x->out;
     static uint8_t rest[CHUNK];                  /* what nobody wants */
     const bool skip = x->zone_is != Z_OUT;
     size_t n = 0;
-    if (!s->left || (x->zone_is == Z_NONE && (o->state != O_NONE || x->root_is == R_READY || !ages_ready(x))) || (!skip && o->full)) return 0;
+    if (!s->left || (x->zone_is == Z_NONE && (o->state != O_NONE || x->root_is == R_READY || !(x->plan_aged || ages_ready(x)))) || (!skip && o->full)) return 0;
     switch (batch_next(&x->zones, skip ? rest : o->data + o->ndata, skip ? CHUNK : CHUNK - o->ndata, &n, x->batch.id)) {
         case BATCH_ZONE: return zone_begin(s, x, x->zones.b, n, x->zones.kind) ? 1 : -1;
         case BATCH_TAIL: zone_end(s, x); return 1;
@@ -1034,14 +1082,16 @@ static void head_vain(ctrl_subs_t *s, sub_t *x) {
     x->head_at = s->now.mono + x->head_pause;
 }
 
-/* What has changed since the manifest that is in force here: that is much less than a root and its buckets, as a rule.  false: there is none in force, or it cannot be asked */
-static bool changes_ask(ctrl_subs_t *s, sub_t *x, const uint8_t id[CTL_KCA_ID]) {
+/* What has changed since the manifest that is in force here: that is much less than a root and its buckets, as a rule.  id: the one that the upstream has named; NULL: none, it is the next step.
+ * false: there is none in force, or it cannot be asked */
+static bool changes_ask(ctrl_subs_t *s, sub_t *x, const uint8_t *id) {
     uint8_t t[2 * CTL_TLV_HDR + CTL_NAME_LEN + CTL_KCA_ID];
     size_t n = 0;
-    if (ctl_is_zero(x->in_force, CTL_KCA_ID)) return false;
+    if (x->no_way || ctl_is_zero(x->in_force, CTL_KCA_ID)) return false;
     (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
     (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, x->in_force, CTL_KCA_ID);
-    memcpy(x->root_id, id, CTL_KCA_ID);
+    if (id) memcpy(x->root_id, id, CTL_KCA_ID);
+    else memset(x->root_id, 0, CTL_KCA_ID);
     memcpy(x->root_from, x->in_force, CTL_KCA_ID);
     if (!ask(s, &x->changes, x->up[x->cur], CTL_OP_REPL_CHANGES, t, n, ANSWER_US)) return false;
     x->root_is = R_ASKED;
@@ -1057,34 +1107,6 @@ static void root_new(ctrl_subs_t *s, sub_t *x, const uint8_t id[CTL_KCA_ID]) {
     }
     x->root_pause = 0;
     if (!changes_ask(s, x, id)) root_whole(s, x, id);
-}
-
-/* What came leads from the manifest in force to the one that was named: as one object to the server.  Everything else, and an answer that ends before it because there are too many, is no way */
-static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
-    ctl_env_t e;
-    const uint8_t *body;
-    ctl_tlv_t to, zones;
-    if (!x->changes.at) return;
-    const int r = answer(s, &x->changes, &e, &body);
-    if (r == 0) return;
-    const bool good = r > 0 && e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_MANIFEST, &to) && memcmp(to.val, x->root_id, CTL_KCA_ID) == 0 &&
-                      ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && zones.len > 0;
-    uint8_t *const mem = good ? malloc(CTL_KCA_ID + zones.len) : NULL;
-    if (mem) {
-        small_drop(&x->root);
-        memcpy(mem, x->root_from, CTL_KCA_ID);
-        memcpy(mem + CTL_KCA_ID, zones.val, zones.len);
-        x->root.mem = mem;
-        x->root.len = CTL_KCA_ID + zones.len;
-        x->root.right = x->root.whole = true;
-        memcpy(x->root.f.id, x->root_id, CTL_HASH_LEN);
-        x->root_diff = true;
-        x->root_is = R_READY;
-        x->head_pause = 0;
-        s->moved = true;
-    }
-    if (r > 0) answer_done(&x->changes, &e);
-    if (!mem) root_whole(s, x, x->root_id);
 }
 
 /* REPL_HEAD: the feed, the manifest that is known, and how long it may wait */
@@ -1123,8 +1145,9 @@ static void head_begin(ctrl_subs_t *s, sub_t *x) {
     const uint32_t ms = (uint32_t)(head_time(s, p) / CTL_MSEC);
     x->head_wait = ms * CTL_MSEC;
     memcpy(x->head_id, x->base, CTL_KCA_ID);
-    /* One that was not used before is not told what is here: so it says at once what it has, also when that is the same, and one that has nothing yet answers when it has */
-    if (!head_ask(s, &x->head, p, x, x->takes ? x->base : none, ms)) head_vain(s, x);
+    /* One that was not used before is not told what is here: so it says at once what it has, also when that is the same, and one that has nothing yet answers when it has.  Nor is one from which there
+     * is no way by changes: it keeps the manifest that it names then, until that is here whole */
+    if (!head_ask(s, &x->head, p, x, !x->takes || x->no_way ? none : x->base, ms)) head_vain(s, x);
 }
 
 /* The answer to a REPL_HEAD that was asked at `asked` and has waited there; the age counts from the end of that.  false: there is no manifest in it.  Zeros are no id: they mean that nothing is known, and so does an age that is none */
@@ -1142,10 +1165,13 @@ static bool head_says(const ctl_env_t *e, const uint8_t *body, uint64_t asked, u
     return y->any = y->age != CTL_AGE_NONE;
 }
 
+/* No manifest from before this moment may take the place of what is here */
+static ctl_when_t here(const sub_t *x) { return ctl_when_later(x->have, x->reach); }
+
 /* May this manifest take the place of what is here (13.5)?  using: it is that of the upstream in use */
 static bool head_takes(const sub_t *x, const says_t *y, bool using) {
     const bool bare = ctl_is_zero(x->in_force, CTL_KCA_ID);
-    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare || using, x->have);
+    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare || using, here(x));
 }
 
 /* ... of one of the others, while there is one in use.  Its other manifest only by that rule.  The same one, which can bring nothing back: when it was not confirmed much earlier than here, or its
@@ -1153,7 +1179,7 @@ static bool head_takes(const sub_t *x, const says_t *y, bool using) {
 static bool other_takes(const sub_t *x, unsigned k, const says_t *y) {
     if (!head_takes(x, y, false)) return false;
     if (y->age && !ctl_when_after(y->when, x->lost[k], CTL_WHEN_SLACK)) return false;            /* (it still hears of nothing) */
-    return y->age == 0 || ctl_when_after(y->when, x->have, x->still ? CTL_WHEN_SLACK : -(int64_t)(STILL_US / CTL_MSEC));
+    return y->age == 0 || ctl_when_after(y->when, here(x), x->still ? CTL_WHEN_SLACK : -(int64_t)(STILL_US / CTL_MSEC));
 }
 
 /* what an answer to REPL_HEAD says in place of a manifest */
@@ -1276,12 +1302,15 @@ static void fresh_go_on(ctrl_subs_t *s, sub_t *x) {
     x->confirmed = x->fresh = true;
     x->times_pause = 0;
     memcpy(x->fresh_id, x->says.id, CTL_KCA_ID);
-    x->fresh_when = x->when = ctl_when_later(x->when, x->says.when);     /* (both are of this manifest) */
+    x->fresh_when = x->when = x->sure ? ctl_when_later(x->when, x->says.when) : x->says.when;        /* (both are of this manifest) */
+    x->sure = true;
     x->have = ctl_when_later(x->have, x->says.when);
     s->moved = true;
 }
 
 static void peers_match(ctrl_subs_t *s);
+static bool answer_open(const sub_t *x);
+static bool parts_come(ctrl_subs_t *s, const sub_t *x);
 static void front_end(sub_t *x);
 static void use(ctrl_subs_t *s, sub_t *x, unsigned k);
 static unsigned next_up(const ctrl_subs_t *s, const sub_t *x, bool heard);
@@ -1322,6 +1351,74 @@ static void still_look(ctrl_subs_t *s, sub_t *x, const says_t *y, bool first) {
     peers_match(s);
 }
 
+/* Not at the end yet: it is said when that lasts, and then how far it is */
+static void behind_look(const ctrl_subs_t *s, sub_t *x) {
+    const uint64_t mono = s->now.mono;
+    if (!x->behind) {
+        x->behind_since = x->behind_said = 0;
+        x->slow[0] = '\0';
+        return;
+    }
+    if (!x->behind_since) x->behind_since = mono;
+    if (mono - x->behind_since < SAY_US || (x->behind_said && mono - x->behind_said < SAY_US)) return;
+    x->behind_said = mono;
+    snprintf(x->slow, sizeof(x->slow), "in use, and behind: %u changes are still to come", (unsigned)x->behind);
+}
+
+/* What has changed since the manifest in force: a step to a later one, whether that is the one that was named, one before it or one behind it, and it goes to the server as one object.  Of a step in
+ * the changes of one server nothing is older than before, so no age is compared for it, and it confirms nothing.  But an answer that ends at the present manifest says so, and how old that is, as one
+ * to REPL_HEAD does.  With everything else there is no way by changes: the present manifest comes itself */
+static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
+    ctl_env_t e;
+    const uint8_t *body;
+    ctl_tlv_t to, zones, left;
+    says_t y;
+    if (!x->changes.at) return;
+    const uint64_t since = x->changes.since;
+    const int r = answer(s, &x->changes, &e, &body);
+    if (r == 0) return;
+    const bool any = r > 0 && e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_MANIFEST, &to) && !ctl_is_zero(to.val, CTL_KCA_ID) && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones);
+    const uint32_t behind = any && ctl_tlv_find(body, e.body_len, CTL_T_LEFT, &left) ? ctl_get32(left.val) : 0;
+    const bool aged = any && head_says(&e, body, since, s->now.mono, &y), end = aged && !behind, stays = any && memcmp(to.val, x->root_from, CTL_KCA_ID) == 0;
+    x->root_is = R_NONE;
+    if (end && !head_takes(x, &y, true)) {
+        answer_done(&x->changes, &e);
+        return head_older(s, x);
+    }
+    uint8_t *const mem = any && !stays && zones.len > 0 ? malloc(CTL_KCA_ID + zones.len) : NULL;
+    if (mem) {
+        small_drop(&x->root);
+        memcpy(mem, x->root_from, CTL_KCA_ID);
+        memcpy(mem + CTL_KCA_ID, zones.val, zones.len);
+        x->root.mem = mem;
+        x->root.len = CTL_KCA_ID + zones.len;
+        x->root.right = x->root.whole = true;
+        memcpy(x->root.f.id, to.val, CTL_HASH_LEN);
+        x->root_diff = true;
+        x->root_is = R_READY;
+        x->head_pause = 0;
+        s->moved = true;
+    }
+    if (aged) x->said = ctl_when_later(x->said, y.when);
+    x->behind = mem ? behind : 0;
+    behind_look(s, x);
+    if (end && (mem || (stays && zones.len == 0))) {
+        x->says = x->led = y;
+        x->confirmed = false;
+        still_look(s, x, &y, false);
+    } else if (mem && aged) {
+        y.step = true;
+        x->led = y;
+    }
+    if (mem || end) in_use(x, s->now.mono);
+    if (r > 0) answer_done(&x->changes, &e);
+    if (mem) return;
+    if (end && stays && zones.len == 0) return head_vain(s, x);          /* (it has named another one, and that is not there any more) */
+    x->no_way = true;
+    if (!ctl_is_zero(x->root_id, CTL_KCA_ID)) root_whole(s, x, x->root_id);
+    else x->head_at = 0;                         /* (nobody has named one) */
+}
+
 static void head_go_on(ctrl_subs_t *s, sub_t *x) {
     ctl_env_t e;
     const uint8_t *body;
@@ -1346,6 +1443,7 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
         news = memcmp(y.id, x->head_id, CTL_KCA_ID) != 0;
         x->takes = true;
         x->says = y;
+        x->said = ctl_when_later(x->said, y.when);
         x->confirmed = false;
         if (!news && !x->owed && memcmp(y.id, x->in_force, CTL_KCA_ID) == 0) x->late[0] = '\0';
         still_look(s, x, &y, first);
@@ -1366,6 +1464,8 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
 
 static void root_go_on(ctrl_subs_t *s, sub_t *x) {
     changes_go_on(s, x);
+    /* the next step, as soon as the last one is in force */
+    if (x->behind && x->root_is == R_NONE && x->takes && conn_of(x->up[x->cur]) && memcmp(x->base, x->in_force, CTL_KCA_ID) == 0 && !answer_open(x) && !changes_ask(s, x, NULL)) x->behind = 0;
     if (x->root_is == R_COMING) {
         const int r = small_go_on(s, &x->root);
         if (r > 0) {
@@ -1405,7 +1505,8 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     ask_drop(&x->head);
     ask_drop(&x->changes);
     ages_drop(x);
-    x->takes = x->told = x->still = false;
+    x->takes = x->told = x->still = x->sure = false;             /* (another upstream can have another list with the same manifest) */
+    x->said = CTL_WHEN_NEVER;
     x->says = x->led = (says_t){ .any = false };
     fetch_drop(&x->root.f);
     if (x->root_is == R_AGAIN) memcpy(x->base, x->in_force, CTL_KCA_ID);                    /* (the next one is not asked with a manifest that the server has not taken) */
@@ -1432,7 +1533,9 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     x->head_at = x->plan_at = x->many_at = 0;
     x->head_pause = x->plan_pause = x->many_pause = x->root_pause = 0;
     x->quiet = x->lack = 0;
-    x->owed = x->refused = false;
+    x->owed = x->refused = x->no_way = x->taken = false;
+    x->behind = 0;
+    behind_look(s, x);
     x->trouble[0] = x->lacks[0] = x->late[0] = '\0';
 }
 
@@ -1460,6 +1563,7 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
     use(s, x, x->front);
     x->takes = true;
     x->says = x->led = x->front_says;
+    x->said = x->says.when;
     x->went = x->says.when;
     x->went_at = s->now.mono;
     x->confirmed = false;
@@ -1591,7 +1695,7 @@ static void clock_go_on(ctrl_subs_t *s, sub_t *x) {
         x->on_way = x->on_way || (m->ask.at && s->now.mono - m->ask.since < SMALL_US);
         if ((m->mem || m->one_need) && m->came > chunk) chunk = m->came;
     }
-    x->on_way = x->on_way && alive;
+    x->on_way = (x->on_way || parts_come(s, x)) && alive;
     if (x->nneeds || x->old_no != x->says.times) x->needed_at = s->now.mono;
     if (s->now.mono - x->needed_at >= NEEDED_US) x->owed = false;
     /* A chunk counts as long as its object can still be right: when that ends without a DONE, it was nothing */
@@ -1706,7 +1810,7 @@ static bool sub_new(ctrl_subs_t *s, const coming_t *c) {
     x->nup = c->nup;
     memcpy(x->to, c->up, sizeof(x->to));
     x->linked.up = UINT8_MAX;
-    x->have = x->when = CTL_WHEN_NEVER;
+    x->have = x->when = x->reach = x->said = CTL_WHEN_NEVER;
     for (unsigned i = 0; i < CTL_KCA_UPSTREAMS; i++) x->lost[i] = CTL_WHEN_NEVER;
     s->sub[s->nsub++] = x;
     return true;
@@ -1750,10 +1854,15 @@ static void sub_frame(ctrl_subs_t *s, const ctl_kca_t *f) {
 
 static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t age) {
     if (!x->stated) x->looked = s->now.mono;
+    if (memcmp(x->in_force, id, CTL_KCA_ID) != 0) x->no_way = false;
+    x->taken = false;
     x->stated = true;
     memcpy(x->in_force, id, CTL_KCA_ID);
     x->have = ctl_when(ages_ms(s->now.mono), age);
-    x->when = x->says.any && memcmp(x->says.id, id, CTL_KCA_ID) == 0 ? x->says.when : x->led.any && memcmp(x->led.id, id, CTL_KCA_ID) == 0 ? x->led.when : ctl_is_zero(id, CTL_KCA_ID) ? CTL_WHEN_NEVER : x->have;
+    const says_t *const y = x->says.any && memcmp(x->says.id, id, CTL_KCA_ID) == 0 ? &x->says : x->led.any && memcmp(x->led.id, id, CTL_KCA_ID) == 0 ? &x->led : NULL;
+    x->sure = y && !y->step;
+    x->when = x->sure ? y->when : CTL_WHEN_NEVER;
+    if (y) x->reach = ctl_when_later(x->reach, y->when);
     x->told = x->confirmed = x->fresh = false;   /* another manifest: the marks of its zones, and the word that they are the present ones, once more */
     x->times_at = x->times_pause = 0;
     if (memcmp(x->base, id, CTL_KCA_ID) == 0) return;
@@ -1771,6 +1880,7 @@ static void need_frame(ctrl_subs_t *s, sub_t *x, const ctl_kca_t *f) {
     *n = (need_t){ .state = N_FREE, .number = f->need, .object = f->object, .zone_len = (uint8_t)f->zone_len, .order = ++x->orders };
     memcpy(n->want, f->id, CTL_KCA_ID);
     memcpy(n->has, f->has, CTL_KCA_ID);
+    memcpy(n->of, x->in_force, CTL_KCA_ID);
     if (f->zone) memcpy(n->zone, f->zone, f->zone_len);
     need_is(x, n, N_OPEN);
     if (!x->owed) x->lack = 0;
@@ -1950,7 +2060,8 @@ static void session_over(void *arg, ctrl_up_t *u) {
         if (x->expire.at == p) ask_drop(&x->expire);                     /* (it goes on behind the last page) */
         if (x->changes.at == p) {
             ask_drop(&x->changes);
-            root_whole(s, x, x->root_id);        /* (when there is a session again) */
+            x->root_is = R_NONE;                 /* (when there is a session again it goes on from the manifest in force) */
+            x->head_at = 0;
         }
         if (x->plan.at == p) plan_end(s, x, true);
         for (int k = 0; k < FETCHES; k++) if (x->many[k].ask.at == p) many_end(s, x, &x->many[k], false);
@@ -1968,6 +2079,13 @@ static fetch_t *wants_fetch(ctrl_subs_t *s, sub_t *x, const peer_t *p, int kind)
     return !x->batch_over && fetch_waits(s, &x->batch, p) ? &x->batch : NULL;
 }
 
+/* The server has a manifest, and the rest of it is on its way: the upstream keeps that for as long as it is asked for.  With the next one before that is in force nothing would ever be, when the feed
+ * changes more often than a manifest can be fetched.  Not when a part of it cannot be had, or nothing comes any more */
+static bool parts_come(ctrl_subs_t *s, const sub_t *x) {
+    const uint64_t at = x->part_at > x->chunk ? x->part_at : x->chunk;
+    return x->taken && !x->part_lost && !due(s, at + PART_US);
+}
+
 /* The last answer has not led to a FRESH yet, and it will soon.  A newer one would come with another list, and with a feed that changes all the time nothing would ever be confirmed */
 static bool answer_open(const sub_t *x) {
     if (!x->takes || !x->says.any) return false;
@@ -1978,7 +2096,7 @@ static bool wants(ctrl_subs_t *s, sub_t *x, const peer_t *p, int kind) {
     if (x->gone) return false;
     if (kind == P_ROOT || kind == P_FETCH) return wants_fetch(s, x, p, kind) != NULL;
     if (x->up[x->cur] != p) return false;
-    if (kind == P_HEAD) return x->stated && !x->head.at && !answer_open(x) && (x->root_is == R_NONE || x->root_is == R_AGAIN) && due(s, x->head_at);
+    if (kind == P_HEAD) return x->stated && !x->head.at && !x->behind && !answer_open(x) && (x->root_is == R_NONE || x->root_is == R_AGAIN) && due(s, x->head_at) && !parts_come(s, x);
     if (kind == P_BUCKETS) {
         int i = 0;
         while (i < FETCHES && (x->many[i].ask.at || x->many[i].mem)) i++;

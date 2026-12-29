@@ -115,7 +115,8 @@ int ctl_kcr_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first, 
             break;
         case CTL_KCR_BEGIN:
             f->kind = p[8];
-            ok = f->kind <= CTL_KCR_KRD1 && ctl_is_zero(p + 9, 7);
+            f->age = ctl_get32(p + 12);
+            ok = f->kind <= CTL_KCR_KRD1 && ctl_is_zero(p + 9, 3);
             break;
         case CTL_KCR_AGE:
             f->age = ctl_get32(p + 4);
@@ -184,11 +185,12 @@ size_t ctl_kcr_put_zone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t
     return hdr_put(out, CTL_KCR_ZONE, ZONE_FIX + zone_len);
 }
 
-size_t ctl_kcr_put_begin(uint8_t *out, uint64_t token, uint8_t kind) {
+size_t ctl_kcr_put_begin(uint8_t *out, uint64_t token, uint8_t kind, uint32_t age) {
     uint8_t *const p = out + CTL_KCR_HDR;
     memset(p, 0, 16);
     ctl_put64(p, token);
     p[8] = kind;
+    ctl_put32(p + 12, age);
     return hdr_put(out, CTL_KCR_BEGIN, 16);
 }
 

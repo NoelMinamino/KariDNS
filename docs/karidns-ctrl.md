@@ -147,6 +147,7 @@ su -m karidns-ctrl -c "karidns-ctrl enroll --server 192.0.2.1 --name ns1 --state
 | `it has no feed of this name for this server` | `publish-feed` there has another name, or this server is not among its `peers` |
 | `this server does not have the right bulk-get there` | the right was not given with `enroll`, or `permissions-ceiling` there does not have it |
 | `it has no whole manifest of this feed yet` | the upstream has just started, and still reads its zones |
+| `in use, and behind: ... changes are still to come` | its zones change faster than they come over the line. They come one step after the other, and are confirmed when the last one is here. When it stays like this the line, or one of the two servers, is too slow for that many changes |
 | `it has an older state than this server` | it takes the feed from another server itself, and has not heard of the first one for longer than this server. The zones stay as they are, and their time runs. It is asked again every minute |
 | `it has not heard of the server where the zones begin for 2 minutes or more, ...` | the upstream takes the feed from another server and has lost it, and so has every other upstream. The zones stay, and expire when it does not come back |
 | `it gives its manifest, but not what is in it: ...` | its list of zones comes, and for two minutes nothing of the zones or of a part of the list; behind the colon is what it says. `busy`: it serves too many others, or less than 10 % of the file system with its `state-dir` is free (its log says that) |

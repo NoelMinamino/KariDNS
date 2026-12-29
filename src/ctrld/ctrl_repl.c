@@ -22,6 +22,7 @@
 #define CHUNK CTL_CHUNK_DEFAULT
 #define IN_SIZE (2 * CTL_KCR_MAX)
 #define ENTRY_FIX (2 * CTL_HASH_LEN)             /* of a plan, behind the name: the id that is wanted, and the one that the peer has */
+#define ANSWER_FIX (CTL_HASH_LEN + 4)            /* of the answer, behind the name: the id, and how old this version is */
 #define ANY_PEER UINT32_MAX
 
 /* a batch in the spool */
@@ -32,8 +33,10 @@ typedef struct {
     bool exact;                                  /* every zone of the plan is in it, in the version that the manifest had */
     uint8_t key[CTL_HASH_LEN];                   /* of the plan */
     ctl_bulk_desc_t d;
-    uint8_t *zones;                              /* CTL_T_ZONES of the answer */
+    uint8_t *zones;                              /* CTL_T_ZONES of the answer, with zeros for the ages: these are made anew each time, from ... */
     size_t zones_len;
+    ctl_when_t *when;                            /* ... when each version was last known to be the present one ... */
+    uint32_t of;                                 /* ... in this feed (ctrl_feed_t.number): another one can have the same version from a server that knows less */
     uint32_t *hash;                              /* of their names, in ascending order */
     unsigned nhash;
     unsigned peer;                               /* who has ordered it */
@@ -169,6 +172,8 @@ struct ctrl_repl {
         ctl_hasher_t *id;
         uint8_t *zones;
         size_t zones_len;
+        unsigned nzones;
+        ctl_when_t when[REPL_ZONES], begin;      /* as in batch_t; that of the zone that comes */
     } b;
     uint8_t zbuf[65536];
 };
@@ -215,8 +220,10 @@ static void batch_drop(ctrl_repl_t *r, batch_t *b) {
     b->feeds = 0;
     free(b->zones);
     free(b->hash);
+    free(b->when);
     b->zones = NULL;
     b->hash = NULL;
+    b->when = NULL;
 }
 
 /* The one that was not fetched for the longest time; peer: of those that this one has ordered.  NULL: all are being fetched */
@@ -462,9 +469,9 @@ static int hash_cmp(const void *a, const void *b) {
     const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
     return x < y ? -1 : x > y;
 }
-/* is the zone among these, each a name and an id? */
+/* is the zone among those of an answer? */
 static bool zones_have(const uint8_t *z, size_t len, const uint8_t *name, size_t name_len) {
-    for (size_t at = 0, n; at < len; at += n + CTL_HASH_LEN) {
+    for (size_t at = 0, n; at < len; at += n + ANSWER_FIX) {
         n = name_end(z + at);
         if (n == name_len && memcmp(z + at, name, n) == 0) return true;
     }
@@ -598,12 +605,13 @@ static void build_want(ctrl_repl_t *r) {
 }
 
 /* BEGIN, DATA, END: of the zone that was asked for, in this order.  A zone that is not there has only an END */
-static void build_frame(ctrl_repl_t *r, const ctl_kcr_t *f) {
+static void build_frame(ctrl_repl_t *r, const ctl_kcr_t *f, uint64_t mono) {
     uint8_t t[16 + CTL_HASH_LEN] = { 0 };
     const bool ok = f->type == CTL_KCR_END && f->state == CTL_KCR_OK;
     if (!r->b.asked || f->token != r->token || (f->type == CTL_KCR_BEGIN && (r->b.begun || (f->kind != CTL_KCR_WHOLE && ctl_is_zero(r->b.name + r->b.name_len + CTL_HASH_LEN, CTL_HASH_LEN)))) || ((f->type == CTL_KCR_DATA || ok) && !r->b.begun)) return broken(r, "a zone that was not asked for");
     if (f->type == CTL_KCR_BEGIN) {              /* name, kind (1) 0 KRS1, 1 KRD1, reserved (3) */
         r->b.begun = true;
+        r->b.begin = ctl_when(ages_ms(mono), f->age);
         t[0] = f->kind;
         build_pack(r, r->b.name, r->b.name_len, false);
         build_pack(r, t, 4, false);
@@ -624,7 +632,9 @@ static void build_frame(ctrl_repl_t *r, const ctl_kcr_t *f) {
         memcpy(t + 16, f->id, CTL_HASH_LEN);
         memcpy(r->b.zones + r->b.zones_len, r->b.name, r->b.name_len);
         memcpy(r->b.zones + r->b.zones_len + r->b.name_len, f->id, CTL_HASH_LEN);
-        r->b.zones_len += r->b.name_len + CTL_HASH_LEN;
+        ctl_put32(r->b.zones + r->b.zones_len + r->b.name_len + CTL_HASH_LEN, 0);
+        r->b.zones_len += r->b.name_len + ANSWER_FIX;
+        r->b.when[r->b.nzones++] = r->b.begin;
     }
     build_pack(r, t, sizeof(t), false);
 }
@@ -641,6 +651,12 @@ static void plan_answer(ctrl_repl_t *r, unsigned i, uint64_t mono, uint16_t stat
     if (status == CTL_ST_OK && b && feed_serves(f, peer)) {
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_BATCH, b->d.object_id, CTL_HASH_LEN);
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_ZONES, b->zones, b->zones_len);
+        uint8_t *const z = t + n - b->zones_len;
+        for (size_t at = 0, i = 0; at < b->zones_len; at += ANSWER_FIX) {
+            at += name_end(z + at);
+            ctl_put32(z + at + CTL_HASH_LEN, f->number == b->of ? ctl_age(ages_ms(mono), b->when[i]) : CTL_AGE_NONE);
+            i++;
+        }
     }
     finish(r, k, mono, status, t, n);
 }
@@ -653,26 +669,30 @@ static batch_t *build_keep(ctrl_repl_t *r, uint64_t mono) {
     build_pack(r, NULL, 0, true);
     for (int i = 0; i < REPL_BATCHES && !b; i++) if (!r->batch[i].number && !r->batch[i].refs) b = &r->batch[i];
     if (!b && (b = batch_oldest(r, ANY_PEER))) batch_drop(r, b);
-    unsigned n = 0;
-    for (size_t at = 0; at < r->b.zones_len; at += name_end(r->b.zones + at) + CTL_HASH_LEN) n++;
+    const unsigned n = r->b.nzones;
     uint32_t *const hash = malloc(n * sizeof(*hash));
-    if (!b || !hash) build_fail(r, CTL_ST_BUSY);
+    ctl_when_t *const when = malloc(n * sizeof(*when));
+    if (!b || !hash || !when) build_fail(r, CTL_ST_BUSY);
     if (r->b.fail) {
         free(hash);
+        free(when);
         return NULL;
     }
-    *b = (batch_t){ .feeds = (uint16_t)(1u << r->b.j->feed), .exact = r->b.exact, .peer = r->b.j->peer, .used = mono, .fd = -1, .d = { .object_type = REPL_OBJ_BATCH } };
+    *b = (batch_t){ .feeds = (uint16_t)(1u << r->b.j->feed), .exact = r->b.exact, .peer = r->b.j->peer, .of = r->b.j->born, .used = mono, .fd = -1, .d = { .object_type = REPL_OBJ_BATCH } };
     const int h = ctl_hasher_final(r->b.id, b->d.object_id), s = ctl_bulk_sum_end(&r->b.sum, &b->d);
     r->b.id = NULL;
     if (h != CTL_OK || s != CTL_OK) {
         free(hash);
+        free(when);
         b->feeds = 0;
         build_fail(r, CTL_ST_FAILED);
         return NULL;
     }
     b->at[r->b.j->feed] = ++r->tables.clock;
+    memcpy(when, r->b.when, n * sizeof(*when));
+    b->when = when;
     b->hash = hash;
-    for (size_t at = 0; at < r->b.zones_len; at += name_end(r->b.zones + at) + CTL_HASH_LEN) hash[b->nhash++] = name_hash(r->b.zones + at, name_end(r->b.zones + at));
+    for (size_t at = 0; at < r->b.zones_len; at += name_end(r->b.zones + at) + ANSWER_FIX) hash[b->nhash++] = name_hash(r->b.zones + at, name_end(r->b.zones + at));
     qsort(hash, n, sizeof(*hash), hash_cmp);
     b->number = r->b.number;
     b->zones = r->b.zones;
@@ -773,22 +793,38 @@ static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
 
 /* === the requests ================================================================================================================================================= */
 
-static void head_answer(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f) {
-    uint8_t t[4 * CTL_TLV_HDR + CTL_HASH_LEN + 2 * 4 + 8], b[8];
+/* How old the present manifest is, and with `list` the number of the list of those of its zones that are older: both hold for the manifest that is in force now, as f->id does */
+#define NOW_ROOM (2 * CTL_TLV_HDR + 4 + 8)
+static void age_put(const ctrl_repl_t *r, const ctrl_feed_t *f, uint64_t mono, bool list, uint8_t *t, size_t cap, size_t *n) {
+    const feed_age_t *const a = &r->age[f - r->feed];
+    uint8_t no[8];
+    if (a->now.aged) (void)ctl_tlv_put_u32(t, cap, n, CTL_T_AGE, ctl_age(ages_ms(mono), a->now.when));       /* (never 0, because the Backend has said 1 or more: 0 is said only by a server where the zones begin) */
+    if (!list || !a->number) return;
+    ctl_put64(no, a->number);
+    (void)ctl_tlv_put(t, cap, n, CTL_T_TIMES, no, 8);
+}
+
+/* What has changed in the feed since this manifest, as many steps as an answer holds, at out.  false: this peer cannot go on by changes */
+#define CHANGES_FRONT (CTL_TLV_HDR + KRM_ID_LEN + CTL_TLV_HDR)
+#define CHANGES_ROOM (CTL_RPC_REQ_MAX - CTL_ENV_LEN - CHANGES_FRONT - NOW_ROOM)
+static bool steps(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left) {
+    return feed_serves(f, peer) && feed_changes(f, peer, from, out, CHANGES_ROOM, len, to, left);
+}
+
+static void head_answer(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f) {
+    uint8_t t[2 * CTL_TLV_HDR + CTL_HASH_LEN + 4 + NOW_ROOM];
     size_t n = 0;
     const uint64_t waited = mono - r->wait[k - r->resp->rpc.call].since;
     if (f && feed_serves(f, r->resp->peer[k->peer].name)) {              /* (else it has no whole set yet, for this peer) */
-        const feed_age_t *const a = &r->age[f - r->feed];
+        static uint8_t way[CHANGES_ROOM];
+        const uint8_t *const has = r->wait[k - r->resp->rpc.call].id;
+        uint8_t to[KRM_ID_LEN];
+        size_t wn;
+        uint32_t left;
+        feed_named(f, r->resp->peer[k->peer].name, memcmp(has, f->id, KRM_ID_LEN) != 0 && !steps(f, r->resp->peer[k->peer].name, has, way, &wn, to, &left), mono);
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, f->id, KRM_ID_LEN);
-        if (a->now.aged) {                           /* (never 0, because the Backend has said 1 or more: 0 is said only by a server where the zones begin) */
-            ctl_put32(b, ctl_age(ages_ms(mono), a->now.when));
-            (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_AGE, b, 4);
-        }
         if (waited >= CTL_MSEC) (void)ctl_tlv_put_u32(t, sizeof(t), &n, CTL_T_WAIT, (uint32_t)(waited / CTL_MSEC));       /* (REPL_WAIT_MAX and a turn at most) */
-        if (a->number) {
-            ctl_put64(b, a->number);
-            (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_TIMES, b, 8);
-        }
+        age_put(r, f, mono, true, t, sizeof(t), &n);
     }
     r->wait[k - r->resp->rpc.call].kind = W_NONE;
     finish(r, k, mono, f ? CTL_ST_OK : CTL_ST_NOT_FOUND, t, n);
@@ -819,18 +855,27 @@ static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, ctrl_feed_t *f, c
     w->kind = W_HEAD;
 }
 
-static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
+/* As many steps as fit.  An answer that ends at the present manifest says of it what REPL_HEAD does, and so confirms it; one that ends before says how much is left, and how old the present one is:
+ * what it leads to is not newer than that */
+static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, const uint8_t *body, size_t len) {
     static uint8_t t[CTL_RPC_REQ_MAX];           /* (as resp_max of the operation) */
-    const size_t front = CTL_TLV_HDR + KRM_ID_LEN + CTL_TLV_HDR;
+    const size_t front = CHANGES_FRONT;
+    const char *const peer = r->resp->peer[k->peer].name;
     uint8_t to[KRM_ID_LEN];
+    uint32_t left;
     size_t n, o = 0;
     ctl_tlv_t from;
     if (!ctl_tlv_find(body, len, CTL_T_MANIFEST, &from)) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
-    if (!feed_serves(f, r->resp->peer[k->peer].name) || !feed_changes(f, r->resp->peer[k->peer].name, from.val, t + front, sizeof(t) - CTL_ENV_LEN - front, &n, to)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
+    feed_heard(f, peer, from.val, mono);
+    if (!steps(f, peer, from.val, t + front, &n, to, &left)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
     (void)ctl_tlv_put(t, sizeof(t), &o, CTL_T_MANIFEST, to, sizeof(to));
     ctl_put16(t + o, CTL_T_ZONES);
     ctl_put32(t + o + 2, (uint32_t)n);
-    finish(r, k, mono, CTL_ST_OK, t, front + n);
+    o = front + n;
+    const bool end = memcmp(to, f->id, KRM_ID_LEN) == 0;
+    age_put(r, f, mono, end, t, sizeof(t), &o);
+    if (!end) (void)ctl_tlv_put_u32(t, sizeof(t), &o, CTL_T_LEFT, left ? left : 1);      /* (0 would say that this is the end) */
+    finish(r, k, mono, CTL_ST_OK, t, o);
 }
 
 /* A page of a list: at most 64 KiB, and found by a search in halves, so it is answered at once */
@@ -1049,7 +1094,7 @@ static void buckets(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_fee
 }
 
 /* The one that came first gets its answer: the buckets in the order in which they were asked for, each with its length in front, as many as there is room for.  The length 0: it is not in the
- * present manifest of the feed, or has no room in an answer at all, and BULK_GET says which.  true: there are others */
+ * manifest, or has no room in an answer at all, and BULK_GET says which.  true: there are others */
 static bool buckets_go_on(ctrl_repl_t *r, uint64_t mono) {
     static uint8_t t[CTL_RPC_REQ_MAX];           /* (as resp_max of the operation) */
     const size_t cap = sizeof(t) - CTL_ENV_LEN;
@@ -1069,12 +1114,12 @@ static bool buckets_go_on(ctrl_repl_t *r, uint64_t mono) {
         return more > 1;
     }
     int rc = f->making ? CTL_ERR_BUSY : 0;
+    feed_fetches(f, peer, false, mono);
     for (size_t k = 0; k < w->nids && rc == 0; k++) {
-        const int no = feed_bucket_no(f, w->ids + k * KRM_ID_LEN);
-        uint32_t len = no < 0 ? 0 : f->bucket[no].len;
+        uint32_t len = feed_bucket_len(f, peer, w->ids + k * KRM_ID_LEN);
         if (len > cap - CTL_TLV_HDR - 4) len = 0;
         if (cap - n < 4 + (size_t)len) break;
-        const uint8_t *const p = len ? feed_bucket_at(f, (unsigned)no, &rc) : NULL;
+        const uint8_t *const p = len ? feed_bucket(f, peer, w->ids + k * KRM_ID_LEN, &len, &rc) : NULL;
         if (rc != 0) break;
         ctl_put32(t + n, len);
         if (p) memcpy(t + n + 4, p, len);
@@ -1116,7 +1161,7 @@ static uint64_t waits_look(ctrl_repl_t *r, uint64_t mono) {
             continue;
         }
         if (w->kind != W_HEAD) continue;
-        const ctrl_feed_t *const f = feed_for(r, w->feed, r->resp->peer[k->peer].name);
+        ctrl_feed_t *const f = feed_for(r, w->feed, r->resp->peer[k->peer].name);
         if (!f || mono >= w->until || head_news(r, k, w, f)) head_answer(r, k, mono, f);
         else if (w->until < next) next = w->until;
     }
@@ -1235,8 +1280,8 @@ static int table_open(ctrl_repl_t *r, uint16_t type, const char *peer, const uin
         ctrl_feed_t *const f = &r->feed[i];
         if (!feed_serves(f, peer)) continue;
         born = f->number;
-        if (type == REPL_OBJ_BUCKET) p = feed_bucket(f, id, &len, &rc);
-        else if (memcmp(f->id, id, KRM_ID_LEN) == 0) p = f->root, len = (uint32_t)f->root_len;
+        p = type == REPL_OBJ_BUCKET ? feed_bucket(f, peer, id, &len, &rc) : feed_root(f, peer, id, &len);
+        if (p) feed_fetches(f, peer, type == REPL_OBJ_ROOT, mono_now());
         if (rc < 0) bad = rc;
     }
     if (!p && bad) {
@@ -1339,7 +1384,7 @@ static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t l
             if (f->feed >= r->nfeeds) broken(r, "a zone of a feed that is not there");
             else if (!diff_take(r, f)) broken(r, "no memory");
             break;
-        default: build_frame(r, f); break;
+        default: build_frame(r, f, mono); break;
     }
 }
 
@@ -1399,6 +1444,10 @@ uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
     uint64_t next = waits_look(r, now.mono);
     const uint64_t old = ages_old(r, now.mono);
     if (old < next) next = old;
+    for (unsigned i = 0; i < r->nfeeds; i++) {
+        const uint64_t look = feed_look(&r->feed[i], now.mono);
+        if (look < next) next = look;
+    }
     if (r->later && r->later < next) next = r->later;
     if (!r->over && plans_go_on(r, now.mono)) r->again = true;
     if (!r->over && buckets_go_on(r, now.mono)) r->again = true;
@@ -1551,6 +1600,7 @@ void ctrl_repl_free(ctrl_repl_t *r) {
     for (int i = 0; i < REPL_BATCHES; i++) {
         free(r->batch[i].zones);
         free(r->batch[i].hash);
+        free(r->batch[i].when);
     }
     for (int i = 0; i < REPL_JOBS; i++) free(r->job[i].zone);
     for (int i = 0; i < CTL_CALLS; i++) free(r->wait[i].ids);

@@ -112,11 +112,11 @@ static void zones(void) {
 static void streams(void) {
     from = CTL_KCR_BACKEND;
     for (uint8_t k = CTL_KCR_WHOLE; k <= CTL_KCR_KRD1; k++) {
-        n = ctl_kcr_put_begin(b, 0x0102030405060708ULL, k);
+        n = ctl_kcr_put_begin(b, 0x0102030405060708ULL, k, k ? 77 : CTL_AGE_NONE);
         whole();
-        CHECK(f.type == CTL_KCR_BEGIN && f.token == 0x0102030405060708ULL && f.kind == k);
+        CHECK(f.type == CTL_KCR_BEGIN && f.token == 0x0102030405060708ULL && f.kind == k && f.age == (k ? 77 : CTL_AGE_NONE));
     }
-    BAD(20, 2); BAD(21, 1); BAD(27, 1); BAD_LEN(8); BAD_LEN(15); BAD_LEN(17);
+    BAD(20, 2); BAD(21, 1); BAD(23, 1); BAD_LEN(8); BAD_LEN(15); BAD_LEN(17);
     n = ctl_kcr_put_data(b, 5, CTL_KCR_DATA_MAX);
     CHECK(n == CTL_KCR_MAX);
     whole();
@@ -191,6 +191,7 @@ static void moments(void) {
     CHECK(ctl_age(now, now) == 0 && ctl_age(now, now + 5000) == 0 && ctl_age(now, now - 1) == 1 && ctl_age(now, now - 1000) == 1 && ctl_age(now, now - 1001) == 2);
     CHECK(ctl_age(INT64_MAX, CTL_WHEN_NEVER + 1) == CTL_AGE_MAX);
     CHECK(ctl_when_later(CTL_WHEN_NEVER, -5) == -5 && ctl_when_later(7, -5) == 7);
+    CHECK(ctl_when_most(7, -5) == -5 && ctl_when_most(-5, 7) == -5 && ctl_when_most(CTL_WHEN_NEVER, 7) == CTL_WHEN_NEVER && ctl_when_most(7, CTL_WHEN_NEVER) == CTL_WHEN_NEVER);
     /* the order of two moments: never is not later than anything, and is no number */
     CHECK(ctl_when_after(5001, 2000, 3000) && !ctl_when_after(5000, 2000, 3000) && ctl_when_after(-1000, 2000, -3001) && !ctl_when_after(-1001, 2000, -3001));
     CHECK(ctl_when_after(-5, CTL_WHEN_NEVER, 3000) && !ctl_when_after(CTL_WHEN_NEVER, -5, 3000) && !ctl_when_after(CTL_WHEN_NEVER, -5, -3001) && !ctl_when_after(CTL_WHEN_NEVER, ctl_when(now, CTL_AGE_MAX), -3001));

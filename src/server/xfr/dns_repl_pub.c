@@ -784,7 +784,7 @@ static bool want_serve(void) {
     L.sent = 0;
     L.slow = 0;
     status = CTL_KCR_FAILED;
-    if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
+    if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE, CTL_AGE_NONE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
     L.serving = false;
     pin_drop(&p);
   }
