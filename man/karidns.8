@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -841,8 +841,16 @@ reload (\fB\-t\fR); the reload goes on when it has given up. When the text of
 the configuration has changed (an include counts), the zone files that differ
 from what is served are read before the new configuration comes into force as
 well, so that new data is never served by old rules, nor old data by new ones:
-until then the server has two versions of those zones in memory, and a dynamic
-update of one of them waits and is judged by the new rules.
+until then the server has two versions of those zones in memory. A dynamic
+update of a zone that is being loaded waits until that is over and is judged by
+the new rules; the updates of other zones are done meanwhile. For the same
+reason a zone whose transfer rules have changed gives up its IXFR differences
+(\fBixfr\-history\fR), which have the records that were deleted before: the next
+IXFR is answered with the whole zone, once for each secondary. The rules are its
+\fBallow\-transfer\fR (its own, the view's or that of \fBoptions\fR) with
+everything it names, also the secret of a key, \fBtransfer\-acl\-match\fR,
+\fBtsig\-key\fR, and \fBmatch\-clients\fR / \fBmatch\-destinations\fR of its
+view and of the views before it.
 .PP
 \fBReloads and long readers.\fR A reload (\fBkarictl reload\fR, \fBreconfig\fR,
 \fBSIGHUP\fR), a database batch and a dynamic UPDATE replace zone versions and
