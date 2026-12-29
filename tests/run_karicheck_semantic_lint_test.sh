@@ -311,7 +311,7 @@ fi
 # Test 14: records in the RFC 3597 generic form ("\# <length> <hex>") are valid for known types; the text-field checks
 # (A / AAAA field counts and addresses, ...) do not apply to them (they were reported as errors)
 echo "[+] Test 14: RFC 3597 generic form of known types..."
-GEN_ZONE=$(mktemp "${TMPDIR:-/tmp}/karicheck_generic.XXXXXX")
+GEN_ZONE=$(mktemp "${TMPDIR:-/tmp}/karicheck_generic.XXXXXX") || exit 1
 cat > "$GEN_ZONE" << 'EOF'
 $ORIGIN example.test.
 $TTL 300

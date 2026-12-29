@@ -120,8 +120,9 @@ sg_dbstatus() { ./karictl -c "$T/main-karictl.conf" dbstatus 2>&1; }
 if [ $SERVER = 1 ]; then
     install -o root -g wheel -m 755 ./karidns-dbloader "$T/karidns-dbloader" 2>/dev/null || { cp ./karidns-dbloader "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
     if [ "${SG_BUSY:-}" = late ]; then
-        [ -x ./karidns-dbloader-evict ] || { echo "SKIP: karidns-dbloader-evict (the test build of the loader) is not built"; exit 0; }
-        install -o root -g wheel -m 755 ./karidns-dbloader-evict "$T/kdl" 2>/dev/null || { cp ./karidns-dbloader-evict "$T/kdl"; chown 0:0 "$T/kdl"; chmod 755 "$T/kdl"; }
+        ldr=./karidns-dbloader; grep -q KARIDNS_TEST_FETCH_DELAY_MS $ldr || ldr=./karidns-dbloader-evict      # (the loader of `make coverage` has the test switches itself)
+        [ -x $ldr ] || { echo "SKIP: karidns-dbloader-evict (the test build of the loader) is not built"; exit 0; }
+        install -o root -g wheel -m 755 $ldr "$T/kdl" 2>/dev/null || { cp $ldr "$T/kdl"; chown 0:0 "$T/kdl"; chmod 755 "$T/kdl"; }
         printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=9000; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$T/kdl" > "$T/karidns-dbloader"      # (the supervisor clears the environment)
     fi
     mkci "$T/ci_loader"

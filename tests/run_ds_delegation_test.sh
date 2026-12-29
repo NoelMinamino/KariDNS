@@ -28,7 +28,7 @@ DAG="$ROOT/dag"
     [ -x "$ROOT/karidns" ] && [ -x "$ROOT/dag" ] || kari_make -C "$ROOT" karidns dag
 }
 
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-dsdeleg.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-dsdeleg.XXXXXX") || exit 1
 chmod 755 "$W" # readable after the privilege drop when run as root
 USER_OPT=""
 if [ "$(id -u)" = "0" ]; then

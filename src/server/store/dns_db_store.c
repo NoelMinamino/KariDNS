@@ -1424,6 +1424,15 @@ static void dir_attach_remove(const zdir_elem_t *el) {
   pthread_mutex_unlock(&AT.lock);
 }
 
+static size_t dir_attach_pos(const zdir_elem_t *el) {
+  const att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_acquire);
+  if (!t) return SIZE_MAX;
+  for (size_t i = att_hash(att_zid(el)) & t->mask;; i = (i + 1) & t->mask) {
+    const zdir_elem_t *e = atomic_load_explicit(&t->slot[i], memory_order_acquire);
+    if (!e || e == el) return e ? i : SIZE_MAX;
+  }
+}
+
 static zdir_elem_t *dir_attach_next(size_t *pos) {
   const att_tab_t *t = atomic_load_explicit(&AT.tab, memory_order_acquire);
   while (t && *pos < t->cap) {
@@ -2159,6 +2168,7 @@ static const dbdir_ops_t g_ops = {
   .attach_remove = dir_attach_remove,
   .attach_count = dir_attach_count,
   .attach_get = dir_attach_get,
+  .attach_pos = dir_attach_pos,
   .attach_next = dir_attach_next,
   .attach_sample = dir_attach_sample,
   .attach_tab_id = dir_attach_tab_id,

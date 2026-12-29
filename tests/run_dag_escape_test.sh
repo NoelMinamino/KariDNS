@@ -16,7 +16,7 @@ DAG="${DAG:-./dag}"
 [ -x "$DAG" ] || { echo "SKIP: no $DAG"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
 P=$(kari_port 0 25761)
-W=$(mktemp -d "${TMPDIR:-/tmp}/dag_escape.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/dag_escape.XXXXXX") || exit 1
 MPID=""
 cleanup() {
     set +e
