@@ -259,7 +259,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
 #endif
     /* a DB zone has settings of its own (dbcfg), and a secondary may have settings received from its primary (B8t-2: rxcfg,
      * the zone's own statements first): the transfer checks below read them like a configured zone's */
-    if (xfr_entry && (!zcfg || xfr_entry->source == ZONE_SRC_DB || atomic_load_explicit(&zone_xr(xfr_entry)->rxcfg, memory_order_acquire))) {
+    if (xfr_entry && (!zcfg || xfr_entry->source == ZONE_SRC_DB || rx_slot_get(&zone_xr(xfr_entry)->rxcfg))) {
       const zone_config_t *ec = zone_transfer_config(cfg, xfr_entry, &xfr_nr_zc);
       if (ec) zcfg = ec;
     } else if (!xfr_entry && !zcfg && zref_present(&xfr_zr) && !xfr_zr.busy) {

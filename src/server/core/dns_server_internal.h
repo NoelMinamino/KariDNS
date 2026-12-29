@@ -568,6 +568,19 @@ typedef enum {
  *
  * 0.7 (B2): the fields are grouped by size, so that the one-octet flags and the 32-bit values share words instead of each leaving the padding of a 64-bit field behind it. */
 typedef struct zone_db_entry_s zone_db_entry_t;
+/* 0.8: the settings of a zone with those that its primary sent, for the configuration of generation `gen`.  A reload makes them for the new configuration before it is in force; who still reads by the one
+ * before gets `before` (NULL: there were none), which lives as long as that configuration does.  gen 0: for any.  none: the received settings are not in force (primary-settings no).
+ * Only rx_config_new() makes one, and only rx_slot_get() and rx_slot_set() touch the slot: it is a struct, and the setter looks at the type, so that a plain zone_config_t in it does not compile */
+typedef struct rx_config_s {
+  zone_config_t c;               /* (first: it is freed as a zone_config_t) */
+  uint64_t gen;
+  struct rx_config_s *before;
+  bool none;
+} rx_config_t;
+typedef struct { _Atomic(rx_config_t *) at; } rx_slot_t;
+#define rx_slot_set(slot, rx) atomic_store_explicit(&(slot)->at, _Generic((rx), rx_config_t *: (rx)), memory_order_release)
+static inline rx_config_t *rx_slot_get(const rx_slot_t *slot) { return atomic_load_explicit(&slot->at, memory_order_acquire); }
+rx_config_t *rx_config_new(zone_config_t *c);      /* c becomes a part of it; NULL: no memory (or no c), and c is freed */
 typedef struct zone_x_s zone_x_t;
 struct zone_x_s {
   zone_observatory_t obs;                       /* the statistics that are not in the core (zone_obs_read() adds the two parts) */
@@ -585,7 +598,7 @@ struct zone_x_s {
    * statements the secondary did not write itself come from the received settings (zone_config_with_received()); NULL = no received settings in force.  Read by zone_entry_config(); replaced
    * through the S2 retire stack.  rx_sh (the parsed text), rx_base, rx_gen and rx_note belong to the writers (entry->writer_lock) */
   time_t xfr_ext_set;                           /* when it was learned */
-  _Atomic(const zone_config_t *) rxcfg;
+  rx_slot_t rxcfg;
   zone_ext_shared_t *rx_sh;
   const zone_config_t *rx_base;                 /* the block rxcfg was made from (compared, never dereferenced) */
   uint64_t rx_gen;                              /* server_config_t.generation of that merge */
@@ -1410,25 +1423,16 @@ void zone_zcfg_remember(zone_db_entry_t *e, uint64_t tok, const zone_config_t *z
  * 無ければ NULL。返した物は cfg を保持している間 (DB のゾーンは読み取り区間の中) だけ有効
  * 0.7 (NSD gap 5): the received settings are looked at only when the entry has some (rx_present, in the core: a zone without them does not read the extension), and the
  * zone { } of a parsed configuration is remembered in the entry (zcfg, zcfg_token): the name is looked up once per entry and configuration, not per query. */
-/* 0.8: what rxcfg points to: the settings of the zone with the received ones, for the configuration of generation `gen`.  A reload makes them for the new configuration before it is in force; who still
- * reads by the one before gets `before` (NULL: there were none), which lives as long as that configuration does.  gen 0: for any.  none: the received settings are not in force (primary-settings no) */
-typedef struct {
-  zone_config_t c;               /* (first: rxcfg is freed as a zone_config_t) */
-  uint64_t gen;
-  const zone_config_t *before;
-  bool none;
-} rx_config_t;
-static inline const zone_config_t *rx_config_for(const zone_config_t *rx, const server_config_t *cfg) {
-  const rx_config_t *r = (const rx_config_t *)(const void *)rx;
-  if (r && cfg && cfg->generation < r->gen) r = (const rx_config_t *)(const void *)r->before;
+/* 0.8: those that count for who reads by cfg (NULL: by the newest) */
+static inline const zone_config_t *rx_config_for(const rx_config_t *r, const server_config_t *cfg) {
+  if (r && cfg && cfg->generation < r->gen) r = r->before;
   return r && !r->none ? &r->c : NULL;
 }
 /* are received settings in force for the zone? */
-static inline bool zone_rx_on(const zone_db_entry_t *e) { return rx_config_for(atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire), NULL) != NULL; }
+static inline bool zone_rx_on(const zone_db_entry_t *e) { return rx_config_for(rx_slot_get(&zone_xr(e)->rxcfg), NULL) != NULL; }
 static inline const zone_config_t *zone_entry_config(server_config_t *cfg, const zone_db_entry_t *entry) {
   if (atomic_load_explicit(&entry->rx_present, memory_order_acquire)) {   /* B8t-2 (set before rxcfg is published, and while rx_sh is: rxcfg is NULL without it) */
-    const zone_config_t *rx = atomic_load_explicit(&zone_xr(entry)->rxcfg, memory_order_acquire);
-    if (rx) rx = rx_config_for(rx, cfg);
+    const zone_config_t *const rx = rx_config_for(rx_slot_get(&zone_xr(entry)->rxcfg), cfg);
     if (rx) return rx;
   }
   if (entry->source == ZONE_SRC_DB) return atomic_load_explicit(&entry->dbcfg, memory_order_acquire);

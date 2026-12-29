@@ -1312,13 +1312,26 @@ static void zone_prev_release_on_free(zone_db_entry_t *entry);
 /* D1a step 5: bytes of zones that were evicted and whose entries are not freed yet (they are in the retired total until then) */
 static _Atomic int64_t g_evict_inflight;
 
+rx_config_t *rx_config_new(zone_config_t *c) {
+  rx_config_t *const r = c ? realloc(c, sizeof(*r)) : NULL;
+  if (c && !r) free_zone_config(c);
+  if (!r) return NULL;
+  r->gen = 0;
+  r->before = NULL;
+  r->none = false;
+  return r;
+}
+static void rx_config_free(rx_config_t *r) {
+  if (r) free_zone_config(&r->c);
+}
+
 /* what an entry owns outside its block (the extension and what it points to) */
 static void zone_x_release(zone_x_t *x) {
   if (x->groups) {
     for (int i = 0; i < x->group_count; i++) free(x->groups[i]);
     free(x->groups);
   }
-  free_zone_config((zone_config_t *)atomic_load_explicit(&x->rxcfg, memory_order_relaxed));      /* B8t-2 */
+  rx_config_free(rx_slot_get(&x->rxcfg));      /* B8t-2 */
   zone_ext_shared_unref(x->rx_sh);
   /* the member ids of a catalog zone belong to its entry (a rebuild only copies the pointers while it runs) */
   if (x->catalog_members) free_catalog_member_ids(x->catalog_members, x->catalog_member_count);
@@ -9032,39 +9045,30 @@ void db_entry_set_config(zone_db_entry_t *entry, const zone_config_t *cfg) {
 typedef struct {
     zone_db_entry_t *entry;          /* its writer_lock is held */
     const zone_config_t *base;
-    zone_config_t *next;             /* NULL: none are in force */
+    rx_config_t *next;               /* NULL: none are in force */
     char *note;
 } rx_next_t;
 static void rx_make_locked(zone_db_entry_t *entry, server_config_t *cfg, rx_next_t *out) {
     const zone_x_t *const x = zone_xr(entry);
     const zone_config_t *base = entry->source == ZONE_SRC_DB ? atomic_load_explicit(&entry->dbcfg, memory_order_acquire)
                                                               : find_zone_config_in_view(cfg, zone_vname(entry), entry->domain);
-    zone_config_t *nc = NULL;
+    rx_config_t *nc = NULL;
     char note[160];                  /* (0.7 B2: the note is kept in a block of its own, and only when there is one) */
     note[0] = '\0';
     if (x->rx_sh && !(base && zext(base)->primary_settings_off)) {
-        nc = zone_config_with_received_in_view(entry->domain, zone_vname(entry), base, &x->rx_sh->ext, cfg, note, sizeof(note));
-        rx_config_t *const r = nc ? realloc(nc, sizeof(*r)) : NULL;
-        if (nc && !r) free_zone_config(nc);
-        nc = r ? &r->c : NULL;
-        if (r) {
-            r->gen = 0;
-            r->before = NULL;
-            r->none = false;
-        } else {
-            syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the settings received from the primary; they are not in force", entry->domain);
-        }
+        nc = rx_config_new(zone_config_with_received_in_view(entry->domain, zone_vname(entry), base, &x->rx_sh->ext, cfg, note, sizeof(note)));
+        if (!nc) syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the settings received from the primary; they are not in force", entry->domain);
     }
     *out = (rx_next_t){ entry, base, nc, note[0] ? strdup(note) : NULL };
 }
 /* They are in rxcfg in place of `old` since `epoch` */
-static void rx_made_locked(rx_next_t *r, const zone_config_t *old, uint64_t gen, uint64_t epoch) {
+static void rx_made_locked(rx_next_t *r, rx_config_t *old, uint64_t gen, uint64_t epoch) {
     zone_x_t *const x = zone_x(r->entry);
     free(x->rx_note);
     x->rx_note = r->note;
     x->rx_base = r->base;
     x->rx_gen = gen;
-    if (old && !zone_retire_object(r->entry, (void *)old, free_zone_config_cb, epoch))
+    if (old && !zone_retire_object(r->entry, &old->c, free_zone_config_cb, epoch))
         syslog(LOG_ERR, "[AXFR] zone '%s': out of memory retiring the previous received settings; they are leaked", r->entry->domain);
 }
 static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
@@ -9072,8 +9076,9 @@ static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
     if (!x) return;
     rx_next_t r;
     rx_make_locked(entry, cfg, &r);
-    const zone_config_t *old = atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
-    rx_made_locked(&r, old, cfg->generation, old || r.next ? rcu_writer_publish(&x->rxcfg, r.next) : 0);
+    rx_config_t *const old = rx_slot_get(&x->rxcfg);
+    rx_slot_set(&x->rxcfg, r.next);
+    rx_made_locked(&r, old, cfg->generation, old ? rcu_writer_advance_epoch() : 0);
 }
 
 zone_ext_shared_t *zone_rx_settings_parse_ex(const char *text, size_t len, char *err, size_t errlen) {
@@ -9727,7 +9732,7 @@ static void rx_zones_make(server_config_t *cfg, new_zones_t *nz) {
             if (!nz->rx[nz->nrx].next) {               /* (there are none any more: who reads by the new configuration has to see that at the same moment) */
                 rx_config_t *const none = calloc(1, sizeof(*none));
                 if (none) none->none = true;
-                nz->rx[nz->nrx].next = none ? &none->c : NULL;
+                nz->rx[nz->nrx].next = none;
             }
             atomic_fetch_add_explicit(&entry->snapshot_refs, 1, memory_order_relaxed);
             nz->nrx++;
@@ -9741,12 +9746,10 @@ static void gates_set(new_zones_t *nz, const server_config_t *cfg) {
     for (size_t i = 0; i < nz->nrx; i++) {
         rx_next_t *const r = &nz->rx[i];
         zone_x_t *const x = zone_x(r->entry);
-        const zone_config_t *const old = atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
         if (r->next) {
-            rx_config_t *const n = (rx_config_t *)(void *)r->next;
-            n->gen = cfg->generation;
-            n->before = old;
-            atomic_store_explicit(&x->rxcfg, r->next, memory_order_release);
+            r->next->gen = cfg->generation;
+            r->next->before = rx_slot_get(&x->rxcfg);
+            rx_slot_set(&x->rxcfg, r->next);
         }
     }
     for (size_t i = 0; i < nz->ngate; i++) {
@@ -9765,11 +9768,11 @@ static void gates_done(new_zones_t *nz, server_config_t *cfg, bool in_force) {
         rx_next_t *const r = &nz->rx[i];
         zone_x_t *const x = zone_x(r->entry);
         if (in_force) {
-            const zone_config_t *const old = r->next ? ((const rx_config_t *)(const void *)r->next)->before : atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
-            if (!r->next) atomic_store_explicit(&x->rxcfg, NULL, memory_order_release);      /* (no memory for the word that there are none) */
+            rx_config_t *const old = r->next ? r->next->before : rx_slot_get(&x->rxcfg);
+            if (!r->next) rx_slot_set(&x->rxcfg, r->next);      /* (no memory for the word that there are none) */
             rx_made_locked(r, old, cfg->generation, rcu_writer_advance_epoch());
         } else {
-            if (r->next) free_zone_config(r->next);
+            rx_config_free(r->next);
             free(r->note);
         }
         pthread_mutex_unlock(&r->entry->writer_lock);
