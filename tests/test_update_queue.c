@@ -317,6 +317,7 @@ static void test_aside(void) {
     pthread_mutex_lock(&g_lock);
     for (unsigned i = 0; i < 10; i++) CHECK(g_done[i] >= 10);
     pthread_mutex_unlock(&g_lock);
+    for (int i = 0; i < 30000 && stats().done != s0.done + 10; i++) usleep(1000);      /* (the queue counts an update when its work has come back, and says that to nobody) */
     CHECK(stats().waiting + stats().running == 3 && stats().done == s0.done + 10);
     const int seen = atomic_load(&g_held_seen);
     usleep(100000);
