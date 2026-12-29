@@ -833,7 +833,7 @@ static void no_room(void) {
         manifest(&U[1]);
         root(s);
         if (v == 3) {                            /* the one that began first stops in the middle of its list: the other one does not wait for it for ever */
-            for (int i = 0; i < 60; i++) (void)frame(5), (void)serve_one(s);
+            for (int gave = 0; gave < 65;) (void)frame(5), gave += serve_one(s);      /* (of about 86 buckets) */
             while (s->token) CHECK(frame(20000) == 1);
             s->from = NULL;
         }
