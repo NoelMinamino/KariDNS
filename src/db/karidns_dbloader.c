@@ -2015,6 +2015,11 @@ static void was_drop(vstate_t *vs, struct sigwas *e) {
     e->left = 0;                                             /* (as sigw_del(): the list is compacted when half of it is dead) */
     if (++vs->was_dead * 2 > vs->nwas) was_clean(vs, dns_mono_ms());
 }
+/* the zone is deleted: nothing of it is remembered (SQLite3 gives the greatest id out again, and the generations of the new zone begin at 0) */
+static void was_gone(vstate_t *vs, int64_t id) {
+    struct sigwas *const e = was_find(vs, id, NULL);
+    if (e) was_drop(vs, e);
+}
 /* a zone leaves the list of those that wait: how long the server has had an old version is kept, for a zone that comes back.  Only where the Backend can be asked (else its body is in the batch that lets it go) and
  * the version is known.  Out of memory: it begins anew */
 static void was_put(const struct lio *io, vstate_t *vs, const struct sigw *g) {
@@ -2046,7 +2051,7 @@ static void sigw_begin(vstate_t *vs, struct sigw *g, uint64_t gen, uint64_t at) 
     g->mark = 0;
     struct sigwas *const e = was_find(vs, g->id, NULL);
     if (!e || !e->left) return;
-    if (now - e->left < g_sigw_stuck_ms) {
+    if (now - e->left < g_sigw_stuck_ms && gen >= e->gen) {      /* (a lower generation: deleted and made again between two looks at the change log) */
         g->old_since = e->since;
         g->old_gen = e->gen;
         g->old_at = e->at;
@@ -5520,6 +5525,7 @@ static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *canon, uint8_
     } else {
         x->n_deleted++;
         sv_gone(x->io, &x->io->vst[x->vslot], id, NULL);
+        was_gone(&x->io->vst[x->vslot], id);                 /* (after the sigw_del() of the caller) */
     }
     /* one message has at most ST_PAGE entries and about ST_MSG_BYTES: the entries of the zones that wait for the signer at a start (st_drain()) are as many as there are such
      * zones, not a page of the log.  A message ended here is not the last one (only the last carries a cursor the Backend may keep).  The write may block while the Backend

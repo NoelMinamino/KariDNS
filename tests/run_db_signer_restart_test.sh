@@ -827,6 +827,32 @@ run_hold() {   # run_hold on|none
                 { fail "$bad failures in $c changes, $(($(lcount "(db.signer.stuck)") - n0)) WARNING(s) for a zone whose changes are served"; grep "db.signer.stuck" "$LOG" | tail -3 | sed 's/^/         /'; }
             signed sg.test "$S"; ask sg.test
             wait_ans www.sg.test 192.0.2.99 10 || fail "after H8: '$(qa www.sg.test)'"
+            if [ "$SIGNER_DB" != pg ]; then                  # (SQLite3 gives the greatest id out again, and the generations of the new zone begin anew)
+                bad=""
+                mkzone gone.test 1 192.0.2.50                 # (the signer's only later: its first wait is the one of the change, with a high generation)
+                wait_ans www.gone.test 192.0.2.50 10 || bad="$bad gone.test-new"
+                sq "UPDATE karidns_zone_state SET generation = generation + 1000 WHERE domain_id = (SELECT id FROM domains WHERE name = 'gone.test')"
+                signed gone.test 1
+                sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'gone.test'"
+                signed gone.test 1
+                ID=$(sqv "SELECT id FROM domains WHERE name = 'gone.test'")
+                change gone.test 1 2 192.0.2.51
+                wait_dbst "^    waiting for the signer: 1 zone(s): gone.test$" 10 || bad="$bad gone.test-held"
+                signed gone.test 2; ask gone.test
+                wait_ans www.gone.test 192.0.2.51 10 || bad="$bad gone.test-signed"
+                sq "DELETE FROM records WHERE domain_id = $ID; DELETE FROM domainmetadata WHERE domain_id = $ID; DELETE FROM karidns_signer_state WHERE domain_id = $ID; DELETE FROM domains WHERE id = $ID"
+                i=0; while [ $i -lt 100 ] && [ "$(qa www.gone.test 1)" = 192.0.2.51 ]; do sleep 0.1; i=$((i + 1)); done
+                addsigner heir.test 1 192.0.2.60
+                [ "$(sqv "SELECT id FROM domains WHERE name = 'heir.test'")" = "$ID" ] || bad="$bad another-id"
+                wait_ans www.heir.test 192.0.2.60 10 || bad="$bad heir.test-new"
+                change heir.test 1 2 192.0.2.61
+                wait_dbst "^    waiting for the signer: 1 zone(s): heir.test$" 10 || bad="$bad heir.test-held"
+                sleep 5
+                [ -z "$bad" ] && ! grep -q "(db.signer.stuck) .*served from an old version.*heir.test" "$LOG" && pass "a new zone with the id of a deleted one does not inherit its time" ||
+                    { fail "a new zone with the id of a deleted one ($bad)"; grep "db.signer.stuck" "$LOG" | tail -2 | sed 's/^/         /'; }
+                signed heir.test 2; ask heir.test
+                wait_ans www.heir.test 192.0.2.61 10 || fail "heir.test: '$(qa www.heir.test)'"
+            fi
             stop_server
             cp "$T/wrap.2s" "$T/karidns-dbloader"
         else
