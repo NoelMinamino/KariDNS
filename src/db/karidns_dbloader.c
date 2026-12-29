@@ -5281,7 +5281,7 @@ static int st_ch_open(ctx_t *x) {
 static int st_ch_flush(ctx_t *x, uint64_t cursor, bool last) {
     if (!x->st.msg_open && st_ch_open(x) != 0) return -1;
     x->st.msg_open = false;
-    const uint32_t noname = x->io->vst[x->vslot].n_noname;
+    const uint32_t noname = x->io && x->io->vst ? x->io->vst[x->vslot].n_noname : 0;
     if (kdb_enc_u64(&x->enc, 3, cursor) != 0 || kdb_enc_u8(&x->enc, 4, last ? 1 : 0) != 0 ||
         (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0) || (noname && kdb_enc_u32(&x->enc, 7, noname) != 0))
         return -1;
