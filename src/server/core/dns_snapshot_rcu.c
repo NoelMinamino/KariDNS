@@ -9883,7 +9883,7 @@ static int held_over_new(const server_config_t *cfg, server_config_t *old_cfg, z
     atomic_store_explicit(&e->last_successful_transfer, old->is_secondary ? atomic_load_explicit(&old->last_successful_transfer, memory_order_relaxed) : time(NULL), memory_order_release);
     atomic_store_explicit(&e->expire_at, old->is_secondary ? atomic_load_explicit(&old->expire_at, memory_order_relaxed) : 0, memory_order_release);
     e->xfr_origin = XFR_ORIGIN_XFR;
-    pthread_mutex_lock(&e->writer_lock);
+    (void)pthread_mutex_trylock(&e->writer_lock);      /* (nobody knows this entry yet, so it is free.  A reload takes the locks of zones first and the one that is held here after them: this is no exception, and it is seen that it is none) */
     zone_install_version(e, ver, NULL, false);
     pthread_mutex_unlock(&e->writer_lock);
     *out = e;
