@@ -579,7 +579,7 @@ static void object_no_memory(sub_t *s) {
 }
 
 static const char *object_name(const sub_t *s) {
-  return s->o.object == CTL_KCA_ZONE ? s->what[s->o.need].z->name : s->o.object == CTL_KCA_ROOT ? "a manifest" : "a part of the manifest";
+  return s->o.object == CTL_KCA_ZONE ? s->what[s->o.need].z->name : s->o.object == CTL_KCA_ROOT ? "a manifest" : s->o.object == CTL_KCA_CHANGES ? "what has changed in the manifest" : "a part of the manifest";
 }
 
 /* Everything that is under way for a sub */
@@ -940,6 +940,17 @@ static void zone_whole(sub_t *s) {
 
 /* ---- a manifest that has come ---- */
 
+/* A newer manifest takes the place of what was under way: p, whose buckets still have to come, or m, a whole one */
+static void manifest_newer(sub_t *s, repl_pending_t *p, repl_manifest_t *m) {
+  repl_pending_free(s->pend);
+  repl_manifest_free(s->cand);
+  s->pend = p;
+  s->cand = m;
+  s->bucket_at = s->apply_at = s->state_at = 0;
+  s->bucket_tries = s->apply_tries = 0;
+  if (!p) s->pend_since = 0;
+}
+
 static void root_whole(sub_t *s) {
   object_t *const o = &s->o;
   const char *why = "";
@@ -947,21 +958,38 @@ static void root_whole(sub_t *s) {
   const repl_rc_t rc = repl_pending_new(o->id, o->b, o->len, s->now, s->pend, &p, &why);
   if (rc == REPL_WRONG) return object_wrong(s, "a manifest", why);
   if (rc != REPL_OK) return object_no_memory(s);
-  s->pend_at = dns_mono_ms();
-  if (!s->pend_since) s->pend_since = s->pend_at;
-  repl_pending_free(s->pend);
-  repl_manifest_free(s->cand);
-  s->pend = p;
-  s->cand = NULL;
-  s->bucket_at = s->apply_at = s->state_at = 0;
-  s->bucket_tries = s->apply_tries = 0;
   if (s->now && memcmp(repl_manifest_id(s->now), o->id, CTL_KCA_ID) == 0) {      /* (another upstream has the same one) */
     repl_pending_free(p);
-    s->pend = NULL;
-    s->pend_since = 0;
+    p = NULL;
     s->confirm = true;
     s->spoke = moment();
   }
+  manifest_newer(s, p, NULL);
+  s->pend_at = dns_mono_ms();
+  if (p && !s->pend_since) s->pend_since = s->pend_at;
+  object_done(s, CTL_KCA_TAKEN, AFTER_OK);
+}
+
+/* So many entries the lists may have together: those in force, and one that is as long as a list can be */
+static uint64_t lists_room(void) {
+  uint64_t all = REPL_SUB_ZONES_MAX;
+  for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].now) all += repl_manifest_count(S[T.order[i]].now);
+  return all;
+}
+
+/* What has changed since the manifest in force makes a whole one, which goes the way of every other.  When it cannot be used here, or not now, the root comes at once: DONE 3 says no more than that */
+#define CHANGES_MAX (CTL_KCA_ID + 65536u)
+static void changes_whole(sub_t *s) {
+  const object_t *const o = &s->o;
+  const char *why = "";
+  repl_manifest_t *m;
+  if (o->len < CTL_KCA_ID) return object_wrong(s, object_name(s), "it does not say where it starts from");
+  if (!s->now || memcmp(o->b, repl_manifest_id(s->now), CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);
+  const repl_rc_t rc = repl_manifest_changed(s->now, o->id, o->b + CTL_KCA_ID, o->len - CTL_KCA_ID, REPL_SUB_ZONES_MAX, lists_room(), &m, &why);
+  if (rc == REPL_WRONG) return object_wrong(s, object_name(s), why);
+  if (rc == REPL_NO_MEMORY) return object_no_memory(s);
+  if (rc != REPL_OK) return object_done(s, CTL_KCA_LATER, AFTER_OK);
+  manifest_newer(s, NULL, m);
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
 
@@ -982,9 +1010,8 @@ static void pend_drop(sub_t *s) {
  * wait; one for which nothing has come for a while does not count */
 static repl_rc_t bucket_take(sub_t *s, unsigned bucket, const char **why) {
   const int64_t now = dns_mono_ms();
-  uint64_t all = REPL_SUB_ZONES_MAX;
-  for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].now) all += repl_manifest_count(S[T.order[i]].now);
-  repl_rc_t rc = repl_pending_bucket(s->pend, bucket, s->o.b, s->o.len, REPL_SUB_ZONES_MAX, all, why);
+  const uint64_t all = lists_room();
+  const repl_rc_t rc = repl_pending_bucket(s->pend, bucket, s->o.b, s->o.len, REPL_SUB_ZONES_MAX, all, why);
   if (rc != REPL_NO_ROOM) return rc;
   for (unsigned i = 0; i < T.n; i++) {
     const sub_t *const o = &S[T.order[i]];
@@ -1040,7 +1067,8 @@ static void frame_begin(const ctl_kca_t *f) {
   }
   *o = (object_t){ .open = true, .object = f->object, .token = f->token, .need = need };
   memcpy(o->id, f->id, CTL_KCA_ID);
-  if (f->object == CTL_KCA_CHANGES || f->object == CTL_KCA_TIMES || f->kind != CTL_KCA_WHOLE) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (not there yet) */
+  if (f->object == CTL_KCA_TIMES || f->kind != CTL_KCA_WHOLE) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (not there yet) */
+  if (f->object == CTL_KCA_CHANGES && !s->now) return object_done(s, CTL_KCA_LATER, AFTER_OK);
   if (f->object == CTL_KCA_BUCKET && !bucket_missing(s, s->what[need].bucket, s->what[need].id)) return object_done(s, CTL_KCA_LATER, AFTER_OK);
   if (f->object == CTL_KCA_BUCKET && memcmp(f->id, s->what[need].id, CTL_KCA_ID) != 0) return object_wrong(s, object_name(s), "it is another one than the one that is needed");
   if (f->object != CTL_KCA_ZONE) return;
@@ -1072,7 +1100,7 @@ static void frame_data(const ctl_kca_t *f) {
     if (rc != KRS_OK) object_wrong(s, object_name(s), krs_build_why(o->zone));
     return;
   }
-  const size_t max = o->object == CTL_KCA_ROOT ? KRM_ROOT_MAX : KRM_BUCKET_MAX;
+  const size_t max = o->object == CTL_KCA_ROOT ? KRM_ROOT_MAX : o->object == CTL_KCA_CHANGES ? CHANGES_MAX : KRM_BUCKET_MAX;
   if (o->len + f->len > max) return object_wrong(s, object_name(s), "it is too long");
   if (o->len + f->len > o->cap) {
     size_t cap = o->cap ? o->cap : 4096;
@@ -1091,6 +1119,7 @@ static void frame_end(const ctl_kca_t *f) {
   if (!s) return;
   if (f->state == CTL_KCA_BROKEN) return object_end(s, AFTER_FAILURE);
   if (s->o.object == CTL_KCA_ROOT) root_whole(s);
+  else if (s->o.object == CTL_KCA_CHANGES) changes_whole(s);
   else if (s->o.object == CTL_KCA_BUCKET) bucket_whole(s);
   else zone_whole(s);
 }

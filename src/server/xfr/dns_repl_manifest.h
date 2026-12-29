@@ -81,4 +81,8 @@ typedef enum { REPL_GO_LOCAL = 1, REPL_GO_NO_FEED, REPL_GO_NOT_LISTED, REPL_GO_N
  * An owner that is not among the feeds is as none: its statement is gone, and the caller has not said so yet */
 repl_fate_t repl_fate(const repl_case_t *c, uint32_t *to, repl_reason_t *why);
 
+#ifdef KARIDNS_UNIT_TEST
+extern _Atomic int repl_test_fail_alloc;   /* the n-th allocation from now fails */
+#endif
+
 #endif

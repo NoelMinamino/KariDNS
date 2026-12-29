@@ -118,4 +118,14 @@ static void manifest(up_t *u) {
     CHECK(krm_manifest_id(u->root, u->root_len, u->id));
 }
 
+/* An entry of the ZONES of a REPL_CHANGES at p; its octets.  state 2: the zone has left the feed */
+static inline size_t change_put(uint8_t *p, const uz_t *z, uint8_t state) {
+    size_t n = wire(z->name, p);
+    p[n++] = state;
+    if (state != KRM_PRESENT) return n;
+    for (int i = 3; i >= 0; i--) p[n++] = (uint8_t)(z->serial >> (8 * i));
+    for (int i = 7; i >= 0; i--) p[n++] = (uint8_t)((uint64_t)z->s.n >> (8 * i));
+    memcpy(p + n, z->id, 48);
+    return n + 48;
+}
 #endif

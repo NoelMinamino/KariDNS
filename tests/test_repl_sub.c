@@ -785,6 +785,122 @@ static void long_name(void) {
     UNTIL(in_force(s) && replicas(VIEW) == were);
 }
 
+/* What has changed in the manifest in force makes the next one, without a root or a bucket */
+static uint8_t g_ch[70000];
+static size_t g_nch;
+static void ch(const uz_t *z, uint8_t state) { g_nch += change_put(g_ch + g_nch, z, state); }
+static void ch_from(const up_t *u) { memcpy(g_ch, u->id, g_nch = 48); }
+static void ch_send(csub_t *s, const uint8_t *id) {
+    while (s->token) CHECK(frame(20000) == 1);
+    begin(s, NULL, CTL_KCA_CHANGES, id);
+    data(s->token, g_ch, g_nch);
+    end(s->token, CTL_KCA_OK);
+    UNTIL(!s->token);
+}
+static void changes(void) {
+    csub_t *const s = sub_named("one");
+    has(&U[0], "ch1.test.", 1, 1, NULL);
+    has(&U[0], "ch2.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("ch1.test.", 1) && served("ch2.test.", 1) && in_force(s));
+    go(60);
+    /* a new version, a zone that goes, one that comes (a name twice: the last word counts), and one without data */
+    const unsigned needs = D.needs, zones = D.zone_needs;
+    ch_from(&U[0]);
+    ch(has(&U[0], "ch3.test.", 7, 1, NULL), 1);
+    ch(has(&U[0], "ch1.test.", 2, 1, NULL), 0);
+    ch(uz(&U[0], "ch3.test."), 0);
+    ch(uz(&U[0], "ch2.test."), 2);
+    has_not(&U[0], "ch2.test.");
+    ch(uz(&U[0], "ch4.test."), 1);
+    uz(&U[0], "ch4.test.")->in = true;
+    manifest(&U[0]);
+    ch_send(s, U[0].id);
+    CHECK(D.last == CTL_KCA_TAKEN);
+    UNTIL(in_force(s) && served("ch1.test.", 2) && served("ch3.test.", 7) && !zone_is(VIEW, "ch2.test.").in && zone_is(VIEW, "ch4.test.").in);
+    go(60);
+    CHECK(D.zone_needs == zones + 2 && D.needs == needs + 2 && served("a.test.", zone_is(VIEW, "a.test.").serial));
+    /* another start than the manifest in force, or more than can be made new: not now, and nothing is said against the upstream; another id at the end, octets that are none, too many: wrong */
+    const unsigned wrong = logged("is not what its id says");
+    uint8_t was[48];
+    memcpy(was, U[0].id, 48);
+    ch_from(&U[0]);
+    ch(has(&U[0], "ch1.test.", 3, 1, NULL), 0);
+    manifest(&U[0]);
+    g_ch[3] ^= 1;
+    ch_send(s, U[0].id);
+    CHECK(D.last == CTL_KCA_LATER);
+    g_ch[3] ^= 1;
+    atomic_store(&t_most, 2);
+    ch_send(s, U[0].id);
+    CHECK(D.last == CTL_KCA_LATER);
+    atomic_store(&t_most, 1000000);
+    go(60);
+    CHECK(logged("is not what its id says") == wrong);
+    static const size_t CUT[] = { 47, 0, 1 };
+    for (int i = 0; i < 6; i++) {
+        const size_t n = g_nch;
+        uint8_t id[48];
+        memcpy(id, U[0].id, 48);
+        if (i < 2) g_nch = CUT[i];
+        if (i == 2) g_nch = n - 1;
+        if (i == 3) g_ch[n - 1] ^= 1;            /* the content id of a zone */
+        if (i == 4) id[7] ^= 1;
+        if (i == 5) g_nch = 48 + 65536 + 1;
+        ch_send(s, id);
+        CHECK(D.last == CTL_KCA_WRONG);
+        if (i == 3) g_ch[n - 1] ^= 1;
+        g_nch = n;
+    }
+    UNTIL(logged("is not what its id says") > wrong);
+    CHECK(memcmp(s->state, was, 48) == 0 && served("ch1.test.", 2));
+    /* no memory, at every allocation of the thread; then it is taken, also in place of a root whose buckets are on their way */
+    for (int i = 1; i < 6; i++) {
+        repl_test_fail_alloc = i;
+        ch_send(s, U[0].id);
+        repl_test_fail_alloc = 0;
+        CHECK(D.last == CTL_KCA_LATER && memcmp(s->state, was, 48) == 0);
+    }
+    static up_t other;                           /* (a manifest that never becomes whole) */
+    other = U[0];
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) other.bucket[k] = (buf_t){ 0 };
+    has(&other, "never.test.", 1, 1, NULL);
+    manifest(&other);
+    s->from = &other;
+    g_mode = HOLD;
+    root(s);
+    UNTIL(s->nwant > 0 && !s->token);
+    s->from = &U[0];
+    ch_send(s, U[0].id);
+    CHECK(D.last == CTL_KCA_TAKEN);
+    UNTIL(in_force(s));
+    CHECK(!zone_is(VIEW, "never.test.").in);
+    g_mode = SERVE;
+    UNTIL(served("ch1.test.", 3));
+    free(uz(&other, "never.test.")->s.p);
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) free(other.bucket[k].p);
+    /* every zone goes, the last one too; and then one comes to a list without any */
+    ch_from(&U[0]);
+    bool in[ZONES];
+    for (int i = 0; i < U[0].n; i++) {
+        in[i] = U[0].z[i].in;
+        if (in[i]) ch(&U[0].z[i], 2);
+        U[0].z[i].in = false;
+    }
+    manifest(&U[0]);
+    CHECK(U[0].root_len == 132);
+    ch_send(s, U[0].id);
+    UNTIL(in_force(s) && replicas(VIEW) == 0);
+    ch_from(&U[0]);
+    for (int i = 0; i < U[0].n; i++) if ((U[0].z[i].in = in[i])) ch(&U[0].z[i], U[0].z[i].there ? 0 : 1);
+    manifest(&U[0]);
+    ch_send(s, U[0].id);
+    CHECK(D.last == CTL_KCA_TAKEN);
+    UNTIL(in_force(s) && served("ch1.test.", 3));
+    go(200);
+}
+
 /* The most zones that the server takes: a list that leads above that is not used, and costs no more memory than there is room for; what is in force goes on in every view, and a name that found no room
  * comes when there is some */
 static char t_file[200];
@@ -1958,6 +2074,7 @@ int main(void) {
     RUN(rules);
     RUN(bad_zone);
     RUN(long_name);
+    RUN(changes);
     RUN(times);
     RUN(names);
     RUN(restarts);

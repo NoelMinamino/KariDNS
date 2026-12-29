@@ -27,7 +27,7 @@ struct repl_pending_s {
 static uint64_t g_named;                   /* the entries of all buckets */
 
 #ifdef KARIDNS_UNIT_TEST
-int repl_test_fail_alloc;                  /* the n-th allocation from now fails */
+_Atomic int repl_test_fail_alloc;                  /* the n-th allocation from now fails */
 static void *t_malloc(size_t n) { return repl_test_fail_alloc > 0 && --repl_test_fail_alloc == 0 ? NULL : malloc(n); }
 #define malloc t_malloc
 #endif

@@ -111,6 +111,7 @@ static uint8_t next(void) { return N ? (N--, *D++) : 0; }
 
 static up_t E;                                   /* an upstream whose feed is empty */
 static up_t *const UPS[4] = { &U[0], &U[1], &E, &U[0] };
+static struct { uint8_t b[2000]; size_t n; } CH[3][3];      /* the object CHANGES that leads from one to the other */
 static uint8_t g_in[CTL_KCA_MAX * 4];
 static size_t g_nin, g_room;
 static bool g_eof, g_greeted;
@@ -235,6 +236,11 @@ static int f_poll(struct pollfd *p, nfds_t np, int ms) {
         case 2: case 3: {
             const up_t *const u = UPS[next() % 4];
             const uint8_t k = s & 0x30 ? 0 : next();
+            if (k % 8 == 1 && k & 0x10) {
+                const unsigned a = next() % 3, b = next() % 3;
+                object(sub, 0, CTL_KCA_CHANGES, UPS[b]->id, NULL, 0, CH[a][b].b, CH[a][b].n, k);
+                break;
+            }
             object(sub, 0, k % 8 == 1 ? CTL_KCA_CHANGES : k % 8 == 2 ? CTL_KCA_TIMES : CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, k);
             break;
         }
@@ -269,6 +275,19 @@ static void conf(unsigned which) {               /* a reload, as the control thr
     MUST(rebuild_zone_db_from_config(c, true) >= 0);
     repl_sub_reload(false);
 }
+static void changes_make(void) {
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+            uint8_t *const p = CH[a][b].b;
+            size_t n = 48;
+            memcpy(p, UPS[a]->id, 48);
+            for (int i = 0; i < UPS[a]->n; i++) n += change_put(p + n, &UPS[a]->z[i], 2);      /* (all go, and those of the other one come: the last word counts) */
+            for (int i = 0; i < UPS[b]->n; i++) n += change_put(p + n, &UPS[b]->z[i], UPS[b]->z[i].there ? 0 : 1);
+            MUST(n <= sizeof(CH[a][b].b));
+            CH[a][b].n = n;
+        }
+    }
+}
 static void server(void) {
     #define RC "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
     #define UP "upstreams { \"ns1\" 192.0.2.7; \"ns2\" 192.0.2.8; };"
@@ -290,6 +309,7 @@ static void server(void) {
     manifest(&U[0]);
     manifest(&U[1]);
     manifest(&E);
+    changes_make();
     atomic_store(&g_privilege_drop_complete, true);
     repl_sub_prepare();
     rcu_aux_thread_pin();
