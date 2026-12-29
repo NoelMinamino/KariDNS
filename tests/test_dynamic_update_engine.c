@@ -42,6 +42,7 @@ _Atomic(worker_ctx_t *) g_worker_ctxs = ATOMIC_VAR_INIT(NULL);
 int g_cwd_fd = -1;
 char g_startup_cwd[PATH_MAX] = "";
 
+static _Atomic int g_log_tls_failed;       /* lines that say that a NOTIFY over TLS failed before there was a connection */
 static _Atomic int g_log_no_way;
 static _Atomic int g_log_not_sent;         /* lines that say how many NOTIFYs a target did not get */
 static _Atomic int g_log_tls;              /* lines (xfr.tls), and the last of them */
@@ -56,6 +57,7 @@ void syslog(int priority, const char *format, ...) {
     va_end(la);
     if (strstr(line, "TLS is not possible") || strstr(line, "its tls statement is not in the configuration") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
     if (strstr(line, "were not sent (")) atomic_fetch_add(&g_log_not_sent, 1);
+    if (strstr(line, "over TLS (tls 'x') failed: ")) atomic_fetch_add(&g_log_tls_failed, 1);
     if (strstr(line, "(xfr.tls)")) {
         atomic_fetch_add(&g_log_tls, 1);
         snprintf(g_log_tls_line, sizeof(g_log_tls_line), "%s", line);

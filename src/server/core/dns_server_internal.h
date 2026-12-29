@@ -603,6 +603,7 @@ struct zone_x_s {
   _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
   _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
   _Atomic(time_t) xfr_later_at;                 /* from then on */
+  _Atomic bool xfr_copy_unread;                 /* 0.8: the stored copy of the zone is one that the restore could not use, kept until the zone is stored again (dns_xfr_store.c restore_do()) */
   _Atomic bool xfr_refreshed;
   _Atomic bool xfr_axfr_once;
   /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):

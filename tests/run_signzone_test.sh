@@ -168,7 +168,7 @@ grep -q '^Publish: ' kgd/$stem.private && grep -q '^Delete: ' kgd/$stem.private 
 run kg2 "$SZ" keygen -K kgd -S $stem -i 5d example.com
 stem2=$(cat kg2)
 expect "keygen -S: a successor key" 0 kg2 '^Kexample\.com\.\+013\+[0-9]{5}$'
-grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*//')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*//')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor of $stem and $stem2" kgd/$stem.private kgd/$stem2.private
+grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*\([0-9]\)/\1/')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*\([0-9]\)/\1/')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor of $stem and $stem2" kgd/$stem.private kgd/$stem2.private
 # the private file of the key before is replaced whole or not at all: it is the only copy of a key in use.  A file that may not grow over 512 octets takes the new key, not that file
 mkdir kgp; ps=$("$SZ" keygen -a 15 -K kgp -A now -I +60d -D +90d example.com 2>/dev/null)
 perl -e 'print "Note: ", "x" x 3000, "\n"' >> kgp/$ps.private; chmod 640 kgp/$ps.private; cp kgp/$ps.private kgp.before
@@ -509,7 +509,7 @@ mkdir kd2
 "$SZ" keygen -a 13 -C --dir kd2 example.com > kd2.stem 2>/dev/null; old=$(cat kd2.stem)
 { grep -v ' IN DNSKEY ' in.zone; for f in kd/$ksk.key kd/$zsk.key kd2/$old.key; do grep -v '^;' $f | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; done; } > in3.zone
 run rt1 "$SZ" sign -z --now $NOW -o example.com -f ort1.zone in3.zone kd/$ksk kd/$zsk kd2/$old; expect "retained: signed with a third key" 0 rt1 'Zone fully signed'
-oldtag=$(echo $old | sed 's/.*+0*//')
+oldtag=$(echo $old | sed 's/.*+0*\([0-9]\)/\1/')
 grep -v " IN DNSKEY 256 3 13 $(grep -v '^;' kd2/$old.key | sed 's/^.*DNSKEY 256 3 13 //' | tr -d ' ')\$" ort1.zone > ort1b.zone
 [ "$(grep -c " $oldtag example.com\. " ort1b.zone)" -gt 5 ] && pass "the third key's signatures are in the zone" || fail "no signatures of the third key (key tag $oldtag)" ort1b.zone
 run rt2 "$SZ" sign -z -K kd2 --now $NOW -o example.com -f ort2.zone ort1b.zone $PWD/kd/$ksk $PWD/kd/$zsk
@@ -539,7 +539,7 @@ run fm1 "$SZ" sign -x --now $NOW -o example.com -f ofm1.zone in.zone kd/$ksk kd/
 "$SZ" sign -x --now $NOW -o example.com -f ofm2.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
 head -1 ofm2.zone | grep -q -E '^; File written on [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$' && head -2 ofm2.zone | tail -1 | grep -q '^; karidns-signzone version ' && pass "the first lines are the time and the program (BIND print_time(), print_version())" || fail "the header of the zone file" ofm2.zone
 grep -q "^example.com.	*3600	IN SOA	ns1.example.com. hostmaster.example.com. ($" ofm2.zone && grep -q "^					5          ; serial$" ofm2.zone && grep -q "^					7200       ; refresh (2 hours)$" ofm2.zone && pass "-O text (the default): the SOA over several lines with the comments of BIND" || fail "SOA layout" ofm2.zone
-grep -q "^			3600	DNSKEY	257 3 13 ($" ofm2.zone && grep -q "^					) ; KSK; alg = ECDSAP256SHA256 ; key id = $(echo $ksk | sed 's/.*+0*//')$" ofm2.zone && pass "-O text: the DNSKEY RRs with the comment of BIND" || fail "DNSKEY layout ($ksk)" ofm2.zone
+grep -q "^			3600	DNSKEY	257 3 13 ($" ofm2.zone && grep -q "^					) ; KSK; alg = ECDSAP256SHA256 ; key id = $(echo $ksk | sed 's/.*+0*\([0-9]\)/\1/')$" ofm2.zone && pass "-O text: the DNSKEY RRs with the comment of BIND" || fail "DNSKEY layout ($ksk)" ofm2.zone
 "$SZ" sign -x -O full --now $NOW -o example.com -f ofm3.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
 grep -c . ofm3.zone > /dev/null; [ "$(grep -c ' IN SOA' ofm3.zone)" = 1 ] && [ "$(grep -c '^; resign=' ofm3.zone)" -gt 5 ] && ! grep -q '(' ofm3.zone && pass "-O full: one line per record, a \"; resign=\" line after the RRSIG RRs" || fail "-O full layout" ofm3.zone
 run fm4 "$SZ" sign -O raw -o example.com -f ofm4.zone in.zone kd/$ksk kd/$zsk; expect "-O raw is refused" 1 fm4 'unknown file format: raw'
@@ -591,7 +591,7 @@ mkkey() {
     META="$meta" perl -0pi -e '$_ .= $ENV{META}' $dir/$stem.private
     echo $stem
 }
-tagof() { echo "$1" | sed 's/.*+0*//'; }
+tagof() { echo "$1" | sed 's/.*+0*\([0-9]\)/\1/'; }
 sk=$(mkkey sm --ksk Publish:-100 Activate:-100 SyncPublish:-100) || fail "smart: no key"
 sz=$(mkkey sm "" Publish:-100 Activate:-100) || fail "smart: no key"
 sz2=$(mkkey sm "" Publish:-100 Activate:-100) || fail "smart: no key"

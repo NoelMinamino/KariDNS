@@ -303,6 +303,16 @@ static bool rec_in_arena(const zone_arena_t *a, const dns_record_t *r, size_t *i
 }
 
 zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
+    return zone_image_freeze_why(a, apex, NULL, 0);
+}
+
+/* the refusal of the zone's data, for the caller's log line; a validator that ran out of memory has not refused the data */
+static void freeze_refused(char *why, size_t cap, const char *reason) {
+    if (why && strncmp(reason, "out of memory", 13) != 0) snprintf(why, cap, "%s", reason);
+}
+
+zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, char *refused, size_t refused_cap) {
+    if (refused && refused_cap > 0) refused[0] = '\0';
     if (!a || !a->hash_table) {
         syslog(LOG_ERR, "[Image] freeze: the builder has no index (build_zone_index() not run)");
         return NULL;
@@ -314,12 +324,14 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         parse_error_t pe;
         if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) != 0) {
             syslog(LOG_ERR, "[Image] freeze: %s", why);
+            freeze_refused(refused, refused_cap, why);
             return NULL;
         }
         /* the structure of the RDATA of text records (a zone file, a database row, an UPDATE that was thawed): the rule the
          * octets of "\#", a tinydns ':' line and the wire were held to (dns_rdata_structure_check(); BIND refuses such a zone) */
         if (validate_zone_rdata(a, &pe, why, sizeof(why)) != 0) {
             syslog(LOG_ERR, "[Image] freeze: %s", why);
+            freeze_refused(refused, refused_cap, why);
             return NULL;
         }
     }
@@ -389,6 +401,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         for (uint32_t id = 0; id < n_names; id++) {
             if (ix.names[id].count > ZONE_IMAGE_NAME_COUNT_MASK) {
                 syslog(LOG_ERR, "[Image] freeze: more than %u RRs at one owner", ZONE_IMAGE_NAME_COUNT_MASK);
+                freeze_refused(refused, refused_cap, "too many RRs at one owner");
                 IMG_FAIL();
             }
             ix.names[id].cursor = run;
@@ -459,6 +472,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         if (r->class_val == DNS_CLASS_KARIDNS_EXT && !r->generic_data) memset(cap, 0, 11u + r->generic_len + 16u < 65535u ? 11u + r->generic_len + 16u : 65535u);
         if (serialize_dns_record(cap, 65535, &len, r, NULL, ".", 0xFFFFFFFFu) != 0 || len < 11 || cap[0] != 0) {
             syslog(LOG_ERR, "[Image] freeze: '%s' type %u cannot be written in wire format", r->name, r->type_code);
+            freeze_refused(refused, refused_cap, "a record cannot be written in wire format");
             IMG_FAIL();
         }
         size_t rdlen = ((size_t)cap[9] << 8) | cap[10];
@@ -734,6 +748,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         size_t o_str = off;    off = round8(off + sb.len);
         if (off > 0xFFFFF000u) {
             syslog(LOG_ERR, "[Image] freeze: the image would exceed 4 GiB");
+            freeze_refused(refused, refused_cap, "the zone would exceed 4 GiB in memory");
             IMG_FAIL();
         }
         img = calloc(1, off);

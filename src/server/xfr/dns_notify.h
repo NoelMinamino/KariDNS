@@ -12,6 +12,7 @@
 /* 送信する NOTIFY (RFC 1996)。send_notify_to_all() / notify_retransmit_due() / notify_handle_response() は
  * 応答待ちの表を持つ制御スレッドだけが呼ぶ。他のスレッドは notify_request_send() で制御スレッドに頼む。 */
 void send_notify_to_all(zone_db_entry_t *entry);
+void notify_wake(void);      /* the control thread looks at what waits, soon */
 void notify_request_send(zone_db_entry_t *entry);
 void notify_request_db(zone_db_entry_t *entry);      /* a new version from the database was installed (the ingest thread and its builders) */
 /* D1a step 7: the NOTIFY messages of a zone whose data is out of memory (el: its directory element; view_name: the view of the directory).  Control thread only. */

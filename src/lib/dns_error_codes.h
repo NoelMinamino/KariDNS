@@ -40,7 +40,7 @@ X (PROC_RESTART_GAVE_UP, "proc.restart.gave-up", "C", 3, "Manager", "restart-on-
 /* ---- the zones of the configuration ---- */
 X (ZONE_LOAD_FAILED, "zone.load.failed", "E", 2, "Startup Config", "the summary of a start or a reload: some zones did not load")
 X (ZONE_LOAD_READ, "zone.load.read", "E", 1, "Zone", "a zone file cannot be read")
-X (ZONE_LOAD_PARSE, "zone.load.parse", "E", 7, "Zone", "a zone file has an error in its syntax or data")
+X (ZONE_LOAD_PARSE, "zone.load.parse", "E", 9, "Zone", "a zone has an error in its syntax or data")
 X (ZONE_LOAD_LIMIT, "zone.load.limit", "E", 3, "Zone", "a zone is over max-records, max-records-per-type, max-types-per-name or max-zone-ttl")
 X (ZONE_LOAD_MEMORY, "zone.load.memory", "E", 9, "Zone ZoneLoader", "a zone could not be built, usually for want of memory")
 X (ZONE_EXPIRED, "zone.expired", "EW", 4, "Zone", "a secondary zone is past its SOA EXPIRE; the word after secondary-expired: says what happened")
@@ -52,7 +52,7 @@ X (DB_STARTING, "db.starting", "W", 1, "DB", "the first load of the database has
 X (DB_QUERIES_DROPPED, "db.queries.dropped", "W", 3, "DB", "queries got no answer because their zones could not be read from the database in time")
 X (DB_ZONE_REJECTED, "db.zone.rejected", "EW", 4, "DB", "a zone of the database is refused")
 X (DB_MEMORY, "db.memory", "CEW", 6, "DB", "the database zones do not fit in memory-limit or in the RAM")
-X (DB_SIGNER_STUCK, "db.signer.stuck", "W", 1, "DB", "zones have waited for karidns-signer too long; the version it signed last is served")
+X (DB_SIGNER_STUCK, "db.signer.stuck", "W", 2, "DB", "an old signed version of zones of karidns-signer has been served too long: it does not sign them, or they change too fast")
 X (DB_LOADER_STOPPED, "db.loader.stopped", "E", 2, "Manager", "the database loader ended with an error or was killed; it is started again")
 X (DB_LOADER_UNUSABLE, "db.loader.unusable", "E", 8, "Manager DB", "the database loader cannot be started, or cannot be used by this server")
 
