@@ -238,6 +238,9 @@ static void zs_add(uint32_t zid) {
   }
   pthread_mutex_unlock(&X.zmu);
 }
+#ifdef KARIDNS_UNIT_TEST
+void xfr_store_test_zs_add(uint32_t zid) { zs_add(zid); }      /* (a copy that a test wrote itself: as the scan of a start) */
+#endif
 static bool zs_del(uint32_t zid) {                       /* true: it was in the set */
   if (zid == STORE_NONE) return false;
   const uint64_t bit = 1ull << (zid % 64);
@@ -445,6 +448,184 @@ static bool rec_delete(store_t *st, uint16_t vid, const char *key, size_t klen, 
   return false;
 }
 
+/* ---- 0.8: zones that were taken out for good: a member that leaves its catalog, a secondary whose row of the database was deleted.  When such a zone is back it is a new one (RFC 9432 §5.1: the member was deleted
+ * with its state), and must not answer with the data of before: its copy goes when it is taken out, not with a later pass, and before the change is published, so that no restart finds it either.  (A zone { } that
+ * leaves the configuration keeps its copy until the pass, as a zone file stays on the disk.)
+ * The keys are remembered meanwhile: a copy that could not be deleted, or that a transfer wrote while the zone was being taken out, is not used (restore_do()) and not kept up to date (after_refresh_pinned()).
+ * `cut`: the last entry made before the zones left: what an entry made later writes is the copy of the zone that is back. */
+typedef struct gone {
+  struct gone *next;
+  const char *const *zone;                                 /* the caller's, valid until leave_end() */
+  char view[KARIDNS_VIEW_NAME_MAX];
+  int kind;
+  uint64_t cut;
+  size_t n, live, nzone;
+  bool busy;                                               /* between leave_begin() and leave_end() */
+  struct { uint64_t h; bool dead; } k[];                   /* by h */
+} gone_t;
+static struct { pthread_mutex_t mu; gone_t *first; _Atomic size_t n; } GN = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static int cmp_gone(const void *a, const void *b) {
+  const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return x < y ? -1 : x > y;
+}
+static size_t gone_at(const gone_t *g, uint64_t h) {      /* (g->n: not there) */
+  size_t lo = 0, hi = g->n;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (g->k[mid].h < h) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < g->n && g->k[lo].h == h && !g->k[lo].dead ? lo : g->n;
+}
+static bool gone_has(uint64_t h) {
+  if (atomic_load_explicit(&GN.n, memory_order_acquire) == 0) return false;
+  bool r = false;
+  pthread_mutex_lock(&GN.mu);
+  for (const gone_t *g = GN.first; g && !r; g = g->next) r = gone_at(g, h) < g->n;
+  pthread_mutex_unlock(&GN.mu);
+  return r;
+}
+static void gone_unlink_locked(gone_t *g) {
+  for (gone_t **p = &GN.first; *p; p = &(*p)->next)
+    if (*p == g) {
+      *p = g->next;
+      atomic_fetch_sub_explicit(&GN.n, 1, memory_order_release);
+      free(g);
+      return;
+    }
+}
+/* the copy of before is deleted, or the entry `id` has written another one (UINT64_MAX: deleted).  The lock of the key is held */
+static void gone_clear(uint64_t h, uint64_t id) {
+  if (atomic_load_explicit(&GN.n, memory_order_acquire) == 0) return;
+  pthread_mutex_lock(&GN.mu);
+  for (gone_t *g = GN.first, *nx; g; g = nx) {
+    nx = g->next;
+    const size_t i = g->cut < id ? gone_at(g, h) : g->n;
+    if (i == g->n) continue;
+    g->k[i].dead = true;
+    if (--g->live == 0 && !g->busy) gone_unlink_locked(g);
+  }
+  pthread_mutex_unlock(&GN.mu);
+}
+/* the copy with this key, when it has one: deleted.  The lock of the key is held.  false: it is still there */
+static bool copy_delete(store_t *st, uint16_t vid, const char *key, size_t klen) {
+  store_read_lock();
+  const uint32_t zid = store_find(st, vid, key, klen);
+  store_read_unlock();
+  if (zid == STORE_NONE) return true;
+  if (!rec_delete(st, vid, key, klen, zid)) return false;
+  atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
+  return true;
+}
+/* The zones `zone` of the view leave: their copies are deleted (the journal has it when this returns), and what comes back from now on takes none.  Called before the change is published, with no lock held.  The
+ * handle for leave_end(), NULL: nothing to do there */
+static void *leave_begin(const char *view, const char *const *zone, size_t n) {
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  if (!st || vid < 0 || n == 0 || !zs_any()) return NULL;
+  gone_t *g = calloc(1, sizeof(*g) + n * sizeof(g->k[0]));
+  char k[XFR_KEY_MAX + 1];
+  if (g) {
+    g->zone = zone;
+    g->nzone = n;
+    g->kind = XFR_K_MEMBER;
+    g->busy = true;
+    g->cut = zone_entry_last_id();
+    snprintf(g->view, sizeof(g->view), "%s", view);
+    for (size_t i = 0; i < n; i++) {
+      const int kl = xfr_key_make(view, g->kind, zone[i], k, sizeof(k));
+      if (kl > 0) g->k[g->n++].h = key_hash(k, (size_t)kl);
+    }
+    qsort(g->k, g->n, sizeof(g->k[0]), cmp_gone);
+    size_t w = 0;
+    for (size_t i = 0; i < g->n; i++)
+      if (w == 0 || g->k[w - 1].h != g->k[i].h) g->k[w++] = g->k[i];
+    g->n = g->live = w;
+    pthread_mutex_lock(&GN.mu);
+    g->next = GN.first;
+    GN.first = g;
+    atomic_fetch_add_explicit(&GN.n, 1, memory_order_release);
+    pthread_mutex_unlock(&GN.mu);
+  } else {
+    syslog(LOG_ERR, "[Store] out of memory for the list of the catalog members that leave; their stored copies are deleted all the same");
+  }
+  const bool defer = store_defer(st, true) == 0;           /* (one wait for the journal, not one for each) */
+  for (size_t i = 0; i < n; i++) {
+    const int kl = xfr_key_make(view, XFR_K_MEMBER, zone[i], k, sizeof(k));
+    if (kl <= 0) continue;
+    pthread_mutex_t *const cl = copy_lock(k, (size_t)kl);
+    (void)copy_delete(st, (uint16_t)vid, k, (size_t)kl);
+    pthread_mutex_unlock(cl);
+  }
+  if (defer) {
+    (void)store_settle(st);
+    (void)store_defer(st, false);
+  }
+  return g;
+}
+/* after the publish, or when nothing was changed after all (the zones are still there, and store their copies again with their next refresh): what the entries that left wrote meanwhile goes too */
+static void leave_end(void *h, bool published) {
+  gone_t *const g = h;
+  if (!g) return;
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  char k[XFR_KEY_MAX + 1];
+  for (size_t i = 0; published && st && vid >= 0 && i < g->nzone; i++) {
+    const int kl = xfr_key_make(g->view, g->kind, g->zone[i], k, sizeof(k));
+    if (kl <= 0) continue;
+    const uint64_t kh = key_hash(k, (size_t)kl);
+    pthread_mutex_t *const cl = copy_lock(k, (size_t)kl);
+    if (gone_has(kh) && copy_delete(st, (uint16_t)vid, k, (size_t)kl)) gone_clear(kh, UINT64_MAX);
+    pthread_mutex_unlock(cl);
+  }
+  pthread_mutex_lock(&GN.mu);
+  g->busy = false;
+  g->zone = NULL;
+  if (!published || g->live == 0) gone_unlink_locked(g);
+  pthread_mutex_unlock(&GN.mu);
+}
+static void db_gone(void);
+/* The row of a zone of the database was deleted (sid: its domains.id; 0: the loader found no zone of this name): the copy of the secondary goes, before the record of the zone does (one journal: a restart finds
+ * both, or the record alone).  The ingest thread, which does not wait for a copy that is being written (it may be a large one): that one is remembered, and the pass deletes it */
+static void db_leave(const char *view, const char *zone, int64_t sid) {
+  store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
+  const int vid = xfr_store_vid();
+  char k[XFR_KEY_MAX + 1];
+  if (!st || vid < 0 || !zs_any()) return;
+  const int kl = xfr_key_make(view, XFR_K_DB_SLAVE, zone, k, sizeof(k));
+  if (kl <= 0) return;
+  store_zone_t z;
+  xfr_state_t s;
+  store_read_lock();
+  const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+  const int r = zid == STORE_NONE ? -ENOENT : store_zone_get(st, zid, &z);
+  store_read_unlock();
+  pthread_mutex_t *const cl = copy_lock_of(k, (size_t)kl);
+  const bool mine = pthread_mutex_trylock(cl) == 0;
+  if (r == -ENOENT && mine) {
+    pthread_mutex_unlock(cl);
+    return;
+  }
+  /* (the copy of another row of this name stays: its secondary is here already) */
+  const bool other = r == 0 && sid != 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && s.identity != xfr_identity(XFR_K_DB_SLAVE, zone, view, NULL, sid) &&
+                     s.identity != xfr_identity(XFR_K_DB_CONSUMER, zone, view, NULL, sid);
+  const bool ok = other || (mine && copy_delete(st, (uint16_t)vid, k, (size_t)kl));
+  if (mine) pthread_mutex_unlock(cl);
+  if (ok) return;
+  gone_t *g = calloc(1, sizeof(*g) + sizeof(g->k[0]));
+  if (g) {
+    g->n = g->live = 1;
+    g->cut = zone_entry_last_id();
+    g->k[0].h = key_hash(k, (size_t)kl);
+    pthread_mutex_lock(&GN.mu);
+    g->next = GN.first;
+    GN.first = g;
+    atomic_fetch_add_explicit(&GN.n, 1, memory_order_release);
+    pthread_mutex_unlock(&GN.mu);
+  }
+  db_gone();
+}
+
 static uint16_t img_flags(const zone_image_t *img) {
   uint16_t f = STORE_F_XFR;
   if (img->flags & ZONE_IMAGE_F_ALIAS) f |= STORE_F_ALIAS;
@@ -595,6 +776,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
       atomic_fetch_add(&X.putting, 1);
       r = replaced ? -ESTALE : store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
       if (r == 0) zs_add(zid);
+      if (r == 0) gone_clear(key_hash(xi->key, (size_t)xi->klen), e->id);
       atomic_fetch_sub(&X.putting, 1);
       pthread_mutex_unlock(cl);
     }
@@ -661,6 +843,18 @@ static void after_refresh(zone_db_entry_t *e, int outcome, time_t attempt_at) {
   rcu_aux_thread_pin();                              /* (pin_active() enters a read section with the writer lock held: the slot is taken first, as xfr_attempt() does for the install) */
   after_refresh_pinned(st, (uint16_t)vid, e, outcome, attempt_at);
   rcu_aux_thread_unpin();
+  /* 0.8: the first refresh of a catalog since the start: the copies of the members that it did not name are kept until then (gc_run()), and the pass that its new members asked for came before xfr_refreshed was set:
+   * another one, or the copy of a member that left while the server was stopped stays until the next change, and is served when the member is back */
+  zone_x_t *const x = zone_x(e);
+  if (x && atomic_load_explicit(&x->xfr_refreshed, memory_order_acquire) && !atomic_exchange_explicit(&x->xfr_first_pass, true, memory_order_acq_rel)) {
+    rcu_aux_read_lock();
+    server_config_t *cfg = acquire_config_snapshot();
+    const zone_config_t *zc = e->is_catalog_member ? NULL : zone_entry_config(cfg, e);
+    const bool cat = zc && zc->is_catalog;
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+    if (cat) ask_pass();
+  }
 }
 
 static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e, int outcome, time_t attempt_at) {
@@ -683,7 +877,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
     return;
   }
   store_zone_t z;
-  const bool have = rec_get(st, (uint16_t)vid, &xi, &z) == 0;
+  const bool have = rec_get(st, (uint16_t)vid, &xi, &z) == 0 && !gone_has(key_hash(xi.key, (size_t)xi.klen));      /* (the copy of a zone that was taken out is none of this one's) */
   bool wrote = false;
   zone_x_t *const ux = zone_x(e);
   const bool unread = ux && atomic_load_explicit(&ux->xfr_copy_unread, memory_order_relaxed);      /* (the image of the record could not be used by the restore: as if there were none) */
@@ -808,6 +1002,14 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   /* step 1: the record; every decision from store_zone_get()'s values (M3) */
   store_zone_t z;
   if (rec_get(st, vid, &xi, &z) != 0 || z.state != STORE_STATE_STORED || !(z.flags & STORE_F_XFR)) {
+    atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
+    return RS_NONE;
+  }
+  const uint64_t kh = key_hash(xi.key, (size_t)xi.klen);
+  if (gone_has(kh)) {                                      /* (the zone was taken out for good and is back, and its copy of before is still there) */
+    pthread_mutex_t *const gl = copy_lock(xi.key, (size_t)xi.klen);
+    if (gone_has(kh) && copy_delete(st, vid, xi.key, (size_t)xi.klen)) gone_clear(kh, UINT64_MAX);
+    pthread_mutex_unlock(gl);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
     return RS_NONE;
   }
@@ -1211,7 +1413,10 @@ static bool gc_delete(store_t *st, uint16_t vid, const char *key, size_t klen, u
   GC_TEST_HOOK(key);
   pthread_mutex_t *const cl = copy_lock(key, klen);
   const bool same = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;
-  if (same && rec_delete(st, vid, key, klen, zid)) (*deleted)++;
+  if (same && rec_delete(st, vid, key, klen, zid)) {
+    (*deleted)++;
+    gone_clear(key_hash(key, klen), UINT64_MAX);
+  }
   pthread_mutex_unlock(cl);
   progress_stamp();
   return same;
@@ -1261,6 +1466,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
         const bool drop = ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && !db_copy_current(dv, tag, zone, &s);
         const bool same = !drop || atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;      /* (dv is what the pass began with: a view may be back, as in gc_delete(); a copy that is kept needs no look) */
         const bool gone = drop && same && rec_delete(st, vid, z.name, kl, zid);
+        if (gone) gone_clear(key_hash(z.name, kl), UINT64_MAX);
         pthread_mutex_unlock(cl);
         if (gone) deleted++;
         progress_stamp();
@@ -1563,7 +1769,7 @@ void xfr_store_db_primary_stored(const char *view, const char *zone) {
   if (xfr_store_db_copy_state(view, zone) != XFR_COPY_NONE) db_gone();
 }
 
-static const xfr_store_ops_t g_ops = { .after_refresh = after_refresh, .rebuilt = ask_pass, .db_gone = db_gone };
+static const xfr_store_ops_t g_ops = { .after_refresh = after_refresh, .rebuilt = ask_pass, .db_gone = db_gone, .leave_begin = leave_begin, .leave_end = leave_end, .db_leave = db_leave };
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* P3: the database secondaries (4.4: their copies are restored by jobs of the ingest thread, without the loader)  */

@@ -605,6 +605,7 @@ struct zone_x_s {
   _Atomic(time_t) xfr_later_at;                 /* from then on */
   _Atomic bool xfr_copy_unread;                 /* 0.8: the stored copy of the zone is one that the restore could not use, kept until the zone is stored again (dns_xfr_store.c restore_do()) */
   _Atomic bool xfr_refreshed;
+  _Atomic bool xfr_first_pass;                  /* 0.8: a catalog: a pass over the copies was asked for after its first refresh (dns_xfr_store.c after_refresh()) */
   _Atomic bool xfr_axfr_once;
   /* 0.7 round 3 (P1-B): the zone holds the data of the database primary it was until a type change (dns_db_ingest.c handover_copy()), or a stored copy of it (XFR_SF_ANY_SERIAL):
    * the first refresh asks for the whole zone and takes it whatever its serial, smaller or equal too (the masters' serials are not the primary's lineage); cleared by that transfer */
@@ -822,6 +823,9 @@ typedef struct {
   void (*after_refresh)(zone_db_entry_t *e, int outcome, time_t attempt_at);   /* the end of a refresh (the transfer thread, it holds is_transferring and no lock) */
   void (*rebuilt)(void);                                                        /* a snapshot of the zones was published (a reconfiguration, a catalog change) */
   void (*db_gone)(void);                                                        /* 0.7 P3: a database secondary or catalog consumer left the registry (deleted, replaced): the next pass looks at the copies */
+  void *(*leave_begin)(const char *view, const char *const *zone, size_t n);   /* 0.8: these catalog members leave: before the publish, no lock held; `zone` stays valid until leave_end() */
+  void (*leave_end)(void *h, bool published);
+  void (*db_leave)(const char *view, const char *zone, int64_t sid);           /* 0.8: the row of a zone of the database was deleted; before its record goes */
 } xfr_store_ops_t;
 extern _Atomic(const xfr_store_ops_t *) g_xfr_ops;
 extern _Atomic int g_xfr_store_mode;
@@ -830,6 +834,7 @@ extern _Atomic int64_t g_xfr_restore_progress_ms;     /* CLOCK_MONOTONIC ms of t
 extern _Atomic uint64_t g_secondary_stale_answers;    /* answers from an expired secondary with EDE 3 (secondary.stale_answers) */
 /* a new secondary entry (a zone { type slave; }, a catalog member): restore_pending when a restore will run */
 void zone_restore_pending_mark(zone_db_entry_t *e);
+uint64_t zone_entry_last_id(void);                     /* the id of the entry that was made last */
 /* clear the bit; true when it was set (the gauge follows) */
 bool zone_restore_pending_clear(zone_db_entry_t *e);
 /* secondary-stale-max of the zone (options, view, zone; 0 = no limit) and whether an expired zone answers with its data: serve-stale and not past the limit (RFC 8767 §4, §5) */

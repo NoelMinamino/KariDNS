@@ -1894,6 +1894,8 @@ uint64_t zone_entry_next_id(void) {
   return atomic_fetch_add_explicit(&g_zone_entry_id, 1, memory_order_relaxed) + 1;
 }
 
+uint64_t zone_entry_last_id(void) { return atomic_load_explicit(&g_zone_entry_id, memory_order_acquire); }
+
 /* ---- D1a (design 8.1): what the published zone versions hold, in bytes.  A version records its size when it is frozen
  * (zone_version_new(): the version and its image; zone_glue_track_build(): the glue block), an IXFR difference when it is stored.  The
  * totals are per kind of zone (database zones, the others) and cover what the zones serve now (resident: the active versions and the
@@ -7960,6 +7962,10 @@ bool dbreg_test_evict(const char *view, const char *name) { return dbreg_test_ev
 
 int dbreg_delete(const char *view, const char *name, int64_t source_id) {
     int rc = 0;
+    {
+        const xfr_store_ops_t *const xo = atomic_load_explicit(&g_xfr_ops, memory_order_acquire);
+        if (xo && xo->db_leave) xo->db_leave(view, name, source_id);      /* 0.8: the copy of a secondary, before the record: the same id can be another zone's at once (SQLite3) */
+    }
     if (dbdir()) {                                                            /* 0.7 S3: a zone of the store (a zone of the heap directory is looked for below) */
         const int sr = dbreg_delete_store(view, name, source_id);
         if (sr < 0) return sr;
@@ -8209,9 +8215,27 @@ typedef struct {
     size_t nhide, caphide;
     const char *vname;                  /* the view (for the log) */
     bool member_left;                   /* a catalog member leaves the index: the GC of its stored copy is asked for */
+    char **left;                        /* ... their names (xfr_store_ops_t.leave_begin()) */
+    size_t nleft, capleft;
     bool alias_touch;                   /* set by dplan_apply(): an element that carries ALIAS records goes in or out of the index (0.7 B2) */
 } dplan_t;
 
+static void names_free(char **v, size_t n) {
+    for (size_t i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+static bool names_add(char ***v, size_t *n, size_t *cap, const char *name) {
+    if (*n == *cap) {
+        const size_t nc = *cap ? *cap * 2 : 64;
+        char **const t = realloc(*v, nc * sizeof(*t));
+        if (!t) return false;
+        *v = t;
+        *cap = nc;
+    }
+    if (!((*v)[*n] = strdup(name))) return false;
+    (*n)++;
+    return true;
+}
 static void dplan_free(dplan_t *p) {
     free(p->rem);
     free(p->add);
@@ -8219,6 +8243,7 @@ static void dplan_free(dplan_t *p) {
     free(p->tick);
     free(p->gone);
     free(p->hide);
+    names_free(p->left, p->nleft);
 }
 
 /* ZDIR_K_OWNED elements that leave the index are garbage; so are the deleted registry ones.  The hidden ones are still the registry's. */
@@ -8335,6 +8360,7 @@ static bool dplan_drop_members(dplan_t *p, const char *vname, zone_db_entry_t *c
         else syslog(LOG_WARNING, "[Catalog] member '%s' of catalog zone '%s' (view '%s') is removed: the database of this server has a zone of this name", en->domain, zone_entry_catalog_owner(en), vname);
         if (!dplan_push(&p->rem, &p->nrem, &p->caprem, e)) return false;
         p->member_left = true;
+        if (!names_add(&p->left, &p->nleft, &p->capleft, en->domain)) return false;
         if (hz && hz != e) {
             /* (round 3: a zone of the store is never put in the index of the heap directory: it was reachable there after its delete retired it; it goes back into the attach table) */
             if ((hz->kind & ZDIR_K_STORED) ? (p->nst_unhide++, !dplan_push(&p->unhide, &p->nunhide, &p->capunhide, hz))
@@ -8429,9 +8455,22 @@ int snapshot_apply_db_delta(void) {
     /* nothing can fail from here on */
     int changes = 0;
     bool alias_touch = false, member_left = false;
+    struct { char *view; char **z; size_t n; } *left = NULL;
+    size_t nleft = 0;
     for (size_t v = 0; v < old_snap->view_count; v++) {
         dplan_t *p = &plans[v];
         if (!p->dir) continue;
+        if (p->nleft) {                                            /* (no memory: the pass deletes the copies, as before 0.8) */
+            if (!left) left = calloc(old_snap->view_count, sizeof(*left));
+            char *const vn = left ? strdup(ns->views[v].name) : NULL;
+            if (vn) {
+                left[nleft].view = vn;
+                left[nleft].z = p->left;
+                left[nleft++].n = p->nleft;
+                p->left = NULL;
+                p->nleft = p->capleft = 0;
+            }
+        }
         dbreg_view_t *rv = dbreg_view_get(ns->views[v].name, false);
         /* a zone that leaves publishes nothing, so the zones whose glue came from it are told here: their cached
          * responses would keep the addresses of a zone that is gone (zone_glue_refresh_dependents() of the tick) */
@@ -8454,6 +8493,14 @@ int snapshot_apply_db_delta(void) {
     /* 0.7 B2: a zone with ALIAS records came into the index or left it, and the snapshot that says so is published: the alias thread looks again.  A delta of
      * zones without ALIAS (a warm-up of a million database zones) asks for no scan. */
     if (alias_touch) alias_notify();
+    /* 0.8: the members of a catalog whose row was deleted, and those whose name a zone of the database took: their copies go at once (the ingest thread is the one that could bring them back) */
+    const xfr_store_ops_t *const lo = atomic_load_explicit(&g_xfr_ops, memory_order_acquire);
+    for (size_t i = 0; i < nleft; i++) {
+        if (lo && lo->leave_begin) lo->leave_end(lo->leave_begin(left[i].view, (const char *const *)left[i].z, left[i].n), true);
+        names_free(left[i].z, left[i].n);
+        free(left[i].view);
+    }
+    free(left);
     if (member_left) dbreg_db_secondary_gone();
 
     gc_start_pending();
@@ -9544,6 +9591,29 @@ static bool member_waits_for_zone_locked(const zone_db_snapshot_t *snap, const c
     return waits;
 }
 
+/* the members of the catalog that the list `want` names no more (another unique-id is another member, RFC 9432 §5.4), of those that are served as its members now.  Out of memory: the list is not complete, and the
+ * pass deletes the copies of the others */
+static void members_leaving(const char *view, zone_db_entry_t *cat, const catalog_member_id_t *want, int nwant, char ***out, size_t *n) {
+    size_t cap = 0;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const zone_db_snapshot_t *snap = atomic_load_explicit(&g_zone_db_active, memory_order_acquire);
+    const view_snapshot_t *vs = snap ? snapshot_find_view((zone_db_snapshot_t *)snap, view) : NULL;
+    const zone_x_t *cx = zone_xr(cat);
+    int *ht = NULL, *chain = NULL;
+    size_t hs = 0;
+    if (vs && vs->dir && cx->catalog_member_count > 0) catalog_member_hash_build(want, nwant, &ht, &chain, &hs);
+    for (int i = 0; vs && vs->dir && i < cx->catalog_member_count; i++) {
+        const catalog_member_id_t *m = &cx->catalog_members[i];
+        if (catalog_member_index(want, nwant, ht, chain, hs, m->domain, m->unique_id) >= 0) continue;
+        const zone_db_entry_t *e = zdir_entry(zdir_lookup(vs->dir, m->domain));
+        if (!e || !e->is_catalog_member || strcmp(zone_entry_catalog_uid(e), m->unique_id) != 0 || member_waits_for_zone_locked(snap, view, m->domain)) continue;
+        if (!names_add(out, n, &cap, e->domain)) break;
+    }
+    free(ht);
+    free(chain);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
 static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
                                             catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz);
 zone_db_snapshot_t *rebuild_zone_db_snapshot(
@@ -9553,7 +9623,19 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
     const zone_config_t *catalog_cfg,
     catalog_member_id_t *new_desired_members, int new_desired_count) 
 {
-    return rebuild_snapshot(active_config, catalog_view_name, catalog_entry_to_update, catalog_cfg, new_desired_members, new_desired_count, NULL);
+    /* 0.8: the copies of the members that leave go first (dns_xfr_store.c leave_begin()): a restart, or the member that is back a moment later, must not find them */
+    const xfr_store_ops_t *const xo = atomic_load_explicit(&g_xfr_ops, memory_order_acquire);
+    char **left = NULL;
+    size_t nleft = 0;
+    void *h = NULL;
+    if (!active_config && catalog_entry_to_update && catalog_view_name && xo && xo->leave_begin) {
+        members_leaving(catalog_view_name, catalog_entry_to_update, new_desired_members, new_desired_count, &left, &nleft);
+        if (nleft) h = xo->leave_begin(catalog_view_name, (const char *const *)left, nleft);
+    }
+    zone_db_snapshot_t *const ns = rebuild_snapshot(active_config, catalog_view_name, catalog_entry_to_update, catalog_cfg, new_desired_members, new_desired_count, NULL);
+    if (h) xo->leave_end(h, ns != NULL);
+    names_free(left, nleft);
+    return ns;
 }
 
 static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,

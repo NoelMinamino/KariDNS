@@ -1811,6 +1811,9 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
 - **Removal.** A zone that leaves the configuration, changes to another type or leaves its catalog loses its copy (the copies of a
   catalog's members are kept until every catalog zone of the view has refreshed once after a start, so that a catalog whose own copy
   could not be used does not take them with it). A change of ownership of a member with the same unique-id (RFC 9432 §5.5) keeps it.
+  The copy of a **member that leaves its catalog**, and of a database secondary whose row is deleted, goes before the zone does (0.8): a
+  zone that is back a moment later is a new one and answers when its transfer has ended. The copy of a `zone` block that is taken out goes
+  a moment afterwards: a block that a reconfiguration puts back soon enough starts from it.
 - **Database secondaries.** Their copies are kept like the others, with the id of the zone's settings (`settings.dat` in the store
   directory) and the zone's `domains.id` as part of who the zone is. At a start the copies are restored **without the loader and without
   the database**: the ingest thread makes the zone's entry from its copy when the store's record of the zone (the one the reconcile with
