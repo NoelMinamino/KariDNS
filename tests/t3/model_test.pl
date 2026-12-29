@@ -53,6 +53,7 @@ sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5)
     is_kind($m->see('L', 'z', 32, 32.1, 'data', $b), 'back', "taken out, and there again");
     my $d = put($m, 'z', 'data', 33);
     is_kind($m->see('L', 'z', 34, 34.1, 'gone'), 'right', "it comes back, and is not there yet");
+    ok($m->coming('L', 'z', 34.5, 38), "... and no answer meanwhile");
     is_kind($m->see('L', 'z', 35, 35.1, 'data', $d), 'right', "it is back");
     is_kind($m->see('L', 'z', 36, 36.1, 'gone'), 'missing', "... and gone again: nobody did that");
     ok(scalar($m->explain('L', 'z', 36)) =~ /edit  O: n$d data.*saw   L: gone/s, "the history says what was made and what was seen");
@@ -109,6 +110,45 @@ sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5)
     $m->ended('L', 200, 'kill -9'); $m->alive('L', 201);
     is_kind($m->see('L', 'z', 202, 202.1, 'gone'), 'missing', "a zone that was there for 200 s is there after kill -9");
     is_kind($m->see('L', 'z', 202, 202.1, 'data', $a), 'right', "... in the version of the disk");
+}
+{
+    # ... and a disk that somebody has looked at
+    my $m = two();
+    my $a = put($m, 'z', 'data', 1);
+    run_to($m, 0, 10); $m->see('L', 'z', 2, 2.1, 'data', $a);
+    $m->copied('L', 9);
+    $m->ended('L', 20, 'kill -9'); $m->alive('L', 21);
+    is_kind($m->see('L', 'z', 22, 22.1, 'gone'), 'missing', "a copy was on the disk: the zone is there after kill -9, however young it is");
+    $m->see('L', 'z', 23, 23.1, 'data', $a);
+    my $b = put($m, 'z', 'data', 25); $m->see('L', 'z', 26, 26.1, 'data', $b);
+    my $c = put($m, 'y', 'data', 27); $m->see('L', 'y', 28, 28.1, 'data', $c);
+    $m->ended('L', 30, 'kill -9'); $m->alive('L', 31); run_to($m, 31, 33);
+    is_kind($m->see('L', 'z', 33, 33.1, 'data', $a), 'right', "after another one it has the version of the disk");
+    my $d = put($m, 'y', 'data', 34); $m->see('L', 'y', 35, 35.1, 'data', $d);
+    is_kind($m->see('L', 'z', 36, 36.1, 'data', $a), 'right', "... also a second after it has something new of another zone");
+    run_to($m, 35, 58);
+    is_kind($m->see('L', 'z', 58, 58.1, 'data', $a), 'back', "... but not 20 s later");
+    put($m, 'z', 'gone', 60); $m->see('L', 'z', 61, 61.1, 'gone');
+    $m->ended('L', 62, 'kill -9'); $m->alive('L', 63);
+    is_kind($m->see('L', 'z', 64, 64.1, 'data', $b), 'back', "a zone that was gone is not back after a start");
+}
+{
+    # two origins; the one in use ends, and the way to the other one has been open for a short time only
+    my $m = T3Model->new(servers => [ ['O1'], ['O2'], [ 'L', 'O1', 'O2' ] ]);
+    $m->alive($_, 0) for qw(O1 O2 L);
+    my $a = put($m, 'x', 'data', 1, 45, 'O1', 'O2');
+    run_to($m, 0, 50); $m->see('L', 'x', 2, 2.1, 'data', $a);
+    $m->way('L', 'O2', 0, 50); $m->ended('O1', 50, 'kill -9'); run_to($m, 50, 66);
+    $m->way('L', 'O2', 1, 66); run_to($m, 66, 98);
+    is_kind($m->see('L', 'x', 98, 98.1, 'expired'), 'right', "expired 48 s after the end of the origin in use: the other one is asked after 60 s");
+}
+{
+    # an origin with an empty store
+    my $m = two();
+    my $a = put($m, 'z', 'data', 1); $m->see($_, 'z', 2, 2.1, 'data', $a) for qw(O L);
+    $m->ended('O', 10, 'a new disk'); $m->empty('O', 1); $m->alive('O', 11);
+    is_kind($m->see('O', 'z', 12, 12.1, 'gone'), 'right', "an origin with a new disk does not have the zone yet");
+    is_kind($m->see('L', 'z', 12, 12.1, 'gone'), 'missing', "... but who takes it has");
 }
 {
     # two origins, the second one behind
@@ -184,6 +224,7 @@ sub simulate {
                 if ($fault eq 'a zone that is in the list without data is deleted' && $t > 100 && $t % 97 < 5) { $new{s1} = undef; $could = 1 }
                 if ($fault eq 'one zone is given to another name' && $t > 100 && $t % 90 < 5) { $new{b1} = $new{b2}; $could = 1 }
                 $x->{st} = \%new;
+                for (keys %new) { $x->{disk}{$_} = undef unless defined $new{$_} }       # (off the disk before it is off the answers)
                 $x->{first} = { %new } if $t < 60;
                 $x->{conf} = $fault eq 'every level says "now"' ? $t : $u->{conf};
                 $x->{conf} = -1000 if $fault eq 'the time stands still' && $t > $quiet;

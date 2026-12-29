@@ -28,11 +28,13 @@ sub new {
         copy => 80,       # the copies on the disk are not older than this
         settle => 100,    # an open way for so long: the server has heard of its upstream (30 s for a question, 60 s between two tries)
         fresh => 35,      # ... and hears of it again within this time
+        heard => 20,      # ... or it has given something that was made after the way was opened, and at least so long ago
         %o, S => {}, order => [], H => {}, events => [], n => 0,
     }, $class;
     for (@{ $o{servers} }) {
         my ($name, @up) = @$_;
-        $m->{S}{$name} = { name => $name, up => [@up], alive => 0, since => -1e18, start => -1e18, conf => -1e18, sure => -1e18, begun => {}, seen => {}, obs => {}, first => {} };
+        my $lazy = @up && $up[-1] eq 'lazy' ? pop @up : '';           # (the last word: a server that deletes the copy of a zone some time after the zone)
+        $m->{S}{$name} = { name => $name, up => [@up], lazy => $lazy, alive => 0, since => -1e18, start => -1e18, conf => -1e18, sure => -1e18, begun => {}, seen => {}, obs => {}, first => {} };
         push @{ $m->{order} }, $name;
     }
     for my $s (values %{ $m->{S} }) {      # the origins that a server can have its zones from
@@ -74,7 +76,7 @@ sub begun {
 
 sub alive {
     my ($m, $s, $t) = @_;
-    @{ $m->{S}{$s} }{qw(alive since start)} = (1, $t, $t);
+    @{ $m->{S}{$s} }{qw(alive since start heard)} = (1, $t, $t, undef);
     $m->note($t, "$s starts");
 }
 # $s has ended: from its next start on it has what its disk has
@@ -93,6 +95,8 @@ sub ended {
     $x->{reset} = { from => $from, top => \%top };
     $x->{sure} = $from if $x->{sure} > $from;
 }
+# somebody has looked: the disk of $s has a copy of all that $s had at $t, or a later one
+sub copied { my ($m, $s, $t) = @_; my $x = $m->{S}{$s}; $x->{disk} = { map { $_ => at($x, $_, $t) } keys %{ $x->{seen} } } }
 sub full {      # the disk of $s has no room from now on; full_end: it has
     my ($m, $s, $t) = @_;
     $m->{S}{$s}{full} //= $t;
@@ -116,8 +120,11 @@ sub disturb {
     $m->note($t, $text);
 }
 
-# the file of $z at the origin $s cannot be read (or can again): the zone need not be there after a start of $s, and nobody takes it out for that
-sub ill { my ($m, $s, $z, $is) = @_; if ($is) { $m->{S}{$s}{ill}{$z} = 1 } else { delete $m->{S}{$s}{ill}{$z} } }
+# the file of $z at the origin $s cannot be read: the zone need not be there after a start of $s, until $s has given a later version; and nobody takes it out for that
+sub ill { my ($m, $s, $z) = @_; $m->{S}{$s}{ill}{$z} = $#{ $m->{H}{$z}{v} } }
+
+# an origin that starts with an empty store has its zones when it has read them; is: until then
+sub empty { my ($m, $s, $is) = @_; $m->{S}{$s}{empty} = $is }
 
 # To be called often: moves the last word of the origins on over all ways that are open
 sub tick {
@@ -135,6 +142,7 @@ sub tick {
             my $since = $s->{since};     # nothing has changed at the server, its upstreams and the ways to them since then
             for my $u (@{ $s->{up} }) { for ($s->{way}{$u}{since}, $S->{$u}{since}) { $since = $_ if $_ > $since } }
             my $quiet = $t - $since >= $m->{settle} * @{ $s->{up} };
+            $quiet ||= $s->{heard} >= $since && $t - $s->{heard} >= $m->{heard} if defined $s->{heard};
             for my $u (@{ $s->{up} }) {
                 my ($w, $x) = ($s->{way}{$u}, $S->{$u});
                 next unless $w->{open} && $x->{alive};
@@ -170,7 +178,11 @@ sub least {
     $k-- while $k >= 0 && $r->[$k][0] > $t;
     return 0 if $k < 0;
     my ($when, $i) = @{ $r->[$k] };
-    if ($s->{reset}) { my $j = at($s, $z, $s->{reset}{from}); $i = $j if $j < $i }
+    if ($s->{reset}) {
+        my $j = at($s, $z, $s->{reset}{from});
+        $j = $s->{disk}{$z} if ($s->{disk}{$z} // 0) > $j;
+        $i = $j if $j < $i;
+    }
     if (@{ $s->{origins} } > 1) { for (@{ $s->{origins} }) { my $j = at($m->{S}{$_}, $z, $when - $m->{lag}); $i = $j if $j < $i } }
     return $i;
 }
@@ -186,13 +198,14 @@ sub most {
     return $i;
 }
 
-# $s had no data of $z at $t0, and may have got some until $t1: a server says nothing while a zone is on its way into it ("silence while loading"), which is better than a wrong "not here"
+# $s may have had no data of $z at $t0, and may have got some until $t1: a server says nothing while a zone is on its way into it ("silence while loading"), which is better than a wrong "not here"
 sub coming {
     my ($m, $s, $z, $t0, $t1) = @_;
     my $x = $m->{S}{$s};
     my $v = ($m->{H}{$z} or return 0)->{v};
-    my $lo = $m->least($x, $z, $t0);
-    return $v->[$lo]{what} eq 'gone' && !!grep { $v->[$_]{what} eq 'data' } $lo .. $m->most($x, $z, $t1);
+    my $gone = 0;
+    for ($m->least($x, $z, $t0) .. $m->most($x, $z, $t1)) { return 1 if $gone && $v->[$_]{what} eq 'data'; $gone ||= $v->[$_]{what} eq 'gone' }
+    return 0;
 }
 
 # An answer of $s for $z: asked at $t0, here at $t1.  $what: 'data' with the number $n of the edit, 'gone' (REFUSED), 'expired' (SERVFAIL), 'bad' (anything else, $n says what).
@@ -209,7 +222,7 @@ sub see {
     my ($lo, $hi) = ($m->least($x, $z, $t0), $m->most($x, $z, $t1));
 
     if ($what eq 'expired') {
-        return $x->{ill}{$z} ? undef : "early: an origin never expires" unless @{ $x->{up} };
+        return defined $x->{ill}{$z} || $x->{empty} ? undef : "early: an origin never expires" unless @{ $x->{up} };
         my $e = $v->[$lo]{expire};
         for ($lo .. $hi) { $e = $v->[$_]{expire} if $v->[$_]{what} eq 'data' && (!defined $e || $v->[$_]{expire} < $e) }
         return "early: it never had this zone" unless defined $e && defined $x->{first}{$z};
@@ -221,14 +234,20 @@ sub see {
     my $i;
     if ($what eq 'gone') {
         for ($lo .. $hi) { if ($v->[$_]{what} eq 'gone') { $i = $_; last } }
+        return undef if !defined $i && $x->{empty};
         return "missing: it had n$v->[$lo]{n}, and nobody took the zone out" unless defined $i;
+        # (what is said to be gone is off the disk before; that of a member of a catalog zone is not)
+        $x->{disk}{$z} = $i if $x->{first}{$z} && !defined $x->{full} && !$x->{lazy} && $i > ($x->{disk}{$z} // 0);
     } else {
         $i = $h->{idx}{$n};
         return "bad: no edit of this zone has the number $n" unless defined $i && $i > 0;
         return "future: n$n was not made yet" if $i > $hi;
         return "back: n$n, and it had n$v->[$lo]{n} before" if $i < $lo;
         $x->{first}{$z} //= $t0;
+        delete $x->{ill}{$z} if $x->{ill} && $i > ($x->{ill}{$z} // $i);
         if (@{ $x->{up} }) {
+            my ($made) = sort { $a <=> $b } grep { defined } map { $m->{S}{$_}{begun}{$z}[$i] } @{ $x->{origins} };
+            $x->{heard} = $made if $x->{alive} && $made > ($x->{heard} // -1e18);
             $m->tick($t1) if $x->{conf} < $t0 - 1;
             my $over = $t0 - $x->{conf} - $v->[$i]{expire};
             return sprintf("late: answered %.0f s after the last word of its origin; EXPIRE is %d s", $t0 - $x->{conf}, $v->[$i]{expire}) if $over > $m->{tol};
@@ -273,7 +292,7 @@ sub all_equal {
     $m->note($t, "all are equal");
 }
 # a zone that has gone everywhere needs no question any more
-sub forget { my ($m, $z) = @_; delete $m->{H}{$z}; for my $s (values %{ $m->{S} }) { delete $s->{$_}{$z} for qw(seen obs first begun) } }
+sub forget { my ($m, $z) = @_; delete $m->{H}{$z}; for my $s (values %{ $m->{S} }) { delete $s->{$_}{$z} for qw(seen obs first begun disk) } }
 
 # the short history of a zone: its last edits, what $s, its upstreams and origins gave, and what was done meanwhile
 sub explain {

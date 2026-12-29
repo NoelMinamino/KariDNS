@@ -4,8 +4,10 @@
 # ==============================================================================
 # Usage: t3_run.pl topology SETUP        the servers and ways of a set-up, for tests/lib_t3.sh, which makes the directories and keys
 #        t3_run.pl run SETUP WORLD       WORLD: the file of lib_t3.sh that says where everything is
-# Environment: T3_SEED, T3_SECONDS (of faults, 40), T3_ROUND (so many of them between two times of rest, 60), T3_FAULTS (what is left out: "clock,full,expire"), T3_VERBOSE=1
+# Environment: T3_SEED, T3_SECONDS (of faults, 40), T3_ROUND (so many of them between two times of rest, 60), T3_FAULTS (what is left out: "clock,full,expire"), T3_VERBOSE=1, T3_STOP=1 (the first round with a failure is the last one)
 #              T3_ZONES=N: no faults, but the acceptance of the design (section 11): N zones that come, change in each way and go, and how long each takes with default limits
+#              T3_PLAN="..."  nothing at random, but these steps, for the shortest way to something that a random run has found:
+#                data ZONE,... | gone ZONE,... | broken ZONE | kill SERVER SECONDS | hold SERVER (kill -9, and it stays away) | release SERVER | cut WAY SECONDS | wait SECONDS | rest     with ";" between
 #
 # One loop does everything: it asks every server for every zone all the time (T3Model.pm judges the answers), writes the edits to the origins, and starts and ends the faults.  What happens comes
 # from the seed alone, and the seed is said at the start and after a failure; when exactly it happens is up to the host.
@@ -28,8 +30,8 @@ use T3Model;
 # file: primary zones of files; db: of an SQLite3 database, with a zone store; named: a primary of BIND; replica: takes a feed; relay: ... and gives it on; secondary: by AXFR and a catalog zone, and
 # gives them.  expire: of the zones x.  A replica hears of its origin every 30 s, and one level more adds as much
 my %SET = (
-    files => { servers => [ [ 'O', 'file' ], [ 'L', 'replica', 'O' ] ], expire => 70 },
-    db => { servers => [ [ 'O1', 'db' ], [ 'O2', 'file' ], [ 'L', 'replica', 'O1', 'O2' ] ], expire => 70 },
+    files => { servers => [ [ 'O', 'file' ], [ 'L', 'replica', 'O' ], [ 'K', 'replica', 'O' ] ], expire => 45 },
+    db => { servers => [ [ 'O1', 'db' ], [ 'O2', 'file' ], [ 'L', 'replica', 'O1', 'O2' ] ], expire => 45 },
     chain => { servers => [ [ 'O', 'file' ], [ 'R1', 'relay', 'O' ], [ 'R2', 'relay', 'R1' ], [ 'L', 'replica', 'R2', 'R1' ] ], expire => 130 },
     cross => { servers => [ [ 'O', 'db' ], [ 'R1', 'relay', 'O', 'R2' ], [ 'R2', 'relay', 'O', 'R1' ], [ 'L', 'replica', 'R1', 'R2' ] ], expire => 150 },
     axfr => { servers => [ [ 'P', 'file' ], [ 'S', 'secondary', 'P' ], [ 'L', 'replica', 'S' ] ], expire => 110 },
@@ -72,7 +74,7 @@ for (@{ $set->{servers} }) { my ($n, $kind, @up) = @$_; @{ $S{$n} }{qw(kind up)}
 my @origins = grep { !@{ $S{$_}{up} } } @names;
 my @takers = grep { @{ $S{$_}{up} } } @names;
 my %bin = map { $_ => $ENV{$_} } qw(KARIDNS KARICTL DAG);
-my $m = T3Model->new(servers => [ map { [ $_, @{ $S{$_}{up} } ] } @names ]);
+my $m = T3Model->new(servers => [ map { [ $_, @{ $S{$_}{up} }, $S{$_}{kind} eq 'secondary' ? 'lazy' : () ] } @names ]);
 
 # ---- programs that run beside the loop
 my %child;                                    # pid => what is done when it ends
@@ -128,9 +130,12 @@ sub text {
     for my $i (0 .. $#{ $z->{rec} }) { $t .= "r$i TXT \"$z->{rec}[$i] " . filler($i, $z->{rec}[$i]) . "\"\n" }
     return $t;
 }
+my $cat_serial = 0;
+my $cat_broken = 0;
 sub catalog {
-    my ($serial, @members) = @_;
-    my $t = "\$ORIGIN cat.test.\n\$TTL 60\n\@ SOA invalid. invalid. $serial 5 2 86400 60\n\@ NS invalid.\nversion TXT \"2\"\n";
+    my ($version, @members) = @_;
+    $cat_serial++;
+    my $t = "\$ORIGIN cat.test.\n\$TTL 60\n\@ SOA invalid. invalid. $cat_serial 5 2 $set->{expire} 60\n\@ NS invalid.\nversion TXT \"$version\"\n";
     for (@members) { my $l = $_; $l =~ s/\W/-/g; $t .= "$l.zones PTR $_.\n" }
     return $t;
 }
@@ -155,7 +160,6 @@ sub sql_gone { my ($z) = @_; return join("", map { "DELETE FROM $_ WHERE domain_
 
 # ---- the edits.  Each origin has a queue, so that it gets them in their order, one origin a little later than the other
 sub put_file { my ($f, $t) = @_; open my $h, '>', "$f.new" or die "$f.new: $!\n"; print $h $t; close $h or die "$f.new: $!\n"; rename "$f.new", $f or die "$f: $!\n" }
-my $cat_serial = 0;
 # @do: [ zone, what, one ]: 'data' (one: the only record that changes), 'gone', 'broken' (a file that cannot be read; the zone stays as it is)
 sub edit {
     my ($text, $wait, @do) = @_;
@@ -174,11 +178,19 @@ sub edit {
         $file{$name} = text($z);
         $sql .= sql_zone($z, $one);
     }
-    $catalog = catalog(++$cat_serial, sort grep { $Z{$_}{there} } keys %Z) if $by_axfr;
+    $cat_broken = 0;
+    $catalog = catalog(2, sort grep { $Z{$_}{there} } keys %Z) if $by_axfr;
     my $k = 0;
     push @{ $S{$_}{queue} }, { at => now() + ($k++ ? $wait : 0), begin => \@begin, file => \%file, has => \%has, sql => "${sql}COMMIT;\n", catalog => $catalog } for @origins;
     $count{edits} += @do;
     talk("edit: $text: @{[ map { $_->[0] } @do > 6 ? @do[0 .. 5] : @do ]}" . (@do > 6 ? " ..." : ""));
+}
+# a version of the catalog zone that nobody can use, and without members: those that there are have to stay (RFC 9432 section 5.1), until the next edit brings a good one
+sub break_catalog {
+    push @{ $S{$_}{queue} }, { at => now(), begin => [], file => {}, has => {}, catalog => catalog(77) } for @origins;
+    $cat_broken = 1;
+    $m->note(now(), 'the catalog zone is broken');
+    talk('edit: a broken catalog zone');
 }
 sub work_queue {
     my ($o, $now) = @_;
@@ -186,8 +198,8 @@ sub work_queue {
         my $e = shift @{ $o->{queue} };
         for (@{ $e->{begin} }) {
             my ($z, $n) = @$_;
-            if (defined $n) { $m->begun($o->{name}, $z, $n, $now); $m->ill($o->{name}, $z, 0) }
-            elsif ($o->{kind} ne 'db') { $m->ill($o->{name}, $z, 1); $m->note($now, "the file of $z at $o->{name} is broken") }
+            if (defined $n) { $m->begun($o->{name}, $z, $n, $now) }
+            elsif ($o->{kind} ne 'db') { $m->ill($o->{name}, $z); $m->note($now, "the file of $z at $o->{name} is broken") }
         }
         if ($o->{kind} eq 'db') {
             put_file("$o->{dir}/edit.sql", $e->{sql});
@@ -401,6 +413,7 @@ sub turn {
     if (my @do = grep { $_->[0] <= $now } @later) { @later = grep { $_->[0] > $now } @later; $_->[1]->() for sort { $a->[0] <=> $b->[0] } @do }
     for my $s (@S{@names}) {
         work_queue($s, $now) unless @{ $s->{up} };
+        if ($s->{wipe} && !$s->{pid}) { $s->{wipe} = 0; for my $f (glob "$s->{dir}/store/*") { system('rm', '-rf', $f) } $m->note($now, "$s->{name}: its store is empty") }
         if ($s->{ending} && !$s->{pid}) { $s->{ending} = undef; $s->{restart} = $now + $s->{pause} }
         if ($s->{ending} && $now > $s->{ending}) { fail("$s->{name} is still there 20 s after its end"); $s->{ending} = $now + 1e6; kill_all($s) }
         start($s) if defined $s->{restart} && $now >= $s->{restart} && !$s->{pid} && !$s->{hold};
@@ -412,13 +425,23 @@ sub turns { my ($s, $until) = @_; my $end = now() + $s; while (now() < $end) { r
 sub target { my ($t) = @_; return $t->{kind} =~ /file|named/ && $by_axfr ? $t->{port} : $t->{cp} }
 sub way { my ($w, %o) = @_; print $path "$w ", join(' ', map { "$_=$o{$_}" } sort keys %o), "\n" }
 sub kill9 {         # the whole server, or one process of it whose end it does not survive
-    my ($s, $which, $pause) = @_;
+    my ($s, $which, $pause, $r) = @_;
     return 0 unless $s->{alive} && $s->{pid};
     my @v = $which eq 'all' ? ([ 0, '' ]) : grep { $which eq 'Backend' ? $_->[1] eq $which : $_->[1] =~ /^karidns(-asan|-tsan|-evict)?$/ && $_->[0] != $s->{pid} } family($s);
     return 0 if !@v;
     down($s, "kill -9: $which");
-    if ($which eq 'all') { kill_all($s) } else { kill 'KILL', $v[-1][0] }
+    if ($which eq 'all') { kill_all($s) } else { kill 'KILL', pick($r, @v)->[0] }
     @$s{qw(ending pause)} = (now() + 20, $pause);
+    return 1;
+}
+# an origin with a database gets a new disk for its store: it has to read everything again before it says what it has.  $long: and it cannot, for longer than a replica needs to ask it again
+sub new_disk {
+    my ($s, $pause, $long) = @_;
+    return 0 if $s->{away} || $s->{filled} || $s->{busy} || !kill9($s, 'all', $pause, 0);
+    $m->empty($s->{name}, 1);
+    $s->{wipe} = 1;
+    away($s, $pause + 35) if $long;
+    later($pause + ($long ? 80 : 45), sub { $m->empty($s->{name}, 0) });
     return 1;
 }
 sub kill_part {     # one that the server starts again
@@ -465,11 +488,13 @@ sub jump {          # the wall clock of one server, for a while
 
 # Every choice is drawn whether it is used or not, so that the plan of a seed does not depend on what happens
 sub pick { my ($r, @l) = @_; return $l[ int($r * @l) % @l ] }
+my %did;
 sub change {
     my ($what, @r) = @_;
     my $wait = $r[0] * 3;
     my $grow = sub { made($_)->{serial} += 1 + int($r[1] * 5) for @_ };
-    $what = 0 if $by_axfr && (($what >= 0.40 && $what < 0.55) || $what >= 0.92);           # (AXFR goes by the serial, and takes no settings along here)
+    return break_catalog() if $by_axfr && $what >= 0.92;
+    $what = 0 if $by_axfr && $what >= 0.40 && $what < 0.55;           # (AXFR goes by the serial, and takes no settings along here)
     if ($what < 0.40) { my %z = map { pick($_, @busy, @short) => 1 } @r[ 2 .. 2 + int($r[1] * 4) ]; my @z = sort keys %z; $grow->(@z); edit('a greater serial', $wait, map { [ $_, 'data' ] } @z) }
     elsif ($what < 0.50) { edit('the same serial', $wait, [ pick($r[2], @busy), 'data' ]) }
     elsif ($what < 0.55) { my $z = pick($r[2], @busy); made($z)->{serial} = 1 + int($r[3] * 5); edit('a lower serial', $wait, [ $z, 'data' ]) }
@@ -478,10 +503,15 @@ sub change {
     elsif ($what < 0.82) { my $z = pick($r[2], @guests); $grow->($z); edit($Z{$z}{there} ? 'it goes' : 'it comes', $wait, [ $z, $Z{$z}{there} ? 'gone' : 'data' ]) }
     elsif ($what < 0.87) { my $z = pick($r[2], @guests); if (made($z)->{there}) { edit('it goes for a moment', $wait, [ $z, 'gone' ]); $grow->($z); edit('it is back', $wait, [ $z, 'data' ]) } }
     elsif ($what < 0.92) { my $there = made($many[0])->{there}; $grow->(@many); edit($there ? '200 zones go' : '200 zones come', $wait, map { [ $_, $there ? 'gone' : 'data' ] } @many) }
-    elsif ($what < 0.96) { my $z = pick($r[2], @busy); made($z)->{open} ^= 1; edit('another allow-transfer', $wait, [ $z, 'data' ]) }
-    else { my $z = pick($r[2], @frail); $grow->($z); edit(($Z{$z}{broken} ^= 1) ? ('a broken file', $wait, [ $z, 'broken' ]) : ('the file is repaired', $wait, [ $z, 'data' ])) }
+    elsif ($what < 0.95) { my $z = pick($r[2], @busy); made($z)->{open} ^= 1; edit('another allow-transfer', $wait, [ $z, 'data' ]) }
+    else {
+        my $z = pick($r[2], @frail);
+        $grow->($z);
+        edit(($Z{$z}{broken} ^= 1) ? ('a broken file', $wait, [ $z, 'broken' ]) : ('the file is repaired', $wait, [ $z, 'data' ]));
+        # only a start after that shows what the others make of a zone that this origin cannot give
+        if ($Z{$z}{broken} && $r[4] < 0.6 && !$without{server}) { later($wait + 1 + 3 * $r[5], sub { for (@S{@origins}) { $did{'kill -9 of a server'}++ if $_->{kind} eq 'file' && kill9($_, 'all', $r[6], 0) } }) }
+    }
 }
-my %did;
 sub fault {
     my ($what, @r) = @_;
     my $s = $S{ pick($r[0], @names) };
@@ -490,11 +520,11 @@ sub fault {
     my $long = $r[2] < 0.15 ? 40 + 80 * $r[3] : 0;                                # now and then long enough for another upstream, and for the end of the zones x
     my $pause = $long || $r[3] * 8;
     my @k = (
-        [ 14, 'server', 'kill -9 of a server', sub { kill9($s, 'all', $pause) } ], [ 9, 'backend', 'kill -9 of a Backend', sub { kill9($s, 'Backend', $pause) } ],
-        [ 5, 'router', 'kill -9 of a router', sub { kill9($s, 'router', $pause) } ], [ 6, 'stop', 'a stop', sub { stop($s, $pause) } ],
+        [ 14, 'server', 'kill -9 of a server', sub { kill9($s, 'all', $pause) } ], [ 9, 'backend', 'kill -9 of a Backend', sub { kill9($s, 'Backend', $pause, 0) } ],
+        [ 5, 'router', 'kill -9 of a router or the connect broker', sub { kill9($s, 'router', $pause, $r[4]) } ], [ 6, 'stop', 'a stop', sub { stop($s, $pause) } ],
         [ 12, 'ctrl', 'kill -9 of karidns-ctrl', sub { kill_part($s, 'karidns-ctrl') } ], [ 6, 'tx', 'kill -9 of karidns-ctrl-tx', sub { kill_part($s, 'karidns-ctrl-tx') } ],
-        [ 8, 'loader', 'kill -9 of a loader', sub { $d && kill_part($d, 'karidns-dbloader') } ], [ 8, 'away', 'a database that is away', sub { $d && away($d, 3 + $r[3] * 15) } ],
-        [ 14, 'cut', 'a way that is cut', sub { cut($w, $long || 1 + $r[3] * 25) } ],
+        [ 8, 'loader', 'kill -9 of a loader', sub { $d && kill_part($d, 'karidns-dbloader') } ], [ 8, 'away', 'a database that is away', sub { $d && !$m->{S}{ $d->{name} }{empty} && away($d, 3 + $r[3] * 15) } ],
+        [ 5, 'disk', 'a new disk', sub { $d && new_disk($d, $pause, $r[4] < 0.6) } ], [ 14, 'cut', 'a way that is cut', sub { cut($w, $long || 1 + $r[3] * 25) } ],
         [ 14, 'bad', 'a bad way', sub { poor($w, 5 + $r[3] * 30, loss => int(1 + $r[4] * 12), delay => int($r[5] * 120), dup => int($r[6] * 5), late => int($r[7] * 8)) } ],
         [ 8, 'full', 'a full disk', sub { fill($s, $r[4] < 0.6 ? 'state' : 'store', 5 + $r[3] * 25) } ],
         [ 8, 'clock', 'a clock that jumps', sub { jump($s, ($r[4] < 0.5 ? -1 : 1) * int(60 * 43200 ** $r[5]), 2 + $r[3] * 30) } ],
@@ -509,13 +539,17 @@ sub fault {
         return;
     }
 }
+# About 20 s with faults, then as long or longer with edits alone: a server that has lost its upstream needs up to half a minute to have it again, and what it does then is to be seen too
 sub chaos {
     my ($for) = @_;
-    my $end = now() + $for;
+    my $t = now();
+    my $end = $t + $for;
+    my ($with, $period) = (15 + rand(10), 40 + rand(60));
     said(sprintf('edits and faults for %d s', $for));
     while (now() < $end) {
         my ($which, $what, $wait, @r) = map { rand } 1 .. 11;
-        $which < 0.6 ? change($what, @r) : fault($what, @r);
+        if (now() - $t > $period) { $t = now(); ($with, $period) = (15 + 10 * $r[0], 40 + 60 * $r[1]) }
+        if ($which < 0.5) { change($what, @r) } elsif (now() - $t < $with) { fault($what, @r) }
         turns(0.2 + 2.5 * $wait ** 2);
     }
 }
@@ -524,11 +558,14 @@ sub chaos {
 sub busy_origins { return grep { $_->{busy} || $_->{loading} || $_->{dirty} || ($_->{queue} && @{ $_->{queue} }) } @S{@origins} }
 sub rest {
     my ($limit, $why) = @_;
+    my $empty = grep { $_->{empty} } values %{ $m->{S} };
     $_->[1]->() for splice @later;
+    if ($empty) { $m->empty($_, 1) for grep { $S{$_}{kind} eq 'db' } @origins; later(30, sub { $m->empty($_, 0) for @origins }) }
     mend($_) for keys %W;
     for my $s (@S{@names}) { empty($s); back($s); $s->{pause} = 0 if $s->{ending}; $s->{restart} = now() if defined $s->{restart} }
-    my %ill = map { %{ $m->{S}{$_}{ill} || {} } } @origins;
-    edit('the file is repaired', 0, map { [ $_, 'data' ] } sort keys %ill) if %ill;
+    my @ill = grep { made($_)->{broken} } @frail;
+    edit('the file is repaired', 0, map { [ $_, 'data' ] } @ill) if @ill;
+    edit('the catalog zone is repaired', 0, [ 'b0.test', 'data' ]) if $cat_broken && ++made('b0.test')->{serial};
     my @not;
     turns(90, sub { @not = grep { !$_->{alive} || !$_->{ready} } @S{@names}; return !@not && !busy_origins() })
         or fail('not everything runs: ' . join(', ', (map { "$_->{name}: " . tail($_, 2) } @not), map { "$_->{name} still has edits: " . slurp("$_->{dir}/karictl.out") } busy_origins()));
@@ -598,6 +635,53 @@ sub contents {
     }
     @not ? fail("the contents: " . @not . " differences: " . join('; ', @not[ 0 .. ($#not < 4 ? $#not : 4) ])) : pass(scalar(@z) . " zones have the same records everywhere");
 }
+# Every replica has a copy of each zone on its disk: from here on a start without its upstream is no excuse for a zone that is missing.  A change makes it write what it has, or it does so once a minute
+sub copies {
+    my $then = now();                         # (a copy that is found can be that of the version before the change)
+    quick();
+    my @z = grep { $Z{$_}{there} } sort keys %Z;
+    for my $s (@S{@takers}) {
+        my ($t, $busy, %left) = (now(), 0, map { $_ => 1 } @z);
+        turns(100, sub {
+            return 1 if !%left;
+            return 0 if $busy || now() < $t;
+            my ($z) = sort keys %left;
+            $busy = 1;
+            karictl($s, [ 'zonestatus', $z ], sub { $busy = 0; if (slurp("$s->{dir}/karictl.out") =~ /^Store: copy/m) { delete $left{$z} } else { $t = now() + 0.5 } });
+            return 0;
+        }) ? $m->copied($s->{name}, $then) : fail("$s->{name} has no copy of " . join(' ', sort keys %left));
+    }
+}
+# the origins end: every zone of a replica goes on until its own EXPIRE, and not longer; a replica that starts meanwhile has all the others from its first answer on
+sub gives { my ($s, $z) = @_; my $o = $m->{S}{$s}{obs}{$z}; return $o ? $o->[-1][2] : '' }
+sub outage {
+    my $limit = $set->{expire} + $m->{tol} + 5;
+    said("no origin runs; the zones x expire after $set->{expire} s");
+    my $t = now();
+    $_->{hold} = 1 for @S{@origins};
+    kill9($_, 'all', 0, 0) for @S{@origins};
+    turns(3);
+    my $before = rand() < 0.5 || @takers > 1;       # one replica starts again before its zones expire, or after that; another one, if there is one, runs all the time
+    kill9($S{ $takers[-1] }, 'all', 1, 0) if $before;
+    turns($limit, sub { for my $s (@takers) { for (@short) { return 0 if gives($s, $_) ne 'expired' } } return 1 })
+        ? pass(sprintf('they have expired at every replica after %.0f s', now() - $t))
+        : fail('they have not all expired: ' . join(', ', map { my $s = $_; map { "$s $_: " . gives($s, $_) } @short } @takers));
+    if (!$before) { kill9($S{ $takers[-1] }, 'all', 1, 0); turns(8) }
+    for (@S{@origins}) { $_->{hold} = 0; $_->{restart} //= now() unless $_->{ending} }
+    return rest(300, 'the origins are back');
+}
+# the way to the first upstream of a server is cut, and stays so: after a minute it has everything from the next one
+sub elsewhere {
+    my ($s) = grep { @{ $_->{up} } > 1 } reverse @S{@names} or return 1;
+    my $w = "$s->{name}_$s->{up}[0]";
+    cut($w, 1e6);
+    $_->{serial}++ for map { made($_) } 'b1.test', @short;
+    my $t = now();
+    edit("$s->{name} cannot reach $s->{up}[0]", 0, map { [ $_, 'data' ] } 'b1.test', @short);
+    my $ok = turns(130, sub { return !busy_origins() && !$m->behind($t) });
+    $ok ? pass(sprintf('%s has it from %s after %.0f s', $s->{name}, $s->{up}[1], now() - $t)) : fail("$s->{name} does not go to $s->{up}[1] within 130 s: " . tail($s));
+    return rest(300, "$w is open again");
+}
 # memory and descriptors of every process
 my @size;
 sub sizes {
@@ -661,6 +745,22 @@ sub scale {
     }
 }
 
+sub plan {
+    for (split /\s*;\s*/, $_[0]) {
+        my ($do, $what, $n) = split;
+        said("plan: $_");
+        my $s = $S{ $what // '' };
+        if ($do eq 'wait') { turns($what) }
+        elsif ($do eq 'rest') { rest(150, 'the plan') }
+        elsif ($do =~ /^(?:data|gone|broken)$/) { my @z = map { "$_.test" } split /,/, $what; made($_)->{serial}++ for @z; edit("plan: $do", 0, map { [ $_, $do ] } @z) }
+        elsif ($do eq 'cut' && $W{$what}) { cut($what, $n) }
+        elsif ($do eq 'kill' && $s) { kill9($s, 'all', $n, 0) }
+        elsif ($do eq 'hold' && $s) { $s->{hold} = 1; kill9($s, 'all', 0, 0) }
+        elsif ($do eq 'release' && $s) { $s->{hold} = 0 }
+        else { die "T3_PLAN: what is '$_'?\n" }
+    }
+}
+
 # ---- the course of it
 END { if (($mode // '') eq 'run') { my $st = $?; for (values %S) { kill_all($_) if $_->{pid} } close $path if $path; $? = $st } }
 $SIG{$_} = sub { exit 1 } for qw(INT TERM HUP);
@@ -679,32 +779,29 @@ start($_) for @S{@names};
 exit 1 unless rest(150, 'the start');
 contents();
 sizes();
+copies() if !$ENV{T3_ZONES};
 if ($ENV{T3_ZONES}) { scale($ENV{T3_ZONES}); $seconds = 0; $without{$_} = 1 for qw(expire empty) }
+if ($ENV{T3_PLAN}) { plan($ENV{T3_PLAN}); $seconds = 0; $without{$_} = 1 for qw(expire empty) }
 my $rounds = $seconds ? int($seconds / $round_s + 0.5) || 1 : 0;
 for my $r (1 .. $rounds) {
     chaos($round_s < $seconds ? $round_s : $seconds);
     if (rest(300, "round $r")) { contents(); quick() }
+    my @r = (rand, rand);
+    if ($rounds > 1) { outage() if $r[0] < 0.25 && !$without{expire}; elsewhere() if $r[1] < 0.25 && !$without{elsewhere} }
     sizes();
     last if $fails > 20;
+    if ($fails && $ENV{T3_STOP}) { said("a fault in round $r"); exit 1 }
 }
 
-# the origins end: every zone of a replica goes on until its own EXPIRE, and not longer; a replica that starts meanwhile has all the others from its first answer on
+# nothing happens for longer than the EXPIRE of the zones x: they stay, because their origin is heard of
 if (!$without{expire}) {
-    said("no origin runs; the zones x expire after $set->{expire} s");
-    my $t = now();
-    $_->{hold} = 1 for @S{@origins};
-    kill9($_, 'all', 0) for @S{@origins};
-    turns(3);
-    my $before = rand() < 0.5;                # one replica starts again before its zones expire, or after that
-    kill9($S{ $takers[-1] }, 'all', 1) if $before;
-    my $is = sub { my ($s, $z) = @_; my $o = $m->{S}{$s}{obs}{$z}; return $o ? $o->[-1][2] : '' };
-    turns($set->{expire} + $m->{tol} + 5, sub { for my $s (@takers) { for (@short) { return 0 if $is->($s, $_) ne 'expired' } } return 1 })
-        ? pass(sprintf('they have expired at every replica after %.0f s', now() - $t))
-        : fail('they have not all expired: ' . join(', ', map { my $s = $_; map { "$s $_: " . $is->($s, $_) } @short } @takers));
-    if (!$before) { kill9($S{ $takers[-1] }, 'all', 1); turns(8) }
-    for (@S{@origins}) { $_->{hold} = 0; $_->{restart} //= now() unless $_->{ending} }
-    rest(300, 'the origins are back');
+    turns($set->{expire} + 8);
+    my @not = map { my $s = $_; map { "$s $_: " . gives($s, $_) } grep { gives($s, $_) !~ /^n/ } @short } @takers;
+    @not ? fail('expired while nothing happens and every origin runs: ' . join(', ', @not)) : pass('nothing expires while the origins run');
 }
+
+elsewhere() if !$without{elsewhere};
+outage() if !$without{expire};
 # the last zone leaves the feed: that is a whole list too
 if (!$without{empty}) {
     my @all = grep { $Z{$_}{there} } sort keys %Z;

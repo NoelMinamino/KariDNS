@@ -1,7 +1,7 @@
 # tests/lib_t3.sh - the distribution test T3 (0.8 B3): makes the servers of a set-up, their keys, disks and ways, and runs tests/t3/t3_run.pl with them.  Sourced after lib_proc.sh and lib_ctrl.sh.
 #
 # t3_main SETUP...    each set-up, one after the other; the exit status of the script.  SKIPs (exit 0, with the reason) without FreeBSD, root, perl or an OpenSSL with ML-KEM
-# T3_SECONDS, T3_FAULTS, ...  see tests/t3/t3_run.pl.  Without T3_FAULTS the form for the suite: the origins end only in one set-up of each script (that takes the EXPIRE of a zone), 40 s of faults
+# T3_SECONDS, T3_FAULTS, ...  see tests/t3/t3_run.pl.  Without T3_FAULTS the form for the suite: 40 s of faults, and one of the two phases that take a minute and more (the origins end; the first upstream is away)
 # T3_PARTS            the parts of B3 that are there: a set-up that needs another one is left out, and says so.  T3_KEEP=1: the directories stay after a failure
 
 T3_PARTS="${T3_PARTS:-}"                       # to come: ages relay secondaries
@@ -112,7 +112,7 @@ t3_main() {
                 [ -x "$LOADER" ] || kari_make -C "$ROOT" karidns-dbloader > /dev/null || exit 1
                 "$LOADER" --drivers | grep -qx sqlite3 || { echo "SKIP: $_set: $LOADER has no sqlite3 driver"; continue; } ;;
         esac
-        if [ -n "${T3_FAULTS+x}" ]; then _without=$T3_FAULTS; else case $_set in cross | named) _without=expire ;; *) _without="" ;; esac; fi
+        if [ -n "${T3_FAULTS+x}" ]; then _without=$T3_FAULTS; else case $_set in db | cross | named) _without=expire ;; *) _without=elsewhere ;; esac; fi
         t3_has ages || _without="$_without,clock"          # (without the ages of the zones a replica reads its wall clock)
         t3_setup "$_set"
         T3_FAULTS=$_without T3_SECONDS=${T3_SECONDS:-40} "$PERL" "$DIR/t3/t3_run.pl" run "$_set" "$T3_DIR/world" & T3_PID=$!
