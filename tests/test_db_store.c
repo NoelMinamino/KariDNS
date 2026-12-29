@@ -16894,6 +16894,24 @@ static void ts_feed_body(void) {                                         /* the 
     CHECK(zone_image_find_name(im.data, "so0.test.") == ((const zone_image_t *)im.data)->apex_name && kc_rec("so0.test.", &z) && im.len == z.img_len);
     db_store_feed_release(&im);
     CHECK(db_store_feed_body("default", "so1.test.", &im) < 0 && db_store_feed_body("default", "nosuch.test.", &im) == -ENOENT && !db_store_feed_one("default", "nosuch.test.", &(db_store_feed_t){ 0 }));
+    /* an image that an older version stored and that this one refuses: a CNAME beside other data (here the NS record of the apex becomes one).  An attach refuses it, and so nobody gets it by a feed */
+    store_t *const st = db_store_handle();
+    const uint16_t vid = (uint16_t)store_view_id(st, "default");
+    for (int k = 0; k < 2; k++) {
+        zone_image_t *const img = zone_img("sbad.test.", 5);
+        zone_image_rr_t *const rr = (zone_image_rr_t *)(void *)((uint8_t *)img + img->off_rrs);
+        unsigned n = 0;
+        for (uint32_t i = 0; i < img->n_rrs; i++) if (rr[i].type == 2 && k) { rr[i].type = 5; n++; }
+        char why[96] = "";
+        CHECK_MSG(n == (unsigned)k && zone_image_validate(img, img->total_size, why, sizeof(why)) == 0, "%u NS records, %s", n, why);
+        const store_meta_t m = { .serial = 5 };
+        CHECK(store_put(st, vid, "sbad.test", 9, &m, img, img->total_size, NULL) == 0);
+        const int r = db_store_feed_body("default", "sbad.test.", &im);
+        CHECK_MSG(r == (k ? -EBADMSG : 0), "an image with %s: %d", k ? "a CNAME beside a SOA" : "nothing wrong", r);
+        if (r == 0) db_store_feed_release(&im);
+        CHECK(store_delete_name(st, vid, "sbad.test", 9) == 0);
+        free(img);
+    }
     CHECK(db_store_feed_next("nosuch", &(uint32_t){ 0 }, &(db_store_feed_t){ 0 }) == 0 && strstr(db_store_list_state("nosuch"), "takes no zones"));
 }
 #define TS_WANT(got, want, what) do { const char *const g_ = (got); CHECK_MSG(strcmp(g_, want) == 0, "%s, %s: %s (want %s)", unst ? "serials" : "stamps", what, g_, want); } while (0)

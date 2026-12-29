@@ -261,7 +261,7 @@ static krs_rc_t freeze(krs_build_t *b, const uint8_t id[KRS_ID_LEN], zone_image_
     if (!zone_arena_reference_soa(&b->a, b->apex)) return fail(b, KRS_E_MALFORMED, "there is no SOA record at the apex");
     if (build_zone_index(&b->a, true) != 0) return oom(b);
     parse_error_t pe;                     /* what zone_image_freeze() refuses too, without saying whether it was that or no memory */
-    if (validate_zone_pdns_types(&b->a, &pe, b->text, sizeof(b->text)) != 0 || validate_zone_rdata(&b->a, &pe, b->text, sizeof(b->text)) != 0)
+    if (validate_zone_pdns_types(&b->a, &pe, b->text, sizeof(b->text)) != 0 || validate_zone_cname(&b->a, &pe, b->text, sizeof(b->text)) != 0 || validate_zone_rdata(&b->a, &pe, b->text, sizeof(b->text)) != 0)
         return strncmp(b->text, "out of memory", 13) == 0 ? oom(b) : fail(b, KRS_E_LIMIT, b->text);
     if (!(*img = zone_image_freeze(&b->a, b->apex))) return oom(b);
     const char *why = "";

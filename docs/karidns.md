@@ -2379,7 +2379,7 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   12 links on (`max-query-restarts`). `rate-limit` counts a loop as an answer, not as an error (`responses-per-second`).
 - **A CNAME stands alone** (RFC 1034 §3.6.2, RFC 2181 §10.1; 0.8): a zone in which a name has a CNAME and a record of another type is
   refused, as by BIND 9.20 (`CNAME and other data`), from every source: a zone file (the log names the file and the line), tinydns data,
-  a database, a transfer, the copies in the zone store. The version before stays in service. Without one a zone file is
+  a database, a transfer, a feed of another server (`replicate`), the copies in the zone store. The version before stays in service. Without one a zone file is
   answered SERVFAIL, a secondary and a database zone in the zone store as `not-ready-answer` says, and a database zone without the store
   is not there (REFUSED).
   RRSIG and NSEC may stand beside a CNAME (RFC 4035 §2.5). Records that no client sees together are no error: another tinydns

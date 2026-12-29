@@ -6366,9 +6366,12 @@ int db_store_feed_body(const char *view, const char *zone, store_img_t *img) {
   if (r != 0) return r;
   const zone_image_t *const zi = img->data;
   if (img->len >= sizeof(*zi) && ((uintptr_t)img->data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img->len) {
-    const int v = zone_image_validate(img->data, img->len, why, sizeof(why));
+    int v = zone_image_validate(img->data, img->len, why, sizeof(why));
     const uint32_t apex = v == 0 ? zone_image_find_name(zi, zone) : ZONE_IMAGE_NONE;
-    if (apex != ZONE_IMAGE_NONE && apex == zi->apex_name) return 0;      /* (the zone id may have got another zone meanwhile) */
+    if (apex != ZONE_IMAGE_NONE && apex == zi->apex_name) {      /* (the zone id may have got another zone meanwhile) */
+      const zone_image_policy_t pol = { zone, z.serial, UINT64_MAX, 0, 0, 0, true, (zi->flags & ZONE_IMAGE_F_TINYDNS) != 0, false };
+      if ((v = zone_image_check_policy(img->data, img->len, &pol, why, sizeof(why))) == 0) return 0;      /* (as an attach: what an older version stored and this one refuses is given to nobody) */
+    }
     if (v == -2) {
       db_store_feed_release(img);
       return -ENOMEM;

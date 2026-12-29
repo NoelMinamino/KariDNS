@@ -1224,6 +1224,17 @@ static void test_build(void) {
     s.n = 0;
     stream("$TTL 300\n$LOCATION-TAG in 10.0.0.0/8\n$LOCATION in\n@ IN SOA ns1 host 1 2 3 4 5\n$LOCATION none\n@ IN SOA ns1 host 2 2 3 4 5\n", false, &o, &s, id);
     CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "SOA"));
+    /* a CNAME beside other data: a rule that this server has for every zone, with its reason, and not "no memory".  (No server sends such a zone: here the tag that keeps the two apart becomes that of the other) */
+    for (int k = 0; k < 2; k++) {
+        s.n = 0;
+        stream("$TTL 300\n" SOA "$LOCATION-TAG xy 10.0.0.0/8\n$LOCATION-TAG xz 192.0.2.0/24\n$LOCATION xz\ngo IN CNAME ns1\n$LOCATION xy\ngo IN A 192.0.2.8\n", false, &o, &s, id);
+        size_t at = s.n;
+        while (at > 0 && memcmp(s.p + at - 1, "xz", 2) != 0) at--;      /* (the last one: that of the CNAME record) */
+        CHECK(at > 0);
+        if (at > 0 && k) s.p[at] = 'y';
+        const krs_rc_t rc = build(&s, 0, 0, 0, id2, NULL, &why);
+        CHECK_MSG(k ? rc == KRS_E_LIMIT && strstr(why, "CNAME and other data: 'go.example.test.' has a CNAME and a record of type A ") : rc == KRS_OK, "%d: %d: %s", k, rc, why);
+    }
     /* TTLs of one RRset that differ: this server would make them equal, so it would serve another content.  (No server sends them: the last octet of a TTL is changed here) */
     s.n = 0;
     stream("$TTL 300\n" SOA "www IN A 192.0.2.1\nwww IN A 192.0.2.2\n", false, &o, &s, id);
