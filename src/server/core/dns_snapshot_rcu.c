@@ -5160,6 +5160,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     zdir_set_serial_locked(z, serial);
     z->flags &= (uint16_t)~ZDIR_F_NOAPEX;
     memcpy(z->digest, digest, 32);
+    z->rec_newer = false;
     z->last_result = DBREG_APPLIED;
     z->shadowed = sh;
     z->shadow_by = sh_cfg ? dbreg_config_hidden_by_locked(view) : held_by;
@@ -5450,6 +5451,7 @@ retry_store:
     zdir_set_serial_locked(z, serial);
     z->flags &= (uint16_t)~ZDIR_F_NOAPEX;                           /* (the data is here: what was learnt about the summary is no question) */
     memcpy(z->digest, digest, 32);
+    z->rec_newer = false;
     z->last_result = DBREG_APPLIED;
     z->shadowed = sh;
     z->shadow_by = sh_cfg ? dbreg_config_hidden_by_locked(view) : held_by;
@@ -5664,6 +5666,7 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
         const bool resident = z && zdir_entry(z) != NULL;
         /* (attached or fetched from the older record while the image was written.  The serial does not tell: the data or the settings of a zone can change without it; the digest has both, image_digest() of dns_pdns_reader.c) */
         old = resident && (zdir_serial(z) != serial || !z->digest || memcmp(z->digest, digest, 32) != 0);
+        if (old) z->rec_newer = true;                          /* (nothing has changed for the feeds yet) */
         member = !resident && dbreg_holder_locked(view, name);
         if (zid != ZREF_NOZID) rec_told_drop_locked(zid);
         /* the NOTIFY is due whatever a query did meanwhile: the record has the new version from here on, and the commit of an entry would find no change any more */
@@ -5679,6 +5682,7 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     }
     if (lost) syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): no NOTIFY is sent: there is no memory to remember it (the secondaries find the change at their next refresh)", name, view);
+    commit_window(3, view, name);
     if (old || member) return DBREG_STORE_ENTRY;                /* (the entry in memory is updated in place; or a member or a replica came that has to go) */
     zone_published_say(view, name);
     if (so.notify) zone_glue_note_arrival(view, name);          /* (its addresses may be the glue of other zones) */
@@ -6782,6 +6786,7 @@ static uint64_t store_detach_x_locked(dbreg_view_t *rv, dbreg_zone_t *z, bool fo
     ops->attach_remove(z);
     dbreg_unlink(rv, z);
     z->flags |= ZDIR_F_DELETED;
+    if (z->rec_newer) zone_published_say(rv->name, z->name);      /* (from now on the zone is what its record says; an install that comes later finds that version there and no change) */
     atomic_fetch_add_explicit(&g_evictions, 1, memory_order_relaxed);
     logev_post(LOGC_DATABASE, 2, NULL, 0, "[DB] zone '%s' (view '%s') taken out of memory by memory-limit: %llu bytes, %llu queries since it came in", z->name, rv->name,
                (unsigned long long)bytes, (unsigned long long)zone_ctr_get(e, ZCTR_QUERIES));
