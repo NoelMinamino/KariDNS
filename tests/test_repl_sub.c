@@ -385,6 +385,73 @@ static bool serve_one(csub_t *s) {
     if (mode == BREAK) s->token = 0;
     return true;
 }
+/* What a relay makes of a feed: which of its names can be given on, and which of them are older than it.  It asks again only when the state is another one, so with the same state it must be the same */
+static uint64_t relay_sees(const repl_relay_t *r) {
+    uint64_t h = 1469598103934665603u;
+    repl_cursor_t c = { 0 };
+    krm_entry_t e;
+    char name[DNS_NAME_TEXT_SIZE];
+    size_t next;
+    rcu_aux_read_lock();
+    while (repl_manifest_next(r->manifest, &c, &e)) {
+        CHECK(expand_wire_name_to_buffer(e.name, e.name_len, 0, &next, name, sizeof(name)) > 0);
+        const zone_db_entry_t *const z = snapshot_get_zone_in_view(acquire_zone_snapshot(), "__default__", name);
+        const char *const feed = z && z->source == ZONE_SRC_REPLICA ? atomic_load(&zone_xr(z)->replica_feed) : NULL;
+        const bool is = feed && strcmp(feed, "one") == 0 && atomic_load(&zone_xr(z)->replica_is) == REPLICA_IS_ITS;
+        const ctl_when_t when = is ? atomic_load(&zone_xr(z)->replica_confirmed) : 0;
+        for (size_t i = 0; i < e.name_len; i++) h = (h ^ e.name[i]) * 1099511628211u;
+        h = (h ^ is) * 1099511628211u;
+        if (is && when < r->confirmed) h = (h ^ (uint64_t)when) * 1099511628211u;
+    }
+    rcu_aux_read_unlock();
+    return h;
+}
+static struct { uint64_t state, sees; unsigned same, news; } g_relay;
+static void relay_look(void) {
+    repl_relay_t r;
+    for (int i = 0; repl_relay_get("__default__", "one", &r); i++) {
+        const uint64_t sees = relay_sees(&r), state = r.state;
+        repl_relay_drop(&r);
+        g_relay.same += state == g_relay.state && sees == g_relay.sees;
+        if (state == g_relay.state && sees != g_relay.sees) {      /* (the thread can be at work: it says so when it is through) */
+            CHECK(i < 1000);
+            usleep(2000);
+            continue;
+        }
+        if (state == g_relay.state) return;
+        g_relay.state = state;
+        g_relay.sees = sees;
+        g_relay.news++;
+    }
+}
+/* The thread of a relay: it holds what it has while the other one goes on */
+static _Atomic bool g_relay_stop;
+static void *relay_thread(void *arg) {
+    repl_relay_t held = { 0 };
+    uint64_t n = 0;
+    (void)arg;
+    rcu_aux_thread_pin();
+    while (!atomic_load(&g_relay_stop)) {
+        repl_relay_t r;
+        if (repl_relay_get("__Default__", "ONE", &r)) {
+            repl_cursor_t c = { 0 };
+            krm_entry_t e;
+            uint64_t k = 0;
+            while (repl_manifest_next(r.manifest, &c, &e)) k++;
+            CHECK(k == repl_manifest_count(r.manifest) && r.state != 0);
+            if (held.manifest && held.state == r.state) CHECK(held.manifest == r.manifest && held.confirmed <= r.confirmed);
+            n++;
+        }
+        if (held.manifest) repl_relay_drop(&held);
+        CHECK(!held.manifest);
+        held = r;
+        usleep(700);
+    }
+    if (held.manifest) repl_relay_drop(&held);
+    CHECK(n > 100);
+    rcu_aux_thread_unpin();
+    return NULL;
+}
 /* serves until nothing has been asked for ms */
 static void go(int ms) {
     for (int64_t quiet = dns_mono_ms() + ms; dns_mono_ms() < quiet && !g_ended;) {
@@ -392,6 +459,7 @@ static void go(int ms) {
         for (unsigned i = 0; i < D.nsub; i++) any = serve_one(&D.s[i]) || any;
         if (any) quiet = dns_mono_ms() + ms;
     }
+    relay_look();
 }
 static void state_print(void) {
     printf("done %u %u %u %u, needs %u (%u zones), lists %u, ended %d\n", D.done[0], D.done[1], D.done[2], D.done[3], D.needs, D.zone_needs, D.lists, g_ended);
@@ -477,7 +545,8 @@ static void one_zone(void) {
     CHECK(D.nsub == 1 && s && s->num == 1 && s->nup == 2 && strcmp(s->up[0].name, "ns1") == 0 && s->up[0].addr.family == 4 && s->up[0].addr.port == 954 && s->up[0].addr.addr[3] == 7 &&
           strcmp(s->up[1].name, "ns2") == 0 && s->up[1].addr.family == 6 && s->up[1].addr.port == 1954);
     UNTIL(s->states == 1);
-    CHECK(ctl_is_zero(s->state, 48) && !zone_is(VIEW, "a.test.").in);
+    repl_relay_t r;
+    CHECK(ctl_is_zero(s->state, 48) && !zone_is(VIEW, "a.test.").in && !repl_relay_get(VIEW, "one", &r) && !r.manifest);      /* (no manifest: nobody may be told anything) */
     s->from = &U[0];
     has(&U[0], "a.test.", 5, 3, NULL);
     uz(&U[0], "lost.test.")->in = true;          /* (without data) */
@@ -1384,6 +1453,113 @@ static void ages(void) {
     go(60);
 }
 
+/* What kd-repl is told of a feed that it gives on */
+static uint64_t g_state;
+static ctl_when_t g_confirmed;
+static bool relay_is(const uint8_t *id, bool news) {      /* this manifest, with another state than the last one that was asked for, or with the same */
+    repl_relay_t r;
+    if (!repl_relay_get(VIEW, "one", &r)) return false;
+    const bool is = memcmp(repl_manifest_id(r.manifest), id, 48) == 0 && (r.state != g_state) == news;
+    repl_relay_drop(&r);
+    return is;
+}
+static void relay_mark(void) {
+    repl_relay_t r;
+    CHECK(repl_relay_get(VIEW, "one", &r));
+    g_state = r.state;
+    g_confirmed = r.confirmed;
+    repl_relay_drop(&r);
+}
+#define RELAY(id, news) do { UNTIL(relay_is(id, news)); relay_mark(); } while (0)
+static bool confirmed_since(ctl_when_t t) {
+    repl_relay_t r;
+    CHECK(repl_relay_get(VIEW, "one", &r));
+    const bool is = r.confirmed > t;
+    repl_relay_drop(&r);
+    return is;
+}
+static bool manifest_has(const repl_relay_t *r, const char *zone) {
+    uint8_t w[256];
+    const size_t n = wire(zone, w);
+    return repl_manifest_find(r->manifest, w, n, NULL) == 1;
+}
+static void relay(void) {
+    csub_t *const s = sub_named("one");
+    repl_relay_t r, none;
+    g_age = CTL_AGE_NONE;
+    has(&U[0], "r1.test.", 1, 1, NULL);
+    has(&U[0], "r2.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("r1.test.", 1) && served("r2.test.", 1) && in_force(s));
+    fresh(s);
+    go(100);
+    CHECK(!repl_relay_get(VIEW, "two", &none) && !repl_relay_get("other", "one", &none) && !none.manifest);
+    RELAY(U[0].id, true);
+    /* all of them are confirmed: nothing is another one but the time */
+    const ctl_when_t was = g_confirmed;
+    fresh(s);
+    UNTIL(confirmed_since(was));
+    go(60);
+    CHECK(relay_is(U[0].id, false));
+    /* one gets older than the feed, stays so, and is confirmed again */
+    g_nlist = 0;
+    older("r1.test.", 5000);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh(s);
+    RELAY(U[0].id, true);
+    go(60);
+    relay_mark();
+    const ctl_when_t then = g_confirmed;
+    fresh(s);
+    UNTIL(confirmed_since(then));
+    go(60);
+    CHECK(relay_is(U[0].id, false));
+    g_nlist = 0;
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh(s);
+    RELAY(U[0].id, true);
+    /* a new version: the manifest first, then the zone.  The old manifest stays as long as somebody has it */
+    CHECK(repl_relay_get(VIEW, "one", &r) && manifest_has(&r, "r1.test.") && manifest_has(&r, "r2.test."));
+    has(&U[0], "r1.test.", 2, 1, NULL);
+    has_not(&U[0], "r2.test.");
+    manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "r1.test.";
+    root(s);
+    UNTIL(in_force(s));
+    RELAY(U[0].id, true);
+    go(60);
+    CHECK(served("r1.test.", 1));
+    relay_mark();
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("r1.test.", 2));
+    RELAY(U[0].id, true);
+    CHECK(manifest_has(&r, "r2.test.") && memcmp(repl_manifest_id(r.manifest), U[0].id, 48) != 0);
+    repl_relay_drop(&r);
+    /* one without any zone is given on as every other */
+    const uint32_t a = zone_is(VIEW, "a.test.").serial;
+    bool in[sizeof(U[0].z) / sizeof(U[0].z[0])];
+    for (int i = 0; i < U[0].n; i++) in[i] = U[0].z[i].in, U[0].z[i].in = false;
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    RELAY(U[0].id, true);
+    CHECK(!zone_is(VIEW, "r1.test.").in && repl_relay_get(VIEW, "one", &r) && repl_manifest_count(r.manifest) == 0);
+    repl_relay_drop(&r);
+    for (int i = 0; i < U[0].n; i++) U[0].z[i].in = in[i];
+    has_not(&U[0], "r1.test.");
+    manifest(&U[0]);
+    root(s);
+    g_age = 0;
+    UNTIL(in_force(s) && served("a.test.", a));
+    fresh(s);
+    go(60);
+    printf("    (the same %u times, another one %u times)\n", g_relay.same, g_relay.news);
+    CHECK(g_relay.same > 5 && g_relay.news > 5);
+}
+
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
 static void names(void) {
     const unsigned lists = D.lists;
@@ -1433,6 +1609,8 @@ static void names(void) {
     UNTIL(D.lists == lists + 2);
     t = sub_named("two");
     go(200);
+    repl_relay_t r;
+    CHECK(!repl_relay_get(VIEW, "one", &r));     /* (the feed is gone) */
     CHECK(D.nsub == 1 && zone_is(VIEW, "b.test.").id == b && served("own.test.", 7) && served("d.test.", 51));
     fresh(t);
     UNTIL(!zone_is(VIEW, "own.test.").in);
@@ -2381,6 +2559,8 @@ int main(void) {
     repl_sub_prepare();
     CHECK(g_times >= 1 && g_times <= 8);
     g_times = 8;                                 /* (as with one CPU; only while queries come) */
+    pthread_t relay_reads;
+    CHECK(pthread_create(&relay_reads, NULL, relay_thread, NULL) == 0);
     RUN(one_zone);
     RUN(many);
     RUN(rests);
@@ -2391,6 +2571,7 @@ int main(void) {
     RUN(changes);
     RUN(times);
     RUN(ages);
+    RUN(relay);
     RUN(names);
     RUN(restarts);
     RUN(hostile);
@@ -2399,6 +2580,8 @@ int main(void) {
     RUN(held_over);
     RUN(no_room);
     RUN(random_reloads);
+    atomic_store(&g_relay_stop, true);
+    CHECK(pthread_join(relay_reads, NULL) == 0);
     atomic_store(&g_test_threads_stop, true);
     usleep(300000);
     gc_snapshot_wait_idle();

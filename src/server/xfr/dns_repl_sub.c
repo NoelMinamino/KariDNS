@@ -75,14 +75,29 @@ size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
 }
 
-/* (nothing of dns_repl_link.h is there yet) */
+/* What kd-repl may see of the feeds, for a relay */
+typedef struct { const char *view; char feed[CTL_NAME_LEN]; repl_manifest_t *now; uint64_t state; ctl_when_t confirmed; } shown_t;
+static struct {
+  pthread_mutex_t mu;                      /* nobody works while it is held */
+  shown_t s[CTL_KCA_SUBS];                 /* in the places of S; now NULL: nothing */
+} R = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
 bool repl_relay_get(const char *view, const char *feed, repl_relay_t *out) {
-  (void)view;
-  (void)feed;
   memset(out, 0, sizeof(*out));
-  return false;
+  pthread_mutex_lock(&R.mu);
+  for (int i = 0; i < CTL_KCA_SUBS; i++) {
+    const shown_t *const s = &R.s[i];
+    if (!s->now || strcasecmp(s->view, view) != 0 || strcasecmp(s->feed, feed) != 0) continue;
+    *out = (repl_relay_t){ .manifest = repl_manifest_ref(s->now), .state = s->state, .confirmed = s->confirmed };
+    break;
+  }
+  pthread_mutex_unlock(&R.mu);
+  return out->manifest != NULL;
 }
-void repl_relay_drop(repl_relay_t *r) { memset(r, 0, sizeof(*r)); }
+void repl_relay_drop(repl_relay_t *r) {
+  repl_manifest_free((repl_manifest_t *)(uintptr_t)r->manifest);
+  memset(r, 0, sizeof(*r));
+}
 size_t repl_sub_status(repl_status_t out[REPL_STATUS_MAX]) {
   (void)out;
   return 0;
@@ -204,6 +219,8 @@ typedef struct {
   bool heard;                              /* ... the manifest in force has had a FRESH */
   uint32_t marks;                          /* zones with this mark or a later one are named by the last TIMES: they are older than the feed, and FRESH goes past them */
   bool listed;                             /* the last TIMES has named some */
+  ctl_when_t shown;                        /* the last one that relay_show() has shown: not `when` before every zone has it, or for that moment all of them would be older than their feed */
+  uint64_t turn;                           /* repl_relay_t.state (moment()): the last time when a zone, or its time against that of the others, became another one */
   time_t said;                             /* `when` by the clock of the wall: the time in the stored record of the feed.  0: no FRESH has come since the start */
   time_t pass_said, written;               /* when the pass began; what the record has */
   size_t clash, odd;                       /* names of it that something else has here, and that no zone can have here */
@@ -422,6 +439,9 @@ static bool marked(const zone_t *z, const know_t *k) { return k->mark && z->owne
 
 static know_t know(const zone_t *z, const zone_db_entry_t *e) { return e && z->k.of == e->id ? z->k : (know_t){ .of = e ? e->id : 0, .when = entry_stored(e) }; }
 static void know_put(zone_t *z, know_t k) {
+  sub_t *const s = &S[z->owner];
+  const bool was = z->k.when < s->shown, is = k.when < s->when;      /* (older than the feed) */
+  if (k.of != z->k.of || k.ok != z->k.ok || was != is || (is && k.when != z->k.when)) s->turn = moment();
   T.unread += (size_t)k.unread - (size_t)z->k.unread;
   memcpy((void *)(uintptr_t)&z->k, &k, sizeof(k));
 }
@@ -465,6 +485,7 @@ static void zone_unlink(zone_t *z) {
   else s->zones = z->next;
   if (z->next) z->next->prev = z->prev;
   s->nzones--;
+  s->turn = moment();
   Z.live--;
   z->dead = true;
 }
@@ -1612,10 +1633,22 @@ static void sub_confirm(sub_t *s) {
     if (k.ok && !marked(z, &k)) {
       k.when = ctl_when_later(k.when, s->when);
       entry_when(e, k.when);
-      know_set(z, k);
     }
+    know_set(z, k);                        /* (of a marked one too: it can be older than the feed from now on) */
     rcu_aux_read_unlock();
   }
+}
+
+/* What a relay may give on of the feed: called when its zones are as it says */
+static void relay_show(const sub_t *s) {
+  shown_t *const r = &R.s[s - S];
+  if (r->now == s->now && r->state == s->turn && r->confirmed == s->shown) return;      /* (nobody else writes it) */
+  repl_manifest_t *const old = r->now, *const now = repl_manifest_ref(s->now);
+  pthread_mutex_lock(&R.mu);
+  *r = (shown_t){ .view = s->view, .now = now, .state = s->turn, .confirmed = s->shown };
+  memcpy(r->feed, s->feed, sizeof(r->feed));
+  pthread_mutex_unlock(&R.mu);
+  repl_manifest_free(old);
 }
 
 /* The clock of the wall was set: every time that was made of a moment is made again.  Nobody expires because of it, and nobody lives longer */
@@ -1675,6 +1708,7 @@ static void sub_apply(sub_t *s, int64_t now) {
   s->applied = now;
   s->apply_tries = s->state_tries = 0;
   s->state = true;
+  s->turn = moment();
   s->heard = false;                        /* (it confirms nothing: FRESH does, which comes directly after the STATE) */
   spoke(s);
   P.want = true;
@@ -1748,6 +1782,8 @@ static void sub_free(unsigned p) {
     }
   }
   repl_manifest_free(s->now);
+  s->now = NULL;
+  relay_show(s);
   repl_manifest_free(s->cand);
   repl_pending_free(s->pend);
   pthread_mutex_lock(&UP.mu);
@@ -1769,7 +1805,7 @@ static void sub_set(unsigned p, const char *view, const replicate_t *r) {
   ctl_kca_up_t up[CTL_KCA_UPSTREAMS];
   if (!s->num) {
     s->num = ++T.last;                     /* (2^32 reloads that each bring a new feed do not come) */
-    s->when = CTL_WHEN_NEVER;
+    s->when = s->shown = CTL_WHEN_NEVER;
     s->marks = T.marks + 1;                /* (no list has come) */
     s->view = view;
     s->state = true;
@@ -1894,6 +1930,11 @@ static void work(int64_t *tick) {
     unread_look(now);
     notes_say(now);
     *tick = now + REPL_SUB_TICK_MS;
+  }
+  for (unsigned i = 0; i < T.n; i++) {
+    sub_t *const s = &S[T.order[i]];
+    if (!s->fresh) s->shown = s->when;
+    relay_show(s);
   }
   if (xfr_store_replica_room()) P.want = true;
   if (!P.on && T.ready && (P.want || now >= P.at) && xfr_store_replicas_on()) pass_begin();

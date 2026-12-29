@@ -1,12 +1,13 @@
 /* dns_repl_manifest.c - see dns_repl_manifest.h */
 #include "dns_repl_manifest.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* a bucket, shared by the manifests that have it; of one thread */
+/* a bucket, shared by the manifests that have it.  One thread makes them all; whoever has the last reference to a manifest frees it, with those that no other one has */
 typedef struct {
-  unsigned refs;
+  _Atomic unsigned refs;
   uint8_t id[KRM_ID_LEN];
   uint32_t n, len;
   uint32_t *at;                            /* where each entry begins, behind the octets */
@@ -14,6 +15,7 @@ typedef struct {
 } bucket_t;
 
 struct repl_manifest_s {
+  _Atomic unsigned refs;                   /* (the only thing that changes) */
   uint8_t id[KRM_ID_LEN];
   uint64_t count;
   bucket_t *b[KRM_BUCKETS];                /* NULL: it is empty */
@@ -24,7 +26,7 @@ struct repl_pending_s {
   repl_manifest_t m;                       /* what has come */
 };
 
-static uint64_t g_named;                   /* the entries of all buckets */
+static _Atomic uint64_t g_named;           /* the entries of all buckets */
 
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int repl_test_fail_alloc;                  /* the n-th allocation from now fails */
@@ -33,12 +35,12 @@ static void *t_malloc(size_t n) { return repl_test_fail_alloc > 0 && --repl_test
 #endif
 
 static bucket_t *bucket_ref(bucket_t *b) {
-  if (b) b->refs++;
+  if (b) atomic_fetch_add_explicit(&b->refs, 1, memory_order_relaxed);
   return b;
 }
 static void bucket_unref(bucket_t *b) {
-  if (!b || --b->refs) return;
-  g_named -= b->n;
+  if (!b || atomic_fetch_sub_explicit(&b->refs, 1, memory_order_acq_rel) != 1) return;
+  atomic_fetch_sub_explicit(&g_named, b->n, memory_order_relaxed);
   free(b);
 }
 
@@ -60,11 +62,14 @@ static bucket_t *bucket_new(const krm_bucket_t *open, const uint8_t *buf, size_t
   krm_bucket_t it = *open;
   krm_entry_t e;
   if (!b) return NULL;
-  *b = (bucket_t){ .refs = 1, .n = open->left, .len = (uint32_t)len, .at = (uint32_t *)(void *)(b->buf + room) };
+  atomic_init(&b->refs, 1);
+  b->n = open->left;
+  b->len = (uint32_t)len;
+  b->at = (uint32_t *)(void *)(b->buf + room);
   memcpy(b->id, id, KRM_ID_LEN);
   memcpy(b->buf, buf, len);
   for (uint32_t i = 0; krm_bucket_next(&it, &e); i++) b->at[i] = (uint32_t)(e.name - buf);
-  g_named += b->n;
+  atomic_fetch_add_explicit(&g_named, b->n, memory_order_relaxed);
   return b;
 }
 
@@ -146,7 +151,8 @@ repl_manifest_t *repl_pending_done(repl_pending_t *p) {
   if (repl_pending_missing(p, 0, &id) >= 0) return NULL;
   repl_manifest_t *const m = malloc(sizeof(*m));
   if (!m) return NULL;                     /* (tried again: nothing is lost) */
-  *m = p->m;
+  memcpy(m, &p->m, sizeof(*m));
+  atomic_init(&m->refs, 1);
   free(p);
   return m;
 }
@@ -301,6 +307,7 @@ repl_rc_t repl_manifest_changed(const repl_manifest_t *now, const uint8_t id[KRM
   if (m) {
     memset(root, 0, sizeof(*root));
     memset(m, 0, sizeof(*m));
+    atomic_init(&m->refs, 1);
     m->count = count;
     memcpy(m->id, id, KRM_ID_LEN);
     for (unsigned k = 0; k < KRM_BUCKETS && rc == REPL_OK; k++) {
@@ -324,8 +331,12 @@ repl_rc_t repl_manifest_changed(const repl_manifest_t *now, const uint8_t id[KRM
 
 /* ---- a manifest ---- */
 
+repl_manifest_t *repl_manifest_ref(repl_manifest_t *m) {
+  if (m) atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
+  return m;
+}
 void repl_manifest_free(repl_manifest_t *m) {
-  if (!m) return;
+  if (!m || atomic_fetch_sub_explicit(&m->refs, 1, memory_order_acq_rel) != 1) return;
   buckets_drop(m);
   free(m);
 }

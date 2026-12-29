@@ -7,7 +7,7 @@
  * A manifest (docs/krs1-spec.md 8) is whole or it is not there.  repl_manifest_t can only be made by repl_pending_done(), and that only when the root has the id that was asked for and every
  * bucket the id that this root names, each checked by krm_bucket_open().  So whoever has one may say that a name is not in it.
  *
- * No I/O, no lock and no clock: the thread of dns_repl_sub.c and the unit test call it alike.
+ * No I/O, no lock and no clock: the thread of dns_repl_sub.c and the unit test call it alike.  Other threads may read a manifest that they have a reference to, and free it.
  */
 
 #include <stdbool.h>
@@ -40,6 +40,8 @@ repl_manifest_t *repl_pending_done(repl_pending_t *p);
 #endif
 repl_rc_t repl_manifest_changed(const repl_manifest_t *now, const uint8_t id[KRM_ID_LEN], const uint8_t *zones, size_t len, uint64_t most, uint64_t all, repl_manifest_t **out, const char **why);
 
+/* One more reference: each is given back by repl_manifest_free(), from any thread.  NULL stays NULL */
+repl_manifest_t *repl_manifest_ref(repl_manifest_t *m);
 void repl_manifest_free(repl_manifest_t *m);
 const uint8_t *repl_manifest_id(const repl_manifest_t *m);
 uint64_t repl_manifest_count(const repl_manifest_t *m);      /* its zones, the unavailable ones too */
