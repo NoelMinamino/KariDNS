@@ -2321,6 +2321,8 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
 
 static _Atomic(void (*)(const char *, const char *)) g_published;
 _Atomic unsigned g_published_secondaries;
+static _Atomic(void (*)(zone_db_entry_t *, zone_version_t *)) g_replaced;
+void zone_replaced_hook(void (*f)(zone_db_entry_t *e, zone_version_t *old)) { atomic_store_explicit(&g_replaced, f, memory_order_release); }
 void zone_published_hook(void (*f)(const char *view, const char *zone)) { atomic_store_explicit(&g_published, f, memory_order_release); }
 void zone_published_say(const char *view, const char *zone) {
   void (*const tell)(const char *, const char *) = atomic_load_explicit(&g_published, memory_order_acquire);
@@ -2340,6 +2342,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
   bool first = atomic_load_explicit(&entry->publish_order, memory_order_relaxed) == 0;
   /* decided before the publish (the old version is still the active one, so nobody frees it meanwhile) */
   const bool keep = keep_prev_secs > 0 && old != next && old->heap && old->image && old->image->n_rrs > 0 && !version_same_image(old, next);
+  void (*const kept)(zone_db_entry_t *, zone_version_t *) = atomic_load_explicit(&g_replaced, memory_order_acquire);
+  if (kept && old && old != next && old->heap && old->image && old->image->n_rrs > 0) kept(entry, old);      /* 0.8 B3: (before anybody can retire it) */
   uint64_t epoch = rcu_writer_publish(&entry->rcu.active, next);
   atomic_store_explicit(&entry->publish_order,
                         atomic_fetch_add_explicit(&g_publish_counter, 1, memory_order_seq_cst) + 1,

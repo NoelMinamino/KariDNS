@@ -32,6 +32,8 @@ static void *t_calloc(size_t k, size_t n) { return t_fails() ? NULL : calloc(k, 
 static char *t_strdup(const char *s) { return t_fails() ? NULL : strdup(s); }
 #define REPL_STALL_MS 700
 #define RELAY_WAIT_MS 600
+#define KEEP_BYTES 3000000
+#define DIFFS_BYTES 20000
 #define REPL_NEWS_MS 40
 static atomic_int t_late = 400;
 #define REPL_LATE_MS atomic_load(&t_late)
@@ -234,7 +236,7 @@ static uint64_t want_id(const char *view, const char *zone, uint8_t id[KRS_ID_LE
 
 /* --- karidns-ctrl ------------------------------------------------------------------------------------------------------------------------------------------------- */
 #define KNOWN 4000
-typedef struct { bool in, there, old; uint32_t age, serial; uint64_t size; uint8_t id[KRS_ID_LEN]; char name[80]; } known_t;
+typedef struct { bool in, there, old, diff; uint8_t from[48]; uint64_t dsize; uint32_t age, serial; uint64_t size; uint8_t id[KRS_ID_LEN]; char name[80]; } known_t;
 static struct {
     int in, out;
     uint8_t *b;
@@ -247,6 +249,7 @@ static struct {
     unsigned peers[16];
     known_t z[16][KNOWN];
     unsigned said[16], whole[16], gone[16];      /* ZONE and GONE frames, COMPLETE frames; GONE frames */
+    unsigned diffs[16];
     unsigned aged[16], olds[16];                 /* AGE frames, OLD frames */
     uint32_t age[16];
     bool open[16], ages[16];                     /* a set is being said; and its ages came already */
@@ -320,6 +323,16 @@ static void take(void) {
         D.age[f->feed] = f->age;
         D.aged[f->feed]++;
         D.ages[f->feed] = D.open[f->feed];
+    } else if (f->type == CTL_KCR_DIFF) {
+        char name[256];
+        size_t next;
+        CHECK(f->feed < D.nfeeds && expand_wire_name_to_buffer(f->zone, f->zone_len, 0, &next, name, sizeof(name)) > 0);
+        known_t *const k = known(f->feed, name);
+        CHECK(k && k->there && (f->size ? memcmp(f->id, k->id, 48) == 0 : k->diff));      /* (it leads to the version that was said last) */
+        k->diff = f->size != 0;
+        k->dsize = f->size;
+        if (f->size) memcpy(k->from, f->has, 48);
+        D.diffs[f->feed]++;
     } else if (f->type == CTL_KCR_OLD) {
         char name[256];
         size_t next;
@@ -389,18 +402,22 @@ static unsigned count(unsigned feed) {
 }
 
 static uint64_t g_token;
-static void ask(unsigned feed, const char *zone) {
+static void ask_has(unsigned feed, const char *zone, const uint8_t *has) {
     static const uint8_t id[48];
     uint8_t b[CTL_KCR_WANT_MAX], w[256];
     const size_t n = (size_t)write_uncompressed_name_ext(w, 0, sizeof(w), zone, true);
-    send_out(NULL, b, ctl_kcr_put_want(b, ++g_token, (uint16_t)feed, w, n, id, NULL));
+    send_out(NULL, b, ctl_kcr_put_want(b, ++g_token, (uint16_t)feed, w, n, id, has));
 }
+static void ask(unsigned feed, const char *zone) { ask_has(feed, zone, NULL); }
 static void cancel(uint64_t token) {
     uint8_t b[32];
     send_out(NULL, b, ctl_kcr_put_cancel(b, token));
 }
 /* The stream until its END; the status of that.  The octets are a stream with the id of the END */
+static buf_t g_stream;                           /* its octets */
+static uint8_t g_kind;
 static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
+    g_stream.n = 0;
     krs_reader_t *const r = krs_reader_new(false);
     bool begun = false;
     uint64_t size = 0;
@@ -411,7 +428,15 @@ static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
         if (D.f.type == CTL_KCR_END) break;
         CHECK((D.f.type == CTL_KCR_BEGIN) == !begun);
         begun = true;
-        if (D.f.type == CTL_KCR_BEGIN) continue;
+        if (D.f.type == CTL_KCR_BEGIN) {
+            g_kind = D.f.kind;
+            continue;
+        }
+        (void)buf_sink(&g_stream, D.f.data, D.f.len);
+        if (g_kind == CTL_KCR_KRD1) {
+            size += D.f.len;
+            continue;
+        }
         krs_item_t it;
         krs_rc_t rc;
         size += D.f.len;
@@ -421,7 +446,8 @@ static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
     }
     const uint8_t status = D.f.state;
     CHECK(begun || status != CTL_KCR_OK);
-    if (status == CTL_KCR_OK) CHECK(krs_reader_finish(r, id) == KRS_OK && D.f.size == size && memcmp(D.f.id, id, KRS_ID_LEN) == 0);
+    if (status == CTL_KCR_OK && g_kind == CTL_KCR_KRD1) CHECK(D.f.size == size && memcpy(id, D.f.id, KRS_ID_LEN));
+    else if (status == CTL_KCR_OK) CHECK(krs_reader_finish(r, id) == KRS_OK && D.f.size == size && memcmp(D.f.id, id, KRS_ID_LEN) == 0);
     krs_reader_free(r);
     return status;
 }
@@ -1410,6 +1436,172 @@ static void ages(void) {
     settled();
 }
 
+/* ---- differences (docs/krs1-spec.md 7) ---- */
+
+static buf_t g_before;
+/* the difference in g_stream leads from the zone in g_before to the version with this id */
+static bool leads_to(const uint8_t want[KRS_ID_LEN]) {
+    krs_reader_t *const a = krs_reader_new(false), *const d = krs_reader_new(true);
+    krs_writer_t *const w = krs_writer_new(false, NULL, NULL);
+    krs_reader_feed(a, g_before.p, g_before.n);
+    krs_reader_feed(d, g_stream.p, g_stream.n);
+    krs_src_t sa = krs_reader_src(a), sd = krs_reader_src(d);
+    uint8_t id[KRS_ID_LEN];
+    const char *why = "";
+    const krs_rc_t rc = krs_diff_apply(&sa, &sd, w, id, &why);
+    if (rc != KRS_OK) printf("the difference: %s\n", why);
+    krs_writer_free(w);
+    krs_reader_free(a);
+    krs_reader_free(d);
+    return rc == KRS_OK && memcmp(id, want, KRS_ID_LEN) == 0;
+}
+static void take_before(unsigned feed, const char *zone, uint8_t id[KRS_ID_LEN]) {
+    ask(feed, zone);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_WHOLE);
+    g_before.n = 0;
+    (void)buf_sink(&g_before, g_stream.p, g_stream.n);
+}
+static bool none_kept(void) {
+    for (int i = 0; i < 500; i++, usleep(10000)) {
+        pthread_mutex_lock(&K.mu);
+        const size_t n = K.n, b = K.bytes;
+        pthread_mutex_unlock(&K.mu);
+        if (n == 0) return b == 0 && !K.head && !K.tail;
+    }
+    return false;
+}
+#define DIFFS(more) RC "zone \"d.test\" { type master; file \"%s/d\"; " more " }; zone \"p.test\" { type master; file \"%s/p\"; }; publish-feed \"with\" { peers { r1; }; }; publish-feed \"named\" { peers { r1; }; zones { \"d.test\"; }; };\n"
+static char g_lines[30000];
+static void d_file(unsigned serial, unsigned changed) {      /* 200 records, one of them another one each time */
+    size_t n = 0;
+    for (unsigned i = 0; i < 200; i++) n += (size_t)snprintf(g_lines + n, sizeof(g_lines) - n, "n%u TXT \"%u\"\n", i, i == changed ? 100000 + serial : i);
+    sec_file("d", "d.test.", serial, g_lines);
+}
+static void many_file(unsigned serial) {         /* (no $ORIGIN: for many zones) */
+    char p[300];
+    snprintf(p, sizeof(p), "%s/t", g_dir);
+    FILE *const f = fopen(p, "w");
+    CHECK(f && fprintf(f, "$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.1\n", serial) > 0);
+    for (int i = 0; i < 100; i++) fprintf(f, "n%d TXT \"text %d of the zone\"\n", i, i);
+    fclose(f);
+}
+static void differences(void) {
+    const char *const V = "__default__";
+    uint8_t one[KRS_ID_LEN], two[KRS_ID_LEN], id[KRS_ID_LEN];
+    zone_file("p", "p.test.", 1, 2);
+    d_file(1, 5);
+    const uint64_t d = D.def[1];
+    conf(DIFFS(""), g_dir, g_dir);
+    while (D.def[1] == d) CHECK(frame(20000) == 1);
+    whole(1, 1);
+    settled();
+    take_before(0, "d.test.", one);
+    /* another version: a difference is said behind it, to each feed that has the zone.  Who has the version before gets it, and everybody else the whole zone */
+    d_file(2, 7);
+    reload_zone(V, "d.test.");
+    settled();
+    const known_t *const k = known(0, "d.test."), *const k1 = known(1, "d.test.");
+    CHECK(right(0, V, "d.test.") && k->diff && memcmp(k->from, one, 48) == 0 && k->dsize < k->size / 10 && k1->diff && memcmp(k1->from, one, 48) == 0);
+    memcpy(two, k->id, 48);
+    ask_has(0, "d.test.", one);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1 && g_stream.n == k->dsize && memcmp(id, two, 48) == 0 && leads_to(two));
+    ask_has(1, "d.test.", one);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1);
+    ask_has(0, "d.test.", known(0, "p.test.")->id);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_WHOLE && memcmp(id, two, 48) == 0);
+    ask_has(0, "d.test.", two);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_WHOLE);
+    CHECK(none_kept() && unpinned(V, "d.test."));
+    /* only the last step; two publications in a row are one step */
+    take_before(0, "d.test.", id);
+    d_file(3, 9);
+    reload_zone(V, "d.test.");
+    d_file(4, 11);
+    reload_zone(V, "d.test.");
+    settled();
+    CHECK(k->diff && memcmp(k->from, two, 48) == 0);
+    ask_has(0, "d.test.", one);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_WHOLE);
+    ask_has(0, "d.test.", two);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1 && leads_to(k->id));
+    /* too much of the zone is another one: whole */
+    sec_file("d", "d.test.", 5, "");
+    reload_zone(V, "d.test.");
+    settled();
+    CHECK(right(0, V, "d.test.") && !k->diff);
+    d_file(6, 1);
+    reload_zone(V, "d.test.");
+    settled();
+    CHECK(right(0, V, "d.test.") && !k->diff);
+    /* other settings between two versions: none; and then again */
+    d_file(7, 3);
+    conf(DIFFS("allow-transfer { 192.0.2.7; };"), g_dir, g_dir);
+    reload_zone(V, "d.test.");
+    settled();
+    CHECK(right(0, V, "d.test.") && !k->diff);
+    d_file(8, 4);
+    reload_zone(V, "d.test.");
+    settled();
+    CHECK(right(0, V, "d.test.") && k->diff);
+    /* all differences together have a limit: the oldest one goes, and that is said */
+    size_t at = (size_t)snprintf(g_lines, sizeof(g_lines), "%s", RC);
+    for (int i = 0; i < 40; i++) at += (size_t)snprintf(g_lines + at, sizeof(g_lines) - at, "zone \"e%d.test\" { type master; file \"%s/t\"; };\n", i, g_dir);
+    (void)snprintf(g_lines + at, sizeof(g_lines) - at, "publish-feed \"with\" { peers { r1; }; };\n");
+    many_file(1);
+    conf("%s", g_lines);
+    settled();
+    CHECK(count(0) == 40);
+    many_file(2);
+    unsigned with = 0;
+    const unsigned frames = D.diffs[0];
+    for (int i = 0; i < 40; i++) {
+        char z[24];
+        snprintf(z, sizeof(z), "e%d.test.", i);
+        reload_zone(V, z);
+    }
+    settled();
+    for (int i = 0; i < 40; i++) {
+        char z[24];
+        snprintf(z, sizeof(z), "e%d.test.", i);
+        CHECK(right(0, V, z));
+        with += known(0, z)->diff;
+    }
+    CHECK(with >= 5 && with < 40 && D.diffs[0] - frames == 40 + (40 - with) && known(0, "e39.test.")->diff);
+    conf(DIFFS(""), g_dir, g_dir);
+    settled();
+    /* a zone that goes while its version is kept; versions that nobody looks at (no karidns-ctrl) */
+    d_file(100, 1);
+    reload_zone(V, "d.test.");
+    conf(RC "zone \"p.test\" { type master; file \"%s/p\"; }; publish-feed \"with\" { peers { r1; }; };\n", g_dir);
+    settled();
+    CHECK(!known(0, "d.test.") && none_kept() && !X.head && X.bytes == 0);
+    conf(DIFFS(""), g_dir, g_dir);
+    settled();
+    drop();
+    d_file(101, 2);
+    reload_zone(V, "d.test.");
+    CHECK(none_kept());
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    settled();
+    CHECK(right(0, V, "d.test.") && !known(0, "d.test.")->diff);
+    /* more than may be kept: the next one is not, and it goes whole */
+    zone_file("big", "big.test.", 2, 30000);
+    conf(RC "zone \"d.test\" { type master; file \"%s/d\"; }; zone \"big.test\" { type master; file \"%s/big\"; }; publish-feed \"with\" { peers { r1; }; };\n", g_dir, g_dir);
+    settled();
+    const unsigned n = D.diffs[0];
+    zone_file("big", "big.test.", 3, 30000);
+    reload_zone(V, "big.test.");
+    pthread_mutex_lock(&K.mu);
+    const bool full = K.n == 0 || K.bytes >= KEEP_BYTES;      /* (alone it is kept, whatever its size) */
+    pthread_mutex_unlock(&K.mu);
+    d_file(102, 3);
+    reload_zone(V, "d.test.");
+    settled();
+    CHECK(full && right(0, V, "d.test.") && right(0, V, "big.test.") && !known(0, "big.test.")->diff && D.diffs[0] <= n + 1 && none_kept());
+}
+
 /* ---- a relay (docs/kdctl1-spec.md 13.5) ---- */
 #define RELAY(more) RC more "replicate \"from\" { upstreams { \"up\" 192.0.2.9; }; }; publish-feed \"on\" { peers { r1; }; replicated \"from\"; }; publish-feed \"own\" { peers { r1; }; };\n"
 /* a replica with the settings that came with it; the data comes with arrives() */
@@ -1808,12 +2000,13 @@ int main(void) {
     RUN(secondaries);
     RUN(ages);
     RUN(relay);
+    RUN(differences);
     RUN(secondaries_db);
     drop();
     atomic_store(&g_test_threads_stop, true);
     gc_snapshot_wait_idle();
     for (int i = 0; i < y_nold; i++) repl_manifest_free(y_old[i]);      /* (the thread has let go of the last one: ASan) */
-    static const char *const F[] = { "a", "b", "big", "lost", "c", "a2", "t", "p", "s", "q", "c1", "c2", "m1", "h" };
+    static const char *const F[] = { "a", "b", "big", "lost", "c", "a2", "t", "p", "s", "q", "c1", "c2", "m1", "h", "d" };
     for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
         char p[300];
         snprintf(p, sizeof(p), "%s/%s", g_dir, F[i]);

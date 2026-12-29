@@ -1493,6 +1493,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
  * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
  * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
+/* From now on f is called by zone_publish_ex() with a version that has data and is about to be replaced.  It can hold it (xfr_entry_hold() and xfr_refs); it cannot let go of an entry.  NULL: nobody */
+void zone_replaced_hook(void (*f)(zone_db_entry_t *e, zone_version_t *old));
 /* also for the secondary zones, and for those of other servers' feeds (whoever sets it looks at them afterwards) */
 enum { ZONE_SAY_SECONDARIES = 1, ZONE_SAY_REPLICAS = 2 };
 extern _Atomic unsigned g_published_secondaries;

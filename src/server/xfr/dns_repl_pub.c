@@ -72,6 +72,77 @@ static void published(const char *view, const char *zone) {
   pthread_mutex_unlock(&M.mu);
 }
 
+/* ---- versions that were replaced a moment ago, for the differences (KRD1): the last step of a zone, and only for seconds ---- */
+
+#define KEEP_MS 2000                       /* longer than from one look into the box of the names to the next one.  Whoever is not looked at by then is sent whole */
+#ifndef KEEP_BYTES                         /* (a unit test has fewer) */
+#define KEEP_BYTES 67108864                /* all of them; a larger one only when there is no other */
+#endif
+typedef struct keep_s {
+  struct keep_s *chain, *next;             /* of the same slot; the one that was kept after it */
+  zone_db_entry_t *e;                      /* held, and the version too: a zone that goes takes its versions with it */
+  zone_version_t *v;
+  int64_t at;
+} keep_t;
+static struct {
+  pthread_mutex_t mu;                      /* nobody waits for anything while it is held */
+  keep_t *slot[1024], *head, *tail;        /* head: the oldest one */
+  size_t n, bytes;
+} K = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static keep_t **keep_slot(const zone_db_entry_t *e) { return &K.slot[(e->id * 2654435761u >> 7) & 1023]; }
+
+/* A version is about to be replaced (zone_publish_ex(), with the writer lock of the zone).  The one that the thread has looked at last is the first one that is replaced after it: a later one is not kept
+ * beside it.  Nothing is let go here, because that can free the entry whose lock is held */
+static void replaced(zone_db_entry_t *e, zone_version_t *v) {
+  pthread_mutex_lock(&K.mu);
+  keep_t **const s = keep_slot(e), *k = *s;
+  while (k && k->e != e) k = k->chain;
+  if (!k && (K.n == 0 || K.bytes + v->bytes <= KEEP_BYTES) && (k = malloc(sizeof(*k))) != NULL) {
+    xfr_entry_hold(e);
+    atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+    *k = (keep_t){ .chain = *s, .e = e, .v = v, .at = dns_mono_ms() };
+    *s = k;
+    if (K.tail) K.tail->next = k;
+    else K.head = k;
+    K.tail = k;
+    K.n++;
+    K.bytes += v->bytes;
+  }
+  pthread_mutex_unlock(&K.mu);
+}
+
+/* e: the one of this entry; NULL: the oldest one, when it was kept before `before`.  It is the caller's then */
+static keep_t *keep_take(const zone_db_entry_t *e, int64_t before) {
+  pthread_mutex_lock(&K.mu);
+  keep_t *k = e ? *keep_slot(e) : K.head;
+  while (e && k && k->e != e) k = k->chain;
+  if (k && !e && k->at >= before) k = NULL;
+  if (k) {
+    keep_t **s = keep_slot(k->e), *p = NULL;
+    while (*s != k) s = &(*s)->chain;
+    *s = k->chain;
+    if (K.head != k) for (p = K.head; p->next != k; p = p->next) { }      /* (nearly always the first ones are taken first) */
+    if (p) p->next = k->next;
+    else K.head = k->next;
+    if (K.tail == k) K.tail = p;
+    K.n--;
+    K.bytes -= k->v->bytes;
+  }
+  pthread_mutex_unlock(&K.mu);
+  return k;
+}
+
+static void keep_drop(keep_t *k) {
+  atomic_fetch_sub_explicit(&k->v->xfr_refs, 1, memory_order_acq_rel);
+  xfr_entry_release(k->e);
+  free(k);
+}
+
+static void keep_sweep(int64_t before) {
+  for (keep_t *k; (k = keep_take(NULL, before)) != NULL;) keep_drop(k);
+}
+
 /* (not there yet) */
 size_t repl_pub_status(repl_status_t out[REPL_STATUS_MAX]) {
   (void)out;
@@ -198,7 +269,7 @@ static struct {
   bool want, cancel;                       /* a WANT that has no END yet */
   uint64_t token;
   uint16_t feed;
-  uint8_t zone[CTL_KCR_NAME_MAX];
+  uint8_t zone[CTL_KCR_NAME_MAX], has[KRS_ID_LEN];      /* has: the version of the peer, or zeros */
   uint16_t zone_len;
   bool serving;                            /* a zone is written: ... */
   uint64_t sent;                           /* ... so many octets of it ... */
@@ -502,6 +573,7 @@ static void link_frame(const ctl_kcr_t *f) {
       L.feed = f->feed;
       L.zone_len = f->zone_len;
       memcpy(L.zone, f->zone, f->zone_len);
+      memcpy(L.has, f->has, KRS_ID_LEN);
       break;
     default:                               /* CANCEL */
       if (L.want && f->token == L.token) L.cancel = true;
@@ -536,6 +608,7 @@ static int64_t link_wait(int ms, bool out) {
   const int n = poll(p, out ? 2 : 1, ms);
   const int64_t waited = dns_mono_ms() - t0;
   g_worked += waited;
+  keep_sweep(t0 + waited - KEEP_MS);
   if (n > 0 && p[0].revents) link_read();
   if (link_new()) link_over(NULL);
   return waited;
@@ -770,6 +843,141 @@ static size_t name_wire(const char *name, uint8_t out[CTL_KCR_NAME_MAX]) {
   return n > 0 ? (size_t)n : 0;
 }
 
+/* ---- the differences: each from the version that karidns-ctrl was told of before to the present one ---- */
+
+#ifndef DIFFS_BYTES
+#define DIFFS_BYTES 16777216               /* all of them; the oldest one goes first */
+#endif
+#define DIFF_MAX 1048576                   /* one of them, and no more than half of the zone */
+
+static int id_sink(void *ud, const uint8_t *data, size_t len);
+
+typedef struct diff_s {
+  struct diff_s *chain, *next, *prev;
+  uint16_t feeds;                          /* those that were told */
+  uint16_t name_len;
+  uint8_t name[CTL_KCR_NAME_MAX], from[KRS_ID_LEN], to[KRS_ID_LEN];
+  size_t len, cap;
+  uint8_t *b;
+} diff_t;
+static struct {
+  diff_t *slot[1024], *head, *tail;
+  size_t bytes;
+} X;
+
+static diff_t **diff_slot(const uint8_t *name, size_t len) {
+  uint32_t h = 2166136261u;
+  while (len--) h = (h ^ *name++) * 16777619u;
+  return &X.slot[(h ^ (h >> 15)) & 1023];
+}
+
+static void diff_free(diff_t *d) {
+  diff_t **s = diff_slot(d->name, d->name_len);
+  while (*s && *s != d) s = &(*s)->chain;
+  if (*s) {                                /* (else it was never put in) */
+    *s = d->chain;
+    if (d->prev) d->prev->next = d->next;
+    else X.head = d->next;
+    if (d->next) d->next->prev = d->prev;
+    else X.tail = d->prev;
+    X.bytes -= d->len + sizeof(*d);
+  }
+  free(d->b);
+  free(d);
+}
+
+/* These feeds hear of another version of the zone, or that it has gone: what was said of a difference is over with that */
+static void diffs_forget(uint16_t feeds, const uint8_t *name, size_t len) {
+  for (diff_t *d = *diff_slot(name, len), *n; d; d = n) {
+    n = d->chain;
+    if (d->name_len != len || memcmp(d->name, name, len) != 0) continue;
+    d->feeds &= (uint16_t)~feeds;
+    if (!d->feeds) diff_free(d);
+  }
+}
+
+static void diffs_free(uint16_t feeds) {
+  for (diff_t *d = X.head, *n; d; d = n) {
+    n = d->next;
+    d->feeds &= (uint16_t)~feeds;
+    if (!d->feeds) diff_free(d);
+  }
+}
+
+static diff_t *diff_find(unsigned feed, const uint8_t *name, size_t len, const uint8_t from[KRS_ID_LEN]) {
+  diff_t *d = *diff_slot(name, len);
+  while (d && !(d->name_len == len && memcmp(d->name, name, len) == 0 && (d->feeds >> feed & 1) && memcmp(d->from, from, KRS_ID_LEN) == 0)) d = d->chain;
+  return d;
+}
+
+static int diff_sink(void *ud, const uint8_t *data, size_t len) {
+  diff_t *const d = ud;
+  if (d->len + len > d->cap) return 1;     /* (no smaller than the zone is worth: it goes whole) */
+  memcpy(d->b + d->len, data, len);
+  d->len += len;
+  rest();
+  return L.over;
+}
+
+/* The version of p has just been read, has the content id `to` and that many octets.  Was the one before kept?  Then the difference, which nobody knows of yet; NULL: none.  Both have the settings that
+ * hold now: were they others, nobody has a version with the id `from`, and no peer names it */
+static diff_t *diff_make(const pin_t *p, const uint8_t to[KRS_ID_LEN], uint64_t size) {
+  zone_db_entry_t *const e = p->entry ? p->entry : p->body.entry;
+  const zone_version_t *const now = p->entry ? p->ver : p->body.ver;
+  keep_t *const k = e ? keep_take(e, 0) : NULL;
+  if (!k) return NULL;
+  diff_t *d = calloc(1, sizeof(*d));
+  pin_t o = { .img = k->v->image, .o = p->o };
+  const char *why = "";
+  uint64_t n;
+  bool ok = d && k->v != now;
+  if (ok) d->cap = size / 2 < DIFF_MAX ? (size_t)(size / 2) : DIFF_MAX;
+  ok = ok && (d->b = malloc(d->cap + 1)) != NULL && zone_write(&o, id_sink, d->from, &n) == KRS_OK && memcmp(d->from, to, KRS_ID_LEN) != 0;
+  if (ok) {
+    krs_image_t *const a = krs_image_new(o.img, &o.o), *const b = krs_image_new(p->img, &p->o);
+    if ((ok = a && b)) {
+      krs_src_t sa = krs_image_src(a), sb = krs_image_src(b);
+      ok = krs_diff_make(&sa, &sb, d->from, to, diff_sink, d, &n, &why) == KRS_OK;
+    }
+    krs_image_free(a);
+    krs_image_free(b);
+  }
+  keep_drop(k);
+  if (!ok) {
+    if (d) free(d->b);
+    free(d);
+    return NULL;
+  }
+  memcpy(d->to, to, KRS_ID_LEN);
+  uint8_t *const less = realloc(d->b, d->len + 1);
+  if (less) d->b = less;
+  return d;
+}
+
+/* These feeds have heard of the version that it leads to */
+static bool diff_say(diff_t *d, uint16_t feeds, const uint8_t *name, size_t len) {
+  uint8_t b[CTL_KCR_HDR + 16 + 2 * KRS_ID_LEN + CTL_KCR_NAME_MAX];
+  bool up = true;
+  memcpy(d->name, name, len);
+  d->name_len = (uint16_t)len;
+  d->feeds = feeds;
+  diff_t **const s = diff_slot(name, len);
+  d->chain = *s;
+  *s = d;
+  d->prev = X.tail;
+  if (X.tail) X.tail->next = d;
+  else X.head = d;
+  X.tail = d;
+  X.bytes += d->len + sizeof(*d);
+  for (unsigned i = 0; up && i < T.nfeeds; i++) if (feeds >> i & 1) up = put(b, ctl_kcr_put_diff(b, (uint16_t)i, name, len, d->from, d->to, d->len));
+  while (up && X.bytes > DIFFS_BYTES && X.head) {
+    diff_t *const old = X.head;
+    for (unsigned i = 0; up && i < T.nfeeds; i++) if (old->feeds >> i & 1) up = put(b, ctl_kcr_put_diff(b, (uint16_t)i, old->name, old->name_len, old->from, old->to, 0));
+    diff_free(old);
+  }
+  return up;
+}
+
 /* ---- what is said of the zones ---- */
 
 /* What is known of the age of the zone now.  A moment that is made from a time of day moves within a second */
@@ -808,7 +1016,9 @@ static bool ages_say(pub_feed_t *f, unsigned i, int64_t now) {
 static bool say_gone(unsigned feed, const char *name) {
   uint8_t b[CTL_KCR_WANT_MAX], w[CTL_KCR_NAME_MAX];
   T.feed[feed].owed = true;
-  return put(b, ctl_kcr_put_gone(b, (uint16_t)feed, w, name_wire(name, w)));
+  const size_t n = name_wire(name, w);
+  diffs_forget((uint16_t)(1u << feed), w, n);
+  return put(b, ctl_kcr_put_gone(b, (uint16_t)feed, w, n));
 }
 
 #define SECONDARY_LOOK 20000               /* secondary zones that are looked at in one tick, a few ms */
@@ -922,6 +1132,7 @@ static bool relay_take(unsigned i, const repl_relay_t *r) {
     const rel_zone_t *const g = &G[i].z[o];
     if (!g->name_len || !g->said) continue;
     T.feed[i].owed = true;
+    diffs_forget((uint16_t)(1u << i), g->name, g->name_len);
     (void)put(b, ctl_kcr_put_gone(b, (uint16_t)i, g->name, g->name_len));
   }
   if (G[i].have) repl_relay_drop(&G[i].r);
@@ -983,8 +1194,6 @@ static pin_rc_t relay_pin(unsigned i, const char *name, pin_t *p, uint64_t *entr
   return rc;
 }
 
-static int id_sink(void *ud, const uint8_t *data, size_t len);
-
 /* false: not now */
 static bool relay_look(unsigned i, rel_zone_t *z) {
   uint8_t b[CTL_KCR_WANT_MAX];
@@ -992,6 +1201,7 @@ static bool relay_look(unsigned i, rel_zone_t *z) {
   size_t next;
   uint64_t entry;
   pin_t p = { 0 };
+  diff_t *d = NULL;
   const pin_rc_t pr = expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, sizeof(name)) > 0 ? relay_pin(i, name, &p, &entry) : PIN_NONE;
   if (pr == PIN_LATER) return false;
   if (pr == PIN_OK && !(z->has && z->entry == entry && z->order == p.order)) {
@@ -1004,6 +1214,7 @@ static bool relay_look(unsigned i, rel_zone_t *z) {
     z->entry = entry;
     z->order = p.order;
     z->serial = p.serial;
+    if (z->has && z->said && z->said_there) d = diff_make(&p, z->id, z->size);
   }
   if (pr == PIN_OK) pin_drop(&p);
   z->due = false;
@@ -1018,12 +1229,20 @@ static bool relay_look(unsigned i, rel_zone_t *z) {
   if (old != z->old || p.when != z->when) z->old_said = false;
   z->old = old;
   z->when = p.when;
-  if (z->said && z->said_there == z->there && !(z->tell && z->there)) return true;
+  if (z->said && z->said_there == z->there && !(z->tell && z->there)) {
+    if (d) free(d->b);
+    free(d);
+    return true;
+  }
   T.feed[i].owed = true;
+  diffs_forget((uint16_t)(1u << i), z->name, z->name_len);
   z->said = put(b, ctl_kcr_put_zone(b, (uint16_t)i, z->name, z->name_len, z->serial, z->size, z->there ? z->id : NULL));
   z->said_there = z->there;
   z->tell = false;
   if (!z->there) z->old_in = z->old_said = false;
+  if (d && z->there && z->said) return diff_say(d, (uint16_t)(1u << i), z->name, z->name_len);
+  if (d) free(d->b);
+  free(d);
   return z->said;
 }
 
@@ -1134,9 +1353,11 @@ static bool zone_look(pub_zone_t *z) {
   if (pr != PIN_OK) pin_drop(&p);
   if (pr == PIN_LATER) return false;
   bool there = pr == PIN_OK;
+  diff_t *d = NULL;
   if (there) {
     if (p.body.stored) g_read_us += (int64_t)((uint64_t)p.img->total_size * 1000000 / READ_RATE);
     const krs_rc_t rc = zone_write(&p, id_sink, id, &size);
+    if (rc == KRS_OK && z->said && z->set == p.set) d = diff_make(&p, id, size);
     pin_drop(&p);
     if (rc == KRS_E_INTERNAL || rc == KRS_E_SINK) return false;
     there = rc == KRS_OK;
@@ -1145,15 +1366,19 @@ static bool zone_look(pub_zone_t *z) {
   z->set = there ? p.set : 0;
   z->said = 0;
   const size_t n = name_wire(z->name, w);
+  diffs_forget(z->feeds, w, n);
   for (unsigned i = 0; i < T.nfeeds; i++) {
     if (!(z->feeds >> i & 1)) continue;
     T.feed[i].owed = true;
     z->known |= (uint16_t)(1u << i);
-    if (!put(b, ctl_kcr_put_zone(b, (uint16_t)i, w, n, p.serial, size, there && !(z->off >> i & 1) ? id : NULL))) return false;
+    if (!put(b, ctl_kcr_put_zone(b, (uint16_t)i, w, n, p.serial, size, there && !(z->off >> i & 1) ? id : NULL))) break;
     z->said |= (uint16_t)(1u << i);
     if (!there) z->old_in &= (uint16_t)~(1u << i), z->old_said &= (uint16_t)~(1u << i);      /* (that ends with it) */
   }
-  return true;
+  if (d && !L.over && (z->feeds & ~z->off)) return diff_say(d, z->feeds & (uint16_t)~z->off, w, n);
+  if (d) free(d->b);
+  free(d);
+  return !L.over;
 }
 
 /* ---- a zone that karidns-ctrl wants ---- */
@@ -1219,7 +1444,13 @@ static bool want_serve(void) {
     L.sent = 0;
     L.slow = 0;
     status = CTL_KCR_FAILED;
-    if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
+    /* (the version that was looked at last is still the present one, and the peer has the one before) */
+    const diff_t *const d = relay || (p.order == z->order && p.set == z->set) ? diff_find(L.feed, L.zone, L.zone_len, L.has) : NULL;
+    if (d) {
+      if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_KRD1)) && data_sink(NULL, d->b, d->len) == 0 && data_put()) status = CTL_KCR_OK;
+      size = d->len;                       /* (of what was sent; the id is that of the version that it makes) */
+      memcpy(id, d->to, KRS_ID_LEN);
+    } else if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
     L.serving = false;
     pin_drop(&p);
   }
@@ -1589,6 +1820,7 @@ static bool table_renew(void) {
       relay_free(i);
     }
   }
+  diffs_free((uint16_t)~same);
   pub_table_t old = T;
   T = t;
   walk_stop();
@@ -1698,14 +1930,17 @@ static void *repl_thread(void *arg) {
       usleep(10000);
       continue;
     }
+    keep_sweep(L.in < 0 ? INT64_MAX : 0);
     if (L.in < 0 && !link_take()) continue;
     g_worked = dns_mono_ms();
     while (!L.over && !TEST_THREADS_STOPPING()) step(&news);
     link_close();
+    diffs_free(0xffff);
   }
   walk_stop();
   for (unsigned i = 0; i < KARIDNS_FEEDS_MAX; i++) relay_free(i);
   table_free(&T);
+  keep_sweep(INT64_MAX);
   rcu_aux_thread_unpin();
   return NULL;
 }
@@ -1718,9 +1953,11 @@ void repl_pub_config(void) {
   pthread_t t;
   for (int i = 0; i < 2; i++) if (!M.news[i]) M.news[i] = malloc(NEWS_SIZE);
   const bool room = M.news[0] && M.news[1];
-  if (room) zone_published_hook(published);      /* (before the thread makes its first table: nothing gets lost between the two) */
+  if (room) zone_published_hook(published), zone_replaced_hook(replaced);      /* (before the thread makes its first table: nothing gets lost between the two) */
   if (!room || pthread_create(&t, NULL, repl_thread, NULL) != 0) {
     zone_published_hook(NULL);
+    zone_replaced_hook(NULL);
+    keep_sweep(INT64_MAX);
     syslog(LOG_WARNING, "[CTRL] (ctrl.feed.incomplete) the thread of the feeds cannot be started: no feed has a complete set until a reload can start it");
     return;
   }
