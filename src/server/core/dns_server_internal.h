@@ -1491,6 +1491,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
  * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
  * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
+/* also for the secondary zones, but not for those of other servers' feeds (whoever sets it looks at them afterwards) */
+extern _Atomic bool g_published_secondaries;
 /* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
 void zone_published_say(const char *view, const char *zone);
 /* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */
@@ -1796,6 +1798,8 @@ bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud);
  * -1: nothing here (another kind of zone, or its record in the store says it).  *key: 1: another value for another version, of the data or the settings; 0: DBREG_FEED_NEVER when nothing has to be
  * waited for (rejected, hidden by a zone of karidns.conf or a catalog member), else 0.  The registry lock is held (dbreg_walk()) */
 #define DBREG_FEED_NEVER 2u
+/* ... and of a secondary zone: that it is one, or a catalog zone that the database has this server take.  *key: 0 (it is looked at by its entry, dbreg_pin_entry()) */
+enum { DBREG_FEED_SECONDARY = 2, DBREG_FEED_CATALOG = 3 };
 int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key);
 /* the same for one zone.  sh: a reference of its settings (NULL: none) */
 int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh);

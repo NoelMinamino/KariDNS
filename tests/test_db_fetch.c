@@ -596,7 +596,9 @@ static bool registry_free(void) {
     return false;
 }
 typedef struct { int n, there, never; bool r, s, other; } feed_seen_t;
-static void feed_see(void *ud, const char *zone, bool there, uint64_t key, uint64_t loc) {
+static void feed_see(void *ud, const char *zone, int what, uint64_t key, uint64_t loc) {
+    const bool there = what == 1;
+    CHECK(what == 0 || what == 1);                         /* (there are no secondary zones here) */
     feed_seen_t *const w = ud;
     CHECK(registry_free());
     w->n++;

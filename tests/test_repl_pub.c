@@ -171,7 +171,9 @@ static uint64_t want_of(const char *view, const char *data, const char *zone, ui
     CHECK(o.settings_len != (size_t)-1 && (!own || (strstr(canon, "allow-transfer { none; };") && !strstr(canon, "zone-udp-bufsize 1400;") == !sh)));
     if (own) free_zone_config(own);
     if (sh) zone_ext_shared_unref(sh);
-    CHECK(krs_image_id(atomic_load(&entry_of(data, zone)->rcu.active)->image, &o, id, &size, &why) == KRS_OK);
+    const zone_version_t *const v = atomic_load(&entry_of(data, zone)->rcu.active);
+    if (!v || !v->image) printf("%s has no data\n", zone);
+    CHECK(v && v->image && krs_image_id(v->image, &o, id, &size, &why) == KRS_OK);
     return size;
 }
 static uint64_t want_id(const char *view, const char *zone, uint8_t id[KRS_ID_LEN]) { return want_of(view, view, zone, id); }
@@ -190,7 +192,7 @@ static struct {
     uint64_t def[16], pdef[16];                  /* the definitions */
     unsigned peers[16];
     known_t z[16][KNOWN];
-    unsigned said[16], whole[16];                /* ZONE and GONE frames, COMPLETE frames */
+    unsigned said[16], whole[16], gone[16];      /* ZONE and GONE frames, COMPLETE frames; GONE frames */
 } D;
 
 static void hands(void) {                        /* new pipes for the Backend */
@@ -227,6 +229,7 @@ static void take(void) {
         D.said[f->feed]++;
         if (f->type == CTL_KCR_GONE) {
             CHECK(k);                            /* only what was there goes */
+            D.gone[f->feed]++;
             k->in = false;
             return;
         }
@@ -347,7 +350,7 @@ static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
 }
 
 /* --- the database: a list of names.  A zone in it has the data of the zone of the same name in the view "src" ---------------------------------------------------------- */
-typedef struct { char name[24]; bool there; uint64_t key; } b_zone_t;
+typedef struct { char name[24]; int what; uint64_t key; } b_zone_t;
 static struct {
     pthread_mutex_t mu;
     b_zone_t z[KNOWN];
@@ -357,9 +360,11 @@ static struct {
     atomic_int broken;                               /* the walk cannot read the record after so many */
     atomic_int walks, change;                         /* that have begun; the n-th piece from now: a batch comes in the middle */
     atomic_int later, bad;                            /* so many of the next bodies are not there now, or cannot be used */
+    atomic_bool no_b;                                 /* without b.test */
+    atomic_bool tried, nowhere;                       /* the stored copies of secondaries; a secondary zone is not in memory yet */
     atomic_bool slow;                                 /* a look takes a millisecond, as with 100,000 zones they take one all together */
     atomic_uint looks[200];                           /* so often the data of s0.test. to s199.test. was taken, which a look does only when the zone has changed */
-} B = { .mu = PTHREAD_MUTEX_INITIALIZER, .token = 1 };
+} B = { .mu = PTHREAD_MUTEX_INITIALIZER, .token = 1, .tried = true };
 
 static const char *b_state(const char *view, uint64_t *token) {
     (void)view;
@@ -377,10 +382,10 @@ static int b_walk(repl_db_cursor_t *cur, const char *view, repl_db_fn fn, void *
     if (B.change > 0 && --B.change == 0) B.token++;
     for (int i = 0; i < 300 && r == 1; i++) {
         const uint32_t at = cur->zid++;
-        if (at == 0) fn(ud, "b.test.", true, 99, 0);      /* (a zone { } has this name) */
+        if (at == 0 && !B.no_b) fn(ud, "b.test.", true, 99, 0);      /* (a zone { } has this name) */
         if ((int)at >= B.n) r = 0;
         else if (B.broken && (int)at == B.broken) r = -1;
-        else fn(ud, B.z[at].name, B.z[at].there, B.z[at].key, 1000 - at), fn(ud, B.z[at].name, false, 0, 0);      /* (the first word counts) */
+        else fn(ud, B.z[at].name, B.z[at].what, B.z[at].key, 1000 - at), fn(ud, B.z[at].name, false, 0, 0);      /* (the first word counts) */
     }
     pthread_mutex_unlock(&B.mu);
     return r;
@@ -392,7 +397,7 @@ static int b_one(const char *view, const char *zone, uint64_t *key, zone_ext_sha
     *sh = b_settings(zone);
     if (B.slow) usleep(1000);
     pthread_mutex_lock(&B.mu);
-    for (int i = 0; i < B.n; i++) if (strcmp(B.z[i].name, zone) == 0) r = B.z[i].there, *key = B.z[i].key;
+    for (int i = 0; i < B.n; i++) if (strcmp(B.z[i].name, zone) == 0) r = B.z[i].what, *key = B.z[i].key;
     pthread_mutex_unlock(&B.mu);
     return r;
 }
@@ -420,7 +425,17 @@ static void b_drop(repl_db_body_t *b) {
     xfr_entry_release(b->entry);
     memset(b, 0, sizeof(*b));
 }
-static const repl_db_ops_t B_OPS = { b_state, b_walk, b_one, b_body, b_drop };
+static zone_db_entry_t *b_secondary(const char *view, const char *zone) {
+    CHECK(strcmp(view, "db") == 0);
+    if (B.nowhere) return NULL;
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), "src", zone);
+    if (e) xfr_entry_hold(e);
+    rcu_aux_read_unlock();
+    return e;
+}
+static bool b_restored(void) { return B.tried; }
+static const repl_db_ops_t B_OPS = { b_state, b_walk, b_one, b_body, b_drop, b_secondary, b_restored };
 
 /* as the ingest thread says it: the names are those of a job, which ends then */
 static void job_published(const char *view, const char *zone) {
@@ -431,14 +446,14 @@ static void job_published(const char *view, const char *zone) {
     memset(v, 'x', sizeof(v) - 1);
     memset(z, 'x', sizeof(z) - 1);
 }
-static void b_set(const char *name, bool there, uint64_t key) {
+static void b_set(const char *name, int what, uint64_t key) {
     int i = 0;
     pthread_mutex_lock(&B.mu);
     while (i < B.n && strcmp(B.z[i].name, name) != 0) i++;
     if (i == B.n) B.n++;
     CHECK(B.n <= KNOWN);
     snprintf(B.z[i].name, sizeof(B.z[i].name), "%s", name);
-    B.z[i].there = there;
+    B.z[i].what = what;
     B.z[i].key = key;
     pthread_mutex_unlock(&B.mu);
 }
@@ -1022,8 +1037,11 @@ static void database(void) {
     CHECK(!known(0, "a.test."));
     /* a snapshot that was built again (a member of a catalog came or went) */
     while (frame(5 * REPL_NEWS_MS) == 1) { }
+    l = D.whole[0] + D.whole[1];
+    w = D.said[0] + D.said[1];
     atomic_fetch_add(&g_zone_db_rebuild_gen, 1);
-    quiet();
+    settled();                                       /* (a feed names a zone that is nowhere: that can be a member, so the names are read again) */
+    CHECK(D.whole[0] + D.whole[1] == l && D.said[0] + D.said[1] == w);
     /* many zones; and fewer: the table makes room */
     for (int k = 0; k < 2; k++) {
         l = D.whole[0];
@@ -1092,6 +1110,210 @@ static void database(void) {
     whole(2, 1);
     CHECK(count(2) == 2 && right_db(2, "a.test.") && !known(2, "n.test.")->there);
     atomic_store(&t_late, 400);
+}
+
+/* ---- secondary zones ---- */
+
+static void sec_file(const char *file, const char *zone, unsigned serial, const char *more) {
+    char p[300];
+    snprintf(p, sizeof(p), "%s/%s", g_dir, file);
+    FILE *const f = fopen(p, "w");
+    CHECK(f && fprintf(f, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.1\n%s", zone, serial, more) > 0);
+    fclose(f);
+}
+/* a transfer brings a version (a member has no zone { }) ... */
+static void arrives(const char *view, const char *zone, const char *file, unsigned serial, const char *more) {
+    char p[300], *type = "slave";
+    sec_file(file, zone, serial, more);
+    snprintf(p, sizeof(p), "%s/%s", g_dir, file);
+    zone_config_t z = { .domain = (char *)(uintptr_t)zone, .type = type, .file = p };
+    zone_config_t *const own = find_zone_config_in_view(acquire_config_snapshot(), view, zone);
+    CHECK(reload_master_zone(entry_of(view, zone), own && own->file ? own : &z) == RELOAD_OK);
+}
+/* ... and then the members of a catalog zone are made */
+static void members(const char *view, const char *zone) { catalog_process_membership(entry_of(view, zone), find_zone_config_in_view(acquire_config_snapshot(), view, zone), view); }
+#define V2 "version TXT \"2\"\n"
+#define SLAVE(n, more) "zone \"" n ".test\" { type slave; masters { 192.0.2.9; }; file \"%s/" n "\"; " more "};\n"
+#define SECS(c2) RC "zone \"p.test\" { type master; file \"%s/p\"; }; zone \"e.test\" { type slave; masters { 192.0.2.9; }; };\n" SLAVE("q", "") SLAVE("c1", "catalog-zone yes; ") SLAVE("c2", c2) \
+    "publish-feed \"with\" { peers { r1; }; secondaries yes; }; publish-feed \"plain\" { peers { r1; }; }; publish-feed \"named\" { peers { r1; }; zones { \"p.test\"; \"m1.test\"; }; };\n"
+#define SECS_ARGS g_dir, g_dir, g_dir, g_dir
+static void secondaries(void) {
+    uint8_t id[KRS_ID_LEN];
+    const char *const V = "__default__";
+    unsigned w[3];
+#define NOTE() do { settled(); for (int i_ = 0; i_ < 3; i_++) w[i_] = D.whole[i_]; } while (0)
+    zone_file("p", "p.test.", 1, 2);
+    sec_file("q", "q.test.", 1, "www A 192.0.2.2\n");
+    sec_file("c2", "c2.test.", 1, V2 "b.zones PTR m2.test.\n");
+    B.tried = false;
+    conf(SECS("catalog-zone yes; "), SECS_ARGS);
+    while (strcmp(D.feed[0], "with") != 0) CHECK(frame(20000) == 1);
+    memset(D.gone, 0, sizeof(D.gone));
+    /* a catalog zone that nobody has sent yet, and one that cannot be used from the start on, have members, and nobody knows them.  A feed without secondary zones does not mind */
+    whole(1, 1);
+    CHECK(count(1) == 1 && right(1, V, "p.test."));
+    CHECK(wait_log("'with' has had no complete set for 0 s: the stored copies of the secondary zones are still being read", 1));
+    B.tried = true;
+    CHECK(wait_log("'with' has had no complete set for 0 s: the catalog zone 'c1.test.' has not been received yet", 1));
+    CHECK(wait_log("'named' has had no complete set for 0 s: the catalog zone 'c1.test.' has not been received yet", 1));
+    arrives(V, "c1.test.", "c1", 1, "a.zones PTR m1.test.\n");
+    members(V, "c1.test.");
+    CHECK(wait_log("'with' has had no complete set for 0 s: the members of the catalog zone 'c1.test.' are not made, or it cannot be used", 1));
+    settled();
+    CHECK(D.whole[0] == 0 && D.whole[2] == 0);
+    /* a good version; then the members.  Zones without data are unavailable, and not waited for */
+    arrives(V, "c1.test.", "c1", 2, V2 "a.zones PTR M1.test.\n");
+    settled();
+    CHECK(D.whole[0] == 0 && D.whole[2] == 0);
+    members(V, "c1.test.");
+    whole(0, 1);
+    whole(2, 1);
+    CHECK(count(0) == 7 && right(0, V, "p.test.") && right(0, V, "q.test.") && right(0, V, "c1.test.") && right(0, V, "c2.test.") && !known(0, "e.test.")->there && !known(0, "m1.test.")->there && !known(0, "m2.test.")->there);
+    CHECK(count(2) == 2 && right(2, V, "p.test.") && !known(2, "m1.test.")->there && count(1) == 1);
+    arrives(V, "m1.test.", "m1", 5, "www A 192.0.2.3\n");
+    whole(0, 2);
+    whole(2, 2);
+    CHECK(right(0, V, "m1.test.") && right(2, V, "m1.test.") && known(0, "m1.test.")->serial == 5);
+    ask(0, "m1.test.");
+    CHECK(stream(id) == CTL_KCR_OK && memcmp(id, known(0, "m1.test.")->id, sizeof(id)) == 0);
+    ask(1, "m1.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    /* a new version of a catalog zone whose members are not made yet: no set, whatever else changes.  It is broken: the members stay, and the feed goes on */
+    NOTE();
+    arrives(V, "c1.test.", "c1", 3, "a.zones PTR m1.test.\n");
+    arrives(V, "q.test.", "q", 2, "www A 192.0.2.4\n");
+    settled();
+    CHECK(D.whole[0] == w[0] && known(0, "q.test.")->serial == 2);
+    members(V, "c1.test.");
+    whole(0, w[0] + 1);
+    CHECK(count(0) == 7 && right(0, V, "m1.test.") && D.gone[0] == 0);
+    /* the control thread is to look again (the name of a member is free) */
+    NOTE();
+    atomic_store(&g_catalog_recheck, true);
+    arrives(V, "q.test.", "q", 3, "");
+    settled();
+    CHECK(D.whole[0] == w[0]);
+    catalog_recheck_tick();
+    whole(0, w[0] + 1);
+    CHECK(!catalog_recheck_pending() && count(0) == 7 && right(0, V, "q.test."));
+    /* a member goes from one catalog zone to the other (RFC 9432 section 4.3.1): it never leaves the feed */
+    arrives(V, "c1.test.", "c1", 4, V2 "a.zones PTR m1.test.\ncoo.a.zones PTR c2.test.\n");
+    members(V, "c1.test.");
+    arrives(V, "c2.test.", "c2", 2, V2 "b.zones PTR m2.test.\na.zones PTR m1.test.\n");
+    members(V, "c2.test.");
+    arrives(V, "c1.test.", "c1", 5, V2);
+    members(V, "c1.test.");
+    settled();
+    CHECK(D.gone[0] == 0 && D.gone[2] == 0 && count(0) == 7 && right(0, V, "m1.test.") && strcmp(zone_entry_catalog_owner(entry_of(V, "m1.test.")), "c2.test.") == 0);
+    /* a catalog zone that is none for a while: its members go here, and so they do in the feed; as one again it is read anew, before any set is whole */
+    NOTE();
+    conf(SECS(""), SECS_ARGS);
+    whole(0, w[0] + 1);
+    CHECK(count(0) == 5 && D.gone[0] == 2 && !known(0, "m1.test.") && !known(0, "m2.test.") && atomic_load(&zone_x(entry_of(V, "c2.test."))->catalog_made) == 0);
+    NOTE();
+    conf(SECS("catalog-zone yes; "), SECS_ARGS);
+    whole(0, w[0] + 1);
+    CHECK(count(0) == 7 && D.gone[0] == 2);
+    /* a member that the catalog zone does not list any more goes */
+    settled();
+    arrives(V, "c2.test.", "c2", 3, V2 "a.zones PTR m1.test.\n");
+    members(V, "c2.test.");
+    settled();
+    CHECK(count(0) == 6 && D.gone[0] == 3 && !known(0, "m2.test.") && known(0, "m1.test."));
+    /* a zone expires, and a refresh finds it as it was: nobody publishes anything */
+    NOTE();
+    zone_db_entry_t *const s = entry_of(V, "q.test.");
+    acquire_config_snapshot()->serve_stale = false;
+    atomic_store(&s->expire_at, time(NULL) - 5);
+    whole(0, w[0] + 1);
+    CHECK(!known(0, "q.test.")->there && count(0) == 6);
+    ask(0, "q.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    atomic_store(&s->expire_at, time(NULL) + 3600);
+    whole(0, w[0] + 2);
+    CHECK(right(0, V, "q.test."));
+    /* every allocation fails once */
+    for (int i = 1; i < 60; i++) {
+        settled();
+        const unsigned n = D.whole[0], gone = D.gone[0];
+        sec_file("q", "q.test.", 10 + (unsigned)i, "");
+        atomic_store(&t_no_memory, i);
+        conf(SECS("catalog-zone yes; "), SECS_ARGS);
+        arrives(V, "q.test.", "q", 10 + (unsigned)i, "");
+        whole(0, n + 1);
+        atomic_store(&t_no_memory, 0);
+        settled();
+        CHECK(D.gone[0] == gone && count(0) == 6 && known(0, "q.test.")->serial == 10 + (unsigned)i && right(0, V, "c2.test."));
+    }
+#undef NOTE
+}
+
+#define DBSEC "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n" \
+           "view \"src\" { match-clients { 192.0.2.1; }; database none; " SLAVE("s", "") SLAVE("c1", "catalog-zone yes; ") " };\n" \
+           "view \"db\" { " SLAVE("h", "") "publish-feed \"with\" { peers { r1; }; secondaries yes; }; publish-feed \"plain\" { peers { r1; }; }; };\n"
+/* Secondary zones of the database.  Here they are zones of the view "src" */
+static void secondaries_db(void) {
+    pthread_mutex_lock(&B.mu);
+    B.n = 0;
+    B.no_b = true;
+    pthread_mutex_unlock(&B.mu);
+    sec_file("h", "h.test.", 1, "");
+    sec_file("s", "s.test.", 1, "");
+    sec_file("c1", "c1.test.", 1, V2);
+    b_set("s.test.", 1, 11);
+    b_batch(NULL);
+    const uint64_t d = D.def[0];
+    conf(DBSEC, g_dir, g_dir, g_dir);
+    while (D.def[0] == d) CHECK(frame(20000) == 1);
+    whole(0, 1);
+    whole(1, 1);
+    CHECK(count(0) == 2 && right_db(0, "s.test.") && right(0, "db", "h.test.") && count(1) == 1 && right_db(1, "s.test."));
+    /* a primary zone becomes a secondary one.  The batch is over, and the new entry is in no snapshot yet: it has not gone, only its data */
+    unsigned g0 = D.gone[0], g1 = D.gone[1];
+    B.nowhere = true;
+    b_set("s.test.", DBREG_FEED_SECONDARY, 0);
+    b_batch(NULL);
+    whole(0, 2);
+    whole(1, 2);
+    CHECK(D.gone[0] == g0 && count(0) == 2 && !known(0, "s.test.")->there && D.gone[1] == g1 + 1 && count(1) == 0);
+    B.nowhere = false;
+    job_published("db", "s.test.");              /* its first transfer */
+    whole(0, 3);
+    CHECK(known(0, "s.test.")->there && known(0, "s.test.")->serial == 1 && D.gone[0] == g0);
+    /* a catalog zone of the database: its members first */
+    zone_db_entry_t *const c = entry_of("src", "c1.test.");
+    CHECK(atomic_load(&zone_x(c)->catalog_made) == atomic_load(&c->publish_order));      /* (its file was read at the start) */
+    atomic_store(&zone_x(c)->catalog_made, 0);
+    b_set("c1.test.", DBREG_FEED_CATALOG, 0);
+    b_batch(NULL);
+    CHECK(wait_log("'with' has had no complete set for 0 s: the members of the catalog zone 'c1.test.' are not made", 2));
+    settled();
+    CHECK(D.whole[0] == 3);
+    atomic_store(&zone_x(c)->catalog_made, atomic_load(&c->publish_order));
+    whole(0, 4);
+    CHECK(count(0) == 3 && known(0, "c1.test.")->there && count(1) == 0);
+    /* a secondary zone of the configuration hides a primary one of the database: a feed without secondary zones has the name, and does not get the other zone */
+    b_set("h.test.", 0, DBREG_FEED_NEVER);
+    b_batch(NULL);
+    settled();
+    CHECK(right(0, "db", "h.test.") && count(1) == 1 && !known(1, "h.test.")->there);
+    uint8_t id[KRS_ID_LEN];
+    ask(1, "h.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    ask(0, "h.test.");
+    CHECK(stream(id) == CTL_KCR_OK);
+    g1 = D.gone[1];
+    b_del("h.test.");
+    b_del("c1.test.");
+    b_batch(NULL);
+    settled();
+    CHECK(count(0) == 2 && right(0, "db", "h.test.") && count(1) == 0 && D.gone[1] == g1 + 1);
+    /* and a primary zone again */
+    g0 = D.gone[0];
+    b_set("s.test.", 1, 12);
+    b_batch(NULL);
+    settled();
+    CHECK(D.gone[0] == g0 && right_db(0, "s.test.") && right_db(1, "s.test."));
 }
 
 /* Every allocation fails once, in a reload and in a zone: it is tried again, and the set is whole in the end */
@@ -1252,10 +1474,12 @@ int main(void) {
     RUN(storm);
     RUN(full);
     RUN(memory);
+    RUN(secondaries);
+    RUN(secondaries_db);
     drop();
     atomic_store(&g_test_threads_stop, true);
     gc_snapshot_wait_idle();
-    static const char *const F[] = { "a", "b", "big", "lost", "c", "a2", "t" };
+    static const char *const F[] = { "a", "b", "big", "lost", "c", "a2", "t", "p", "s", "q", "c1", "c2", "m1", "h" };
     for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
         char p[300];
         snprintf(p, sizeof(p), "%s/%s", g_dir, F[i]);

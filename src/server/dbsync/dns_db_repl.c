@@ -6,6 +6,7 @@
 #include <string.h>
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
+#include "dns_xfr_store.h"
 
 #define WALK_PIECE 512                     /* zones; the registry lock is held for one piece */
 
@@ -14,7 +15,7 @@ typedef struct {
   const char *view;
   int left, n;
   struct {
-    bool there;
+    int what;
     uint64_t key;
     char name[258];                        /* (the text of a name in the registry has 256 octets at most) */
   } z[WALK_PIECE];
@@ -27,7 +28,7 @@ static bool reg_zone(void *ud, const char *view, const dbreg_zone_t *z) {
   if (strcasecmp(view, p->view) != 0) return true;
   const int r = dbreg_feed_look(z, &key);
   if (r < 0) return true;
-  p->z[p->n].there = r == 1;
+  p->z[p->n].what = r;
   p->z[p->n].key = key;
   strlcpy(p->z[p->n++].name, z->name, sizeof(p->z[0].name));
   return true;
@@ -41,7 +42,7 @@ static int walk(repl_db_cursor_t *cur, const char *view, repl_db_fn fn, void *ud
     p.left = WALK_PIECE;
     p.n = 0;
     cur->reg_done = dbreg_walk(&cur->reg, reg_zone, &p);
-    for (int i = 0; i < p.n; i++) fn(ud, p.z[i].name, p.z[i].there, p.z[i].key, 0);
+    for (int i = 0; i < p.n; i++) fn(ud, p.z[i].name, p.z[i].what, p.z[i].key, 0);
     return 1;
   }
   for (int i = 0; i < WALK_PIECE; i++) {
@@ -105,4 +106,11 @@ static int body(const char *view, const char *zone, repl_db_body_t *b) {
   return here ? 0 : -1;
 }
 
-const repl_db_ops_t g_repl_db_ops = { db_ingest_list_state, walk, one, body, drop };
+static zone_db_entry_t *secondary(const char *view, const char *zone) {
+  zone_db_entry_t *const e = dbreg_pin_entry(view, zone);
+  if (!e || (e->is_secondary && e->source == ZONE_SRC_DB)) return e;
+  xfr_entry_release(e);
+  return NULL;
+}
+
+const repl_db_ops_t g_repl_db_ops = { db_ingest_list_state, walk, one, body, drop, secondary, xfr_store_secondaries_tried };

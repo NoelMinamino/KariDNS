@@ -196,6 +196,7 @@ bad:
 
 _Atomic uint64_t g_catalog_skipped;
 _Atomic bool g_catalog_recheck;
+static _Atomic bool g_catalog_rechecking;
 static _Thread_local bool t_recheck;     /* catalog_recheck_tick(): the members that are passed over were said when the catalog came */
 
 /* does the view serve a catalog member of this name that has data? */
@@ -230,9 +231,13 @@ static void catalog_recheck_one(zone_db_entry_t *e, const zone_config_t *zcfg, c
     } while (atomic_load_explicit(&e->publish_order, memory_order_acquire) != order);
 }
 
+/* (in this order: the tick says that it works before it takes the request back) */
+bool catalog_recheck_pending(void) { return atomic_load(&g_catalog_recheck) || atomic_load(&g_catalog_rechecking); }
+
 /* The control thread, once a second: a database zone left whose name a catalog may list.  Nothing is done when nothing asked for it. */
 void catalog_recheck_tick(void) {
     if (!atomic_load_explicit(&g_catalog_recheck, memory_order_relaxed)) return;
+    atomic_store(&g_catalog_rechecking, true);
     atomic_store(&g_catalog_recheck, false);
     uint64_t skipped = atomic_load(&g_catalog_skipped);
     t_recheck = true;
@@ -258,11 +263,25 @@ void catalog_recheck_tick(void) {
     rcu_aux_read_unlock();
     t_recheck = false;
     (void)atomic_compare_exchange_strong(&g_catalog_skipped, &skipped, 0);       /* no member was passed over any more, here or by another thread meanwhile */
+    atomic_store(&g_catalog_rechecking, false);
 }
+
+/* MADE: the members are those of the version with this publish_order (rebuild_catalog_members() has said so); BROKEN: this version cannot be used, and those that are there stay; NO_MEMORY: nothing
+ * has changed, and it is tried again; NOTHING: there is no version, or it is not for this view any more */
+typedef enum { CATALOG_MADE, CATALOG_BROKEN, CATALOG_NO_MEMORY, CATALOG_NOTHING } catalog_rc_t;
+static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order);
 
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name) {
     if (!catalog_entry || !catalog_cfg) return;
-    if (catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
+    /* (read before the version: a publication between the two makes the mark one of an older version, never the other way round) */
+    const uint64_t order = atomic_load_explicit(&catalog_entry->publish_order, memory_order_seq_cst);
+    const catalog_rc_t rc = catalog_members_make(catalog_entry, catalog_cfg, view_name, order);
+    if (rc == CATALOG_BROKEN) catalog_made_broken(catalog_entry, order);
+    if (rc == CATALOG_NO_MEMORY) atomic_store(&g_catalog_recheck, true);      /* (the next tick tries again) */
+}
+
+static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order) {
+    if (catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return CATALOG_NOTHING;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
 
     /* 制御スレッドと受信転送スレッドから呼ばれる。arena の走査中に UPDATE などの
      * writer がこの arena を standby として再利用しないよう、読み取り区間に入れる。
@@ -272,7 +291,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     const zone_image_t *img = arena ? arena->image : NULL;
     if (!img) {
         rcu_aux_read_unlock();
-        return;
+        return CATALOG_NOTHING;
     }
 
     // Verify version.<catalog_zone>. TXT "2"
@@ -287,7 +306,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
             syslog(LOG_ERR, "[Catalog] (catalog.broken) Zone '%s': '%s' has %d TXT records (RFC 9432 requires exactly 1); catalog zone is broken and will NOT be processed",
                    catalog_entry->domain, version_txt, vcount);
             rcu_aux_read_unlock();
-            return;
+            return CATALOG_BROKEN;
         }
         char v[8];
         found_version = vcount == 1 && catalog_txt_first(img, vrr, v, sizeof(v)) && strcmp(v, "2") == 0;
@@ -296,7 +315,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     if (!found_version) {
         syslog(LOG_ERR, "[Catalog] (catalog.broken) Zone '%s' is missing '%s TXT \"2\"', aborting catalog update", catalog_entry->domain, version_txt);
         rcu_aux_read_unlock();
-        return;
+        return CATALOG_BROKEN;
     }
 
     // Build desired members list
@@ -319,7 +338,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     if (!new_desired) {
         syslog(LOG_ERR, "[Catalog] Zone '%s': out of memory building member list", catalog_entry->domain);
         rcu_aux_read_unlock();
-        return;
+        return CATALOG_NO_MEMORY;
     }
     int new_desired_count = 0;
 
@@ -394,7 +413,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
             syslog(LOG_ERR, "[Catalog] Zone '%s': out of memory checking the member names", catalog_entry->domain);
             free_catalog_desired_list(new_desired, new_desired_count);
             rcu_aux_read_unlock();
-            return;
+            return CATALOG_NO_MEMORY;
         }
         for (int a = 0; a < new_desired_count; a++) by_name[a] = &new_desired[a];
         qsort(by_name, (size_t)new_desired_count, sizeof(*by_name), catalog_member_cmp);
@@ -412,7 +431,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     if (catalog_broken) {
         free_catalog_desired_list(new_desired, new_desired_count);
         rcu_aux_read_unlock();
-        return; // カタログゾーン全体の更新を中止(既存の状態を維持)
+        return CATALOG_BROKEN; // カタログゾーン全体の更新を中止(既存の状態を維持)
     }
 
     for (int d = 0; d < new_desired_count; d++) {
@@ -428,7 +447,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
                 syslog(LOG_ERR, "[Catalog] Zone '%s': out of memory building group list for member '%s'", catalog_entry->domain, new_desired[d].domain);
                 free_catalog_desired_list(new_desired, new_desired_count);
                 rcu_aux_read_unlock();
-                return;
+                return CATALOG_NO_MEMORY;
             }
             new_desired[d].group_count = 0;
             uint32_t gid = zone_image_rr_name(img, grp_first);
@@ -441,7 +460,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
                             syslog(LOG_ERR, "[Catalog] Zone '%s': out of memory duplicating group string", catalog_entry->domain);
                             free_catalog_desired_list(new_desired, new_desired_count);
                             rcu_aux_read_unlock();
-                            return;
+                            return CATALOG_NO_MEMORY;
                         }
                         new_desired[d].groups[new_desired[d].group_count++] = g;
                     }
@@ -473,7 +492,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
             syslog(LOG_ERR, "[Catalog] (catalog.broken) Multiple coo PTR records found for member '%s' in catalog '%s'; catalog zone is broken and will NOT be processed", new_desired[d].domain, catalog_entry->domain);
             free_catalog_desired_list(new_desired, new_desired_count);
             rcu_aux_read_unlock();
-            return;
+            return CATALOG_BROKEN;
         } else {
             new_desired[d].coo_target[0] = '\0';
         }
@@ -485,7 +504,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
             syslog(LOG_ERR, "[Catalog] Zone '%s': out of memory finalizing member list", catalog_entry->domain);
             free_catalog_desired_list(new_desired, new_desired_count);
             rcu_aux_read_unlock();
-            return;
+            return CATALOG_NO_MEMORY;
         }
         for (int i = 0; i < new_desired_count; i++) shrunk[i] = new_desired[i];
         free(new_desired);
@@ -497,12 +516,12 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
 
     rcu_aux_read_unlock();
     /* the list (and the group strings in it) belongs to rebuild_zone_db_snapshot() from here: the entry keeps it on success and the rebuild frees it on a NULL return */
-    zone_db_snapshot_t *new_snap = rebuild_zone_db_snapshot(NULL, view_name, catalog_entry, catalog_cfg, new_desired, new_desired_count);
-    if (!new_snap && catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return;      /* (it was hidden meanwhile) */
+    zone_db_snapshot_t *new_snap = rebuild_catalog_members(view_name, catalog_entry, catalog_cfg, new_desired, new_desired_count, order);
+    if (!new_snap && catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return CATALOG_NOTHING;      /* (it was hidden meanwhile) */
     if (!new_snap) {
         syslog(LOG_ERR, "[Catalog] Failed to rebuild zone DB snapshot; catalog membership update skipped for '%s'", catalog_entry->domain);
-        if (t_recheck) atomic_store(&g_catalog_recheck, true);            /* (out of memory: the next tick tries again) */
-        return;
+        return CATALOG_NO_MEMORY;
     }
     syslog(LOG_INFO, "[Catalog] Processed membership for '%s', desired members: %d", catalog_entry->domain, new_desired_count);
+    return CATALOG_MADE;
 }

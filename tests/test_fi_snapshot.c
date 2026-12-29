@@ -206,6 +206,7 @@ static uint64_t fi_digest(bool with_registry) {
  * the zones, their owners and groups, the member lists and the CoO intentions as they were */
 static bool g_cat_check;
 static unsigned g_cat_unchanged;      /* how many such changes were compared */
+static unsigned g_cat_again;          /* after how many a member was missing, and the next tick was asked to look again */
 
 /* reload both catalogs in every view; with 'process' also apply membership */
 static void cat_run(server_config_t *cfg, bool reload, bool process) {
@@ -235,6 +236,19 @@ static void cat_run(server_config_t *cfg, bool reload, bool process) {
                     fi_resume();
                 }
                 catalog_process_membership(ents[v][c], zc, vnames[v]);
+                fi_pause();
+                /* 0.8 B3: either every member of this version is there, or the control thread looks again */
+                const zone_x_t *const x = zone_xr(ents[v][c]);
+                if (atomic_load(&x->catalog_made) != atomic_load(&ents[v][c]->publish_order)) {
+                    assert(atomic_load(&g_catalog_recheck));
+                    g_cat_again++;
+                } else {
+                    zone_db_snapshot_t *const now = acquire_retained_zone_snapshot();
+                    for (int k = 0; k < x->catalog_member_count; k++) assert(snapshot_get_zone_in_view(now, vnames[v], x->catalog_members[k].domain));
+                    release_zone_snapshot(now);
+                }
+                atomic_store(&g_catalog_recheck, false);
+                fi_resume();
                 if (g_cat_check) {
                     fi_pause();
                     if (acquire_zone_snapshot() == before_snap) {
@@ -301,7 +315,7 @@ static void test_fi_catalog_membership(void) {
         }
     }
     printf("  -> catalog membership transitions under OOM: %u runs, %u changes without a new snapshot compared with the state before\n", runs, g_cat_unchanged);
-    assert(g_cat_unchanged > 0);
+    assert(g_cat_unchanged > 0 && g_cat_again > 0);
 }
 
 /* ---------------------------------------------------------------------------

@@ -958,13 +958,17 @@ static void test_snapshot_low_l2_catalog_version(void) {
     assert(cat);
     assert(snapshot_get_zone_in_view(s1, "__default__", "mv.example.") == NULL);
     assert(zone_xr(cat)->catalog_member_count == 0);
+    /* 0.8 B3: catalog_made says of which version the members are: of none, while it was never a good one */
+    assert(atomic_load(&zone_xr(cat)->catalog_made) == 0 && atomic_load(&cat->publish_order) != 0);
 
     /* one version RR: the same catalog works */
     catv_write(2, "version IN TXT \"2\"\n");
     zone_config_t *zcfg = find_zone_config_in_view(cfg, "__default__", "catv.example.");
     assert(zcfg && zcfg->is_catalog);
     assert(reload_master_zone(cat, zcfg) == RELOAD_OK);
+    assert(atomic_load(&zone_xr(cat)->catalog_made) == 0);
     catalog_process_membership(cat, zcfg, "__default__");
+    assert(atomic_load(&zone_xr(cat)->catalog_made) == atomic_load(&cat->publish_order));
     zone_db_snapshot_t *s2 = acquire_retained_zone_snapshot();
     assert(snapshot_get_zone_in_view(s2, "__default__", "mv.example.") != NULL);
     assert(zone_xr(cat)->catalog_member_count == 1);
@@ -972,8 +976,10 @@ static void test_snapshot_low_l2_catalog_version(void) {
     /* a second version RR later: the update is refused and the members stay as they were */
     catv_write(3, "version IN TXT \"1\"\nversion IN TXT \"2\"\n");
     assert(reload_master_zone(cat, zcfg) == RELOAD_OK);
+    assert(atomic_load(&zone_xr(cat)->catalog_made) < atomic_load(&cat->publish_order));
     catalog_process_membership(cat, zcfg, "__default__");
     assert(zone_xr(cat)->catalog_member_count == 1);
+    assert(atomic_load(&zone_xr(cat)->catalog_made) == atomic_load(&cat->publish_order));      /* (it was looked at, and changes nothing) */
     release_zone_snapshot(s1);
     release_zone_snapshot(s2);
 }
