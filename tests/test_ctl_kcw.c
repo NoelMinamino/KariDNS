@@ -108,7 +108,7 @@ static void errors(void) {
     BAD(12, 0);                                  /* no name */
     BAD(12, '/');
     BAD(12 + 20, 'x');                           /* after the end of the name */
-    BAD(12 + 64 + 3, 0x80);
+    BAD(12 + 64 + 2, 1);                         /* a right that there is not */
     BAD(12 + 64, 1);
     for (int i = 0; i < 4; i++) BAD(12 + 68 + i, 1);
     BAD(84, 2);                                  /* the envelope of an answer */
