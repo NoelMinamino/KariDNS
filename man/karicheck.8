@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -2475,7 +2475,8 @@ was not checked (\-i full, full-sibling)
 \fBzone.cname.coexists\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a CNAME shares its name with other record types
+\fIMeaning:\fR a CNAME shares its name with other record types that one client
+can see with it (the server does not load the zone)
 .TP 8
 \fBzone.cname.coexists\-other\fR
 \fISeverity:\fR warning

@@ -705,6 +705,7 @@ static bool zi_verify(zi_t *z, const char *zone, int64_t did, const char *shown,
         zi_dbfail(z, "reading the zone back");
         return false;
     default:
+        if (pz->cname_beside) break;                    /* (0.8: the checks below say it, for every owner) */
         ZI_ERR(z, DC_DB_IMPORT_VERIFY, shown, "Zone '%s': the loader's reader refuses the rows just written: %s; the transaction was rolled back and nothing was written",
                zone, pz->error);
         pdns_zone_free(pz);
@@ -955,7 +956,7 @@ static bool zi_side(zi_t *z, const char *zone, const char *soa_content, const rr
             goto out;
         }
     }
-    if (pdns_zone_finish(pz) != 0) {
+    if (pdns_zone_finish_rows(pz) != 0) {               /* (these are the RRsets of a change, not a zone: a CNAME and other data may be what it takes away) */
         snprintf(err, errlen, "%s", pz->error);
         goto out;
     }

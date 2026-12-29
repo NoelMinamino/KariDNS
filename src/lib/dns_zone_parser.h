@@ -192,6 +192,8 @@ typedef struct zone_arena_s {
   char **file_paths;      // file_bufs[i] に対応する解決済み絶対パス
   int file_buf_count;
   int file_buf_cap;
+  size_t read_line;       /* while a text is parsed: the line (0: none) and the file of the record that is read (dns_record_t.line, file_no) */
+  uint16_t read_file;
   int *hash_table;
   size_t hash_size;
   dns_record_t **nsec_records;
@@ -343,6 +345,13 @@ static inline uint32_t calc_fnv1a_other_root_form(const char *name) {
 }
 int validate_zone_dname(zone_arena_t *arena, parse_error_t *err);
 int validate_zone_name_lengths(zone_arena_t *arena, parse_error_t *err);
+/* 0.8: a CNAME beside other data (RFC 1034 3.6.2).  dns_type_beside_cname(): the types that may stand there.  dns_rr_vis_t: which clients see a record, and when (a zone without locations, tags and time stamps: zeros) */
+typedef struct { char loc[2]; const char *tag[2]; /* $LOCATION, $ECS-SUBNET */ int64_t ttd; bool countdown; } dns_rr_vis_t;
+bool dns_type_beside_cname(uint16_t type);
+bool dns_rr_vis_meet(const dns_rr_vis_t *a, const dns_rr_vis_t *b);
+int dns_cname_conflict(const dns_rr_vis_t *c, size_t nc, const dns_rr_vis_t *o, size_t no, size_t *oi);
+int zone_cname_conflict_next(const zone_arena_t *arena, uint8_t **done, size_t *i, size_t *other);
+int validate_zone_cname(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap);
 /* B9a: ALIAS / LUA rules (RDATA, ALIAS beside A/AAAA, ALIAS beside DNSSEC records); -1 with the reason in detail (err->error_message points to it) */
 int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap);
 /* The structure of the RDATA of text records (dns_rdata_structure_check() on the record written in wire form): the rule a

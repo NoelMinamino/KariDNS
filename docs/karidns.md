@@ -2334,6 +2334,14 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
 - **Loops of aliases**: a CNAME or DNAME chain that comes back to a name it had, or a DNAME whose target is below itself, is answered `SERVFAIL` with the records of the loop, each once, as by BIND 9.20
   (RFC 1034 §5.2.2). A chain that is only long is no error there: up to 15 links are answered whole, and after 16 the answer ends with `NOERROR` and the resolver goes on itself; BIND answers `SERVFAIL` from
   12 links on (`max-query-restarts`). `rate-limit` counts a loop as an answer, not as an error (`responses-per-second`).
+- **A CNAME stands alone** (RFC 1034 §3.6.2, RFC 2181 §10.1; 0.8): a zone in which a name has a CNAME and a record of another type is
+  refused, as by BIND 9.20 (`CNAME and other data`), from every source: a zone file (the log names the file and the line), tinydns data,
+  a database, a transfer, the copies in the zone store. The version before stays in service. Without one a zone file is
+  answered SERVFAIL, a secondary and a database zone in the zone store as `not-ready-answer` says, and a database zone without the store
+  is not there (REFUSED).
+  RRSIG and NSEC may stand beside a CNAME (RFC 4035 §2.5). Records that no client sees together are no error: another tinydns
+  location, another `$LOCATION` or `$ECS-SUBNET` tag, a tinydns record that ends before the other begins. A record without a
+  location or tag is seen by every client, so it may not stand beside a CNAME that has one. `karicheck` says `zone.cname.coexists`.
 - **Singleton types**: `RESINFO` (RFC 9606 §3; BIND marks it `DNS_RDATATYPEATTR_SINGLETON`) may have only one record at a name.
   Two records with different RDATA at one name refuse the zone (BIND: `multiple RRs of singleton type`, `DNS_R_SINGLETON`
   from `lib/dns/rdataslab.c`) in a zone file, in a transfer (AXFR/IXFR: the zone keeps its old data and the error is logged), in a

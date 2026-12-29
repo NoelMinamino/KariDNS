@@ -651,12 +651,7 @@ static bool lint_is_cname(const dns_record_t *r, const void *ctx) { (void)ctx; r
 static bool lint_is_ns(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 2; }
 static bool lint_is_ptr(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 12; }
 static bool lint_is_address(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 1 || r->type_code == 28; }
-/* a type that may not share its owner with a CNAME, as BIND 9.20.32: all but CNAME, RRSIG and NSEC (RFC 4035 2.5; SIG and KEY were let through before), and
- * NSEC3, which BIND keeps apart from the names of the zone */
-static bool lint_not_beside_cname(const dns_record_t *r, const void *ctx) {
-    (void)ctx;
-    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
-}
+
 /* R3-Z1 (review of 2026-12-11): lint_first_at() of a name with a predicate and no skip, remembered per name.  A check that asks it for each of N records
  * (N TXT at one owner and "is there an NS here", N MX with one target and "is that a CNAME") walks the owner's chain N times, M records long each:
  * N x M.  The answer depends on the name only, so it is asked once.  A table that cannot grow (no memory) just does not remember. */
@@ -793,19 +788,18 @@ static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, 
 
 static void lint_cname_coexistence(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     (void)domain;
-    lint_memo_t memo = {0};      /* (the predicate never takes a CNAME, so the record itself, which is skipped, could not be the answer: it depends on the name only) */
-    for (size_t i = 0; i < arena->count; i++) {
-        const dns_record_t *r1 = &arena->records[i];
-        if (r1->type_code != 5) continue; // CNAME
-        // Exceptions: RRSIG (46), NSEC (47), NSEC3 (50)
-        long j = lint_memo_first(&memo, arena, r1->name, lint_not_beside_cname);
-        if (j >= 0) {
-            const dns_record_t *r2 = &arena->records[j];
-            kc_error(t, DC_ZONE_CNAME_COEXISTS, "CNAME record at '%s' coexists with other record type '%s'\n",
-                    r1->name, r2->type ? r2->type : "<unknown>");
-        }
+    /* what the server refuses (validate_zone_cname(): dns_type_beside_cname(), and only what one client can see together), each owner once */
+    uint8_t *done = NULL;
+    size_t i = 0, other = 0;
+    int rc;
+    while ((rc = zone_cname_conflict_next(arena, &done, &i, &other)) == 1) {
+        const dns_record_t *r2 = &arena->records[other];
+        kc_error(t, DC_ZONE_CNAME_COEXISTS, "CNAME record at '%s' coexists with other record type '%s'\n",
+                arena->records[i].name, r2->type ? r2->type : "<unknown>");
+        i++;
     }
-    lint_memo_free(&memo);
+    free(done);
+    if (rc < 0) kc_error(t, DC_INTERNAL_OOM, "out of memory checking the CNAME records of zone '%s'\n", domain);
 }
 
 /* (NS record, occluded record): one warning each, in the order of the old scan (NS record first, then the record) */

@@ -449,6 +449,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                                  size_t flen[TINYDNS_NUMFIELDS],
                                  uint32_t default_serial,
                                  unsigned long linenum) {
+    arena->read_line = linenum;
     switch (typech) {
         case '.':   // SOA + NS (+ 任意A)
         case '&': { // NS (+ 任意A)
@@ -1380,5 +1381,6 @@ int parse_tinydns_data(char *buf, size_t len, zone_arena_t *arena, parse_context
         dns_record_preparse_cache(arena, &arena->records[i]);
     }
 
+    arena->read_line = 0;
     return (int)arena->count;
 }

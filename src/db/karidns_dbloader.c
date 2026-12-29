@@ -3233,7 +3233,7 @@ static void chk_zone_begin(ctx_t *x, const zinfo_t *zi, const char *kind) {
 static void chk_zone_report(ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, const struct lprof *pf) {
     for (size_t i = 0; i < z->n_warnings; i++) chk_line('W', chk_strip_zone(z->warnings[i]));
     if (z->warnings_dropped) chk_linef('W', "%zu more warning(s) were dropped", z->warnings_dropped);
-    if (z->failed) return;
+    if (z->failed && !z->cname_beside) return;
     if (z->zkind == KDB_ZK_PRIMARY && z->arena_ready) atomic_fetch_add(&g_chk_records, (uint64_t)z->arena.count);
     if (z->zkind == KDB_ZK_PRIMARY && z->arena_ready) {
         kc_tally_t t = {0};
@@ -3378,7 +3378,9 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
             for (size_t i = 0; i < z->n_warnings; i++)
                 lg(LOG_WARNING, "warning: %s", z->warnings[i]);
         if (x->check && !rowbad) chk_zone_report(x, zi, z, pf && !pf->bad ? pf : NULL);        // B12: warnings, the zone checks of karicheck, the settings text
-        if (why) {
+        if (x->check && why == z->error && z->cname_beside && z->arena_ready) {
+            r->kind = ZR_UNCHANGED;     /* (0.8: the checks have said it, with their code and for every owner) */
+        } else if (why) {
             zres_fail(r, why);
         } else {
             gate_t g;
