@@ -130,6 +130,7 @@ typedef struct {
     enum { O_NONE = 0, O_BEGIN, O_OPEN, O_END, O_DONE } state;           /* BEGIN, END: this frame is to be written; OPEN: octets; DONE: the server has the word */
     uint64_t token;
     uint8_t object, end;                         /* end: the status of the END */
+    uint8_t kind;                                /* of a zone: CTL_KCA_WHOLE, CTL_KCA_KRD1 */
     bool ended;                                  /* it is all here, and the BEGIN was not written yet */
     bool left;                                   /* it came from an upstream that is not the one in use any more: what the server says of it is no word on this one */
     int result;                                  /* the DONE that came before the END; -1: none */
@@ -633,6 +634,7 @@ static void out_over(ctrl_subs_t *s, sub_t *x, int result) {
     if (x->out.object == CTL_KCA_TIMES) return times_over(s, x, result);
     if (!n) return root_over(s, x, result);
     if (counts && result == CTL_KCA_WRONG) lacks(x, "%s that is not what the id says", x->out.object == CTL_KCA_ZONE ? "a zone" : "a part of its manifest");
+    else if (counts && result == CTL_KCA_MISFIT) lacks(x, "a difference from a version that this server does not have");     /* (it asks for the whole zone now) */
     else if (counts) given(x, s->now.mono);
     for (int i = 0; i < FETCHES; i++) {
         if (x->bucket_need[i] != n) continue;
@@ -656,7 +658,7 @@ static size_t out_frame(ctrl_subs_t *s, sub_t *x, uint8_t *b) {
         o->state = o->ended ? O_END : O_OPEN;
         o->token = ++s->token;
         ctl_when_t when = x->when;
-        ctl_kca_zone_t z = { .kind = CTL_KCA_WHOLE };
+        ctl_kca_zone_t z = { .kind = o->kind };
         if (o->object == CTL_KCA_ZONE) z.listed = ages_find(&x->old, d->zone, d->zone_len, &when);
         z.age = ctl_age(ages_ms(s->now.mono), when);
         if (z.age == CTL_AGE_NONE) z.age = CTL_AGE_MAX;          /* (ages_ready() has seen to it that it is known) */
@@ -831,16 +833,17 @@ static void batch_end(ctrl_subs_t *s, sub_t *x) {
     plan_end(s, x, x->batch_gave);
 }
 
-/* A zone begins in the batch.  false: it is none of the plan, or not in its order */
-static bool zone_begin(ctrl_subs_t *s, sub_t *x, const uint8_t *zone, size_t len) {
+/* A zone begins in the batch.  false: it is none of the plan, or not in its order, or a difference from a version that the plan has not named */
+static bool zone_begin(ctrl_subs_t *s, sub_t *x, const uint8_t *zone, size_t len, uint8_t kind) {
     const unsigned i = plan_place(x, x->batch_at, zone, len);
-    if (i == x->nplanned) return false;
+    if (i == x->nplanned || (kind == CTL_KCA_KRD1 && ctl_is_zero(x->planned[i]->has, CTL_KCA_ID))) return false;
     x->batch_at = i + 1;
     x->skipped = 0;
     x->zone_is = Z_SKIP;
     if (!x->listed[i]) return true;              /* (it could not be read to its end there) */
     x->zone_is = Z_OUT;
     out_start(s, x, CTL_KCA_ZONE, x->planned_id[i], x->planned[i], NULL);
+    x->out.kind = kind;
     x->planned[i] = NULL;
     return x->batch_gave = true;
 }
@@ -868,7 +871,7 @@ static int batch_piece(ctrl_subs_t *s, sub_t *x) {
     size_t n = 0;
     if (!s->left || (x->zone_is == Z_NONE && (o->state != O_NONE || x->root_is == R_READY || !ages_ready(x))) || (!skip && o->full)) return 0;
     switch (batch_next(&x->zones, skip ? rest : o->data + o->ndata, skip ? CHUNK : CHUNK - o->ndata, &n, x->batch.id)) {
-        case BATCH_ZONE: return zone_begin(s, x, x->zones.b, n) ? 1 : -1;
+        case BATCH_ZONE: return zone_begin(s, x, x->zones.b, n, x->zones.kind) ? 1 : -1;
         case BATCH_TAIL: zone_end(s, x); return 1;
         case BATCH_END: x->batch_over = true; return 0;
         case BATCH_DRY: return x->batch.state == F_WHOLE ? -1 : 0;       /* it is cut off, or more has to come */

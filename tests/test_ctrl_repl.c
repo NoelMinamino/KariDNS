@@ -1169,7 +1169,116 @@ static uint16_t refused(unsigned i) {            /* a plan that finds no room */
 }
 
 /* What the administrator hears of a feed that cannot be given out completely: after a minute, once for a reason, and when it is over */
+/* A difference is asked for when the peer has the version that it starts from, and only then: what else a peer says that it has makes no other batch */
 static const char *over(void);
+static void say_diff(unsigned no, unsigned i, unsigned from, unsigned to, uint64_t size) {
+    uint8_t b[300], f[48], t[48];
+    const nm_t x = nm(i);
+    id_of(i, from, f);
+    id_of(i, to, t);
+    raw(b, ctl_kcr_put_diff(b, (uint16_t)no, x.w, x.n, f, t, size));
+}
+static bool has_is(unsigned i, unsigned version) {
+    uint8_t id[48] = { 0 };
+    if (version) id_of(i, version, id);
+    return memcmp(W.has, id, 48) == 0;
+}
+static void plan_has(unsigned c, unsigned peer, unsigned i, unsigned version, unsigned has) {
+    g_plan_len = 0;
+    want(i, version);
+    if (has) id_of(i, has, g_plan + g_plan_len - 48);
+    plan_call(c, peer, "one");
+}
+static void differences(void) {
+    uint8_t batch[48], other[48];
+    size_t len;
+    two_feeds();
+    zone(0, 1, 2, 5000);
+    say_diff(0, 1, 1, 2, 300);
+    complete(0);
+    plan_has(0, 0, 1, 2, 1);
+    CHECK(asked() == CTL_KCR_WANT && has_is(1, 1));
+    uint8_t b[32], id[48];
+    raw(b, ctl_kcr_put_begin(b, W.token, CTL_KCR_KRD1));
+    data(1, 300);
+    end(CTL_KCR_OK, 1, 2, 300);
+    turn();
+    CHECK(status(0) == CTL_ST_OK);
+    memcpy(batch, got(0, CTL_T_BATCH, NULL), 48);
+    uint8_t *const p = content(0, REPL_OBJ_BATCH, batch, &len);
+    const nm_t n1 = nm(1);
+    CHECK(len == n1.n + 4 + 4 + 300 + 4 + 60u && memcmp(p + n1.n, "\1\0\0\0", 4) == 0 && ctl_get64(p + len - 56) == 300);
+    id_of(1, 2, id);
+    CHECK(memcmp(p + len - 48, id, 48) == 0 && got(0, CTL_T_ZONES, &len) && len == n1.n + 48u);
+    free(p);
+    /* who has the same gets the same one; everybody else the whole zone, and one batch, whatever they say */
+    plan_has(1, 1, 1, 2, 1);
+    CHECK(status(1) == CTL_ST_OK && memcmp(got(1, CTL_T_BATCH, NULL), batch, 48) == 0);
+    plan_has(0, 0, 1, 2, 0);
+    CHECK(asked() == CTL_KCR_WANT && has_is(1, 0));
+    serve(1, 2, 5000);
+    turn();
+    memcpy(other, got(0, CTL_T_BATCH, NULL), 48);
+    CHECK(memcmp(other, batch, 48) != 0);
+    for (unsigned v = 3; v < 40; v++) {
+        plan_has(0, v & 1, 1, v, v);
+        CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), other, 48) == 0);
+    }
+    /* it leads to another version than that of the manifest; it is taken back; the zone goes, and comes again */
+    say_diff(0, 1, 1, 7, 300);
+    turn();
+    plan_has(0, 0, 1, 2, 1);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), other, 48) == 0);
+    for (int how = 0; how < 3; how++) {
+        say_diff(0, 1, 1, 2, 300);
+        if (how == 0) say_diff(0, 1, 1, 2, 0);
+        if (how == 1) gone(0, 1), zone(0, 1, 2, 5000);
+        if (how == 2) say_diff(0, 1, 1, 2, REPL_DIFF_MAX + 1);
+        complete(0);
+        plan_has(0, 0, 1, 2, 1);
+        if (!A[0].done) {                        /* (after it had left the feed the batches from before are not given out) */
+            CHECK(asked() == CTL_KCR_WANT && has_is(1, 0));
+            serve(1, 2, 5000);
+            turn();
+        }
+        CHECK(status(0) == CTL_ST_OK && R->diff[0] && !*diff_at(R, 0, n1.w, n1.n));
+    }
+    /* many small differences of large zones have room in one batch; the whole zones have not */
+    for (unsigned i = 1; i < 19; i++) zone(0, i, 5, REPL_ALONE), say_diff(0, i, 4, 5, 100);
+    complete(0);
+    for (int with_has = 0; with_has < 2; with_has++) {
+        g_plan_len = 0;
+        for (unsigned i = 1; i < 19; i++) {
+            want(i, 5);
+            if (with_has) id_of(i, 4, g_plan + g_plan_len - 48);
+        }
+        plan_call(0, 0, "one");
+        CHECK(asked() == CTL_KCR_WANT && R->b.j && R->b.j->more == !with_has && has_is(1, with_has ? 4 : 0));
+        do end(CTL_KCR_FAILED, 0, 0, 0); while (asked() == CTL_KCR_WANT);
+        CHECK(status(0) == CTL_ST_OK && A[0].len == 0);
+    }
+    /* the server says that a zone is a difference, and nobody has asked for one */
+    plan_has(0, 0, 2, 5, 0);
+    CHECK(asked() == CTL_KCR_WANT);
+    raw(b, ctl_kcr_put_begin(b, W.token, CTL_KCR_KRD1));
+    CHECK(strstr(over(), "that was not asked for"));
+    two_feeds();
+    say_diff(2, 1, 1, 2, 300);
+    CHECK(strstr(over(), "a zone of a feed that is not there"));
+    /* another definition, and the end */
+    two_feeds();
+    say_diff(0, 1, 1, 2, 300);
+    turn();
+    g_def++;
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    turn();
+    CHECK(!R->diff[0]);
+    g_def = 1;
+    stop();
+}
+
 static void trouble(void) {
     two_feeds();
     CHECK(says() == REPL_QUIET);
@@ -1782,6 +1891,7 @@ static void memory(void) {
         zone(0, 1, 2, 100);
         zone(1, 1, 2, 100);
         old(0, 2, 5);
+        say_diff(0, 1, 1, 2, 50);
         complete(0);
         complete(1);
         if (ctrl_repl_over(R, &why)) {
@@ -1828,6 +1938,7 @@ int main(void) {
     RUN(many);
     RUN(too_many);
     RUN(ages);
+    RUN(differences);
     RUN(wrong);
     RUN(memory);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", top);

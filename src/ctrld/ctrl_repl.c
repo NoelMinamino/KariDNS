@@ -102,6 +102,15 @@ typedef struct {
     uint64_t made;                               /* when the present one was made */
 } feed_age_t;
 
+/* A difference that the server has: from the version of a zone before to the present one */
+typedef struct diff {
+    struct diff *next;
+    uint8_t from[CTL_HASH_LEN], to[CTL_HASH_LEN];
+    uint64_t size;
+    uint8_t name_len, name[];
+} diff_t;
+#define DIFF_CHAINS 1024
+
 struct ctrl_repl {
     ctl_crypto_t *c;
     ctl_resp_t *resp;
@@ -117,6 +126,7 @@ struct ctrl_repl {
     ctrl_feed_t feed[CTL_KCR_FEEDS];
     trouble_t trouble[CTL_KCR_FEEDS];
     feed_age_t age[CTL_KCR_FEEDS];
+    diff_t **diff[CTL_KCR_FEEDS];                /* DIFF_CHAINS each, by the hash of the name; NULL: there was none yet */
     uint64_t age_number;                         /* of the last list of any feed: they begin anywhere, so that one of an earlier karidns-ctrl is not taken for one of these */
     feed_files_t tables;
     unsigned nfeeds, npend;
@@ -309,18 +319,6 @@ static void age_list(ctrl_repl_t *r, unsigned i, uint64_t mono) {
     }
 }
 
-/* The feed with this number is gone, and what was fetched of it alone */
-static void feed_end(ctrl_repl_t *r, unsigned i) {
-    feed_free(&r->feed[i]);
-    age_end(&r->age[i]);
-    r->trouble[i] = (trouble_t){ .full = false };
-    for (int b = 0; b < REPL_BATCHES; b++) {
-        if (!(r->batch[b].feeds >> i & 1)) continue;
-        r->batch[b].feeds &= (uint16_t)~(1u << i);
-        if (!r->batch[b].feeds) batch_drop(r, &r->batch[b]);
-    }
-}
-
 /* the length of the name in wire form at p, which has an end */
 static size_t name_end(const uint8_t *p) {
     size_t n = 0;
@@ -332,6 +330,58 @@ static uint32_t name_hash(const uint8_t *p, size_t n) {
     while (n--) h = (h ^ *p++) * 16777619u;
     return h;
 }
+static diff_t **diff_at(ctrl_repl_t *r, unsigned i, const uint8_t *name, size_t len) {
+    diff_t **d = &r->diff[i][name_hash(name, len) % DIFF_CHAINS];
+    while (*d && !((*d)->name_len == len && memcmp((*d)->name, name, len) == 0)) d = &(*d)->next;
+    return d;
+}
+
+/* There is none for this zone any more */
+static void diff_drop(ctrl_repl_t *r, unsigned i, const uint8_t *name, size_t len) {
+    if (!r->diff[i]) return;
+    diff_t **const at = diff_at(r, i, name, len), *const d = *at;
+    if (!d) return;
+    *at = d->next;
+    free(d);
+}
+
+/* false: no memory */
+static bool diff_take(ctrl_repl_t *r, const ctl_kcr_t *f) {
+    diff_drop(r, f->feed, f->zone, f->zone_len);
+    if (f->size == 0 || f->size > REPL_DIFF_MAX) return true;
+    if (!r->diff[f->feed] && !(r->diff[f->feed] = calloc(DIFF_CHAINS, sizeof(diff_t *)))) return false;
+    diff_t *const d = malloc(sizeof(*d) + f->zone_len);
+    if (!d) return false;
+    *d = (diff_t){ .size = f->size, .name_len = (uint8_t)f->zone_len };
+    memcpy(d->from, f->has, CTL_HASH_LEN);
+    memcpy(d->to, f->id, CTL_HASH_LEN);
+    memcpy(d->name, f->zone, f->zone_len);
+    *diff_at(r, f->feed, f->zone, f->zone_len) = d;                      /* (the end of its chain) */
+    return true;
+}
+
+static void diffs_end(ctrl_repl_t *r, unsigned i) {
+    for (unsigned c = 0; r->diff[i] && c < DIFF_CHAINS; c++) for (diff_t *d; (d = r->diff[i][c]) != NULL;) {
+        r->diff[i][c] = d->next;
+        free(d);
+    }
+    free(r->diff[i]);
+    r->diff[i] = NULL;
+}
+
+/* The feed with this number is gone, and what was fetched of it alone */
+static void feed_end(ctrl_repl_t *r, unsigned i) {
+    feed_free(&r->feed[i]);
+    age_end(&r->age[i]);
+    diffs_end(r, i);
+    r->trouble[i] = (trouble_t){ .full = false };
+    for (int b = 0; b < REPL_BATCHES; b++) {
+        if (!(r->batch[b].feeds >> i & 1)) continue;
+        r->batch[b].feeds &= (uint16_t)~(1u << i);
+        if (!r->batch[b].feeds) batch_drop(r, &r->batch[b]);
+    }
+}
+
 static int hash_cmp(const void *a, const void *b) {
     const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
     return x < y ? -1 : x > y;
@@ -475,9 +525,10 @@ static void build_want(ctrl_repl_t *r) {
 static void build_frame(ctrl_repl_t *r, const ctl_kcr_t *f) {
     uint8_t t[16 + CTL_HASH_LEN] = { 0 };
     const bool ok = f->type == CTL_KCR_END && f->state == CTL_KCR_OK;
-    if (!r->b.asked || f->token != r->token || (f->type == CTL_KCR_BEGIN && (r->b.begun || f->kind != CTL_KCR_WHOLE)) || ((f->type == CTL_KCR_DATA || ok) && !r->b.begun)) return broken(r, "a zone that was not asked for");
-    if (f->type == CTL_KCR_BEGIN) {              /* name, kind (1) 0 KRS1, reserved (3) */
+    if (!r->b.asked || f->token != r->token || (f->type == CTL_KCR_BEGIN && (r->b.begun || (f->kind != CTL_KCR_WHOLE && ctl_is_zero(r->b.name + r->b.name_len + CTL_HASH_LEN, CTL_HASH_LEN)))) || ((f->type == CTL_KCR_DATA || ok) && !r->b.begun)) return broken(r, "a zone that was not asked for");
+    if (f->type == CTL_KCR_BEGIN) {              /* name, kind (1) 0 KRS1, 1 KRD1, reserved (3) */
         r->b.begun = true;
+        t[0] = f->kind;
         build_pack(r, r->b.name, r->b.name_len, false);
         build_pack(r, t, 4, false);
         return;
@@ -757,8 +808,8 @@ static bool plan_ok(const uint8_t *p, size_t len) {
 /* The next entries of a plan, about 64 KiB of buckets.  Those that go into the batch are copied to j->zone.  The others are left out: what is not in the manifest any more, and what has no room,
  * which is asked for again.  CTL_ST_OK: go on until none is left; else it is over, because only with CTL_ST_OK what is left out is known to be so.
  *
- * What the peer says that it wants or has decides nothing: a batch has the version that the server has when it is made.  So two plans with the same names are the same one, and nobody has a batch
- * made again and again by saying something else there.
+ * What the peer says that it wants decides nothing: a batch has the version that the server has when it is made.  What it has counts only when it is the version that the server has a difference
+ * from.  So two plans with the same names, and the same ones of them as differences, are the same one, and nobody has a batch made again and again by saying something else there.
  *
  * Between two pieces another manifest can come into force.  That does no harm: every zone was looked up in a whole one, a batch says of each zone which version it has, and the peer takes no
  * deletion from a plan or a batch, only from a manifest */
@@ -774,16 +825,20 @@ static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
         if (is < 0) return unread(r, is);
         read += f->cached != was ? f->bucket[f->cached - 1].len : 128;
         if (!is || e.state != KRM_PRESENT) continue;
-        const bool alone = e.size > REPL_ALONE;
-        if (j->octets && (alone || j->octets + e.size > REPL_BATCH_MAX)) {
+        const diff_t *const d = r->diff[j->feed] ? *diff_at(r, j->feed, p, name_len) : NULL;
+        const bool diff = d && memcmp(d->to, e.id, KRM_ID_LEN) == 0 && memcmp(d->from, p + name_len + CTL_HASH_LEN, CTL_HASH_LEN) == 0;
+        const uint64_t size = diff ? d->size : e.size;
+        const bool alone = size > REPL_ALONE;
+        if (j->octets && (alone || j->octets + size > REPL_BATCH_MAX)) {
             j->more = true;
             continue;
         }
         memcpy(j->zone + j->len, p, name_len);
         memcpy(j->zone + j->len + name_len, e.id, KRM_ID_LEN);
-        memset(j->zone + j->len + name_len + KRM_ID_LEN, 0, CTL_HASH_LEN);
+        if (diff) memcpy(j->zone + j->len + name_len + KRM_ID_LEN, d->from, CTL_HASH_LEN);
+        else memset(j->zone + j->len + name_len + KRM_ID_LEN, 0, CTL_HASH_LEN);
         j->len += l;
-        j->octets = alone ? REPL_BATCH_MAX : j->octets + e.size;
+        j->octets = alone ? REPL_BATCH_MAX : j->octets + size;
     }
     return CTL_ST_OK;
 }
@@ -1180,7 +1235,9 @@ static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t l
         case CTL_KCR_GONE:
             if (f->feed >= r->nfeeds) broken(r, "a zone of a feed that is not there");
             else if (!feed_say(&r->feed[f->feed], f->zone, f->zone_len, f->type == CTL_KCR_GONE ? FEED_GONE : f->state, f->serial, f->size, f->id)) broken(r, "no memory");
-            else if ((f->type == CTL_KCR_GONE || f->state != KRM_PRESENT) && (a->list[0].number || a->news.said.n) && !ages_say(&a->news, f->zone, f->zone_len, CTL_WHEN_NEVER)) broken(r, "no memory");
+            else diff_drop(r, f->feed, f->zone, f->zone_len);
+            if (r->over) break;
+            if ((f->type == CTL_KCR_GONE || f->state != KRM_PRESENT) && (a->list[0].number || a->news.said.n) && !ages_say(&a->news, f->zone, f->zone_len, CTL_WHEN_NEVER)) broken(r, "no memory");
             break;
         case CTL_KCR_COMPLETE:
             if (f->feed >= r->nfeeds) broken(r, "a feed that is not there");
@@ -1198,7 +1255,8 @@ static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t l
             else if (!ages_say(&a->news, f->zone, f->zone_len, f->state ? ctl_when(ages_ms(mono), f->age) : CTL_WHEN_NEVER)) broken(r, "no memory");
             break;
         case CTL_KCR_DIFF:
-            if (f->feed >= r->nfeeds) broken(r, "a zone of a feed that is not there");     /* (nothing is made of it yet) */
+            if (f->feed >= r->nfeeds) broken(r, "a zone of a feed that is not there");
+            else if (!diff_take(r, f)) broken(r, "no memory");
             break;
         default: build_frame(r, f); break;
     }
@@ -1390,6 +1448,7 @@ void ctrl_repl_free(ctrl_repl_t *r) {
     for (int i = 0; i < CTL_KCR_FEEDS; i++) {
         feed_free(&r->feed[i]);
         age_end(&r->age[i]);
+        diffs_end(r, (unsigned)i);
         free(r->pend[i]);
     }
     if (r->spool >= 0) close(r->spool);

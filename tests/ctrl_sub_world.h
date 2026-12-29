@@ -65,7 +65,7 @@ static void w_content(unsigned i, unsigned version, uint8_t *p, size_t n) {
     uint64_t x = (uint64_t)i << 32 | version;
     for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60);      /* (it can be packed, but not to nothing) */
 }
-typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; bool old; ctl_when_t when; } wz_t;             /* bad: the server there cannot read it to its end; old: it is older than its feed */
+typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; bool old; ctl_when_t when; size_t diff; uint8_t before[48]; } wz_t;             /* bad: the server there cannot read it to its end; old: it is older than its feed; diff: the server there has a difference of so many octets from the version `before` */
 static void wz_set(wz_t *z, unsigned i, unsigned version, size_t size) {
     uint8_t *const p = malloc(size + 1);
     w_content(i, version, p, size);
@@ -123,6 +123,7 @@ typedef struct wup {
     int (*open)(struct wup *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len);      /* CTL_ERR_AGAIN: the real one; CTL_OK: the packed octets at *p, of malloc() */
     int many;                                    /* how REPL_BUCKETS is answered, W_MANY_* */
     uint64_t manys;                              /* how many of them there were */
+    uint64_t wants_has;                          /* zones that karidns-ctrl there has asked its server for as a difference */
     ctrl_bulk_type_t type[3];
     const ctrl_bulk_type_t *real[3];
 } wup_t;
@@ -283,6 +284,25 @@ static void u_age(wup_t *u, unsigned feed) {
     const uint32_t age = u->f[feed].aged ? ctl_age(w_ms(), u->f[feed].when) : 0;
     u_raw(u, b, ctl_kcr_put_age(b, (uint16_t)feed, u->f[feed].aged && age == 0 ? 1 : age));              /* (0 is said only where the zones begin) */
 }
+/* A new version of a zone, and the difference from the one before.  What it says is of no matter here: "KRD1", both ids, and any octets */
+static void u_diff(wup_t *u, unsigned feed, unsigned i, unsigned version, size_t size, size_t diff) {
+    uint8_t b[400];
+    wz_t *const z = &u->f[feed].z[i];
+    const nm_t x = nm(i);
+    const wz_t was = *z;
+    CHECK(was.there && (diff == 0 || diff >= 100));
+    wz_set(z, i, version, size);
+    z->diff = diff;
+    memcpy(z->before, was.id, 48);
+    if (u->up) u_zone(u, feed, i);
+    if (u->up && diff) u_raw(u, b, ctl_kcr_put_diff(b, (uint16_t)feed, x.w, x.n, was.id, z->id, diff));
+    u->f[feed].dirty = true;
+}
+static void u_no_diff(wup_t *u, unsigned feed, unsigned i) {
+    uint8_t b[400];
+    const nm_t x = nm(i);
+    u_raw(u, b, ctl_kcr_put_diff(b, (uint16_t)feed, x.w, x.n, NULL, NULL, 0));
+}
 static void u_complete(wup_t *u, unsigned feed) {
     uint8_t b[32];
     if (u->f[feed].aged) u_age(u, feed);
@@ -383,16 +403,24 @@ static void u_want(wup_t *u, const ctl_kcr_t *f) {
         return;
     }
     const wz_t now = *z;                         /* (a turn below can change it) */
-    uint8_t *const c = malloc(now.size + 1);
-    w_content((unsigned)i, now.version, c, now.size);
-    u_raw(u, h, ctl_kcr_put_begin(h, token, CTL_KCR_WHOLE));
-    for (size_t at = 0, n; at < now.size; at += n) {
-        n = now.size - at < CTL_KCR_DATA_MAX ? now.size - at : CTL_KCR_DATA_MAX;
+    const bool diff = now.diff && memcmp(f->has, now.before, 48) == 0;
+    u->wants_has += !ctl_is_zero(f->has, 48);
+    const size_t size = diff ? now.diff : now.size;
+    uint8_t *const c = malloc(size + 1);
+    w_content((unsigned)i, now.version, c, size);
+    if (diff) {
+        memcpy(c, "KRD1", 4);
+        memcpy(c + 4, now.before, 48);
+        memcpy(c + 52, now.id, 48);
+    }
+    u_raw(u, h, ctl_kcr_put_begin(h, token, diff ? CTL_KCR_KRD1 : CTL_KCR_WHOLE));
+    for (size_t at = 0, n; at < size; at += n) {
+        n = size - at < CTL_KCR_DATA_MAX ? size - at : CTL_KCR_DATA_MAX;
         memcpy(b + CTL_KCR_HDR + 8, c + at, n);
         (void)ctl_kcr_put_data(b, token, n);
         u_raw(u, b, CTL_KCR_HDR + 8 + n);
     }
-    u_raw(u, h, now.bad ? ctl_kcr_put_end(h, token, CTL_KCR_FAILED, 0, NULL) : ctl_kcr_put_end(h, token, CTL_KCR_OK, now.size, now.id));
+    u_raw(u, h, now.bad ? ctl_kcr_put_end(h, token, CTL_KCR_FAILED, 0, NULL) : ctl_kcr_put_end(h, token, CTL_KCR_OK, size, now.id));
     free(c);
 }
 
@@ -445,6 +473,9 @@ typedef struct {
     /* zones */
     bool listed[W_ZONES], held[W_ZONES];
     uint8_t want[W_ZONES][48], id_of[W_ZONES][48];
+    bool whole[W_ZONES];                         /* the difference did not fit: the next need names no version */
+    unsigned krd1, misfits;                      /* differences that were taken; that did not fit */
+    uint8_t kind;                                /* of the zone that comes */
     uint64_t retry;
     /* how old they are: when each version was known to be the present one, for all that it was told; and the marks of the last list */
     ctl_when_t known, when[W_ZONES], zwhen;      /* zwhen: of the zone that comes */
@@ -626,7 +657,7 @@ static void b_want(bsub_t *x) {
     for (unsigned k = 0; k < W_ZONES && x->nopen < CTL_KCA_NEEDS; k++) {
         const unsigned z = (k * 7 + 3) % W_ZONES;                         /* (in any order) */
         if (!x->listed[z] || (x->held[z] && memcmp(x->want[z], x->id_of[z], 48) == 0) || ctl_is_zero(x->want[z], 48) || x->zone_open[z]) continue;
-        b_need(x, CTL_KCA_ZONE, (int)z, x->want[z], x->held[z] ? x->id_of[z] : NULL);
+        b_need(x, CTL_KCA_ZONE, (int)z, x->want[z], x->held[z] && !x->whole[z] ? x->id_of[z] : NULL);
     }
 }
 static void b_done(bsub_t *x, uint8_t result) {
@@ -754,7 +785,18 @@ static void b_whole(bsub_t *x) {
         x->cap = 0;
         return b_done(x, CTL_KCA_TAKEN);
     }
-    CHECK(ctl_hash1(C, x->mem, x->len, id) == CTL_OK);
+    if (x->kind == CTL_KCA_KRD1) {               /* (the other side has seen to it that it is no longer than that, and nothing else) */
+        CHECK(x->len >= 100 && x->len <= 1u << 20 && memcmp(x->mem, "KRD1", 4) == 0 && x->held[n->what]);
+        if (memcmp(x->mem + 4, x->id_of[n->what], 48) != 0) {
+            x->misfits++;
+            x->whole[n->what] = true;
+            return b_done(x, CTL_KCA_MISFIT);
+        }
+        memcpy(id, x->mem + 52, 48);
+        x->krd1 += memcmp(id, x->oid, 48) == 0;
+    } else {
+        CHECK(ctl_hash1(C, x->mem, x->len, id) == CTL_OK);
+    }
     if (memcmp(id, x->oid, 48) != 0) {
         x->retry = g_now.mono + CTL_SEC;
         B.zones_wrong++;
@@ -768,6 +810,7 @@ static void b_whole(bsub_t *x) {
     if (!x->listed[n->what]) return b_done(x, CTL_KCA_REFUSED);
     x->when[n->what] = x->held[n->what] && memcmp(x->id_of[n->what], id, 48) == 0 ? ctl_when_later(x->when[n->what], x->zwhen) : x->zwhen;
     x->marked[n->what] = x->zmarked;
+    x->whole[n->what] = false;
     x->held[n->what] = true;
     memcpy(x->id_of[n->what], id, 48);
     b_done(x, CTL_KCA_TAKEN);
@@ -804,7 +847,8 @@ static void b_frame(const ctl_kca_t *f) {
             memcpy(x->oid, f->id, 48);
             x->len = 0;
             x->need = NULL;
-            CHECK(f->kind == CTL_KCA_WHOLE);
+            CHECK(f->kind == CTL_KCA_WHOLE || f->object == CTL_KCA_ZONE);
+            x->kind = f->kind;
             x->begun = w_ms();
             x->zwhen = ctl_when(w_ms(), f->age);
             x->zmarked = f->listed;
