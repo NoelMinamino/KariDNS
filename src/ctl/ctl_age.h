@@ -37,6 +37,13 @@ static inline uint32_t ctl_age(int64_t now_ms, ctl_when_t when) {
 /* What is known of one version from two sides: the later one is true too.  Only for the same version */
 static inline ctl_when_t ctl_when_later(ctl_when_t a, ctl_when_t b) { return a > b ? a : b; }
 
+/* Is a later than b, by more than ms?  With ms < 0: is it at most so much earlier?  Never is earlier than every moment, and not later than itself.  Nothing outside this file adds to a moment or
+ * puts two of them in an order */
+static inline bool ctl_when_after(ctl_when_t a, ctl_when_t b, int64_t ms) {
+    if (a == CTL_WHEN_NEVER) return ms < 0 && b == CTL_WHEN_NEVER;
+    return b == CTL_WHEN_NEVER || a > b + ms;
+}
+
 /* The same moment by the clock of the wall, as the entry of a zone and its record on the disk have it.  Never 0 or less: that means "never transferred" there, and such a zone does not expire.
  * What is older than 1970, or was never confirmed, is the second 1: expired long ago */
 static inline time_t ctl_when_wall(int64_t now_ms, ctl_when_t when, time_t wall_now) {

@@ -9455,7 +9455,7 @@ static bool view_reusable(const server_config_t *cfg, const view_config_t *v, vi
         /* (an entry shared from another view is not this zone { }'s: the name was an in-view zone before) */
         if (!old || !view_owns_elem(oe) || old->source == ZONE_SRC_DB || old->source == ZONE_SRC_REPLICA || old->is_catalog_member ||
             old->kind != zone_kind_from_type(z->type)) return false;
-        if (zone_xr(old)->catalog_member_count > 0 && !z->is_catalog) return false;
+        if ((zone_xr(old)->catalog_member_count > 0 || atomic_load_explicit(&zone_xr(old)->catalog_made, memory_order_relaxed) != 0) && !z->is_catalog) return false;
     }
     if (n != zdir_count_static(old_view)) return false;
     if (old_view->dir->replicas) {         /* (0.8 B3: a zone of a feed that the view does not take any more can have to go) */

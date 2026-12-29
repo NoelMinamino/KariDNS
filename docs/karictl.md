@@ -231,7 +231,7 @@ Commands that take a zone name accept an optional view name as the next argument
   |---|---|
   | `ok` | Every zone of the feed is there, or was given out. |
   | `behind` | Zones are missing or unavailable, or a new list is being made. The line names one, or the reason. A zone that stays unavailable has a file that is missing or broken, a primary that does not answer, or has expired: see `zonestatus` for it. |
-  | `stale` | Nobody confirms the zones: the upstream is away, and they expire when their SOA EXPIRE has passed. |
+  | `stale` | Nobody confirms the zones, or the one that the line names: the upstream or the primary is away, and they expire when their SOA EXPIRE has passed. |
   | `no-list` | There is no whole list, and nobody gets one: since the start a catalog zone has not come, the database has not been read, or `karidns-ctrl` does not run. Peers keep the zones that they have. |
   | `refused` | Everything else is right, but this server has zones of its own, or from its database or a catalog zone, with names of the feed. Those are not taken, and a relay gives them on as unavailable. Take the local zone out, or put it in another view. |
   ```sh

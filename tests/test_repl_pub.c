@@ -31,7 +31,9 @@ static void *t_malloc(size_t n) { return t_fails() ? NULL : malloc(n); }
 static void *t_calloc(size_t k, size_t n) { return t_fails() ? NULL : calloc(k, n); }
 static char *t_strdup(const char *s) { return t_fails() ? NULL : strdup(s); }
 #define REPL_STALL_MS 700
-#define RELAY_WAIT_MS 600
+static atomic_int t_wait = 600, t_unseen = 30000;
+#define UNSEEN_MS atomic_load(&t_unseen)
+#define RELAY_WAIT_MS atomic_load(&t_wait)
 #define KEEP_BYTES 3000000
 #define DIFFS_BYTES 20000
 #define REPL_NEWS_MS 40
@@ -50,7 +52,22 @@ static atomic_int t_late = 400;
 #define strdup t_strdup
 static _Atomic time_t t_wall;                    /* somebody has set the clock by so much */
 #define time(p) (time(p) + atomic_load(&t_wall))
+static atomic_int t_read_ms;                      /* the next zone takes so long to be read */
+static krs_image_t *t_image_new(const zone_image_t *img, const krs_image_opts_t *o) {
+    const int ms = atomic_exchange(&t_read_ms, 0);
+    if (ms) usleep((useconds_t)ms * 1000);
+    return krs_image_new(img, o);
+}
+static atomic_uint t_looks;                       /* so often somebody asked whether o.test. has expired */
+static int t_expiry(server_config_t *cfg, zone_db_entry_t *e) {
+    if (strcmp(e->domain, "o.test.") == 0) atomic_fetch_add(&t_looks, 1);
+    return zone_expiry_state(cfg, e);
+}
+#define krs_image_new t_image_new
+#define zone_expiry_state t_expiry
 #include "../src/server/xfr/dns_repl_pub.c"
+#undef krs_image_new
+#undef zone_expiry_state
 #undef time
 #undef malloc
 #undef calloc
@@ -208,8 +225,10 @@ static bool unpinned(const char *view, const char *zone) {
 }
 
 /* the id that the zone has to have: as karicheck computes it.  data: the view that has the data (a zone of the database here has it from another view) */
+static atomic_bool b_odd;                         /* a.test. has the settings of a version that is being installed, until its data has been taken: then that has failed, and they are taken back */
 static zone_ext_shared_t *b_settings(const char *zone) {      /* one zone of the database has settings; the others have none.  Nobody may transfer either */
     char err[200];
+    if (atomic_load(&b_odd) && strcmp(zone, "a.test.") == 0) return db_settings_parse("zone-udp-bufsize 1300;", 22, err, sizeof(err));
     return strcmp(zone, "big.test.") == 0 ? db_settings_parse("zone-udp-bufsize 1400;", 22, err, sizeof(err)) : NULL;
 }
 static uint64_t want_of(const char *view, const char *data, const char *zone, uint8_t id[KRS_ID_LEN]) {
@@ -253,6 +272,7 @@ static struct {
     unsigned aged[16], olds[16];                 /* AGE frames, OLD frames */
     uint32_t age[16];
     bool open[16], ages[16];                     /* a set is being said; and its ages came already */
+    int64_t when[16];                            /* the moment that the age means; 0: there is none */
 } D;
 
 static void hands(void) {                        /* new pipes for the Backend */
@@ -311,7 +331,7 @@ static void take(void) {
         CHECK(f->feed == D.npend);
         for (unsigned i = 0; i < 16; i++) {
             if (i >= D.npend) D.pend[i][0] = '\0';
-            if (strcmp(D.pend[i], D.feed[i]) != 0 || D.def[i] != D.pdef[i]) memset(D.z[i], 0, sizeof(D.z[i])), D.whole[i] = 0;
+            if (strcmp(D.pend[i], D.feed[i]) != 0 || D.def[i] != D.pdef[i]) memset(D.z[i], 0, sizeof(D.z[i])), D.whole[i] = 0, D.when[i] = 0;
             memcpy(D.feed[i], D.pend[i], 64);
             D.def[i] = D.pdef[i];
         }
@@ -321,6 +341,13 @@ static void take(void) {
     } else if (f->type == CTL_KCR_AGE) {
         CHECK(f->feed < D.nfeeds);
         D.age[f->feed] = f->age;
+        const int64_t when = f->age && f->age != CTL_AGE_NONE ? dns_mono_ms() - (int64_t)f->age * 1000 : 0;
+        /* (a relay gives on what the test says; the moment of every other feed never goes back: only rounding, and the way) */
+        if (when && D.when[f->feed] && strcmp(D.feed[f->feed], "on") != 0 && when < D.when[f->feed] - 1500) {
+            printf("the age of feed %u goes back by %lld ms\n", f->feed, (long long)(D.when[f->feed] - when));
+            CHECK(!"the age");
+        }
+        D.when[f->feed] = when;
         D.aged[f->feed]++;
         D.ages[f->feed] = D.open[f->feed];
     } else if (f->type == CTL_KCR_DIFF) {
@@ -520,6 +547,7 @@ static int b_body(const char *view, const char *zone, repl_db_body_t *b) {
     atomic_fetch_add(&b->ver->xfr_refs, 1);
     b->img = b->ver->image;
     b->stored = b;                               /* (it is paced as what comes from the store) */
+    if (strcmp(zone, "a.test.") == 0) atomic_store(&b_odd, false);
     rcu_aux_read_unlock();
     return 1;
 }
@@ -1046,6 +1074,18 @@ static void database(void) {
     ask(0, "n.test.");
     CHECK(stream(id) == CTL_KCR_NOT_THERE);
     quiet();
+    /* its settings change, and are taken back before the data comes: no version had both, and nothing is said */
+    w = D.said[0] + D.said[1];
+    atomic_store(&b_odd, true);
+    job_published("db", "a.test.");
+    settled();
+    CHECK(!atomic_load(&b_odd) && D.said[0] + D.said[1] == w && right_db(0, "a.test.") && right_db(1, "a.test."));
+    /* (of a view without feeds no version is kept) */
+    replaced(entry_of("src", "c.test."), atomic_load(&entry_of("src", "c.test.")->rcu.active));
+    pthread_mutex_lock(&K.mu);
+    CHECK(K.n == 0);
+    pthread_mutex_unlock(&K.mu);
+    w = 0;
     /* data comes without a batch; another version of it; a batch with nothing in it for this view */
     b_set("c.test.", false, 0);
     job_published("db", "c.test.");                  /* a name that is new: a walk finds it */
@@ -1352,6 +1392,7 @@ static void secondaries(void) {
 }
 
 /* How old the zones are (docs/kdctl1-spec.md 13.5, "The age"): after secondaries() */
+static repl_status_t *status_is(const char *feed, repl_status_state_t state, const char *why);
 static void ages_never(void) {                   /* a moment that nobody knows is no number */
     pub_zone_t z = { .old = true, .when = CTL_WHEN_NEVER, .old_said = 1 };
     age_note(&z, true, CTL_WHEN_NEVER);
@@ -1367,11 +1408,26 @@ static void ages_never(void) {                   /* a moment that nobody knows i
 static bool says_age(const char *zone, bool old, uint32_t age) {      /* until karidns-ctrl hears that, up to 2 s more or less */
     for (const int64_t end = dns_mono_ms() + 10000; dns_mono_ms() < end; (void)frame(REPL_NEWS_MS)) {
         const known_t *const k = known(0, zone);
-        if (k && k->old == old && (!old || (k->age + 2 >= age && k->age <= age + 2))) return true;
+        if (k && k->old == old && (!old || ((int64_t)k->age + 2 >= age && k->age <= (int64_t)age + 2))) return true;
     }
     const known_t *const k = known(0, zone);
     printf("%s: old %d, age %u\n", zone, k ? k->old : -1, k ? k->age : 0);
     return false;
+}
+/* its last refresh was so long ago, and said that the server where the zone begins had not been heard of for so many seconds */
+static void refreshed(zone_db_entry_t *e, int64_t ago_ms, unsigned gone) {
+    zone_x_t *const x = zone_x_need(e);
+    const int64_t at = dns_mono_ms() - ago_ms;
+    atomic_store(&x->xfr_confirmed, at - (int64_t)gone * 1000);
+    atomic_store(&x->xfr_ok_ms, at);
+}
+static zone_ext_shared_t *settings_of(const char *text) {
+    static char canon[KARIDNS_SETTINGS_MAX + 1];
+    char err[200];
+    const size_t n = zone_settings_canonical(text, strlen(text), NULL, 0, canon, sizeof(canon), err, sizeof(err));
+    zone_ext_shared_t *const sh = n == (size_t)-1 ? NULL : zone_rx_settings_parse_ex(canon, n, err, sizeof(err));
+    CHECK(sh);
+    return sh;
 }
 static void ages(void) {
     const char *const V = "__default__";
@@ -1381,19 +1437,23 @@ static void ages(void) {
     zone_x_t *const x = zone_x_need(e);
     const uint32_t refresh = atomic_load(&e->refresh);
     CHECK(refresh && atomic_load(&e->expire) == 86400);
-    /* none of its zones begins here but one: 1 s, again and again.  A feed with primary zones alone says nothing, which means 0 */
+    /* none of its zones begins here but one: as old as the last look at them, again and again.  A feed with primary zones alone says nothing, which means 0 */
     const unsigned n = D.aged[0];
     settled();
     CHECK(D.age[0] == 1 && D.aged[0] > n && D.aged[1] == 0 && D.olds[1] == 0);
     /* since the start nobody has heard of the primary: the time of the stored copy or of the file */
     atomic_store(&x->xfr_ok_ms, 0);
     atomic_store(&e->expire_at, 0);
+    atomic_store(&e->last_successful_transfer, 0);
+    CHECK(says_age("q.test.", true, CTL_AGE_MAX));      /* (nobody has ever confirmed it: that is no number, and it is not young) */
     atomic_store(&e->last_successful_transfer, time(NULL) - 500);
     CHECK(says_age("q.test.", true, 500));
+    atomic_store(&e->expire_at, atomic_load(&e->last_successful_transfer) + 86400 - 100);      /* (and its primary had not heard of its own one then) */
+    CHECK(says_age("q.test.", true, 600));
     /* the clock is a month ahead: with a refresh since the start nothing counts but the monotonic one */
-    for (int i = 1; i < 3; i++) atomic_store(&zone_x_need(entry_of(V, i == 1 ? "c1.test." : "c2.test."))->xfr_ok_ms, dns_mono_ms());
-    atomic_store(&x->xfr_ok_ms, dns_mono_ms());
-    atomic_store(&e->last_successful_transfer, time(NULL));
+    refreshed(entry_of(V, "c1.test."), 0, 0);
+    refreshed(entry_of(V, "c2.test."), 0, 0);
+    refreshed(e, 0, 0);
     CHECK(says_age("q.test.", false, 0));
     settled();
     const unsigned o = D.olds[0];
@@ -1402,7 +1462,7 @@ static void ages(void) {
     CHECK(D.olds[0] == o && !known(0, "q.test.")->old);
     atomic_store(&t_wall, 0);
     /* the primary is a secondary itself, and has not heard of its own one for 100 s, whatever the refresh says; what it says is not repeated */
-    atomic_store(&e->expire_at, time(NULL) + 86400 - 100);
+    refreshed(e, 0, 100);
     CHECK(says_age("q.test.", true, 100));
     settled();
     const unsigned m = D.olds[0];
@@ -1410,28 +1470,57 @@ static void ages(void) {
     CHECK(D.olds[0] == m);
     /* a new version: its age stands behind it, and in front of COMPLETE (take() looks) */
     const unsigned w = D.whole[0];
-    atomic_store(&e->expire_at, time(NULL) + 86400 - 300);
+    refreshed(e, 0, 300);
     arrives(V, "q.test.", "q", 1000, "");
-    atomic_store(&e->expire_at, time(NULL) + 86400 - 300);
     whole(0, w + 1);
     CHECK(known(0, "q.test.")->serial == 1000 && says_age("q.test.", true, 300));
+    /* another version is being installed: its settings and its times are there before its data.  It is refused, and they are taken back: nobody has heard of either */
+    settled();
+    const unsigned s = D.said[0], s2 = D.olds[0];
+    pthread_mutex_lock(&e->writer_lock);
+    CHECK(!zone_rx_settings_apply_locked(e, settings_of("allow-transfer { 192.0.2.77; };\n")));
+    refreshed(e, 0, 7000);
+    published(V, "q.test.");
+    settled();
+    settled();
+    const unsigned s3 = D.said[0], s4 = D.olds[0];
+    refreshed(e, 0, 300);
+    zone_ext_shared_unref(zone_rx_settings_apply_locked(e, NULL));
+    pthread_mutex_unlock(&e->writer_lock);
+    CHECK(s3 == s && s4 == s2);
+    settled();
+    CHECK(D.said[0] == s && known(0, "q.test.")->old && known(0, "q.test.")->age < 400);
     /* in a circle of secondaries each one says a second less than all of it */
-    atomic_store(&e->last_successful_transfer, time(NULL));
-    atomic_store(&e->expire_at, atomic_load(&e->last_successful_transfer) + 86400 - 1);
+    refreshed(e, 0, 1);
     CHECK(says_age("q.test.", true, 1));
-    /* the last refresh has failed; it comes back */
-    atomic_store(&e->expire_at, 0);
+    /* it cannot be looked at (a version is being installed, and that takes long): the feed is as old as the last look at it.  After a while it is an exception, and the others go on; and that ends too */
+    refreshed(e, 0, 0);
     CHECK(says_age("q.test.", false, 0));
-    atomic_store(&x->xfr_ok_ms, dns_mono_ms() - 40000);
+    settled();
+    pthread_mutex_lock(&e->writer_lock);
+    atomic_store(&t_unseen, 3000);
+    const unsigned s5 = D.olds[0];
+    for (int64_t end = dns_mono_ms() + 10000; dns_mono_ms() - D.when[0] < 2500 && dns_mono_ms() < end;) (void)frame(REPL_NEWS_MS);
+    CHECK(dns_mono_ms() - D.when[0] >= 2500 && D.olds[0] == s5);      /* (nothing is said: the time runs here) */
+    CHECK(says_age("q.test.", true, 3));
+    settled();
+    const int64_t age2 = dns_mono_ms() - D.when[0];
+    pthread_mutex_unlock(&e->writer_lock);
+    CHECK(age2 <= 2000 && says_age("q.test.", false, 0));
+    atomic_store(&t_unseen, 30000);
+    /* the last refresh has failed; it comes back */
+    refreshed(e, 0, 0);
+    CHECK(says_age("q.test.", false, 0));
+    refreshed(e, 40000, 0);
     atomic_store(&x->xfr_failed, true);
     CHECK(says_age("q.test.", true, 40));
     atomic_store(&x->xfr_failed, false);
     CHECK(says_age("q.test.", false, 0));
     /* no refresh, and nobody says why */
-    atomic_store(&x->xfr_ok_ms, dns_mono_ms() - (int64_t)refresh * 1000 - 50000);
+    refreshed(e, (int64_t)refresh * 1000 + 50000, 0);
     settled();
     CHECK(!known(0, "q.test.")->old);
-    atomic_store(&x->xfr_ok_ms, dns_mono_ms() - (int64_t)refresh * 1000 - 61000);
+    refreshed(e, (int64_t)refresh * 1000 + 61000, 0);
     CHECK(says_age("q.test.", true, refresh + 61));
     /* one that expires is not there, so it has no age; and a new karidns-ctrl hears of all ages again */
     acquire_config_snapshot()->serve_stale = false;
@@ -1446,6 +1535,17 @@ static void ages(void) {
     whole(0, 1);
     CHECK(D.age[0] == 1 && known(0, "q.test.")->old && known(0, "q.test.")->age + 5 >= refresh + 61);
     settled();
+    /* it is a primary zone now: that it is old is taken back, and so is the age of the feed when it has no secondary zone any more */
+#define ONE(type) "zone \"q.test\" { type " type "; file \"%s/q\"; }; publish-feed \"with\" { peers { r1; }; secondaries yes; };\n"
+    conf(RC ONE("slave; masters { 192.0.2.9; }"), g_dir);
+    settled();
+    refreshed(entry_of(V, "q.test."), 0, 200);
+    CHECK(says_age("q.test.", true, 200) && D.age[0] == 1);
+    (void)status_is("with", REPL_ST_STALE, "nobody has confirmed q.test. for 20");
+    conf(RC ONE("master"), g_dir);
+    CHECK(says_age("q.test.", false, 0));
+    settled();
+    CHECK(right(0, V, "q.test.") && D.age[0] == 0);
 }
 
 /* ---- differences (docs/krs1-spec.md 7) ---- */
@@ -1481,6 +1581,30 @@ static bool none_kept(void) {
         if (n == 0) return b == 0 && !K.head && !K.tail;
     }
     return false;
+}
+/* versions are let go in any order */
+static void kept_order(void) {
+    zone_db_entry_t *e[7];
+    keep_t *k[7];
+    char z[24];
+    CHECK(none_kept());
+    for (int i = 0; i < 7; i++) {
+        snprintf(z, sizeof(z), "e%d.test.", i);
+        e[i] = entry_of("__default__", z);
+    }
+    for (int i = 0; i < 7; i++) replaced(e[i], atomic_load(&e[i]->rcu.active));
+    static const int order[] = { 3, 0, 6, 5, 1, 4, 2 };
+    for (int n = 0; n < 7; n++) {
+        CHECK((k[n] = keep_take(e[order[n]], 0)) != NULL && k[n]->e == e[order[n]]);
+        pthread_mutex_lock(&K.mu);
+        size_t f = 0, b = 0;
+        for (const keep_t *p = K.head; p; p = p->next) f++;
+        for (const keep_t *p = K.tail; p; p = p->prev) b++;
+        CHECK(f == K.n && b == K.n && K.n == (size_t)(6 - n));
+        pthread_mutex_unlock(&K.mu);
+    }
+    for (int n = 0; n < 7; n++) keep_drop(k[n]);
+    CHECK(none_kept());
 }
 #define DIFFS(more) RC "zone \"d.test\" { type master; file \"%s/d\"; " more " }; zone \"p.test\" { type master; file \"%s/p\"; }; publish-feed \"with\" { peers { r1; }; }; publish-feed \"named\" { peers { r1; }; zones { \"d.test\"; }; };\n"
 static char g_lines[30000];
@@ -1555,6 +1679,13 @@ static void differences(void) {
     reload_zone(V, "d.test.");
     settled();
     CHECK(right(0, V, "d.test.") && k->diff);
+    /* the new version takes longer to be read than an old one is kept (a zone of millions of records) */
+    d_file(9, 6);
+    atomic_store(&t_read_ms, 2300);
+    reload_zone(V, "d.test.");
+    for (int i = 0; i < 200 && !right(0, V, "d.test."); i++) (void)frame(50);
+    settled();
+    CHECK(right(0, V, "d.test.") && k->diff && atomic_load(&t_read_ms) == 0);
     /* all differences together have a limit: the oldest one goes, and that is said */
     size_t at = (size_t)snprintf(g_lines, sizeof(g_lines), "%s", RC);
     for (int i = 0; i < 40; i++) at += (size_t)snprintf(g_lines + at, sizeof(g_lines) - at, "zone \"e%d.test\" { type master; file \"%s/t\"; };\n", i, g_dir);
@@ -1579,6 +1710,7 @@ static void differences(void) {
         with += known(0, z)->diff;
     }
     CHECK(with >= 5 && with < 40 && D.diffs[0] - frames == 40 + (40 - with) && known(0, "e39.test.")->diff);
+    kept_order();
     conf(DIFFS(""), g_dir, g_dir);
     settled();
     /* a zone that goes while its version is kept; versions that nobody looks at (no karidns-ctrl) */
@@ -1630,17 +1762,14 @@ static repl_status_t *status_is(const char *feed, repl_status_state_t state, con
 }
 
 /* ---- a relay (docs/kdctl1-spec.md 13.5) ---- */
-#define RELAY(more) RC more "replicate \"from\" { upstreams { \"up\" 192.0.2.9; }; }; publish-feed \"on\" { peers { r1; }; replicated \"from\"; }; publish-feed \"own\" { peers { r1; }; };\n"
+#define RELAY(more) RC more "replicate \"from\" { upstreams { \"up\" 192.0.2.9; }; }; replicate \"other\" { upstreams { \"up\" 192.0.2.8; }; }; publish-feed \"on\" { peers { r1; }; replicated \"from\"; }; publish-feed \"own\" { peers { r1; }; };\n"
 /* a replica with the settings that came with it; the data comes with arrives() */
-static zone_db_entry_t *replica(const char *name) {
-    static char canon[KARIDNS_SETTINGS_MAX + 1];
-    char err[200];
-    const char *const V = "__default__", *const text = "allow-transfer { none; };\n";
-    const size_t n = zone_settings_canonical(text, strlen(text), NULL, 0, canon, sizeof(canon), err, sizeof(err));
-    zone_db_entry_t *const e = replica_entry_new(acquire_config_snapshot(), V, name, "from");
-    zone_ext_shared_t *const sh = zone_rx_settings_parse_ex(canon, n, err, sizeof(err));
+static zone_db_entry_t *replica_of(const char *name, const char *feed) {
+    const char *const V = "__default__";
+    zone_db_entry_t *const e = replica_entry_new(acquire_config_snapshot(), V, name, feed);
+    zone_ext_shared_t *const sh = settings_of("allow-transfer { none; };\n");
     uint8_t held = 0;
-    CHECK(n != (size_t)-1 && e && sh);
+    CHECK(e);
     pthread_mutex_lock(&e->writer_lock);
     CHECK(!zone_rx_settings_apply_locked(e, sh));
     pthread_mutex_unlock(&e->writer_lock);
@@ -1648,13 +1777,15 @@ static zone_db_entry_t *replica(const char *name) {
     CHECK(snapshot_apply_replicas(&c) == 0 && held == REPLICA_NAME_FREE);
     return e;
 }
-static void replica_has(const char *name, unsigned serial) {      /* as image_of() makes it: the serial is a multiple of 250 */
-    arrives("__default__", name, "m1", serial, "");
+static zone_db_entry_t *replica(const char *name) { return replica_of(name, "from"); }
+static void replica_with(const char *name, unsigned serial, const char *more) {      /* as image_of() makes it: the serial is a multiple of 250 */
+    arrives("__default__", name, "m1", serial, more);
     zone_db_entry_t *const e = entry_of("__default__", name);
     atomic_store(&zone_x(e)->replica_confirmed, dns_mono_ms());
     atomic_store(&e->expire_at, 0);
     atomic_store(&e->last_successful_transfer, time(NULL));
 }
+static void replica_has(const char *name, unsigned serial) { replica_with(name, serial, ""); }
 static bool as_up(const char *name) {            /* karidns-ctrl has it with the id of the upstream */
     const known_t *const k = known(0, name);
     const uz_t *const z = uz(&U[0], name);
@@ -1713,6 +1844,8 @@ static void relay(void) {
     has(&U[0], "a.test.", 500, 0, NULL);
     int64_t t = dns_mono_ms();
     y_manifest(0);
+    while (dns_mono_ms() - t < RELAY_WAIT_MS / 2) (void)frame(REPL_NEWS_MS);
+    CHECK(D.whole[0] == w && (known(0, "a.test.")->there || dns_mono_ms() - t >= RELAY_WAIT_MS));      /* (until then nothing is said of it) */
     whole(0, w + 1);
     CHECK(dns_mono_ms() - t >= RELAY_WAIT_MS && not_there("a.test.") && as_up("b.test.") && D.gone[0] == 0);
     ask(0, "a.test.");
@@ -1749,10 +1882,92 @@ static void relay(void) {
     y_confirmed(0);
     atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, Y.r.confirmed);
     CHECK(says_age("a.test.", true, 90) && says_age("b.test.", false, 0));
+    atomic_store(&zone_x(a)->replica_confirmed, dns_mono_ms() - 200000);
+    y_confirmed(0);
+    atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, Y.r.confirmed);
+    CHECK(says_age("a.test.", true, 200));
+    (void)status_is("on", REPL_ST_STALE, "nobody has confirmed a.test. for 20");
     y_confirmed(0);
     atomic_store(&zone_x(a)->replica_confirmed, Y.r.confirmed);
     atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, Y.r.confirmed);
     CHECK(says_age("a.test.", false, 0));
+    /* ... and it cannot be looked at now: the younger age of the others does not come before what is said of this one, which would be taken for as young */
+    y_confirmed(700);
+    for (int i = 0; i < 500 && D.age[0] < 700; i++) (void)frame(REPL_NEWS_MS);
+    CHECK(D.age[0] >= 700);
+    pthread_mutex_lock(&a->writer_lock);
+    atomic_store(&zone_x(a)->replica_confirmed, dns_mono_ms() - 90000);
+    y_confirmed(0);
+    atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, dns_mono_ms());
+    settled();
+    settled();
+    const uint32_t age_was = D.age[0];
+    pthread_mutex_unlock(&a->writer_lock);
+    CHECK(age_was >= 700 && says_age("a.test.", true, 90));
+    settled();
+    CHECK(D.age[0] < 60);
+    y_confirmed(0);
+    atomic_store(&zone_x(a)->replica_confirmed, dns_mono_ms());
+    atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, dns_mono_ms());
+    CHECK(says_age("a.test.", false, 0));
+    /* the list comes before the new version of a zone, as always: that follows the one that karidns-ctrl knows, and goes as a difference */
+    d_file(250, 5);
+    g_extra = g_lines;
+    has(&U[0], "d.test.", 250, 0, NULL);
+    (void)replica("d.test.");
+    y_manifest(0);
+    replica_with("d.test.", 250, g_lines);
+    settled();
+    const known_t *const kd = known(0, "d.test.");
+    CHECK(as_up("d.test."));
+    uint8_t one[KRS_ID_LEN];
+    memcpy(one, kd->id, sizeof(one));
+    atomic_store(&t_wait, 60000);
+    d_file(500, 7);
+    has(&U[0], "d.test.", 500, 0, NULL);
+    w = D.whole[0];
+    y_manifest(0);
+    settled();
+    settled();
+    CHECK(kd->there && kd->serial == 250 && D.whole[0] == w);
+    replica_with("d.test.", 500, g_lines);
+    whole(0, w + 1);
+    settled();
+    CHECK(as_up("d.test.") && kd->diff && memcmp(kd->from, one, 48) == 0 && kd->dsize < kd->size / 10);
+    ask_has(0, "d.test.", one);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1);
+    /* other settings with the new data: no difference, which nobody could use */
+    pthread_mutex_lock(&entry_of(V, "d.test.")->writer_lock);
+    zone_ext_shared_unref(zone_rx_settings_apply_locked(entry_of(V, "d.test."), settings_of("allow-transfer { 192.0.2.78; };\n")));
+    pthread_mutex_unlock(&entry_of(V, "d.test.")->writer_lock);
+    d_file(750, 9);
+    has(&U[0], "d.test.", 750, 0, "allow-transfer { 192.0.2.78; };\n");
+    const unsigned nd = D.diffs[0];
+    y_manifest(0);
+    replica_with("d.test.", 750, g_lines);
+    settled();
+    CHECK(as_up("d.test.") && !kd->diff && D.diffs[0] == nd);
+    atomic_store(&t_wait, 600);
+    g_extra = "";
+    has_not(&U[0], "d.test.");
+    /* a zone that another feed has here, or none: it is no zone of this feed, and nobody looks at it again and again */
+    has(&U[0], "o.test.", 250, 0, NULL);
+    (void)replica_of("o.test.", "other");
+    arrives(V, "o.test.", "m1", 250, "");
+    w = D.whole[0];
+    y_manifest(0);
+    whole(0, w + 1);
+    settled();
+    CHECK(not_there("o.test.") && !known(0, "d.test."));
+    (void)status_is("on", REPL_ST_REFUSED, "o.test. is another zone of this server");
+    const unsigned looks = atomic_load(&t_looks);
+    for (t = dns_mono_ms(); dns_mono_ms() - t < 2500;) (void)frame(REPL_NEWS_MS);
+    CHECK(atomic_load(&t_looks) == looks);
+    has_not(&U[0], "o.test.");
+    y_manifest(0);
+    settled();
+    memset(D.gone, 0, sizeof(D.gone));
+    CHECK(count(0) == 3 && as_up("a.test.") && as_up("b.test."));
     /* it expires here, and is there again */
     acquire_config_snapshot()->serve_stale = false;
     atomic_store(&a->expire_at, time(NULL) - 5);
@@ -1776,6 +1991,8 @@ static void relay(void) {
     /* a new karidns-ctrl hears of all of them */
     drop();
     (void)status_is("own", REPL_ST_NO_LIST, "karidns-ctrl is not connected");
+    conf(RELAY("zone \"p.test\" { type master; file \"%s/p\"; }; zone \"b.test\" { type master; file \"%s/b\"; };\n") "publish-feed \"later\" { peers { r1; }; };\n", g_dir, g_dir);
+    (void)status_is("later", REPL_ST_NO_LIST, "karidns-ctrl is not connected");      /* (nobody has looked at this feed yet) */
     hands();
     send_out(ctl_kcr_put_hello, NULL, 0);
     whole(0, 1);
@@ -1862,6 +2079,9 @@ static void secondaries_db(void) {
     b_batch(NULL);
     settled();
     CHECK(right(0, "db", "h.test.") && count(1) == 1 && !known(1, "h.test.")->there);
+    /* it is old in the one feed; in the other one it is unavailable, and has no age (take() looks) */
+    refreshed(entry_of("db", "h.test."), 0, 400);
+    CHECK(says_age("h.test.", true, 400) && !known(1, "h.test.")->old);
     uint8_t id[KRS_ID_LEN];
     ask(1, "h.test.");
     CHECK(stream(id) == CTL_KCR_NOT_THERE);
@@ -1873,12 +2093,15 @@ static void secondaries_db(void) {
     b_batch(NULL);
     settled();
     CHECK(count(0) == 2 && right(0, "db", "h.test.") && count(1) == 0 && D.gone[1] == g1 + 1);
-    /* and a primary zone again */
+    /* and a primary zone again, which is not old any more */
+    refreshed(entry_of("src", "s.test."), 0, 200);
+    job_published("db", "s.test.");
+    CHECK(says_age("s.test.", true, 200));
     g0 = D.gone[0];
     b_set("s.test.", 1, 12);
     b_batch(NULL);
     settled();
-    CHECK(D.gone[0] == g0 && right_db(0, "s.test.") && right_db(1, "s.test."));
+    CHECK(D.gone[0] == g0 && right_db(0, "s.test.") && right_db(1, "s.test.") && says_age("s.test.", false, 0));
 }
 
 /* Every allocation fails once, in a reload and in a zone: it is tried again, and the set is whole in the end */

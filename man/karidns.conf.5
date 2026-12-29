@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -937,10 +937,11 @@ version TXT record makes the catalog zone broken and it is not processed, RFC
 9432 \[u00A7]4.1, \[u00A7]5.1). Member zones listed under \fBzones.<zone>\fR are
 served as secondary zones that transfer from the primaries of the catalog
 zone. The other parts are read and have no effect (members use the primaries of
-the catalog zone and are always in memory). A zone of the server's own database
-wins over a catalog member of the same name: the member is not made, with a
-WARNING that names both (\fBkarictl dbstatus\fR counts the database zones that
-are hidden by catalog members).
+the catalog zone and are always in memory). After a Dynamic Update (RFC 2136) of
+a primary catalog zone the members follow within about a second. A zone of the
+server's own database wins over a catalog member of the same name: the member is
+not made, with a WARNING that names both (\fBkarictl dbstatus\fR counts the
+database zones that are hidden by catalog members).
 .TP 8
 \fBcookie\-secret "<32 hex digits>";\fR
 \fIDefault:\fR random per process

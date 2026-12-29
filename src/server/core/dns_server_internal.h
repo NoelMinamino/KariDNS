@@ -2,6 +2,7 @@
 #define DNS_SERVER_INTERNAL_H
 
 #define OPENSSL_SUPPRESS_DEPRECATED 1
+#include "ctl_age.h"
 #include "dns_zone_parser.h"
 #include "dns_config_parser.h"
 #include "dns_wire.h"
@@ -284,6 +285,7 @@ typedef struct {
   /* I4: an escaped apex name can take up to DNS_NAME_TEXT_SIZE - 1 characters in text form */
   char initial_soa_name[DNS_NAME_TEXT_SIZE];
   bool is_extended_mode;
+  int64_t asked_ms;       /* dns_mono_ms() before the question */
   bool has_expire;        /* RFC 7314: 最初の応答に付いていた EXPIRE の値 */
   uint32_t expire;
   char current_loc_tag[64];
@@ -580,9 +582,11 @@ struct zone_x_s {
   char *catalog_member_unique_id;               /* S5: malloc.  NULL when the zone is not a catalog member (zone_entry_catalog_uid() reads it as "") */
   char *owning_catalog_domain;                  /* S5: malloc, the same */
   _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone, or had it last; NULL: none did, it was a zone { } (zone_view_name() keeps the text) */
+  _Atomic bool data_follows;                    /* 0.8: settings are in force that came with a version which is still being installed: with other rules the one before is given to nobody (zone_version_t.rules_before) */
   _Atomic int64_t replica_confirmed;            /* ... when the server where the zone begins was last known to have the version that is served: a ctl_when_t (ctl_age.h) by dns_mono_ms(); 0: that is not known (dns_repl_link.h) */
   _Atomic uint64_t catalog_made;                /* 0.8 B3, a catalog zone: the publish_order of its version of which all members were made last; 0: of none yet, and nobody may say which there are.  Also of a broken version that came after a good one */
   _Atomic int64_t xfr_ok_ms;                    /* 0.8 B3, a secondary: dns_mono_ms() of its last refresh that succeeded; 0: none has since the start */
+  _Atomic int64_t xfr_confirmed;                /* ... when the server where the zone begins was last known to have the version that is served, as that refresh and those before it have said (a ctl_when_t, ctl_age.h; valid when xfr_ok_ms is not 0) */
   _Atomic bool xfr_failed;                      /* ... the last one that was tried did not */
   _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
   _Atomic uint8_t replica_is;                   /* ... what the feed says of the version that is served: REPLICA_IS_*, for karictl zonestatus */
@@ -804,6 +808,16 @@ static inline time_t zone_expire_deadline(zone_db_entry_t *e) {
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
   if (last_ok > 0 && expire > 0) return last_ok + (time_t)expire;
   return 0;
+}
+
+/* 0.8 B3, a secondary zone: when the server where it begins was last known to have the version that is served, as the refreshes of its primaries have said (zone_x_t.xfr_confirmed).  Without a refresh since
+ * the start: by the times that were stored with it, by the clock of the wall (wall) */
+static inline ctl_when_t zone_confirmed(const zone_db_entry_t *e, int64_t now, time_t wall) {
+  const zone_x_t *const x = zone_xr(e);
+  if (atomic_load_explicit(&x->xfr_ok_ms, memory_order_acquire)) return atomic_load_explicit(&x->xfr_confirmed, memory_order_acquire);
+  const time_t last = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire), at = atomic_load_explicit(&e->expire_at, memory_order_acquire);
+  const int64_t expire = atomic_load_explicit(&e->expire, memory_order_acquire), gone = at > 0 && expire > at - last ? expire - (at - last) : 0;
+  return ctl_when_stored(now, last > 0 ? (last < wall ? last : wall) - (time_t)gone : 0, wall);
 }
 
 /* RFC 7314 §3: EXPIRE オプションで返す値。プライマリは SOA EXPIRE、セカンダリは

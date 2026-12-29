@@ -982,6 +982,17 @@ static void test_snapshot_low_l2_catalog_version(void) {
     assert(atomic_load(&zone_xr(cat)->catalog_made) == atomic_load(&cat->publish_order));      /* (it was looked at, and changes nothing) */
     release_zone_snapshot(s1);
     release_zone_snapshot(s2);
+
+    /* one without members that is none any more: of what comes meanwhile nobody makes members, so of no version they are made */
+    wfile("cate.zone", "$ORIGIN cate.example.\n$TTL 60\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS invalid.\nversion IN TXT \"2\"\n");
+    for (int yes = 1; yes >= 0; yes--) {
+        cfg = load_conf("options { directory \"%s\"; };\nzone \"cate.example\" { type master; file \"%s/cate.zone\"; %s };\n", g_dir, g_dir, yes ? "catalog-zone yes;" : "");
+        zone_db_snapshot_t *const s = build(cfg, false);
+        cat = snapshot_get_zone_in_view(s, "__default__", "cate.example.");
+        assert(cat && zone_xr(cat)->catalog_member_count == 0);
+        assert((atomic_load(&zone_xr(cat)->catalog_made) != 0) == yes);
+        release_zone_snapshot(s);
+    }
 }
 
 /* L2: a $INCLUDE of something that is not a regular file (a FIFO without a writer would block the reload for good while it holds

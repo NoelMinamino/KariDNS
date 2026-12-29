@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -978,8 +978,8 @@ broken, a primary that does not answer, or has expired: see \fBzonestatus\fR for
 it.
 T}
 \&\fBstale\fR	T{
-Nobody confirms the zones: the upstream is away, and they expire when their SOA
-EXPIRE has passed.
+Nobody confirms the zones, or the one that the line names: the upstream or the
+primary is away, and they expire when their SOA EXPIRE has passed.
 T}
 \&\fBno\-list\fR	T{
 There is no whole list, and nobody gets one: since the start a catalog zone has
