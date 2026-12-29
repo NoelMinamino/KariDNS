@@ -31,7 +31,7 @@ void xfr_state_encode(const xfr_state_t *s, uint8_t out[XFR_STATE_LEN]) {
 int xfr_state_decode(const uint8_t *in, size_t len, xfr_state_t *s) {
   memset(s, 0, sizeof(*s));
   if (!in || len < XFR_STATE_LEN) return -1;
-  if (in[0] != XFR_STATE_VERSION || in[1] < XFR_K_CONFIG || in[1] > XFR_K_DB_CONSUMER || (in[2] & ~XFR_SF_ALL) != 0 || in[3] != 0) return -1;
+  if (in[0] != XFR_STATE_VERSION || in[1] < XFR_K_CONFIG || in[1] > XFR_K_REPL_SUB || (in[2] & ~XFR_SF_ALL) != 0 || in[3] != 0) return -1;
   s->kind = in[1];
   s->flags = in[2];
   s->primaries = get32(in + 4);
@@ -73,9 +73,9 @@ static size_t zone_len(const char *zone) {
 
 int xfr_key_make(const char *view, int kind, const char *zone, char *out, size_t cap) {
   if (!zone || !out) return -1;
-  const size_t zl = zone_len(zone);
+  const size_t zl = kind == XFR_K_REPL_SUB ? strlen(zone) : zone_len(zone);      /* (the name of a feed can end with a dot that belongs to it) */
   if (zl > XFR_KEY_ZONE_MAX || (zl == 0 && strlen(zone) > 1)) return -1;
-  const char kc = (kind == XFR_K_DB_SLAVE || kind == XFR_K_DB_CONSUMER) ? 'd' : 'c';
+  const char kc = (kind == XFR_K_DB_SLAVE || kind == XFR_K_DB_CONSUMER) ? 'd' : kind == XFR_K_REPLICA ? 'r' : kind == XFR_K_REPL_SUB ? 's' : 'c';
   static const char hx[] = "0123456789abcdef";
   const uint32_t tag = xfr_view_tag(view);
   const size_t need = 9 + (zl ? 1 + zl : 0);
@@ -91,7 +91,7 @@ int xfr_key_make(const char *view, int kind, const char *zone, char *out, size_t
   return (int)o;
 }
 
-int xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap) {
+static int key_parse(const char *kinds, const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap) {
   if (!key || len < 9 || len > XFR_KEY_MAX || cap < 2) return -1;
   uint32_t t = 0;
   for (int i = 0; i < 8; i++) {
@@ -100,7 +100,7 @@ int xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zo
     if (v < 0) return -1;
     t = t << 4 | (uint32_t)v;
   }
-  if (key[8] != 'c' && key[8] != 'd') return -1;
+  if (key[8] != kinds[0] && key[8] != kinds[1]) return -1;
   if (len == 9) {
     if (tag) *tag = t;
     if (kc) *kc = key[8];
@@ -118,6 +118,9 @@ int xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zo
   if (kc) *kc = key[8];
   return 0;
 }
+
+int xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap) { return key_parse("cd", key, len, tag, kc, zone, cap); }
+int xfr_repl_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap) { return key_parse("rs", key, len, tag, kc, zone, cap); }
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
   const uint8_t *b = p;
@@ -142,6 +145,7 @@ uint64_t xfr_identity(int kind, const char *zone, const char *view, const char *
   h = fnv(h, &k, 1);
   h = fnv_lc(h, zone ? zone : "", zone_len(zone));
   h = fnv_lc(h, view ? view : "", view ? strlen(view) : 0);
+  if (kind == XFR_K_REPLICA) h = fnv_lc(h, unique_id ? unique_id : "", unique_id ? strlen(unique_id) : 0);
   if (kind == XFR_K_MEMBER) {
     const char *u = unique_id ? unique_id : "";
     h = fnv(h, u, strlen(u));                       /* (the unique-N label is compared as it is written, RFC 9432 §4.1) */

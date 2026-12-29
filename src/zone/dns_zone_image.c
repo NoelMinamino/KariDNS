@@ -303,6 +303,16 @@ static bool rec_in_arena(const zone_arena_t *a, const dns_record_t *r, size_t *i
 }
 
 zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
+    return zone_image_freeze_why(a, apex, NULL, 0);
+}
+
+/* the refusal of the zone's data, for the caller's log line; a validator that ran out of memory has not refused the data */
+static void freeze_refused(char *why, size_t cap, const char *reason) {
+    if (why && strncmp(reason, "out of memory", 13) != 0) snprintf(why, cap, "%s", reason);
+}
+
+zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, char *refused, size_t refused_cap) {
+    if (refused && refused_cap > 0) refused[0] = '\0';
     if (!a || !a->hash_table) {
         syslog(LOG_ERR, "[Image] freeze: the builder has no index (build_zone_index() not run)");
         return NULL;
@@ -314,12 +324,14 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         parse_error_t pe;
         if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) != 0) {
             syslog(LOG_ERR, "[Image] freeze: %s", why);
+            freeze_refused(refused, refused_cap, why);
             return NULL;
         }
         /* the structure of the RDATA of text records (a zone file, a database row, an UPDATE that was thawed): the rule the
          * octets of "\#", a tinydns ':' line and the wire were held to (dns_rdata_structure_check(); BIND refuses such a zone) */
         if (validate_zone_rdata(a, &pe, why, sizeof(why)) != 0) {
             syslog(LOG_ERR, "[Image] freeze: %s", why);
+            freeze_refused(refused, refused_cap, why);
             return NULL;
         }
     }
@@ -390,6 +402,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
             long_work_step();
             if (ix.names[id].count > ZONE_IMAGE_NAME_COUNT_MASK) {
                 syslog(LOG_ERR, "[Image] freeze: more than %u RRs at one owner", ZONE_IMAGE_NAME_COUNT_MASK);
+                freeze_refused(refused, refused_cap, "too many RRs at one owner");
                 IMG_FAIL();
             }
             ix.names[id].cursor = run;
@@ -462,6 +475,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         if (r->class_val == DNS_CLASS_KARIDNS_EXT && !r->generic_data) memset(cap, 0, 11u + r->generic_len + 16u < 65535u ? 11u + r->generic_len + 16u : 65535u);
         if (serialize_dns_record(cap, 65535, &len, r, NULL, ".", 0xFFFFFFFFu) != 0 || len < 11 || cap[0] != 0) {
             syslog(LOG_ERR, "[Image] freeze: '%s' type %u cannot be written in wire format", r->name, r->type_code);
+            freeze_refused(refused, refused_cap, "a record cannot be written in wire format");
             IMG_FAIL();
         }
         size_t rdlen = ((size_t)cap[9] << 8) | cap[10];
@@ -740,6 +754,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         size_t o_str = off;    off = round8(off + sb.len);
         if (off > 0xFFFFF000u) {
             syslog(LOG_ERR, "[Image] freeze: the image would exceed 4 GiB");
+            freeze_refused(refused, refused_cap, "the zone would exceed 4 GiB in memory");
             IMG_FAIL();
         }
         img = long_work_calloc(1, off);
@@ -1501,6 +1516,56 @@ static bool image_soa_restricted(const zone_image_t *img) {
     return false;
 }
 
+/* the RDATA of rec is these octets, kept as they are */
+static int record_keep_rdata(zone_arena_t *a, dns_record_t *rec, const uint8_t *rd, uint16_t rdlen) {
+    uint8_t *keep = rdlen ? arena_alloc(a, rdlen) : (uint8_t *)"";
+    if (!keep) return -1;
+    if (rdlen) memcpy(keep, rd, rdlen);
+    rec->generic_data = keep;
+    rec->generic_len = rdlen;
+    return 0;
+}
+
+/* a builder record that has no text form of its RDATA */
+static int record_raw(zone_arena_t *a, dns_record_t *rec, const char *owner, uint16_t type, uint16_t cls, uint32_t ttl, const uint8_t *rd, uint16_t rdlen) {
+    char ttlbuf[16];
+    memset(rec, 0, sizeof(*rec));
+    rec->name = arena_strdup(a, owner);
+    snprintf(ttlbuf, sizeof(ttlbuf), "%u", ttl);
+    rec->ttl = arena_strdup(a, ttlbuf);
+    rec->ttl_value = ttl;
+    rec->class_val = cls;
+    rec->class_str = cls == DNS_CLASS_KARIDNS_EXT ? "KARIDNS" : (char *)dns_class_literal(cls);
+    rec->type = (char *)get_type_str(type, a);
+    rec->type_code = type;
+    rec->next_record = -1;
+    return rec->name && rec->ttl && rec->type ? record_keep_rdata(a, rec, rd, rdlen) : -1;
+}
+
+/* The text form must write the same RDATA: types whose text form cannot hold some RDATA (a NUL octet in a character-string, more strings than MAX_RDATA) fall back to the wire form kept
+ * as it is.  -1: no memory; -2: a type of which that is not possible (its names are compressed in answers).  chk: 65535 octets, scratch */
+static int record_check_rdata(zone_arena_t *a, dns_record_t *rec, uint16_t type, const uint8_t *rd, uint16_t rdlen, uint8_t *chk) {
+    uint16_t clen = 0;
+    if (serialize_dns_record(chk, 65535, &clen, rec, NULL, ".", 0xFFFFFFFFu) == 0 && clen == 11 + rdlen && (rdlen == 0 || memcmp(chk + 11, rd, rdlen) == 0)) return 0;
+    const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(type);
+    if (lay && (lay->flags & DNS_RDN_COMPRESS)) return -2;
+    return record_keep_rdata(a, rec, rd, rdlen);
+}
+
+int zone_record_of_rr(const uint8_t *rr, size_t len, zone_arena_t *a, uint8_t *chk, dns_record_t *rec) {
+    const int wl = wire_name_len(rr, len < 255 ? len : 255);
+    if (wl <= 0 || len - (size_t)wl < 10) return -2;
+    const uint8_t *const f = rr + wl, *const rd = f + 10;
+    const uint16_t type = (uint16_t)(f[0] << 8 | f[1]), rdlen = (uint16_t)(f[8] << 8 | f[9]);
+    size_t off = 0;
+    uint16_t t = 0;
+    if (len - (size_t)wl - 10 != rdlen) return -2;
+    memset(rec, 0, sizeof(*rec));
+    if (parse_resource_record_flat(rr, len, &off, a, rec, &t) != 0) return -2;
+    rec->next_record = -1;
+    return record_check_rdata(a, rec, type, rd, rdlen, chk);
+}
+
 /* One RR as a builder record (the way AXFR / UPDATE records look: text RDATA for the types parse_resource_record()
  * knows, generic_data for the rest). pkt (>= 255 + 10 + 65535 octets) and chk (65535) are scratch. */
 static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_t *pkt, uint8_t *chk, dns_record_t *out) {
@@ -1541,22 +1606,7 @@ static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_
             syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) cannot be decoded", k, rr->type);
             return -1;
         }
-        memset(&rec, 0, sizeof(rec));
-        rec.name = arena_strdup(a, text);
-        char ttlbuf[16];
-        snprintf(ttlbuf, sizeof(ttlbuf), "%u", rr->ttl);
-        rec.ttl = arena_strdup(a, ttlbuf);
-        rec.ttl_value = rr->ttl;
-        rec.class_val = rr->class_val;
-        rec.class_str = rr->class_val == DNS_CLASS_KARIDNS_EXT ? "KARIDNS" : (char *)dns_class_literal(rr->class_val);
-        rec.type = (char *)get_type_str(rr->type, a);
-        rec.type_code = rr->type;
-        rec.next_record = -1;
-        uint8_t *keep = rr->rdata_len ? arena_alloc(a, rr->rdata_len) : (uint8_t *)"";
-        if (!rec.name || !rec.ttl || !rec.type || !keep) return -1;
-        if (rr->rdata_len) memcpy(keep, zone_image_rr_rdata(img, k), rr->rdata_len);
-        rec.generic_data = keep;
-        rec.generic_len = rr->rdata_len;
+        if (record_raw(a, &rec, text, rr->type, rr->class_val, rr->ttl, zone_image_rr_rdata(img, k), rr->rdata_len) != 0) return -1;
     }
     if (!rec.name || strcmp(rec.name, text) != 0) {
         rec.name = arena_strdup(a, text);
@@ -1582,23 +1632,9 @@ static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_
             if (!rec.bind_location_tag) return -1;
         }
     }
-    /* the text form must write the same RDATA: types whose text form cannot hold some RDATA (a NUL octet in a
-     * character-string, more strings than MAX_RDATA) fall back to the wire form kept as it is */
-    uint16_t clen = 0;
-    bool same = serialize_dns_record(chk, 65535, &clen, &rec, NULL, ".", 0xFFFFFFFFu) == 0 && clen == 11 + rr->rdata_len &&
-                (rr->rdata_len == 0 || memcmp(chk + 11, zone_image_rr_rdata(img, k), rr->rdata_len) == 0);
-    if (!same) {
-        const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(rr->type);
-        if (lay && (lay->flags & DNS_RDN_COMPRESS)) {
-            syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) does not round-trip", k, rr->type);
-            return -1;
-        }
-        uint8_t *keep = rr->rdata_len ? arena_alloc(a, rr->rdata_len) : (uint8_t *)"";
-        if (rr->rdata_len && !keep) return -1;
-        if (rr->rdata_len) memcpy(keep, zone_image_rr_rdata(img, k), rr->rdata_len);
-        rec.generic_data = keep;
-        rec.generic_len = rr->rdata_len;
-    }
+    const int same = record_check_rdata(a, &rec, rr->type, zone_image_rr_rdata(img, k), rr->rdata_len, chk);
+    if (same == -2) syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) does not round-trip", k, rr->type);
+    if (same != 0) return -1;
     *out = rec;
     return 0;
 }

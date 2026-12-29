@@ -415,6 +415,23 @@ static uint64_t repl_go_on(ctrl_serve_t *s, ctl_now_t now) {
     return next;
 }
 
+/* The zones of others, once in a turn: when the next one is due */
+static uint64_t subs_go_on(ctrl_serve_t *s, ctl_now_t now) {
+    const char *why;
+    const uint64_t next = ctrl_subs_turn(s->subs, now);
+    if (s->subs_ended) return next;
+    s->subs_ended = ctrl_subs_over(s->subs, &why);
+    const bool writing = !s->subs_ended && ctrl_subs_waiting(s->subs);
+    if (writing != s->subs_writing) watch(s, CTL_FD_KCA_OUT, EVFILT_WRITE, writing ? EV_ADD : EV_DELETE);
+    s->subs_writing = writing;
+    if (!s->subs_ended) return next;
+    watch(s, CTL_FD_KCA_IN, EVFILT_READ, EV_DELETE);
+    if (!ctrl_subs_unused(s->subs)) backend_ended(s, why);
+    return next;
+}
+
+static void sock_watch(void *arg, int fd) { watch(arg, (uintptr_t)fd, EVFILT_READ, EV_ADD); }
+
 static void kcw_read(ctrl_serve_t *s) {
     if (s->kcw.over) return;
     ctrl_kcw_read(&s->kcw, &s->r->rpc, serve_now());
@@ -625,7 +642,7 @@ static void sooner(uint64_t *t, uint64_t v) { if (v < *t) *t = v; }
 
 /* The CPU belongs to the queries.  After 2 ms of work it leaves it for some time, as long as it has not waited for events anyway: a peer that fetches many zones brings work without an end.  Small
  * requests one after the other do not come near that, and their answers wait REST_MAX at most when somebody else brings such work */
-#define REST_MAX (20 * CTL_MSEC)
+#define REST_MAX (40 * CTL_MSEC)
 static void rest(ctrl_serve_t *s) {
     struct timespec t;
     if (!s->rest_times || clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return;
@@ -639,7 +656,7 @@ static void rest(ctrl_serve_t *s) {
 
 void serve_turn(ctrl_serve_t *s) {
     struct kevent ev[32];
-    bool udp = false;
+    bool udp = false, ups = false;
 #ifdef KARIDNS_CTRL_TEST
     hooks_read(s->dir);
     if (H.forbidden) hook_forbidden(s);
@@ -659,6 +676,7 @@ void serve_turn(ctrl_serve_t *s) {
     }
     if (s->paused && ctl_gov_may_read(&s->r->budget, now.mono)) udp_pause(s, false);
     sooner(&next, repl_go_on(s, now));
+    sooner(&next, subs_go_on(s, now));
     if (kcw_go_on(s, now.mono)) next = now.mono;
     if (s->over) return;
     if (s->kcw_until) sooner(&next, s->kcw_until);
@@ -689,14 +707,17 @@ void serve_turn(ctrl_serve_t *s) {
         else if (ev[i].filter == EVFILT_WRITE && ev[i].ident == CTL_FD_RECORDS) records_go_on(s);
         else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCW_IN) kcw_read(s);
         else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCR_IN) ctrl_repl_read(s->repl);
+        else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCA_IN) ctrl_subs_read(s->subs);
     }
     for (int i = 0; i < n && !s->over; i++) {
         if (ev[i].filter != EVFILT_READ && ev[i].filter != EVFILT_WRITE) continue;
         if (ev[i].ident == CTL_FD_ADMIN) admin_accept(s);
         else if (ev[i].ident >= CTL_FD_UDP && ev[i].ident < CTL_FD_UDP + s->nsock) udp = true;
-        else if (ev[i].ident >= CTL_FD_UDP + s->nsock) admin_event(s, &ev[i]);
+        else if (ev[i].ident == CTL_FD_UPS) ups = true;
+        else if (ev[i].ident >= CTL_FD_UDP + s->nsock && !ctrl_subs_dgram(s->subs, (int)ev[i].ident, serve_now())) admin_event(s, &ev[i]);
     }
     if (udp && !s->over) udp_read(s);
+    if (ups && !s->over && !ctrl_subs_sockets(s->subs, serve_now())) serve_end(s, CTL_EXIT_PARTNER);      /* (the last one: it closes descriptors that an event above can name) */
 }
 
 /* === the start (the steps of 14.3) =============================================================================================================================================== */
@@ -845,6 +866,11 @@ static int state_load(ctrl_serve_t *s) {
         ctrl_log(LOG_ERR, "(ctrl.state) the directory spool in %s cannot be used: %s", s->state_dir, strerror(errno));
         return CTL_EXIT_STATE;
     }
+    s->subs = ctrl_subs_open(s->c, s->dir, CTL_FD_KCA_IN, CTL_FD_KCA_OUT, CTL_FD_UPS, sock_watch, s);
+    if (!s->subs) {
+        ctrl_log(LOG_ERR, "the protocol cannot be started");
+        return 1;
+    }
     rc = ctl_resp_new(&s->r, s->c, &cb, s->name, k.seed, k.have_next ? k.next : NULL, CTL_RATE_MIN, step, now);
     OPENSSL_cleanse(&k, sizeof(k));
     if (rc != CTL_OK) {
@@ -921,6 +947,8 @@ static int events_start(ctrl_serve_t *s) {
     watch(s, CTL_FD_ADMIN, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_KCR_IN, EVFILT_READ, EV_ADD);
+    watch(s, CTL_FD_KCA_IN, EVFILT_READ, EV_ADD);
+    watch(s, CTL_FD_UPS, EVFILT_READ, EV_ADD);
     for (unsigned i = 0; i < s->nsock; i++) watch(s, CTL_FD_UDP + i, EVFILT_READ, EV_ADD);
     return s->over ? s->status : 0;
 }
@@ -951,6 +979,7 @@ int serve_main(ctrl_serve_t *s) {
     ctrl_kcw_free(&s->kcw);
     ctl_resp_free(s->r);                         /* the keys are wiped */
     ctrl_repl_free(s->repl);
+    ctrl_subs_free(s->subs);
     ctl_crypto_free(s->c);
     s->r = NULL;
     s->c = NULL;

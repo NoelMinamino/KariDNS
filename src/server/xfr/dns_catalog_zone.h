@@ -17,7 +17,8 @@ void catalog_process_membership_of(zone_db_entry_t *catalog_entry, zone_version_
 int catalog_image_check(const zone_image_t *img, const char *catalog_domain, char *why, size_t whylen, uint32_t *members);
 
 /* D17-1: a zone of the database wins over a catalog member of its name.  g_catalog_skipped: not 0: a member was not made (or was taken out) because of it; a database zone that leaves then
- * sets g_catalog_recheck, and the control thread's tick processes the catalogs again, so that the member is made.  A reconfiguration that changes "database none;" of a view sets it too. */
+ * sets g_catalog_recheck, and the control thread's tick processes the catalogs again, so that the member is made.  A reconfiguration that changes "database none;" of a view sets it too.
+ * 0.8 B3: the same for a zone of another server's feed, which keeps its name against a member (between the two the first one has it). */
 extern _Atomic uint64_t g_catalog_skipped;
 extern _Atomic bool g_catalog_recheck;
 bool catalog_member_blocked(const char *catalog, const char *view, const char *name, bool locked);   /* (locked: the caller holds g_zone_db_rebuild_lock) */

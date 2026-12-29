@@ -1502,9 +1502,11 @@ int zone_install_builder(zone_db_entry_t *entry, zone_arena_t *builder, const ch
   if (zone_limits_gate(entry, builder, what) != 0) return -1;
 
   /* S5 B-1: 応答を作る側が読むイメージ。公開の直前に 1 回だけ作る。作れなければ索引を作れなかったときと同じく捨てる */
-  builder->image = zone_image_freeze(builder, entry->domain);
+  char refused[400];
+  builder->image = zone_image_freeze_why(builder, entry->domain, refused, sizeof(refused));
   if (!builder->image) {
-    syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after %s for '%s'", what, entry->domain);
+    if (refused[0]) syslog(LOG_ERR, "[Zone] (zone.load.parse) zone '%s' not installed after %s: %s", entry->domain, what, refused);
+    else syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after %s for '%s'", what, entry->domain);
     return -1;
   }
   zone_arena_free_builder(builder);

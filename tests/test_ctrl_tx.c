@@ -79,6 +79,10 @@ static int f_kqueue(void) { errno = EMFILE; return called("kqueue") == 0 ? kqueu
 #define sendto f_sendto
 #define kqueue f_kqueue
 #include "../src/ctrld/ctrl_tx.c"
+
+#define TEXT_(x) #x
+#define TEXT(x) TEXT_(x)
+#define LINK TEXT(CTL_LINK_VERSION)
 #undef chdir
 #undef chroot
 #undef setgroups
@@ -155,7 +159,7 @@ static void start_with(child_t *c, char *const argv[]) {
 static void start(child_t *c) {
     static char pid[20];
     snprintf(pid, sizeof(pid), "%d", (int)getpid());
-    char *const argv[] = { "karidns-ctrl-tx", "--link", "3", "--socks", "46", "--uid", "7001", "--gid", "7002", "--manager-pid", pid, NULL };
+    char *const argv[] = { "karidns-ctrl-tx", "--link", LINK, "--socks", "46", "--uid", "7001", "--gid", "7002", "--manager-pid", pid, NULL };
     start_with(c, argv);
 }
 
@@ -226,12 +230,12 @@ static int finish(child_t *c) {
 static void arguments(void) {
     static const struct { const char *a[12]; int rc; } T[] = {
         { { "x" }, CTL_EXIT_USAGE }, { { "x", "--socks", "4" }, CTL_EXIT_USAGE }, { { "x", "--link", "zero" }, CTL_EXIT_USAGE }, { { "x", "--link", "2", "--what", "1" }, CTL_EXIT_LINK },
-        { { "x", "--link", "3" }, CTL_EXIT_USAGE }, { { "x", "--link", "3", "--socks", "4", "--uid", "1", "--gid", "1" }, CTL_EXIT_USAGE },
-        { { "x", "--link", "3", "--socks", "4", "--uid", "0", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "x", "--link", "3", "--socks", "4", "--uid", "1", "--gid", "0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "x", "--link", "3", "--socks", "5", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "x", "--link", "3", "--socks", "444466664", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "x", "--link", "3", "--socks", "", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "x", "--link", "3", "--socks", "4", "--uid", "1x", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "x", "--link", "3", "--socks", "4", "--uid", "1", "--gid", "1", "--manager-pid", "99999999999" }, CTL_EXIT_USAGE }, { { "x", "--link", "3", "--other", "4" }, CTL_EXIT_USAGE },
-        { { "x", "--link", "3", "--socks", "46664444", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, 0 },
+        { { "x", "--link", LINK }, CTL_EXIT_USAGE }, { { "x", "--link", LINK, "--socks", "4", "--uid", "1", "--gid", "1" }, CTL_EXIT_USAGE },
+        { { "x", "--link", LINK, "--socks", "4", "--uid", "0", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "x", "--link", LINK, "--socks", "4", "--uid", "1", "--gid", "0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "x", "--link", LINK, "--socks", "5", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "x", "--link", LINK, "--socks", "444466664", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "x", "--link", LINK, "--socks", "", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "x", "--link", LINK, "--socks", "4", "--uid", "1x", "--gid", "1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "x", "--link", LINK, "--socks", "4", "--uid", "1", "--gid", "1", "--manager-pid", "99999999999" }, CTL_EXIT_USAGE }, { { "x", "--link", LINK, "--other", "4" }, CTL_EXIT_USAGE },
+        { { "x", "--link", LINK, "--socks", "46664444", "--uid", "1", "--gid", "1", "--manager-pid", "5" }, 0 },
     };
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
         tx_args_t a;
@@ -240,7 +244,7 @@ static void arguments(void) {
         CHECK(parse_args(n, (char **)(uintptr_t)T[i].a, &a) == T[i].rc);
         if (T[i].rc == 0) CHECK(a.nsock == 8 && a.family[0] == 4 && a.family[1] == 6 && a.family[7] == 4 && a.uid == 1 && a.gid == 1 && a.manager == 5);
     }
-    char *odd[] = { "x", "--link", "3", "--socks", "4", "--uid", "1", "--gid", "1", "--manager-pid", "5", "--uid", NULL };
+    char *odd[] = { "x", "--link", LINK, "--socks", "4", "--uid", "1", "--gid", "1", "--manager-pid", "5", "--uid", NULL };
     tx_args_t a;
     CHECK(parse_args(12, odd, &a) == CTL_EXIT_USAGE);
     child_t c;
@@ -284,7 +288,7 @@ static void no_way_back(void) {
     }
     /* a manager that is not its parent */
     fresh();
-    char *const argv[] = { "karidns-ctrl-tx", "--link", "3", "--socks", "46", "--uid", "7001", "--gid", "7002", "--manager-pid", "1", NULL };
+    char *const argv[] = { "karidns-ctrl-tx", "--link", LINK, "--socks", "46", "--uid", "7001", "--gid", "7002", "--manager-pid", "1", NULL };
     start_with(&c, argv);
     CHECK(finish(&c) == 1);
 }

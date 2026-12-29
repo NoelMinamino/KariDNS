@@ -9,7 +9,7 @@
  * its answer.  What an operation does is not known here: it is a callback (ctrl_wire_exec_fn).
  *
  * Every descriptor comes from the manager (dns_ctrl_sup.c) over a socket pair that was made before the forks: four pipe ends for every start of karidns-ctrl, whose rights are looked
- * at and limited as soon as they are there.  Two of them are for this file; the other two go to the thread of the feeds at once (feed).  All of it runs on the control thread.
+ * at and limited as soon as they are there.  Two of them are for this file; the others go to the threads of the feeds at once (feed, sub).  All of it runs on the control thread.
  */
 
 #include <stdbool.h>
@@ -51,6 +51,7 @@ typedef struct {
   ctrl_wire_exec_fn exec;
   void *arg;
   void (*feed)(int in, int out);           /* takes the pipes of the zones; NULL: they are closed */
+  void (*sub)(int in, int out);            /* ... of the zones that come from other servers */
   int kq, hand;                            /* hand: from the manager, ctrl_link_msg_t; -1: no remote-control */
   int in, out;                             /* the pipes; -1: no connection */
   uint32_t link;                           /* its number here: 1, 2, 3 ... */

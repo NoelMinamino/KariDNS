@@ -37,7 +37,7 @@
 
 /* NOTIFY is not sent per UPDATE: the zone is marked (zone_notify_request()) and the control thread, woken here, sends one NOTIFY round for all
  * the marks at its next tick (one-second tick), so several UPDATEs inside a tick give one NOTIFY (BIND waits a little before it notifies, too). */
-static void notify_wake(void) {
+void notify_wake(void) {
   int kq = atomic_load_explicit(&g_control_kq, memory_order_acquire);
   if (kq != -1) {
     struct kevent ev;
@@ -49,6 +49,10 @@ static void notify_wake(void) {
 void notify_request_send(zone_db_entry_t *entry) {
   zone_notify_request(entry);
   notify_wake();
+}
+void notify_request_soon(zone_db_entry_t *entry) {
+  atomic_store_explicit(&entry->notify_now, true, memory_order_release);
+  atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
 }
 /* The same for a zone of the database that a new version was installed in, on the threads that do that (never on a worker: a lock is taken): the request goes into the table of the NOTIFYs that wait, where the
  * control thread finds it without a walk of every zone in memory (thousands of changes a second made it walk without end).  No place there: a mark, as above */

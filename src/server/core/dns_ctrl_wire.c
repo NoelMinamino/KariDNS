@@ -264,8 +264,8 @@ static bool fds_ok(const int fd[CTRL_LINK_FDS]) {
   cap_rights_t want[CTRL_LINK_FDS], have;
   cap_rights_init(&want[CTRL_LINK_IN], CAP_READ, CAP_EVENT);
   cap_rights_init(&want[CTRL_LINK_OUT], CAP_WRITE, CAP_EVENT);
-  want[CTRL_LINK_FEED_IN] = want[CTRL_LINK_IN];
-  want[CTRL_LINK_FEED_OUT] = want[CTRL_LINK_OUT];
+  want[CTRL_LINK_FEED_IN] = want[CTRL_LINK_SUB_IN] = want[CTRL_LINK_IN];
+  want[CTRL_LINK_FEED_OUT] = want[CTRL_LINK_SUB_OUT] = want[CTRL_LINK_OUT];
   for (int i = 0; i < CTRL_LINK_FDS; i++) {
     if (cap_rights_get(fd[i], &have) != 0) {
       if (errno == ENOSYS) continue;       /* (a kernel without Capsicum) */
@@ -274,6 +274,15 @@ static bool fds_ok(const int fd[CTRL_LINK_FDS]) {
     if (!cap_rights_contains(&have, &want[i]) || !cap_rights_contains(&want[i], &have) || cap_rights_limit(fd[i], &want[i]) != 0) return false;
   }
   return true;
+}
+
+static void pipes_give(void (*to)(int, int), int in, int out) {
+  if (to) {
+    to(in, out);
+    return;
+  }
+  close(in);
+  close(out);
 }
 
 static void lost(const char *why) {
@@ -302,12 +311,8 @@ static bool take_over(ctrl_wire_t *w) {
   w->start = m.start;
   w->in = fd[CTRL_LINK_IN];
   w->out = fd[CTRL_LINK_OUT];
-  if (w->feed) {
-    w->feed(fd[CTRL_LINK_FEED_IN], fd[CTRL_LINK_FEED_OUT]);
-  } else {
-    close(fd[CTRL_LINK_FEED_IN]);
-    close(fd[CTRL_LINK_FEED_OUT]);
-  }
+  pipes_give(w->feed, fd[CTRL_LINK_FEED_IN], fd[CTRL_LINK_FEED_OUT]);
+  pipes_give(w->sub, fd[CTRL_LINK_SUB_IN], fd[CTRL_LINK_SUB_OUT]);
   if (++w->link == 0) w->link = 1;
   reading(w, true);
   queued(w, ctl_kcw_put_hello(tail(w, CTL_KCW_HELLO_LEN), w->ceiling));

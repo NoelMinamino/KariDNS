@@ -103,7 +103,7 @@ my @m = (
     ['proxy', 'handshakes: the share is not looked at', $P, 'i < HANDSHAKES && p->nshake > 0 && may; i++', 'i < HANDSHAKES && p->nshake > 0; i++'],
     ['proxy', 'handshakes: a step costs nothing', $P, '    tls_share_spend(&p->share, us);', ''],
     ['proxy', 'handshakes: a step is not counted for its source', $P, '    tls_source_spend(&p->sources, k->source, us);', ''],
-    ['proxy', 'handshakes: the oldest is next', $P, '    client_t *const k = shake_next(p, now);', '    client_t *const k = p->shake;'],
+    ['proxy', 'handshakes: the oldest is next', $P, '    client_t *const k = shake_next(p, now);', '    client_t *const k = ((void)shake_next(p, now), TAILQ_FIRST(&p->shake));'],
     ['proxy', 'handshakes: nobody has begun', $P, '    if (wrote) k->begun = true;', ''],
     ['proxy', 'handshakes: awake while they wait', $P, '(p->nshake > 0 && tls_share_may(&p->share)) ||', 'p->nshake > 0 ||'],
     ['proxy', 'handshakes: asleep when their time has come', $P, '        if (ms < 0 || w < ms) ms = w;', '        (void)w;'],

@@ -711,6 +711,37 @@ int ctl_bulk_get(ctl_bulk_t *b, ctl_crypto_t *c, ctl_conn_t *conn, uint64_t mono
     return r;
 }
 
+void ctl_bulk_kept_free(ctl_bulk_kept_t *k) {
+    ctl_hasher_final(k->h_object, NULL);
+    ctl_hasher_final(k->h_root, NULL);
+    memset(k, 0, sizeof(*k));
+}
+
+void ctl_bulk_keep(ctl_bulk_t *b, ctl_bulk_kept_t *k) {
+    memset(k, 0, sizeof(*k));
+    if (b->hashed == 0 || !b->h_object || !b->h_root) return;            /* (without the hashes: the object was whole, or wrong) */
+    *k = (ctl_bulk_kept_t){ .d = b->d, .have = b->hashed, .h_object = b->h_object, .h_root = b->h_root };
+    b->h_object = b->h_root = NULL;
+}
+
+int ctl_bulk_get_on(ctl_bulk_t *b, ctl_crypto_t *c, ctl_conn_t *conn, uint64_t mono, const ctl_bulk_desc_t *want, ctl_bulk_kept_t *k, uint64_t total_max, const ctl_bulk_io_t *io) {
+    ctl_bulk_desc_t w = *want;
+    w.start_chunk = k->have;
+    const int r = ctl_bulk_get(b, c, conn, mono, &w, k->have ? &k->d : NULL, total_max, io);
+    if (r != CTL_OK) {
+        ctl_bulk_free(b);
+        return r;
+    }
+    if (!k->have) return CTL_OK;
+    ctl_hasher_final(b->h_object, NULL);
+    ctl_hasher_final(b->h_root, NULL);
+    b->h_object = k->h_object;
+    b->h_root = k->h_root;
+    b->hashed = k->have;
+    memset(k, 0, sizeof(*k));
+    return CTL_OK;
+}
+
 int ctl_bulk_take(ctl_bulk_t *b, ctl_crypto_t *c, ctl_conn_t *conn, ctl_stream_t *s, uint64_t mono, const ctl_bulk_desc_t *d, uint64_t total_max, const ctl_bulk_io_t *io) {
     uint8_t m[CTL_BULK_MSG_HDR + 16];
     setup(b, c, conn, false, d, io);

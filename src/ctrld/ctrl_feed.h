@@ -115,6 +115,9 @@ void feed_redo(ctrl_feed_t *f);
 int feed_find(ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e);
 /* the octets of the bucket with this id, as long; NULL: there is none (*rc: 0), or as with feed_find() */
 const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc);
+/* the same in two steps: its number, -1: there is none (f->bucket[number].len says how long it is, without reading it); and its octets */
+int feed_bucket_no(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]);
+const uint8_t *feed_bucket_at(ctrl_feed_t *f, unsigned no, int *rc);
 /* The changes from the manifest `from` to a later one, *to, as many as fit cap.  false: they are not known any more, or `from` is older than what this peer may see */
 bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
 /* A change, as KRM1 has an entry: name, state, and unless it is gone or unavailable serial (4), size (8), id (48).  Its octets; e->state can be FEED_GONE */

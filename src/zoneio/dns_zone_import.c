@@ -1122,7 +1122,9 @@ static bool zi_record_change(zi_t *z, const char *zone, int64_t did, const char 
         }
         for (size_t i = 0; full && i < *nchg; i++) {
             const zi_change_t *c = &(*chg)[i];
-            if (zi_soa_serial_only(c)) continue;
+            /* an RRset of disabled rows only that the change takes out: no records before (a disabled row is not served) and none after, and the table refuses
+             * such a row.  The version is written all the same: rows of the zone were changed. */
+            if (zi_soa_serial_only(c) || (!c->before && !c->after)) continue;
             if (d->w_insert_version_rrset(z->conn, vid, c->owner, c->type, c->before, c->after) != 0) {
                 *status = zi_dbfail(z, "writing the RRsets of the version of the zone");
                 goto out;

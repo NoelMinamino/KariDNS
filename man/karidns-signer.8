@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -789,7 +789,8 @@ measurements.
 .IP \(bu 2
 \fBA zone that changes faster than the server can read it\fR stays at its old,
 rightly signed version until the changes come more slowly (\fBkaridns(8)\fR,
-"The signer's zones"); a key rollover waits as long.
+"The signer's zones"); a key rollover waits as long. After an hour the server
+logs the WARNING \fBdb.signer.stuck\fR, every hour.
 .IP \(bu 2
 \fBA stopped or failing signer\fR keeps changes from being served. \fBkarictl
 dbstatus\fR shows \fBwaiting for the signer: N zone(s): ...\fR; a count that

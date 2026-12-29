@@ -26,10 +26,12 @@
 #define CTRL_SETTLE_MS 1000                /* of a changed rate: the program that must not be the tighter one gets it first (14.2) */
 #define CTRL_AS_MAX (512ull << 20)
 #define CTRL_TX_AS_MAX (128ull << 20)
+#define CTRL_UP_LOOK_MS 10000              /* does this host send to the upstreams from another address now? */
 #define SERVE 0
 #define TX 1
 
 #define CTRL_LINK_ROOM (8 * (int)sizeof(ctrl_link_msg_t) + 4096)
+#define CTRL_UPS_ROOM (64 * 1024)
 
 int g_ctrl_reload_fd = -1, g_ctrl_link_fd = -1;
 
@@ -37,6 +39,8 @@ _Static_assert((int)CTRL_CEIL_READ == (int)CTL_R_READ && (int)CTRL_CEIL_RELOAD =
                (int)CTRL_CEIL_NOTIFY == (int)CTL_R_NOTIFY && (int)CTRL_CEIL_RETRANSFER == (int)CTL_R_RETRANSFER && (int)CTRL_CEIL_ROLLBACK == (int)CTL_R_ROLLBACK &&
                (int)CTRL_CEIL_BULK_GET == (int)CTL_R_BULK_GET && CTL_R_ALL == 2 * CTL_R_BULK_GET - 1, "one set of bits");
 _Static_assert(KARIDNS_CTRL_LISTEN_MAX == CTL_TX_SOCKS && KARIDNS_CTRL_ALLOW_MAX == CTL_ALLOW_MAX, "the limits of the configuration are those of the protocol");
+
+_Static_assert(KARIDNS_REPLICATES_MAX == CTL_KCA_SUBS && KARIDNS_UPSTREAMS_MAX == CTL_KCA_UPSTREAMS && CTRL_UPS_MAX + KARIDNS_CTRL_LISTEN_MAX < 64, "the limits of the configuration are those of the protocol, and karidns-ctrl has descriptors for them");
 
 static void close_fd(int *fd) {
   if (*fd >= 0) close(*fd);
@@ -105,7 +109,9 @@ static void feed_between(ctrl_feed_t *f, const ctl_set_t *t) {
   f->at = 0;
 }
 
-/* The Backend has taken a new configuration: read the same file, and take the three values that need no restart.  Nothing comes from the Backend */
+static void ups_take(ctrl_sup_t *s, const server_config_t *cfg);
+
+/* The Backend has taken a new configuration: read the same file, and take the values that need no restart.  Nothing comes from the Backend */
 static void reload(ctrl_sup_t *s) {
   char now[sizeof(s->fixed)], users[sizeof(s->users)];
   ctl_set_t t;
@@ -117,6 +123,7 @@ static void reload(ctrl_sup_t *s) {
     fixed_text(c, now, sizeof(now));
     users_text(c, users, sizeof(users));
     if (strcmp(now, s->fixed) != 0 || (!s->no_users && strcmp(users, s->users) != 0)) syslog(LOG_NOTICE, "[CTRL] listen-on, a user or a path of remote-control has changed: it takes effect after a restart of the server");
+    ups_take(s, c);
     set_from(&t, &c->remote);
     if (memcmp(&t, &s->set, sizeof(t)) != 0) {
       const int first = t.rate >= s->set.rate ? TX : SERVE;      /* the helper's ceiling must never be the tighter one */
@@ -138,37 +145,143 @@ static void reload(ctrl_sup_t *s) {
 
 /* ---- the sockets ---- */
 
-/* again: the address is, or was, bound to a socket of ours that has been tampered with: SO_REUSEPORT lets the new one in beside it (14.2).  -1: errno */
-static int udp_open(const listen_addr_t *la, bool again) {
-  struct sockaddr_storage ss;
-  const int one = 1, buf = CTRL_UDP_BUF;
-  socklen_t sl;
-  memset(&ss, 0, sizeof(ss));
+static socklen_t addr_fill(struct sockaddr_storage *ss, const listen_addr_t *la) {
+  memset(ss, 0, sizeof(*ss));
   if (la->family == AF_INET) {
-    struct sockaddr_in *const a = (struct sockaddr_in *)(void *)&ss;
+    struct sockaddr_in *const a = (struct sockaddr_in *)(void *)ss;
     a->sin_family = AF_INET;
     a->sin_port = htons(la->port);
     memcpy(&a->sin_addr, la->addr, 4);
-    sl = sizeof(*a);
-  } else {
-    struct sockaddr_in6 *const a = (struct sockaddr_in6 *)(void *)&ss;
-    a->sin6_family = AF_INET6;
-    a->sin6_port = htons(la->port);
-    memcpy(&a->sin6_addr, la->addr, 16);
-    sl = sizeof(*a);
+    return sizeof(*a);
   }
-  const int fd = socket(la->family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  struct sockaddr_in6 *const a = (struct sockaddr_in6 *)(void *)ss;
+  a->sin6_family = AF_INET6;
+  a->sin6_port = htons(la->port);
+  memcpy(&a->sin6_addr, la->addr, 16);
+  return sizeof(*a);
+}
+
+/* A UDP socket with what the protocol needs, bound to nothing yet.  -1: errno */
+static int udp_socket(int family) {
+  const int one = 1, buf = CTRL_UDP_BUF;
+  const int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
   (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
   bool ok = true;
-  if (la->family == AF_INET) ok = setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &one, sizeof(one)) == 0;
+  if (family == AF_INET) ok = setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &one, sizeof(one)) == 0;
   else ok = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0 && setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &one, sizeof(one)) == 0;
-  if (ok && again) ok = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) == 0;
-  if (ok && bind(fd, (struct sockaddr *)&ss, sl) == 0) return fd;
+  if (ok) return fd;
   const int e = errno;
   close(fd);
   errno = e;
   return -1;
+}
+
+/* again: the address is, or was, bound to a socket of ours that has been tampered with: SO_REUSEPORT lets the new one in beside it (14.2).  -1: errno */
+static int udp_open(const listen_addr_t *la, bool again) {
+  struct sockaddr_storage ss;
+  const int one = 1;
+  const socklen_t sl = addr_fill(&ss, la);
+  const int fd = udp_socket(la->family);
+  if (fd < 0) return -1;
+  if ((!again || setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) == 0) && bind(fd, (struct sockaddr *)&ss, sl) == 0) return fd;
+  const int e = errno;
+  close(fd);
+  errno = e;
+  return -1;
+}
+
+/* ---- the sockets to the upstreams of replicate ---- */
+
+/* Connected to its address, from: the address of this host.  -1: there is no way to it now */
+static int up_open(const listen_addr_t *to, uint8_t from[16]) {
+  struct sockaddr_storage ss;
+  socklen_t l = addr_fill(&ss, to);
+  const int fd = udp_socket(to->family);
+  memset(from, 0, 16);
+  if (fd < 0) return -1;
+  bool ok = connect(fd, (struct sockaddr *)&ss, l) == 0;
+  l = sizeof(ss);
+  ok = ok && getsockname(fd, (struct sockaddr *)&ss, &l) == 0;
+  if (ok) {
+    if (to->family == AF_INET) memcpy(from, &((const struct sockaddr_in *)(const void *)&ss)->sin_addr, 4);
+    else memcpy(from, &((const struct sockaddr_in6 *)(const void *)&ss)->sin6_addr, 16);
+    return fd;
+  }
+  close(fd);
+  return -1;
+}
+
+static void up_drop(ctrl_sup_t *s, int i) {
+  close_fd(&s->up[i].fd);
+  s->up[i] = s->up[--s->nup];
+}
+
+/* The addresses that the configuration names now */
+static void ups_take(ctrl_sup_t *s, const server_config_t *cfg) {
+  bool named[CTRL_UPS_MAX] = { false };
+  for (const view_config_t *v = cfg->views; v; v = v->next)
+    for (const replicate_t *r = v->replicates; r; r = r->next)
+      for (int k = 0; k < r->nup; k++) {
+        const listen_addr_t *const a = &r->up[k].addr;
+        int i = 0;
+        while (i < s->nup && !(s->up[i].to.family == a->family && s->up[i].to.port == a->port && memcmp(s->up[i].to.addr, a->addr, 16) == 0)) i++;
+        if (i == CTRL_UPS_MAX) continue;   /* (two reloads that change all of them, and karidns-ctrl has not looked in between: this one comes with the next reload or start) */
+        if (i == s->nup) s->up[s->nup++] = (ctrl_up_t){ .to = *a, .fd = -1, .gone = true };
+        named[i] = true;
+      }
+  for (int i = 0; i < s->nup; i++) {       /* (nothing is said of one that stays) */
+    if (s->up[i].gone == named[i]) s->up[i].due = true;
+    s->up[i].gone = !named[i];
+  }
+  s->up_look_ms = 0;
+}
+
+/* Is there a way to each of them, and from the same address as before?  A connected socket keeps the address that it began with, also when the host has lost it */
+static void ups_look(ctrl_sup_t *s) {
+  uint8_t from[16];
+  if (dns_mono_ms() < s->up_look_ms) return;
+  s->up_look_ms = dns_mono_ms() + CTRL_UP_LOOK_MS;
+  for (int i = 0; i < s->nup; i++) {
+    ctrl_up_t *const u = &s->up[i];
+    int fd = u->gone ? -1 : up_open(&u->to, from);
+    if (fd >= 0 && (u->fd < 0 || memcmp(from, u->from, 16) != 0)) {
+      close_fd(&u->fd);
+      u->fd = fd;
+      fd = -1;
+      memcpy(u->from, from, 16);
+      u->due = true;
+    }
+    close_fd(&fd);
+  }
+}
+
+/* What karidns-ctrl has to hear: a socket with the rights to send and receive, and no other, or that there is none for this address any more.  false: not now */
+static bool up_say(ctrl_sup_t *s, const ctrl_up_t *u) {
+  ctl_upmsg_t m = { .gone = u->gone, .to = { .family = u->to.family == AF_INET ? 4 : 6, .port = u->to.port } };
+  uint8_t b[CTL_UPMSG_LEN];
+  cap_rights_t r;
+  memcpy(m.to.addr, u->to.addr, 16);
+  ctl_upmsg_put(b, &m);
+  if (u->gone) return child_send_fds(s->up_fd, b, sizeof(b), NULL, 0);
+  int fd = fcntl(u->fd, F_DUPFD_CLOEXEC, 0);
+  cap_rights_init(&r, CAP_RECV, CAP_SEND, CAP_EVENT);
+  const bool ok = fd >= 0 && limit_fd_rights(fd, &r, "socket to an upstream") && child_send_fds(s->up_fd, b, sizeof(b), &fd, 1);
+  close_fd(&fd);
+  return ok;
+}
+
+static void ups_go_on(ctrl_sup_t *s) {
+  ups_look(s);
+  for (int i = 0; i < s->nup;) {
+    ctrl_up_t *const u = &s->up[i];
+    if (s->up_fd >= 0 && u->due && (u->gone || u->fd >= 0)) {
+      if (!up_say(s, u)) return;           /* (the next turn) */
+      u->due = false;
+    }
+    if (u->gone && (!u->due || s->up_fd < 0)) up_drop(s, i);
+    else i++;
+  }
 }
 
 /* Is it bound to its address and connected to nobody?  The helper has the right to change both, and the state belongs to the socket: it stays when the process is gone */
@@ -344,6 +457,7 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
   server_name(s->name);
   s->nsock = cfg->remote.listen_count;
   for (int i = 0; i < s->nsock; i++) s->addr[i] = cfg->remote.listen[i];
+  ups_take(s, cfg);
   g->enabled = true;
   if (env->restarted) return true;         /* (a server that was there and crashed comes up in any case; what is wrong is said by the start of the pair) */
   if (!child_group_check(g, err, errlen)) return false;
@@ -415,10 +529,14 @@ static void start_close(ctrl_sup_t *s) {
     close_fd(&s->start.answer[i]);
     close_fd(&s->start.want[i]);
     close_fd(&s->start.zones[i]);
+    close_fd(&s->start.got[i]);
+    close_fd(&s->start.need[i]);
+    close_fd(&s->start.ups[i]);
   }
 }
 
 static void feeds_close(ctrl_sup_t *s) {
+  close_fd(&s->up_fd);
   for (int i = 0; i < 2; i++) {
     close_fd(&s->feed[i].fd);
     s->feed[i].len = s->feed[i].at = 0;
@@ -430,6 +548,7 @@ static void feeds_close(ctrl_sup_t *s) {
 static void h_close_in_child(child_group_t *g, child_role_t role) {
   ctrl_sup_t *const s = g->ctx;
   for (int i = 0; i < KARIDNS_CTRL_LISTEN_MAX; i++) close_fd(&s->udp[i]);
+  for (int i = 0; i < s->nup; i++) close_fd(&s->up[i].fd);
   close_fd(&s->admin_fd);
   close_fd(&s->req_fd);
   close_fd(&s->link_fd);
@@ -443,7 +562,7 @@ static void h_close_in_child(child_group_t *g, child_role_t role) {
 /* The descriptors are those of CTL_FD_* and CTL_TXFD_* (ctl_txrec.h) */
 static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t errlen) {
   ctrl_sup_t *const s = g->ctx;
-  static cap_rights_t in, out, wr, adm, rx, tx;
+  static cap_rights_t in, out, wr, adm, rx, tx, ups;
   char families[KARIDNS_CTRL_LISTEN_MAX + 1] = "";
   if (s->not_root) {
     snprintf(err, errlen, "%s", k_not_root);
@@ -464,7 +583,8 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
     if (ok) s->start.set[i] = p[0], s->feed[i].fd = p[1];
   }
   ok = ok && pipe2(s->start.rec, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.flushed, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.ask, O_CLOEXEC | O_NONBLOCK) == 0 &&
-       pipe2(s->start.answer, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.want, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.zones, O_CLOEXEC | O_NONBLOCK) == 0;
+       pipe2(s->start.answer, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.want, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.zones, O_CLOEXEC | O_NONBLOCK) == 0 &&
+       pipe2(s->start.got, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.need, O_CLOEXEC | O_NONBLOCK) == 0 && child_dgram_pair(s->start.ups, CTRL_UPS_ROOM);
   if (!ok) {
     snprintf(err, errlen, "no descriptors: %s", strerror(errno));
     start_close(s);
@@ -476,12 +596,17 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
     s->feed[i].due_ms = 0;
     feed_go_on(s, &s->feed[i]);
   }
+  s->up_fd = s->start.ups[0];              /* ... and so are the sockets to the upstreams */
+  s->start.ups[0] = -1;
+  for (int i = 0; i < s->nup; i++) s->up[i].due = true;
+  ups_go_on(s);
   cap_rights_init(&in, CAP_READ, CAP_EVENT);
   cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
   cap_rights_init(&wr, CAP_WRITE);
   cap_rights_init(&adm, CAP_ACCEPT, CAP_EVENT, CAP_READ, CAP_WRITE, CAP_GETSOCKOPT);      /* (an accepted socket takes over those of the listener) */
   cap_rights_init(&rx, CAP_RECV, CAP_EVENT, CAP_GETPEERNAME, CAP_GETSOCKNAME);
   cap_rights_init(&tx, CAP_SEND, CAP_CONNECT, CAP_EVENT);
+  cap_rights_init(&ups, CAP_RECV, CAP_EVENT);
   child_start_t *const a = &st[SERVE], *const b = &st[TX];
   a->log_rights = b->log_rights = &wr;
   child_fd(a, s->start.set[SERVE], &in);
@@ -492,6 +617,9 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_fd(a, s->start.ask[1], &out);
   child_fd(a, s->start.zones[0], &in);
   child_fd(a, s->start.want[1], &out);
+  child_fd(a, s->start.need[0], &in);
+  child_fd(a, s->start.got[1], &out);
+  child_fd(a, s->start.ups[1], &ups);
   child_fd(b, s->start.set[TX], &in);
   child_fd(b, s->start.rec[0], &in);
   child_fd(b, s->start.flushed[1], &wr);
@@ -521,15 +649,16 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   return true;
 }
 
-/* The Backend gets its ends of the four pipes to karidns-ctrl, each with the rights that it needs */
+/* The Backend gets its ends of the six pipes to karidns-ctrl, each with the rights that it needs */
 static void link_hand(ctrl_sup_t *s) {
   const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, (uint32_t)s->g.starts };
-  int fds[CTRL_LINK_FDS], *const mine[CTRL_LINK_FDS] = { &s->start.ask[0], &s->start.answer[1], &s->start.want[0], &s->start.zones[1] };      /* (in the order of ctrl_link_fd_t) */
+  int fds[CTRL_LINK_FDS], *const mine[CTRL_LINK_FDS] = { &s->start.ask[0], &s->start.answer[1], &s->start.want[0], &s->start.zones[1], &s->start.got[0], &s->start.need[1] };      /* (in the order of ctrl_link_fd_t) */
   cap_rights_t in, out;
   cap_rights_init(&in, CAP_READ, CAP_EVENT);
   cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
   if (!limit_fd_rights(s->start.ask[0], &in, "remote control requests") || !limit_fd_rights(s->start.answer[1], &out, "remote control answers") ||
-      !limit_fd_rights(s->start.want[0], &in, "requests for zones") || !limit_fd_rights(s->start.zones[1], &out, "zones of the feeds")) {
+      !limit_fd_rights(s->start.want[0], &in, "requests for zones") || !limit_fd_rights(s->start.zones[1], &out, "zones of the feeds") ||
+      !limit_fd_rights(s->start.got[0], &in, "zones of other servers") || !limit_fd_rights(s->start.need[1], &out, "what is needed of them")) {
     child_group_kill(&s->g, "the pipes to the server cannot be limited");
     return;
   }
@@ -561,6 +690,7 @@ static void h_tick(child_group_t *g) {
   }
   if (child_reread_due(&s->reread)) reload(s);
   for (int i = 0; i < 2; i++) feed_go_on(s, &s->feed[i]);
+  ups_go_on(s);
 }
 
 static int h_wait_ms(const child_group_t *g) {
@@ -587,8 +717,11 @@ static const child_ops_t k_ops = {
 void ctrl_sup_setup(ctrl_sup_t *s) {
   memset(s, 0, sizeof(*s));
   for (int i = 0; i < KARIDNS_CTRL_LISTEN_MAX; i++) s->udp[i] = -1;
-  s->admin_fd = s->req_fd = s->link_fd = s->feed[0].fd = s->feed[1].fd = -1;
-  for (int i = 0; i < 2; i++) s->start.set[i] = s->start.rec[i] = s->start.flushed[i] = s->start.ask[i] = s->start.answer[i] = s->start.want[i] = s->start.zones[i] = -1;
+  s->admin_fd = s->req_fd = s->link_fd = s->up_fd = s->feed[0].fd = s->feed[1].fd = -1;
+  for (int i = 0; i < 2; i++) {
+    s->start.set[i] = s->start.rec[i] = s->start.flushed[i] = s->start.ask[i] = s->start.answer[i] = s->start.want[i] = s->start.zones[i] = -1;
+    s->start.got[i] = s->start.need[i] = s->start.ups[i] = -1;
+  }
   s->prog[SERVE] = (child_prog_t){
     .name = "karidns-ctrl",
     .log = { "[CTRL]", "karidns-ctrl", LOGC_GENERAL, LOG_CRIT },      /* (a revocation that is not durable, a second key for one code: somebody has to look at it now) */
