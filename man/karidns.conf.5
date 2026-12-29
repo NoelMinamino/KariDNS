@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2329,9 +2329,10 @@ feed needs about 100 MB of it. A zone that has more than 512 MiB when it is
 packed cannot be fetched; it is marked as unavailable, and the log says so.
 .IP \(bu 2
 \fBThe queries come first.\fR Both programs rest after every 2 ms of work for
-the feeds, with one CPU eight times as long, with two four times, so a peer that
-fetches everything does not slow the answers down. On such a server a full fetch
-takes longer for it: 10,000 zones took 22 s instead of 5 s on a slow CPU.
+the feeds, with one CPU sixteen times as long, with two eight times, so together
+they take a ninth of a single CPU. On such a server a full fetch takes longer:
+with one slow CPU that has 80 % of the queries that it can answer, 10,000 zones
+took a minute, and 0.2 % to 1.6 % of the queries were lost during such fetches.
 .IP \(bu 2
 \fBZones of a database\fR come from the zone store and stay out of memory. With
 \fBstore none\fR each one that is not in memory is read from the database, in

@@ -642,7 +642,7 @@ static void sooner(uint64_t *t, uint64_t v) { if (v < *t) *t = v; }
 
 /* The CPU belongs to the queries.  After 2 ms of work it leaves it for some time, as long as it has not waited for events anyway: a peer that fetches many zones brings work without an end.  Small
  * requests one after the other do not come near that, and their answers wait REST_MAX at most when somebody else brings such work */
-#define REST_MAX (20 * CTL_MSEC)
+#define REST_MAX (40 * CTL_MSEC)
 static void rest(ctrl_serve_t *s) {
     struct timespec t;
     if (!s->rest_times || clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return;
