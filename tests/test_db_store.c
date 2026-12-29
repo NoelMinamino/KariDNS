@@ -13119,10 +13119,15 @@ static void rl_race(void) {
             if (!in) kc_send_pri(kc_open("rl.test."), s, v);             /* (it is asked for again, as after an attach that read the record before the change and the image after it) */
         }
         CHECK_MSG(in, "version %u: %s", v, kc_recstr("rl.test."));
-        for (int w = 0; w < 400 && !atomic_load(&g_rf_any); w++) kc_poll(5);
+        /* as the thread of the feeds does it: it looks after each notice, and not without one.  A notice can come before the registry has the new key; then another one follows */
+        uint64_t seen = was;
+        for (int w = 0; w < 400 && seen == was; w++) {
+            if (atomic_exchange(&g_rf_any, 0)) seen = rl_key();
+            else kc_poll(5);
+        }
         const uint64_t is = rl_key();
         CHECK_MSG(was && is && is != was, "version %u: the feeds see no other one (%llx, %llx)", v, (unsigned long long)was, (unsigned long long)is);
-        missed += atomic_load(&g_rf_any) == 0;
+        missed += seen != is;
     }
     atomic_store(&l.stop, true);
     pthread_join(l.th, NULL);
