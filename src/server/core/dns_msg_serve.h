@@ -491,19 +491,20 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     zref_t pel;
     bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
     bool nf_off = false;                  /* 0.7: as udp_one() */
+    const uint16_t route_type = ((msg[2] >> 3) & 0x0F) == 0 ? dns_route_type(msg, msg_len, qtype) : 0;
   relookup_tcp:
     zref_clear(&pel);
     {
       const bool nf = park_on && st->park_deadline_ms == 0 && !nf_off;      /* (0.7: as udp_one(): the first lookup never waits for a page of the store's tables) */
       if (nf) (void)store_reader_nofault(true);
-      route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((msg[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+      route.entry = route.view ? find_zone_for_query_zref(route.view, qname, route_type, &pel) : NULL;
       zone_entry_prefetch(route.entry);   /* (0.7 form A: its lines are fetched while the request is parsed; 1-1.5 % of a worker at 20000 zones) */
       if (nf) (void)store_reader_nofault(false);
     }
     if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: as udp_park_cold(): the connection is parked by the name and a store thread walks it */
       char lname[DNS_NAME_TEXT_SIZE];
       const int64_t pnow = dns_mono_ms();
-      if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(park, pel.sview, route.view->name, lname)) {
+      if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, route_type, lname, sizeof(lname)) && park_cold_fits(park, pel.sview, route.view->name, lname)) {
         const bool joined = park_has_wait(park, route.view->name, lname);
         if (!joined && !park_cold_admit(park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
           rcu_reader_exit(ctx);
@@ -546,7 +547,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     if (__builtin_expect(st->lookup_failed, 0) && !route.entry && !zref_present(&pel)) {      /* 0.7: the lookup failed: "not ready" for a name with no zone (udp_one()) */
       char lname[DNS_NAME_TEXT_SIZE];
       pel.busy = true;
-      if (lookup_name(qname, qtype, lname, sizeof(lname))) snprintf(pel.name, sizeof(pel.name), "%s", lname);
+      if (lookup_name(qname, route_type, lname, sizeof(lname))) snprintf(pel.name, sizeof(pel.name), "%s", lname);
     }
     if (__builtin_expect(!route.entry && zref_present(&pel), 0)) {
       /* D1a: the zone is in the directory and its data is not in memory.  The client is checked first (allow-query as for a zone in
@@ -567,17 +568,17 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       const bool again = st->park_deadline_ms != 0;
       const int64_t left = again ? st->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
       st->lookup_respark = false;
-      if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_shed_held(park_lookup_claim_key(route.view->name, lname), pnow)) {
+      if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, route_type, lname, sizeof(lname)) && park_shed_held(park_lookup_claim_key(route.view->name, lname), pnow)) {
         park_cnt_note(PARK_CNT_LK_REMEMBERED);          /* (the ingest thread shed the lookup of this name lately: as udp_park_lookup(), nothing is asked, the message is dropped) */
         rcu_reader_exit(ctx);
         return MSG_DROPPED;
       }
-      if (route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && (left <= 0 || !park_lookup_room(park))) {
+      if (route.view->name && park_timeout_ms != 0 && lookup_name(qname, route_type, lname, sizeof(lname)) && (left <= 0 || !park_lookup_room(park))) {
         park_cnt_note(left <= 0 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_LK_ROOM);       /* 0.7: overload: nothing is answered (a dropped query); the connection stays open */
         rcu_reader_exit(ctx);
         return MSG_DROPPED;
       }
-      if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname))) {
+      if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, route_type, lname, sizeof(lname))) {
         const bool joined = park_has_wait(park, route.view->name, lname);
         const uint64_t full0 = park->n_full;
         int32_t pi = park_msg(park, pnow, (uint32_t)left, route.view->name, lname, park_kind, st->slot, st->slot_gen);
