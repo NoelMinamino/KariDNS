@@ -43,7 +43,7 @@ time_of() { case $1 in stall*|hstall*|slow*) echo +time=1 ;; *) echo +time=10 ;;
 while IFS='|' read -r z t want last why; do
     # shellcheck disable=SC2086
     "$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O "$(time_of "$z")" "$z.zone.test" "$t" > "$W/out" 2> "$W/err" < /dev/null; rc=$?
-    l=$(grep -v '^$\|^;; ===\|^SERVER \|^---\|(msg ' "$W/out" | tail -1)
+    l=$(grep -v '^$' "$W/out" | tail -1)
     [ "$rc" -eq "$want" ] && case "$l" in *"$last") true ;; *) false ;; esac || fail "$z $t: status $rc, $want expected; the end: '$l', '$last' expected"
     [ -z "$why" ] || grep -q "^;; communications error to 127\.0\.0\.1#$P: $why\$" "$W/out" || fail "$z $t: '$why' expected: $(grep 'communications' "$W/out")"
 done <<'EOT'
@@ -78,8 +78,8 @@ done
 [ "$FAILED" -eq 0 ] && echo "ok: a transfer that is cut ends with status 9"
 
 # ---------------------------------------------------------------- 2. dig
-# plain FILE: without what differs from run to run and what only dag has (its table of the messages)
-plain() { sed -e 's/, id: [0-9]*$//' -e '/^$/d' -e '/^; <<>>/d' -e '/^; (1 server/d' -e '/^;; global options/d' -e '/=== MULTI-SERVER/d' -e '/^SERVER  /d' -e '/^---*+/d' -e '/(msg [0-9]*\/[0-9]*)/d' -e '/^127.*|/d' \
+# plain FILE: without what differs from run to run
+plain() { sed -e 's/, id: [0-9]*$//' -e '/^$/d' -e '/^; <<>>/d' -e '/^; (1 server/d' -e '/^;; global options/d' \
     -e '/^;; Query time/d' -e '/^;; SERVER/d' -e '/^;; WHEN/d' -e '/_time: /d' -e '/ id: /d' -e '/message_size: /d' -e '/_port: /d' -e 's/ID [0-9]*, got [0-9]*/ID N, got M/' \
     -e 's/hmac-sha256\. .*/hmac-sha256. MAC/' -e 's/#[0-9][0-9]*: /#P: /' -e 's/^.. .. \(8[0-9a-f] .. .*  \).*/\1/' "$1"; }
 N=0; AGAIN=0
@@ -141,14 +141,14 @@ if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.'; then
     done
     AFTER=""
     for o in +qr "+qr +comments" "+qr +question" "+qr +noall +comments"; do same -p "$P" $X $o -- ok eof1; done
-    # the empty lines too (a transfer of one message: dag has no table of the messages)
-    for o in +comments +question "+comments +question" "+noall +comments" "+noall +question"; do for t in AXFR A; do
+    # the empty lines too
+    for o in +comments +question "+comments +question" "+noall +comments" "+noall +question"; do for q in "one AXFR" "one A" "ok AXFR"; do
         # shellcheck disable=SC2086
         {
-        ask_dig "$W/o1" -r @127.0.0.1 -p "$P" $X +time=10 +tcp $o +nocmd +nostats one.zone.test $t; sed 's/, id: .*//' "$W/o1" > "$W/p1"
-        "$DAG" -r @127.0.0.1 -p "$P" $X +time=10 +tcp $o +nocmd +nostats +nohexdump one.zone.test $t 2>&1 < /dev/null | sed 's/, id: .*//' > "$W/p2"
+        ask_dig "$W/o1" -r @127.0.0.1 -p "$P" $X +time=10 +tcp $o +nocmd +nostats ${q% *}.zone.test ${q#* }; sed 's/, id: .*//' "$W/o1" > "$W/p1"
+        "$DAG" -r @127.0.0.1 -p "$P" $X +time=10 +tcp $o +nocmd +nostats +nohexdump ${q% *}.zone.test ${q#* } 2>&1 < /dev/null | sed 's/, id: .*//' > "$W/p2"
         }
-        cmp -s "$W/p1" "$W/p2" || fail "$t $o, with the empty lines: $(diff "$W/p1" "$W/p2" | head -12)"
+        cmp -s "$W/p1" "$W/p2" || fail "$q $o, with the empty lines: $(diff "$W/p1" "$W/p2" | head -12)"
     done; done
     [ "$FAILED" -eq "$B" ] && echo "ok: as $("$DIG" -v 2>&1): $N transfers, the same output and status"
     [ "$AGAIN" -eq 0 ] || echo "NOTE: dig could not connect from its source port (address in use) $AGAIN times and was asked again"
@@ -241,6 +241,15 @@ for z in endless drip; do
         echo "NOTE: --replay $z, try $try: a read waited 100 ms, after $((t1 - t0)) s"
     done
     [ "$rc" -ne 124 ] && [ $((t1 - t0)) -ge 5 ] && grep -q "Received: *0" "$W/out" && grep -q 'was given up: no last SOA within 6000 ms' "$W/err" || fail "--replay $z: status $rc after $((t1 - t0)) s: $(cat "$W/out" "$W/err")"
+done
+# the comparison summary is for responses to compare: the three messages of a transfer from one server are one (none, as dig), those of two servers are two
+for a in "ok.zone.test AXFR" "incr.zone.test IXFR=1"; do
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 -p "$P" +nocookie +time=10 +nohexdump $a > "$W/out" 2>&1 < /dev/null; rc=$?
+    [ "$rc" -eq 0 ] && ! grep -q 'MULTI-SERVER' "$W/out" || fail "$a from one server: status $rc, or a comparison summary: $(cat "$W/out")"
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1,127.0.0.1 -p "$P" +nocookie +time=10 +nohexdump $a > "$W/out" 2>&1 < /dev/null; rc=$?
+    [ "$rc" -eq 0 ] && grep -q 'MULTI-SERVER' "$W/out" || fail "$a from a list of two servers: status $rc, or no comparison summary: $(cat "$W/out")"
 done
 [ "$FAILED" -eq "$B" ] && echo "ok: several queries, dag -f and --replay"
 

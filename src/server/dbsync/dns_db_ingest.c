@@ -5909,7 +5909,12 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
     if (gd == DBC_OK) db_store_mark_refused(done.view_name, done.zone, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     db_store_commit_end();
+    if (gd == DBC_OK) dbreg_err_note_record(done.view_name, done.zone, why);      /* (karictl dbstatus says why the zone has no body) */
     zone_published_new(done.view_name, done.zone, &was);       /* (0.8 B3: the feeds wait for its data no longer) */
+  } else if (!ok && done.sec_res == SECR_REFUSED && dbdir()) {    /* ... and when it is the Backend that refuses what was sent (no mark in the record) */
+    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
+    db_store_commit_end();
+    if (gd == DBC_OK) dbreg_err_note_record(done.view_name, done.zone, why);
   }
   req_fetch_done(g, &done, ok, why);
   g->delta_wake = true;                                  /* a zone that was new to the index becomes visible before its queries are woken: the delta is published once, by wake_flush(), before the triggers go out (0.7 M3: at 10k zones a second a publish per zone was most of the work) */
@@ -8310,9 +8315,10 @@ static void status_stored(status_ctx_t *c, const char *zone, const dbreg_info_t 
   const char *const why = i->shadowed ? shadow_why(i->shadow_by) : "";
   st_append(c, "zone %s view %s: source id %lld, ", zone, i->view, (long long)i->source_id);
   if (has_rr && rr.state == STORE_STATE_KNOWN) {       /* 0.7 WP7b: the reconcile has the zone, its body is not here yet */
-    if (i->shadowed) st_append(c, "status shadowed%s (in the zone store without a body, not in memory)\n", why);
-    else st_append(c, "in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it\n",
+    if (i->shadowed) st_append(c, "status shadowed%s (in the zone store without a body, not in memory)", why);
+    else st_append(c, "in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it",
                    (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version, and one over a limit when the configuration changes" : "asked for");
+    st_append(c, "%s%s\n", i->error[0] ? ", last error: " : "", i->error);
   } else {
     st_append(c, "serial %u, status %s%s (in the zone store, not in memory%s)%s%s%s\n", (unsigned)i->serial, i->shadowed ? "shadowed" : i->last_result == DBREG_REJECTED ? "rejected" : "applied", why,
               i->shadowed ? "" : ": it is attached when a query needs it",

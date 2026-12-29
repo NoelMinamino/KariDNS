@@ -6076,6 +6076,13 @@ bool dbreg_err_get_locked(const char *view, const char *zone, uint32_t zid, char
     return dbreg_err_get_st(view, zone, zid, stamp, out, cap);
 }
 
+/* the text of a refusal that marks the store's record and nothing else (a body that the loader cannot read), kept for the version the record has */
+void dbreg_err_note_record(const char *view, const char *zone, const char *text) {
+    const dbdir_ops_t *ops = dbdir();
+    dbdir_rec_t r;
+    if (ops && ops->rec_get(view, zone, &r)) dbreg_err_note_st(view, zone, r.zid, dbreg_err_stamp(&r), text && text[0] ? text : "rejected");
+}
+
 int dbreg_fetch_begin(const char *view, const char *zone) {
     int rc = DBREG_FETCH_NONE;
     for (int attempt = 0;; attempt++) {

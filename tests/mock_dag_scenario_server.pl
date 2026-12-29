@@ -307,9 +307,12 @@ sub process_dns_query {
         if (!$is_tcp) {
             # Return truncated response over UDP
             my $resp_flags = 0x8700; # QR=1, AA=1, TC=1, RD=1
-            my $hdr = pack('n6', $id, $resp_flags, $qdcount, 0, 0, 0);
+            # "partial": the truncated answer holds the first two of the records
+            my $part = $qname_lower =~ /partial/ ? 2 : 0;
+            my $hdr = pack('n6', $id, $resp_flags, $qdcount, $part, 0, 0);
             my $qsec = substr($req, 12, $offset - 12);
-            return ($hdr . $qsec);
+            my $ans = join '', map { encode_name($qname) . pack('nnNn', 1, 1, 300, 4) . pack('C4', 192, 0, 2, $_) } 1 .. $part;
+            return ($hdr . $qsec . $ans);
         } else {
             # Return full multi-record response over TCP
             my $resp_flags = 0x8400; # QR=1, AA=1, NOERROR

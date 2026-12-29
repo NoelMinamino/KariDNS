@@ -740,8 +740,13 @@ static void test_include(void) {
     assert(after->ttl_value == 300 || after->ttl_value == 77);
     zt_free(&z);
 
-    /* An empty include file is rejected (rc -1, no message); BIND accepts it. Executed only, not pinned. */
-    zt_load_in(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n$INCLUDE empty.inc\n", "example.", dir);
+    /* an empty include file holds no records, as BIND takes it (it was an error without a message), and so does an empty zone text */
+    zt_load_in(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n$INCLUDE empty.inc\nafter A 192.0.2.15\n", "example.", dir);
+    ASSERT_PARSED(&z);
+    assert(z.arena.count == 3 && zt_find(&z, "after.example.", 1));
+    zt_free(&z);
+    zt_load_in(&z, "", "example.", dir);
+    assert(z.rc == 0 && z.arena.count == 0);
     zt_free(&z);
 
     static const char *const bad_inc[] = {

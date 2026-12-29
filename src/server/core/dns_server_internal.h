@@ -1705,6 +1705,7 @@ void dbreg_err_set_sink(const dbreg_err_sink_t *sink);
 /* stamp 0: the zone has none (the unit tests); the _st forms carry the version stamp of the store's record (dbreg_err_stamp()) */
 void dbreg_err_note(const char *view, const char *zone, uint32_t zid, const char *text);
 void dbreg_err_note_st(const char *view, const char *zone, uint32_t zid, uint64_t stamp, const char *text);
+void dbreg_err_note_record(const char *view, const char *zone, const char *text);   /* zid and stamp of the store's record (none: nothing is kept); no lock held */
 bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, size_t cap);
 bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t stamp, char *out, size_t cap);
 /* the text of a zone for a caller that holds the registry lock (`karictl zonestatus`): the stamp of the store's record is looked up here (a cell that is being written: no sink text) */
