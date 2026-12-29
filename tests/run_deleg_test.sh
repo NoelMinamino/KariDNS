@@ -231,6 +231,49 @@ fi
 stop_all
 A=127.0.0.1:$PORT
 
+echo "== 2e: dag and dig print the same of types that dig does not know"
+if command -v dig > /dev/null 2>&1; then
+    cat > "$T/dig.zone" <<'EOZ'
+$TTL 300
+@ SOA ns1 hostmaster 1 3600 600 86400 60
+@ NS ns1
+ns1 A 192.0.2.1
+s DELEG server-ipv4=192.0.2.1,192.0.2.2 server-ipv6=2001:db8::1
+s DELEG server-name=ns1.example.,ns2.example.
+k DELEG mandatory=key65281 key65281="char-string with whitespace"
+e DELEG
+p DELEGPARAM server-name=ns3.example.
+q DELEGPARAM key65280=\032\037\041\045
+x NSEC y A DELEG DELEGPARAM TYPE61450 TYPE61951
+EOZ
+    chmod 644 "$T/dig.zone"
+    stop_all
+    conf x "$PORT" "rrset-order { order fixed; };" > "$T/dig.conf"
+    echo "zone \"dig.test\" { type master; file \"$T/dig.zone\"; };" >> "$T/dig.conf"
+    start_srv "$T/dig.conf" "$PORT" dig.test
+    # same LABEL DIGTYPE DAGTYPE ARGS: the two outputs are equal to the byte
+    same() {
+        _l=$1; _n=$2; _i=$3; _a=$4; shift 4
+        dig @127.0.0.1 -p "$PORT" +norec "$@" "$_n.dig.test" "$_i" > "$T/dig.out" 2>&1
+        ./dag @127.0.0.1 -p "$PORT" +norec "$@" "$_n.dig.test" "$_a" > "$T/dag.out" 2>&1
+        [ -s "$T/dig.out" ] && cmp -s "$T/dig.out" "$T/dag.out" && pass "$_l" || { fail "$_l"; diff "$T/dig.out" "$T/dag.out"; }
+    }
+    for r in "s TYPE61440 DELEG" "k TYPE61440 DELEG" "e TYPE61440 DELEG" "p TYPE54 DELEGPARAM" "q TYPE54 DELEGPARAM" "x NSEC NSEC"; do
+        set -- $r
+        same "$1 $3: +unknownformat" "$1" "$2" "$3" +noall +answer +unknownformat
+        same "$1 $3: +unknownformat, question and +multiline" "$1" "$2" "$3" +noall +question +answer +multiline +unknownformat
+        same "$1 $3: +short +unknownformat" "$1" "$2" "$3" +short +unknownformat
+    done
+    # without +unknownformat dig writes the two names in the bitmap as numbers, and nothing else is different
+    dig @127.0.0.1 -p "$PORT" +norec +noall +answer x.dig.test NSEC | sed 's/TYPE61440/DELEG/; s/TYPE54/DELEGPARAM/' > "$T/dig.out"
+    ./dag @127.0.0.1 -p "$PORT" +norec +noall +answer x.dig.test NSEC > "$T/dag.out"
+    [ -s "$T/dig.out" ] && cmp -s "$T/dig.out" "$T/dag.out" && pass "x NSEC: only the names of the two types differ" || { fail "x NSEC"; diff "$T/dig.out" "$T/dag.out"; }
+else
+    echo "  (dig is not installed: not run)"
+fi
+stop_all
+A=127.0.0.1:$PORT
+
 echo "== 3: parent and child on one server"
 $C zone upd.test. > "$T/upd.zone"; chmod 644 "$T/upd.zone"
 mk() { printf '$TTL 300\n@ SOA ns1.example. h.example. 7 3600 600 86400 60\n@ NS ns1.example.\n@ TXT "child"\nwww A 192.0.2.99\n' > "$T/child.zone"; chmod 644 "$T/child.zone"; }
