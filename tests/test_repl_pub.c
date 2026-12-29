@@ -31,6 +31,7 @@ static void *t_malloc(size_t n) { return t_fails() ? NULL : malloc(n); }
 static void *t_calloc(size_t k, size_t n) { return t_fails() ? NULL : calloc(k, n); }
 static char *t_strdup(const char *s) { return t_fails() ? NULL : strdup(s); }
 #define REPL_STALL_MS 700
+#define RELAY_WAIT_MS 600
 #define REPL_NEWS_MS 40
 static atomic_int t_late = 400;
 #define REPL_LATE_MS atomic_load(&t_late)
@@ -110,6 +111,56 @@ static bool wait_log(const char *what, unsigned n) {
         usleep(5000);
     }
     return false;
+}
+
+/* --- what this server takes from others: a stand-in of dns_repl_sub.c, with the manifests of repl_world.h --- */
+#include "repl_world.h"
+#undef ZONES
+static struct {
+    pthread_mutex_t mu;
+    bool on;
+    int refs;                                    /* that kd-repl holds */
+    repl_relay_t r;
+} Y = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static repl_manifest_t *y_old[64];
+static int y_nold;
+bool repl_relay_get(const char *view, const char *feed, repl_relay_t *out) {
+    CHECK(strcmp(view, "__default__") == 0 && strcmp(feed, "from") == 0);
+    pthread_mutex_lock(&Y.mu);
+    const bool on = Y.on;
+    if (on) *out = Y.r, Y.refs++;
+    pthread_mutex_unlock(&Y.mu);
+    return on;
+}
+void repl_relay_drop(repl_relay_t *r) {
+    pthread_mutex_lock(&Y.mu);
+    CHECK(r->manifest && --Y.refs >= 0);
+    pthread_mutex_unlock(&Y.mu);
+    memset(r, 0, sizeof(*r));
+}
+/* what U[0] has now is in force; confirmed so many seconds ago */
+static void y_manifest(unsigned age) {
+    const char *why;
+    const uint8_t *id;
+    repl_pending_t *p;
+    manifest(&U[0]);
+    CHECK(repl_pending_new(U[0].id, U[0].root, U[0].root_len, NULL, NULL, &p, &why) == REPL_OK);
+    for (int k; (k = repl_pending_missing(p, 0, &id)) >= 0;) CHECK(repl_pending_bucket(p, (unsigned)k, U[0].bucket[k].p, U[0].bucket[k].n, 1000, &why) == REPL_OK);
+    repl_manifest_t *const m = repl_pending_done(p);
+    CHECK(m && y_nold < 64);
+    y_old[y_nold++] = m;                         /* (freed at the end) */
+    pthread_mutex_lock(&Y.mu);
+    Y.on = true;
+    Y.r.manifest = m;
+    Y.r.state++;
+    Y.r.confirmed = dns_mono_ms() - (int64_t)age * 1000;
+    pthread_mutex_unlock(&Y.mu);
+}
+static void y_confirmed(unsigned age) {
+    pthread_mutex_lock(&Y.mu);
+    Y.r.state++;
+    Y.r.confirmed = dns_mono_ms() - (int64_t)age * 1000;
+    pthread_mutex_unlock(&Y.mu);
 }
 
 /* --- the server ------------------------------------------------------------------------------------------------------------------------------------------------- */
@@ -1359,6 +1410,175 @@ static void ages(void) {
     settled();
 }
 
+/* ---- a relay (docs/kdctl1-spec.md 13.5) ---- */
+#define RELAY(more) RC more "replicate \"from\" { upstreams { \"up\" 192.0.2.9; }; }; publish-feed \"on\" { peers { r1; }; replicated \"from\"; }; publish-feed \"own\" { peers { r1; }; };\n"
+/* a replica with the settings that came with it; the data comes with arrives() */
+static zone_db_entry_t *replica(const char *name) {
+    static char canon[KARIDNS_SETTINGS_MAX + 1];
+    char err[200];
+    const char *const V = "__default__", *const text = "allow-transfer { none; };\n";
+    const size_t n = zone_settings_canonical(text, strlen(text), NULL, 0, canon, sizeof(canon), err, sizeof(err));
+    zone_db_entry_t *const e = replica_entry_new(acquire_config_snapshot(), V, name, "from");
+    zone_ext_shared_t *const sh = zone_rx_settings_parse_ex(canon, n, err, sizeof(err));
+    uint8_t held = 0;
+    CHECK(n != (size_t)-1 && e && sh);
+    pthread_mutex_lock(&e->writer_lock);
+    CHECK(!zone_rx_settings_apply_locked(e, sh));
+    pthread_mutex_unlock(&e->writer_lock);
+    const replica_change_t c = { .view = V, .add = &e, .nadd = 1, .held = &held };
+    CHECK(snapshot_apply_replicas(&c) == 0 && held == REPLICA_NAME_FREE);
+    return e;
+}
+static void replica_has(const char *name, unsigned serial) {      /* as image_of() makes it: the serial is a multiple of 250 */
+    arrives("__default__", name, "m1", serial, "");
+    zone_db_entry_t *const e = entry_of("__default__", name);
+    atomic_store(&zone_x(e)->replica_confirmed, dns_mono_ms());
+    atomic_store(&e->expire_at, 0);
+    atomic_store(&e->last_successful_transfer, time(NULL));
+}
+static bool as_up(const char *name) {            /* karidns-ctrl has it with the id of the upstream */
+    const known_t *const k = known(0, name);
+    const uz_t *const z = uz(&U[0], name);
+    return k && k->there && k->serial == z->serial && k->size == z->s.n && memcmp(k->id, z->id, 48) == 0;
+}
+static bool not_there(const char *name) { const known_t *const k = known(0, name); return k && !k->there; }
+static void relay(void) {
+    uint8_t id[KRS_ID_LEN];
+    const uint64_t d = D.def[0];
+    const char *const V = "__default__";
+    zone_file("p", "p.test.", 1, 2);
+    conf(RELAY("zone \"p.test\" { type master; file \"%s/p\"; };\n"), g_dir);
+    while (D.def[0] == d) CHECK(frame(20000) == 1);
+    memset(D.gone, 0, sizeof(D.gone));
+    whole(1, 1);
+    CHECK(wait_log("'on' has had no complete set for 0 s: its replicate has not had a whole list since the start", 1));
+    settled();
+    CHECK(D.whole[0] == 0 && count(0) == 0 && count(1) == 1 && right(1, V, "p.test."));
+    /* a manifest, and none of its zones is here: all names, and the age that says that nobody may have the list */
+    has(&U[0], "a.test.", 250, 0, NULL);
+    has(&U[0], "b.test.", 250, 0, NULL);
+    has(&U[0], "x.test.", 250, 0, NULL)->there = false;
+    y_manifest(7);
+    whole(0, 1);
+    CHECK(count(0) == 3 && not_there("a.test.") && not_there("b.test.") && not_there("x.test.") && D.age[0] == CTL_AGE_NONE);
+    /* they come: the ids of the upstream.  The age is that of the manifest, and never 0 */
+    zone_db_entry_t *const a = replica("a.test.");
+    (void)replica("b.test.");
+    replica_has("a.test.", 250);
+    replica_has("b.test.", 250);
+    settled();
+    CHECK(count(0) == 3 && as_up("a.test.") && as_up("b.test.") && not_there("x.test.") && D.age[0] >= 7 && D.age[0] < 60);
+    y_confirmed(0);
+    settled();
+    CHECK(D.age[0] == 1);
+    ask(0, "a.test.");
+    CHECK(stream(id) == CTL_KCR_OK && memcmp(id, uz(&U[0], "a.test.")->id, 48) == 0);
+    ask(0, "x.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    ask(0, "p.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    /* a new manifest waits for its zones for a while; the old version of one that does not come is given to nobody */
+    unsigned w = D.whole[0];
+    has(&U[0], "a.test.", 500, 0, NULL);
+    int64_t t = dns_mono_ms();
+    y_manifest(0);
+    whole(0, w + 1);
+    CHECK(dns_mono_ms() - t >= RELAY_WAIT_MS && not_there("a.test.") && as_up("b.test.") && D.gone[0] == 0);
+    ask(0, "a.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    replica_has("a.test.", 500);
+    whole(0, w + 2);
+    CHECK(as_up("a.test."));
+    /* a newer version than that of the manifest neither */
+    settled();
+    replica_has("a.test.", 750);
+    settled();
+    CHECK(not_there("a.test.") && D.gone[0] == 0);
+    has(&U[0], "a.test.", 750, 0, NULL);
+    y_manifest(0);
+    settled();
+    CHECK(as_up("a.test."));
+    /* the next version is being installed: the others do not wait */
+    pthread_mutex_lock(&a->writer_lock);
+    has(&U[0], "x.test.", 250, 0, NULL);
+    has(&U[0], "a.test.", 1000, 0, NULL);
+    (void)replica("x.test.");
+    y_manifest(0);
+    replica_has("x.test.", 250);
+    for (int i = 0; i < 500 && !as_up("x.test."); i++) (void)frame(REPL_NEWS_MS);
+    CHECK(as_up("x.test."));
+    pthread_mutex_unlock(&a->writer_lock);
+    replica_has("a.test.", 1000);
+    settled();
+    CHECK(as_up("a.test.") && as_up("b.test."));
+    /* a zone that was confirmed earlier than the manifest; and later again */
+    y_confirmed(0);                              /* (FRESH confirms the zones too, dns_repl_sub.c does that) */
+    atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, Y.r.confirmed);
+    atomic_store(&zone_x(a)->replica_confirmed, dns_mono_ms() - 90000);
+    y_confirmed(0);
+    atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, Y.r.confirmed);
+    CHECK(says_age("a.test.", true, 90) && says_age("b.test.", false, 0));
+    y_confirmed(0);
+    atomic_store(&zone_x(a)->replica_confirmed, Y.r.confirmed);
+    atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, Y.r.confirmed);
+    CHECK(says_age("a.test.", false, 0));
+    /* it expires here, and is there again */
+    acquire_config_snapshot()->serve_stale = false;
+    atomic_store(&a->expire_at, time(NULL) - 5);
+    settled();
+    CHECK(not_there("a.test."));
+    atomic_store(&a->expire_at, 0);
+    settled();
+    CHECK(as_up("a.test."));
+    /* a zone { } of this server takes a name: the feed has it still, and nobody deletes it */
+    zone_file("b", "b.test.", 9, 1);
+    conf(RELAY("zone \"p.test\" { type master; file \"%s/p\"; }; zone \"b.test\" { type master; file \"%s/b\"; };\n"), g_dir, g_dir);
+    settled();
+    CHECK(count(0) == 3 && not_there("b.test.") && as_up("a.test.") && D.gone[0] == 0 && count(1) == 2 && right(1, V, "b.test."));
+    /* a name leaves the feed: that one goes */
+    has_not(&U[0], "x.test.");
+    y_manifest(0);
+    settled();
+    CHECK(count(0) == 2 && !known(0, "x.test.") && D.gone[0] == 1 && as_up("a.test."));
+    /* a new karidns-ctrl hears of all of them */
+    drop();
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    CHECK(count(0) == 2 && as_up("a.test.") && not_there("b.test.") && D.age[0] >= 1 && D.age[0] < 60);
+    /* no memory */
+    for (int i = 1; i < 6; i++) {
+        settled();
+        w = D.whole[0];
+        has(&U[0], "a.test.", 1000 + 250 * (unsigned)i, 0, NULL);
+        atomic_store(&t_no_memory, i);
+        y_manifest(0);
+        replica_has("a.test.", 1000 + 250 * (unsigned)i);
+        whole(0, w + 1);
+        atomic_store(&t_no_memory, 0);
+        settled();
+        CHECK(as_up("a.test.") && D.gone[0] == 0);
+    }
+    /* the replicate has no list any more; and another one, in which a name is missing: that one goes */
+    w = D.whole[0];
+    pthread_mutex_lock(&Y.mu);
+    Y.on = false;
+    pthread_mutex_unlock(&Y.mu);
+    settled();
+    CHECK(D.gone[0] == 0 && count(0) == 2 && D.whole[0] == w);
+    has_not(&U[0], "b.test.");
+    y_manifest(0);
+    settled();
+    CHECK(D.gone[0] == 1 && count(0) == 1 && as_up("a.test."));
+    /* the last zone leaves the feed: a list without any zone is as right as every other one */
+    w = D.whole[0];
+    has_not(&U[0], "a.test.");
+    y_manifest(0);
+    whole(0, w + 1);
+    CHECK(count(0) == 0 && D.gone[0] == 2 && D.age[0] >= 1 && D.age[0] < 60);
+    CHECK(Y.refs == 1);
+}
+
 #define DBSEC "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n" \
            "view \"src\" { match-clients { 192.0.2.1; }; database none; " SLAVE("s", "") SLAVE("c1", "catalog-zone yes; ") " };\n" \
            "view \"db\" { " SLAVE("h", "") "publish-feed \"with\" { peers { r1; }; secondaries yes; }; publish-feed \"plain\" { peers { r1; }; }; };\n"
@@ -1587,10 +1807,12 @@ int main(void) {
     RUN(memory);
     RUN(secondaries);
     RUN(ages);
+    RUN(relay);
     RUN(secondaries_db);
     drop();
     atomic_store(&g_test_threads_stop, true);
     gc_snapshot_wait_idle();
+    for (int i = 0; i < y_nold; i++) repl_manifest_free(y_old[i]);      /* (the thread has let go of the last one: ASan) */
     static const char *const F[] = { "a", "b", "big", "lost", "c", "a2", "t", "p", "s", "q", "c1", "c2", "m1", "h" };
     for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
         char p[300];

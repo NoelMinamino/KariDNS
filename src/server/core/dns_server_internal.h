@@ -1493,8 +1493,9 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
  * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
  * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
-/* also for the secondary zones, but not for those of other servers' feeds (whoever sets it looks at them afterwards) */
-extern _Atomic bool g_published_secondaries;
+/* also for the secondary zones, and for those of other servers' feeds (whoever sets it looks at them afterwards) */
+enum { ZONE_SAY_SECONDARIES = 1, ZONE_SAY_REPLICAS = 2 };
+extern _Atomic unsigned g_published_secondaries;
 /* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
 void zone_published_say(const char *view, const char *zone);
 /* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */

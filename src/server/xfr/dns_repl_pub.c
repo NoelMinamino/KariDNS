@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include "ctl_kcr.h"
 #include "dns_catalog_zone.h"
+#include "dns_xfr_state.h"
 #include "dns_config_parser.h"
 #include "dns_cpu_rest.h"
 #include "dns_db_repl.h"
@@ -130,7 +131,7 @@ typedef struct {
   char name[CTL_NAME_LEN];
   uint64_t def, peers;                     /* what decides which zones it has: another one is another feed, whatever its name; a hash of its peers */
   uint8_t view;
-  bool later;                              /* a feed of a kind that this server does not give yet (a relay): it never has a whole set */
+  char relay[CTL_NAME_LEN];                /* the feed of another server that this one gives on (G[] has its zones); empty: it is no relay */
   bool secs;                               /* it has every secondary zone of the view too */
   bool aged;                               /* its zones do not all begin here: karidns-ctrl hears again and again that they are as old as they may be, 1 s */
   int64_t age_at;                          /* ... last at this time */
@@ -334,7 +335,7 @@ static int view_index(const pub_table_t *t, const char *name) {
 static uint16_t feeds_with(const pub_table_t *t, unsigned vi, const char *name, bool sec) {
   uint16_t feeds = 0;
   for (unsigned i = 0; i < t->nfeeds; i++)
-    if (t->feed[i].view == vi && !t->feed[i].later && (!t->feed[i].zones ? !sec || t->feed[i].secs : NULL != bsearch(name, t->feed[i].zones, (size_t)t->feed[i].nzones, sizeof(char *), name_cmp))) feeds |= (uint16_t)(1u << i);
+    if (t->feed[i].view == vi && !t->feed[i].relay[0] && (!t->feed[i].zones ? !sec || t->feed[i].secs : NULL != bsearch(name, t->feed[i].zones, (size_t)t->feed[i].nzones, sizeof(char *), name_cmp))) feeds |= (uint16_t)(1u << i);
   return feeds;
 }
 
@@ -416,14 +417,14 @@ static bool feed_zones(pub_feed_t *p, const publish_feed_t *f) {
 /* The table of the configuration that is in force; within a read section.  false: no memory */
 static bool table_make(pub_table_t *t, const server_config_t *cfg) {
   size_t cap = 0;
-  bool secs = false;
+  unsigned secs = 0;
   memset(t, 0, sizeof(*t));
   t->gen = cfg->generation;
   t->names = t->rebuilt = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_seq_cst);
   zone_db_snapshot_t *const snap = acquire_zone_snapshot();      /* (after the number) */
   for (const view_config_t *v = cfg->views; v; v = v->next) {
     for (const zone_config_t *c = v->feeds ? v->zones : NULL; c; c = c->next) cap++;
-    for (const publish_feed_t *f = v->feeds; f; f = f->next) secs = secs || f->secondaries || f->zones;
+    for (const publish_feed_t *f = v->feeds; f; f = f->next) secs |= (f->secondaries || f->zones ? ZONE_SAY_SECONDARIES : 0) | (f->replicated ? ZONE_SAY_REPLICAS : 0);
     const view_snapshot_t *const vs = v->feeds ? snapshot_find_view(snap, v->name) : NULL;
     size_t n = 0;
     if (vs) (void)zdir_tick_list(vs, &n);
@@ -447,7 +448,7 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
       p->peers = HASH_START;
       for (int i = 0; i < f->npeers; i++) p->peers = hash_text(p->peers, f->peers[i]);
       p->view = (uint8_t)vi;
-      p->later = f->replicated != NULL;
+      if (f->replicated) snprintf(p->relay, sizeof(p->relay), "%s", f->replicated);
       p->secs = f->secondaries;
       p->owed = true;
       p->names_at = (size_t)-1;
@@ -593,6 +594,7 @@ typedef struct {
   uint64_t order, set;
   bool query, expired, old;                /* as in pub_zone_t */
   ctl_when_t when;
+  zone_ext_shared_t *sh;                   /* of a zone of a relay: the settings that came with it, which o points into */
   krs_image_opts_t o;
 } pin_t;
 typedef enum { PIN_OK, PIN_NONE, PIN_LATER } pin_rc_t;      /* PIN_NONE: it is unavailable; PIN_LATER: a reload is under way */
@@ -738,6 +740,8 @@ static pin_rc_t pin_data(const pub_zone_t *z, pin_t *p) {
 }
 
 static void pin_drop(pin_t *p) {
+  if (p->sh) zone_ext_shared_unref(p->sh);
+  p->sh = NULL;
   if (p->body.img) g_db->drop(&p->body);
   if (!p->entry) return;
   atomic_fetch_sub_explicit(&p->ver->xfr_refs, 1, memory_order_acq_rel);
@@ -805,6 +809,301 @@ static bool say_gone(unsigned feed, const char *name) {
   uint8_t b[CTL_KCR_WANT_MAX], w[CTL_KCR_NAME_MAX];
   T.feed[feed].owed = true;
   return put(b, ctl_kcr_put_gone(b, (uint16_t)feed, w, name_wire(name, w)));
+}
+
+#define SECONDARY_LOOK 20000               /* secondary zones that are looked at in one tick, a few ms */
+
+/* ---- a relay: the zones of a feed that this server takes, given on as they came (docs/kdctl1-spec.md 13.5, "A relay") ---- */
+
+#ifndef RELAY_WAIT_MS
+#define RELAY_WAIT_MS 5000                 /* so long a new manifest waits for its zones; what is not here then is unavailable for the moment */
+#endif
+
+/* A name of the manifest in force: none is ever left out, because whoever takes this feed deletes what it does not name */
+typedef struct {
+  const uint8_t *name;                     /* in the manifest */
+  uint16_t name_len;
+  bool there, due;                         /* it is served here with the id of the manifest; it is to be looked at */
+  bool said, said_there;                   /* karidns-ctrl knows it; ... and as what */
+  bool tell;                               /* ... with the id of another manifest */
+  bool has;                                /* id, serial and size are those of the version with this entry and publish_order */
+  bool old, old_in, old_said;              /* as in pub_zone_t */
+  bool present;                            /* the upstream has it, with the content id want */
+  ctl_when_t when;
+  uint64_t entry, order, size;
+  uint32_t serial;
+  uint8_t id[KRS_ID_LEN], want[KRS_ID_LEN];
+} rel_zone_t;
+
+static struct {
+  bool have, lost;                         /* r is held; the replicate has no manifest any more, and that is the last one that it had */
+  repl_relay_t r;
+  rel_zone_t *z;                           /* in the order of the manifest */
+  uint32_t *slot;                          /* open addressing, index + 1 */
+  size_t n, mask, ndue, at, look;          /* at: the next one that may be due; look: where the look for those that expire goes on */
+  size_t missing, there;
+  int64_t since, whole;                    /* the manifest came; the last COMPLETE */
+  ctl_when_t age;                          /* what karidns-ctrl was told: the moment, CTL_WHEN_NEVER: that there is no list */
+  bool aged;                               /* ... anything at all */
+  int64_t age_at;
+} G[KARIDNS_FEEDS_MAX];
+
+static void relay_free(unsigned i) {
+  if (G[i].have) repl_relay_drop(&G[i].r);
+  free(G[i].z);
+  free(G[i].slot);
+  memset(&G[i], 0, sizeof(G[i]));
+}
+
+static uint32_t wire_hash(const uint8_t *p, size_t n) {
+  uint32_t h = 2166136261u;
+  while (n--) h = (h ^ *p++) * 16777619u;
+  return h ^ (h >> 15);
+}
+
+static rel_zone_t *relay_find(unsigned i, const uint8_t *name, size_t len) {
+  if (!G[i].slot) return NULL;
+  for (size_t k = wire_hash(name, len) & G[i].mask; G[i].slot[k]; k = (k + 1) & G[i].mask) {
+    rel_zone_t *const z = &G[i].z[G[i].slot[k] - 1];
+    if (z->name_len == len && memcmp(z->name, name, len) == 0) return z;
+  }
+  return NULL;
+}
+
+static void relay_due(unsigned i, rel_zone_t *z) {
+  if (z->due) return;
+  z->due = true;
+  G[i].ndue++;
+}
+
+/* Another manifest is in force, or the same one was confirmed again.  What the new one does not name any more has gone.  false: no memory, and it is tried again */
+static bool relay_take(unsigned i, const repl_relay_t *r) {
+  uint8_t b[CTL_KCR_WANT_MAX];
+  const size_t n = (size_t)repl_manifest_count(r->manifest);
+  if (G[i].have && memcmp(repl_manifest_id(r->manifest), repl_manifest_id(G[i].r.manifest), KRM_ID_LEN) == 0 && G[i].n == n) {      /* (the rows point into the one that is held) */
+    G[i].r.state = r->state;
+    G[i].r.confirmed = r->confirmed;
+    for (size_t k = 0; k < G[i].n; k++) relay_due(i, &G[i].z[k]);
+    repl_relay_t d = *r;
+    repl_relay_drop(&d);
+    return true;
+  }
+  size_t slots = 16, k = 0, o = 0, there = 0, missing = 0;
+  while (slots < n * 2) slots *= 2;
+  rel_zone_t *const z = calloc(n + 1, sizeof(*z));
+  uint32_t *const slot = calloc(slots, sizeof(*slot));
+  if (!z || !slot) {
+    free(z);
+    free(slot);
+    atomic_store_explicit(&g_trouble, "out of memory", memory_order_release);
+    return false;
+  }
+  krm_entry_t e;
+  for (repl_cursor_t c = { 0 }; k < n && repl_manifest_next(r->manifest, &c, &e); k++) {      /* both in the same order: what the new one does not have stands in front of the next one that both have */
+    rel_zone_t *const old = relay_find(i, e.name, e.name_len);
+    if (old) {
+      z[k] = *old;
+      z[k].tell = z[k].tell || memcmp(old->want, e.id, KRS_ID_LEN) != 0;
+      old->name_len = 0;                       /* (taken over) */
+    }
+    z[k].name = e.name;
+    z[k].name_len = e.name_len;
+    z[k].present = e.state == KRM_PRESENT;
+    memcpy(z[k].want, e.id, KRS_ID_LEN);
+    z[k].there = z[k].present && z[k].there && !z[k].tell;
+    there += z[k].there;
+    missing += z[k].present && !z[k].there;
+    z[k].due = true;
+    size_t s = wire_hash(e.name, e.name_len) & (slots - 1);
+    while (slot[s]) s = (s + 1) & (slots - 1);
+    slot[s] = (uint32_t)(k + 1);
+  }
+  for (; o < G[i].n && !L.over; o++) {
+    const rel_zone_t *const g = &G[i].z[o];
+    if (!g->name_len || !g->said) continue;
+    T.feed[i].owed = true;
+    (void)put(b, ctl_kcr_put_gone(b, (uint16_t)i, g->name, g->name_len));
+  }
+  if (G[i].have) repl_relay_drop(&G[i].r);
+  free(G[i].z);
+  free(G[i].slot);
+  G[i].have = true;
+  G[i].r = *r;
+  G[i].z = z;
+  G[i].slot = slot;
+  G[i].mask = slots - 1;
+  G[i].n = G[i].ndue = k;
+  G[i].at = G[i].look = 0;
+  G[i].there = there;
+  G[i].missing = missing;
+  G[i].since = dns_mono_ms();
+  T.feed[i].owed = true;                   /* (an empty one is a list too) */
+  return true;
+}
+
+/* The version of a zone of the feed that is served here, held, with the settings that came with it.  PIN_NONE: there is none that may be given on.  p->order, *entry: which one it is */
+static pin_rc_t relay_pin(unsigned i, const char *name, pin_t *p, uint64_t *entry) {
+  const char *const view = T.view[T.feed[i].view].name;
+  memset(p, 0, sizeof(*p));
+  p->o.apex = name;
+  p->when = CTL_WHEN_NEVER;
+  *entry = 0;
+  rcu_aux_read_lock();
+  server_config_t *const cfg = acquire_config_snapshot();
+  zone_db_snapshot_t *const snap = acquire_zone_snapshot();
+  pin_rc_t rc = cfg && snap && cfg->generation == T.gen && snap->built_gen == T.gen ? PIN_NONE : PIN_LATER;
+  zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, view, name) : NULL;
+  const char *const feed = e && e->source == ZONE_SRC_REPLICA ? atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire) : NULL;
+  if (feed && strcasecmp(feed, T.feed[i].relay) == 0 && zone_expiry_state(cfg, e) != ZX_EXPIRED) {
+    if (pthread_mutex_trylock(&e->writer_lock) != 0) {      /* (its next version is being installed; the settings and the data belong together) */
+      rc = PIN_LATER;
+    } else {
+      const char *text = NULL;
+      size_t len = 0;
+      zone_ext_shared_t *const sh = zone_xr(e)->rx_sh;
+      const int64_t confirmed = atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire);
+      zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+      p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);
+      if (v && img_set(p, v->image) && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &text, &len) == 1) {
+        p->sh = zone_ext_shared_ref(sh);
+        p->o.settings = text;
+        p->o.settings_len = len;
+        if (confirmed) p->when = confirmed;
+        xfr_entry_hold(e);
+        atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+        p->entry = e;
+        p->ver = v;
+        *entry = e->id;
+        rc = PIN_OK;
+      }
+      pthread_mutex_unlock(&e->writer_lock);
+    }
+  }
+  rcu_aux_read_unlock();
+  return rc;
+}
+
+static int id_sink(void *ud, const uint8_t *data, size_t len);
+
+/* false: not now */
+static bool relay_look(unsigned i, rel_zone_t *z) {
+  uint8_t b[CTL_KCR_WANT_MAX];
+  char name[DNS_NAME_TEXT_SIZE];
+  size_t next;
+  uint64_t entry;
+  pin_t p = { 0 };
+  const pin_rc_t pr = expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, sizeof(name)) > 0 ? relay_pin(i, name, &p, &entry) : PIN_NONE;
+  if (pr == PIN_LATER) return false;
+  if (pr == PIN_OK && !(z->has && z->entry == entry && z->order == p.order)) {
+    const krs_rc_t rc = zone_write(&p, id_sink, z->id, &z->size);
+    z->has = rc == KRS_OK;
+    if (rc == KRS_E_INTERNAL || rc == KRS_E_SINK) {
+      pin_drop(&p);
+      return false;
+    }
+    z->entry = entry;
+    z->order = p.order;
+    z->serial = p.serial;
+  }
+  if (pr == PIN_OK) pin_drop(&p);
+  z->due = false;
+  G[i].ndue--;
+  /* an older version than that of the manifest is given to nobody: whoever has the newer one would go back */
+  G[i].there -= z->there;
+  G[i].missing -= z->present && !z->there;
+  z->there = pr == PIN_OK && z->has && z->present && memcmp(z->id, z->want, KRS_ID_LEN) == 0;
+  G[i].there += z->there;
+  G[i].missing += z->present && !z->there;
+  const bool old = z->there && G[i].r.confirmed != CTL_WHEN_NEVER && (p.when == CTL_WHEN_NEVER || p.when < G[i].r.confirmed);
+  if (old != z->old || p.when != z->when) z->old_said = false;
+  z->old = old;
+  z->when = p.when;
+  if (z->said && z->said_there == z->there && !(z->tell && z->there)) return true;
+  T.feed[i].owed = true;
+  z->said = put(b, ctl_kcr_put_zone(b, (uint16_t)i, z->name, z->name_len, z->serial, z->size, z->there ? z->id : NULL));
+  z->said_there = z->there;
+  z->tell = false;
+  if (!z->there) z->old_in = z->old_said = false;
+  return z->said;
+}
+
+/* One zone of a relay that is due.  false: there is none, or not now */
+static bool relays_step(void) {
+  for (unsigned i = 0; i < T.nfeeds; i++) {
+    for (int tries = 0; G[i].ndue && tries < 8; tries++) {      /* (a zone whose next version is being installed holds up nobody) */
+      while (G[i].at >= G[i].n || !G[i].z[G[i].at].due) G[i].at = G[i].at + 1 < G[i].n ? G[i].at + 1 : 0;
+      if (relay_look(i, &G[i].z[G[i].at++])) return true;
+    }
+  }
+  return false;
+}
+
+/* Once a second: the manifests, and the zones that expire (nobody publishes that) */
+static void relays_tick(void) {
+  for (unsigned i = 0; i < T.nfeeds && !L.over; i++) {
+    repl_relay_t r;
+    if (!T.feed[i].relay[0]) continue;
+    if (repl_relay_get(T.view[T.feed[i].view].name, T.feed[i].relay, &r)) {
+      G[i].lost = false;
+      if (G[i].have && r.state == G[i].r.state) repl_relay_drop(&r);
+      else if (!relay_take(i, &r)) repl_relay_drop(&r);
+    } else {                               /* (its names stay: karidns-ctrl knows them, and has to hear which of them have gone) */
+      G[i].lost = true;
+    }
+    rcu_aux_read_lock();
+    server_config_t *const cfg = acquire_config_snapshot();
+    zone_db_snapshot_t *const snap = acquire_zone_snapshot();
+    for (size_t k = 0; k < G[i].n && k < SECONDARY_LOOK; k++) {
+      if (G[i].look >= G[i].n) G[i].look = 0;
+      rel_zone_t *const z = &G[i].z[G[i].look++];
+      char name[DNS_NAME_TEXT_SIZE];
+      size_t next;
+      if (z->due || !z->present || expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, sizeof(name)) <= 0) continue;
+      zone_db_entry_t *const e = snapshot_get_zone_in_view(snap, T.view[T.feed[i].view].name, name);
+      const bool may = e && e->source == ZONE_SRC_REPLICA && zone_expiry_state(cfg, e) != ZX_EXPIRED;
+      if (may ? z->entry != e->id || z->order != atomic_load_explicit(&e->publish_order, memory_order_seq_cst) || (!z->there && z->has && memcmp(z->id, z->want, KRS_ID_LEN) == 0) : z->there) relay_due(i, z);
+    }
+    rcu_aux_read_unlock();
+  }
+}
+
+/* a replica was published */
+static void relays_news(unsigned vi, const char *name) {
+  uint8_t w[CTL_KCR_NAME_MAX];
+  size_t len = 0;
+  for (unsigned i = 0; i < T.nfeeds; i++) {
+    if (!T.feed[i].relay[0] || T.feed[i].view != vi) continue;
+    if (!len) len = name_wire(name, w);
+    rel_zone_t *const z = relay_find(i, w, len);
+    if (z) relay_due(i, z);
+  }
+}
+
+static const char *relay_state(unsigned i, int64_t now) {
+  if (!G[i].have || G[i].lost) return "its replicate has not had a whole list since the start";
+  if (G[i].ndue) return "zones are still to be read";
+  if (G[i].missing && now - G[i].since < RELAY_WAIT_MS) return "the zones of a new list are still being fetched";
+  return T.feed[i].owed && G[i].whole && now - G[i].whole < REPL_NEWS_MS ? "zones are still being fetched" : NULL;
+}
+
+/* As ages_say().  A relay that names zones and has none of them has no list: whoever takes this feed goes on to its next upstream */
+static bool relay_ages(unsigned i, int64_t now, bool whole) {
+  uint8_t b[CTL_KCR_WANT_MAX];
+  if (!whole && now - G[i].age_at < REPL_NEWS_MS) return true;
+  G[i].age_at = now;
+  const ctl_when_t when = G[i].have && (G[i].there || !G[i].n) ? G[i].r.confirmed : CTL_WHEN_NEVER;
+  for (size_t k = 0; k < G[i].n; k++) {
+    rel_zone_t *const z = &G[i].z[k];
+    if (!z->said || !z->said_there || (z->old ? z->old_said : !z->old_in)) continue;
+    if (!put(b, ctl_kcr_put_old(b, (uint16_t)i, z->name, z->name_len, z->old ? age_max(ctl_age(now, z->when)) : CTL_AGE_NONE))) return false;
+    z->old_said = true;
+    z->old_in = z->old;
+  }
+  if (!whole && G[i].aged && when == G[i].age) return true;
+  const uint32_t age = ctl_age(now, when);
+  G[i].aged = true;
+  G[i].age = when;
+  return put(b, ctl_kcr_put_age(b, (uint16_t)i, age == 0 ? 1 : age));      /* (0 is said only where the zones begin) */
 }
 
 static int id_sink(void *ud, const uint8_t *data, size_t len) {
@@ -884,6 +1183,19 @@ static int data_sink(void *ud, const uint8_t *data, size_t len) {
   return L.over || L.cancel;
 }
 
+/* ... of a relay: the version that was looked at last, and no other one */
+static pin_rc_t relay_want(char name[DNS_NAME_TEXT_SIZE], pin_t *p) {
+  size_t next;
+  uint64_t entry;
+  rel_zone_t *const z = relay_find(L.feed, L.zone, L.zone_len);
+  if (!z || !z->there || expand_wire_name_to_buffer(z->name, z->name_len, 0, &next, name, DNS_NAME_TEXT_SIZE) <= 0) return PIN_NONE;
+  const pin_rc_t pr = relay_pin(L.feed, name, p, &entry);
+  if (pr != PIN_OK || (entry == z->entry && p->order == z->order)) return pr;
+  pin_drop(p);
+  relay_due(L.feed, z);
+  return PIN_LATER;
+}
+
 /* The zone of the WANT, as it is now, when it is still in the feed.  false: not now.  Data that cannot be read now (the loader is away) is no reason to wait: the END says that it failed, which says
  * nothing about the feed, and karidns-ctrl leaves the zone out of the batch.  The peer has it in its manifest, and asks again */
 static bool want_serve(void) {
@@ -895,9 +1207,10 @@ static bool want_serve(void) {
   pin_t p = { 0 };
   const pub_zone_t *const z = L.feed < T.nfeeds && expand_wire_name_to_buffer(L.zone, L.zone_len, 0, &next, name, sizeof(name)) > 0
                                   ? table_find(&T, T.feed[L.feed].view, name) : NULL;
-  pin_rc_t pr = L.cancel || !z || !((z->feeds & ~z->off) >> L.feed & 1) ? PIN_NONE : pin_take(z, &p);
-  if (pr == PIN_LATER) return false;
-  if (pr == PIN_OK && (pr = pin_data(z, &p)) != PIN_OK) pin_drop(&p);
+  const bool relay = L.feed < T.nfeeds && T.feed[L.feed].relay[0];
+  pin_rc_t pr = relay && !L.cancel ? relay_want(name, &p) : L.cancel || !z || !((z->feeds & ~z->off) >> L.feed & 1) ? PIN_NONE : pin_take(z, &p);
+  if (pr == PIN_LATER && !relay) return false;
+  if (pr == PIN_OK && !relay && (pr = pin_data(z, &p)) != PIN_OK) pin_drop(&p);
   if (pr == PIN_LATER) status = CTL_KCR_FAILED;
   if (pr == PIN_OK) {
     if (p.body.stored) g_read_us += (int64_t)((uint64_t)p.img->total_size * 1000000 / READ_RATE);
@@ -998,8 +1311,9 @@ static const char *secondaries_state(pub_feed_t *f, unsigned i) {
 static const char *feed_state(pub_feed_t *f, unsigned i, int64_t now) {
   pub_view_t *const v = &T.view[f->view];
   uint64_t token;
-  const char *why = f->later ? "this version does not give feeds of this kind yet" : repl_set_state(v->name, &token);
-  if (why || (why = secondaries_state(f, i))) return why;
+  const char *why = repl_set_state(v->name, &token);
+  if (why || f->relay[0]) return why ? why : relay_state(i, now);
+  if ((why = secondaries_state(f, i)) != NULL) return why;
   if (token != v->token) {
     if (v->db) v->walked = false;
     else T.gen = 0;                        /* (the table is made again) */
@@ -1015,7 +1329,7 @@ static void sets_look(void) {
     pub_feed_t *const f = &T.feed[i];
     uint8_t b[64];
     const int64_t now = dns_mono_ms();
-    if (!f->owed && !ages_say(f, i, now)) return;
+    if (!f->owed && !(f->relay[0] ? relay_ages(i, now, false) : ages_say(f, i, now))) return;
     const char *const why = feed_state(f, i, now);
     if (why) {
       const uint64_t said = hash_text(HASH_START, why) | 1;
@@ -1026,11 +1340,13 @@ static void sets_look(void) {
       syslog(LOG_WARNING, "[CTRL] (ctrl.feed.incomplete) feed '%s' has had no complete set for %d s: %s.  Peers keep the set they have", f->name, REPL_LATE_MS / 1000, why);
       continue;
     }
-    if (f->owed && (!ages_say(f, i, now) || !put(b, ctl_kcr_put_complete(b, (uint16_t)i)))) return;
+    if (f->owed && f->relay[0]) G[i].whole = now;
+    if (f->owed && (!(f->relay[0] ? relay_ages(i, now, true) : ages_say(f, i, now)) || !put(b, ctl_kcr_put_complete(b, (uint16_t)i)))) return;
     if (!f->told || f->said) {
       size_t n = 0, no = 0, nq = 0;
       char query[100] = "";
       for (size_t k = 0; k < T.n; k++) if (T.zone[k].feeds >> i & 1) n++, no += T.zone[k].set == 0 || (T.zone[k].off >> i & 1), nq += T.zone[k].query;
+      if (f->relay[0]) n = G[i].n, no = n - G[i].there;
       if (nq) snprintf(query, sizeof(query), "; %zu of them %s an allow-query of %s own, which does not go with %s", nq, nq == 1 ? "has" : "have", nq == 1 ? "its" : "their", nq == 1 ? "it" : "them");
       syslog(LOG_NOTICE, "[CTRL] feed '%s' has %s complete set%s: %zu zone%s, %zu of them unavailable%s", f->name, f->told ? "a" : "its first", f->told ? " again" : "", n, n == 1 ? "" : "s", no, query);
     }
@@ -1208,6 +1524,7 @@ static void news_read(void) {
     at += 2 + vn + n;
     const int vi = view_index(&T, view);
     if (vi < 0) continue;
+    relays_news((unsigned)vi, name);
     pub_zone_t *const z = table_find(&T, (unsigned)vi, name);
     if (z && z->feeds) {
       look_later(z);
@@ -1221,7 +1538,6 @@ static void news_read(void) {
   }
 }
 
-#define SECONDARY_LOOK 20000               /* secondary zones that are looked at in one tick, a few ms */
 /* A secondary zone that expires, or that a refresh finds as it was, or does not reach its primary, is published by nobody: this looks for them, a part of the zones each time */
 static void secondaries_look(void) {
   static size_t at;
@@ -1263,6 +1579,15 @@ static bool table_renew(void) {
     same |= (uint16_t)(1u << i);
     t.feed[i].owed = T.feed[i].owed || t.feed[i].peers != T.feed[i].peers;
     t.feed[i].aged = T.feed[i].aged;
+  }
+  for (unsigned i = 0; i < KARIDNS_FEEDS_MAX; i++) {
+    if (L.fresh ? i < T.nfeeds && i < t.nfeeds && t.feed[i].def == T.feed[i].def : same >> i & 1) {
+      if (L.fresh) for (size_t k = 0; k < G[i].n; k++) G[i].z[k].said = G[i].z[k].old_in = G[i].z[k].old_said = false;
+      if (L.fresh) G[i].aged = false, G[i].whole = 0;
+      for (size_t k = 0; k < G[i].n; k++) relay_due(i, &G[i].z[k]);
+    } else {
+      relay_free(i);
+    }
   }
   pub_table_t old = T;
   T = t;
@@ -1335,6 +1660,7 @@ static void step(int64_t *news) {
     const uint64_t rebuilt = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
     news_read();
     secondaries_look();
+    relays_tick();
     const int64_t read = dns_mono_ms();
     *news = read + REPL_NEWS_MS + WALK_SHARE * (read - now);      /* (names that no table has cost a look into the store each: however many come, most of the time is for the zones that are due) */
     for (size_t i = 0; rebuilt != T.rebuilt && i < T.n; i++) if (!T.zone[i].conf) look_later(&T.zone[i]);
@@ -1343,7 +1669,7 @@ static void step(int64_t *news) {
   }
   if (on && L.want) {
     on = want_serve();
-  } else if (on && walk_step(now)) {
+  } else if (on && (walk_step(now) || relays_step())) {
     on = true;
   } else if (on && T.ndue) {
     pub_zone_t *const z = look_next();
@@ -1378,6 +1704,7 @@ static void *repl_thread(void *arg) {
     link_close();
   }
   walk_stop();
+  for (unsigned i = 0; i < KARIDNS_FEEDS_MAX; i++) relay_free(i);
   table_free(&T);
   rcu_aux_thread_unpin();
   return NULL;

@@ -2320,7 +2320,7 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
 }
 
 static _Atomic(void (*)(const char *, const char *)) g_published;
-_Atomic bool g_published_secondaries;
+_Atomic unsigned g_published_secondaries;
 void zone_published_hook(void (*f)(const char *view, const char *zone)) { atomic_store_explicit(&g_published, f, memory_order_release); }
 void zone_published_say(const char *view, const char *zone) {
   void (*const tell)(const char *, const char *) = atomic_load_explicit(&g_published, memory_order_acquire);
@@ -2371,7 +2371,7 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
   if (alias_touch)
     alias_notify();
   /* (a new entry of the database is not registered yet: dbreg_commit() says it, if the version is new) */
-  if (entry->is_secondary ? entry->source != ZONE_SRC_REPLICA && atomic_load_explicit(&g_published_secondaries, memory_order_seq_cst) : !first || entry->source != ZONE_SRC_DB)
+  if (entry->is_secondary ? atomic_load_explicit(&g_published_secondaries, memory_order_seq_cst) & (entry->source == ZONE_SRC_REPLICA ? ZONE_SAY_REPLICAS : ZONE_SAY_SECONDARIES) : !first || entry->source != ZONE_SRC_DB)
     zone_published_say(zone_vname(entry), entry->domain);
 }
 
