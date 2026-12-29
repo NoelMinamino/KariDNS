@@ -111,12 +111,21 @@ static time_t t_time(void) { return atomic_load(&t_now) ? atomic_load(&t_now) : 
 #define time(p) t_time()
 #define calloc t_calloc
 #define realloc t_realloc
+/* the allocations of KRS1 while a zone comes: the n-th from its BEGIN fails (nobody else uses it then) */
+static _Atomic int t_krs_fail;
+static krs_build_t *t_build_new(const char *apex, uint64_t records, uint64_t bytes) {
+    const int n = atomic_exchange(&t_krs_fail, 0);
+    if (n) krs_test_fail_alloc = n;
+    return krs_build_new(apex, records, bytes);
+}
+#define krs_build_new t_build_new
 #define queries_watch t_queries_watch
 #define snapshot_apply_replicas t_apply
 #define zone_rx_settings_parse_ex t_parse
 #include "../src/server/xfr/dns_repl_sub.c"
 #undef calloc
 #undef realloc
+#undef krs_build_new
 #undef queries_watch
 #undef snapshot_apply_replicas
 #undef zone_rx_settings_parse_ex
@@ -179,11 +188,14 @@ static struct {
     unsigned nsub, npend, lists;
     csub_t pend[17];
     uint64_t token;
-    unsigned done[4], needs, zone_needs;         /* the results, all together */
+    unsigned done[5], needs, zone_needs;         /* the results, all together */
     int last;                                    /* the result of the last DONE */
 } D;
 static enum { SERVE = 0, HOLD, NOT_THERE, BREAK, WRONG_ID, BAD_OCTETS } g_mode;      /* what becomes of a need */
 static const char *g_only;                       /* ... of this zone alone; the others are served */
+/* ... and when it names a version that is held, a difference comes, as far as there is one that is shorter than the zone and than 1 MiB; or something that is none */
+static enum { NO_DIFF = 0, DIFF, DIFF_FROM, DIFF_TO, DIFF_OCTET, DIFF_CUT, DIFF_NOTHING, DIFF_LONG } g_diff;
+static unsigned g_diffs;                         /* so many were sent */
 
 static void hands(void) {
     int a[2], b[2];
@@ -345,6 +357,22 @@ static void root(csub_t *s) {
 static void fresh_age(const csub_t *s, uint32_t age) { FRAME(ctl_kca_put_fresh(f_, s->num, s->from->id, age)); }
 static void fresh(const csub_t *s) { fresh_age(s, 0); }
 
+/* The difference for a need, as g_diff wants it */
+static bool diff_for(const want_t *w, buf_t *d) {
+    uint8_t from[48], to[48];
+    if (!g_diff || w->object != CTL_KCA_ZONE || ctl_is_zero(w->has, 48)) return false;
+    memcpy(from, w->has, 48);
+    memcpy(to, w->id, 48);
+    if (g_diff == DIFF_FROM) from[t_rand() % 48] ^= 1;
+    if (g_diff == DIFF_TO) to[t_rand() % 48] ^= 1;
+    if (!diff_make(w->has, w->id, from, to, d) || d->n > 1u << 20 || (g_diff == DIFF && d->n > stream_of(w->id)->n)) return false;
+    if (g_diff == DIFF_OCTET) d->p[t_rand() % d->n] ^= (uint8_t)(1u << t_rand() % 8);
+    if (g_diff == DIFF_CUT) d->n = t_rand() % d->n;
+    if (g_diff == DIFF_NOTHING) d->n = 0;
+    while (g_diff == DIFF_LONG && d->n <= 1u << 20) (void)buf_sink(d, (const uint8_t[4096]){ 0 }, 4096);
+    return true;
+}
+
 /* The next object that the sub needs, when none is on its way */
 static bool serve_one(csub_t *s) {
     if (s->token || !s->nwant || !s->from) return false;
@@ -370,6 +398,17 @@ static bool serve_one(csub_t *s) {
     uint8_t other[48];
     memcpy(other, id, 48);
     if (mode == WRONG_ID) other[5] ^= 1;
+    static buf_t d;
+    if (mode == SERVE && memcmp(id, w.id, 48) == 0 && diff_for(&w, &d)) {
+        g_diffs++;
+        g_zone.kind = CTL_KCA_KRD1;
+        begin(s, &w, w.object, id);
+        g_zone.kind = CTL_KCA_WHOLE;
+        const uint64_t t = s->token;
+        data(t, d.p, d.n);
+        end(t, CTL_KCA_OK);
+        return true;
+    }
     begin(s, &w, w.object, other);
     const uint64_t token = s->token;
     if (mode == BAD_OCTETS) {
@@ -640,11 +679,14 @@ static double cpu_s(clockid_t c) {
 }
 static double at_work(uint32_t serial) {         /* its share of a CPU while six large zones come */
     csub_t *const s = sub_named("one");
+    const uint64_t seed = t_seed;
     char n[40];
     for (int i = 0; i < 6; i++) {
         snprintf(n, sizeof(n), "big%d.test.", i);
+        t_seed = (uint64_t)i;                    /* (all records but the SOA stay as they are) */
         has(&U[0], n, serial, 6000, NULL);
     }
+    t_seed = seed;
     manifest(&U[0]);
     const double t0 = cpu_s(CLOCK_MONOTONIC), all = cpu_s(CLOCK_PROCESS_CPUTIME_ID), mine = cpu_s(CLOCK_THREAD_CPUTIME_ID);
     root(s);
@@ -660,8 +702,12 @@ static void rests(void) {
     atomic_store(&t_queries, true);
     const double eight = at_work(2);
     atomic_store(&t_queries, false);
-    printf("    (%.0f %% of a CPU at work, %.0f %% while queries come)\n", one * 100, eight * 100);
-    CHECK(one < 0.75 && eight < 0.25);
+    g_diff = DIFF;
+    const unsigned diffs = g_diffs;
+    const double by_diff = at_work(3);
+    g_diff = NO_DIFF;
+    printf("    (%.0f %% of a CPU at work, %.0f %% while queries come, %.0f %% with differences)\n", one * 100, eight * 100, by_diff * 100);
+    CHECK(one < 0.75 && eight < 0.25 && by_diff < 0.75 && g_diffs == diffs + 6);
     for (int i = 0; i < 6; i++) {
         snprintf(n, sizeof(n), "big%d.test.", i);
         has_not(&U[0], n);
@@ -1165,6 +1211,145 @@ static void random_reloads(void) {
     unlink(t_file);
 }
 
+/* What is served for a zone has this content id */
+static bool content_is(const char *zone, const uint8_t *id) {
+    zone_ext_shared_t *sh;
+    krs_image_opts_t o = { .apex = zone };
+    const char *why;
+    uint8_t is[48];
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    xfr_entry_hold(e);
+    rcu_aux_read_unlock();
+    zone_version_t *const v = version_pin(e, &sh);
+    const bool same = v && sh && xfr_rx_key_split(sh->key, sh->key_len, &o.settings, &o.settings_len) == 1 && krs_image_id(v->image, &o, is, NULL, &why) == KRS_OK && memcmp(is, id, 48) == 0;
+    version_unpin(v, sh);
+    xfr_entry_release(e);
+    return same;
+}
+/* A new version of a.test, and its need waits; its place in the needs is 0 */
+static uint32_t g_a = 200;
+static void a_wanted(csub_t *s, unsigned records) {
+    const uint64_t seed = t_seed;
+    t_seed = 7;                                  /* (the records that both versions have are the same) */
+    has(&U[0], "a.test.", ++g_a, records, NULL);
+    t_seed = seed;
+    manifest(&U[0]);
+    g_only = "a.test.";
+    g_mode = HOLD;
+    root(s);
+    UNTIL(in_force(s) && s->nwant == 1 && !s->token);
+    g_mode = SERVE;
+    g_only = NULL;
+}
+/* A zone that comes as a difference from the version that is held (KRD1).  Whatever is wrong with it: the version that is there stays, and the whole zone comes for the next need, which names none */
+static void differences(void) {
+    csub_t *s = sub_named("one");
+    const uint64_t seed = t_seed;
+    uint8_t was[48];
+    has(&U[0], "a.test.", ++g_a, 40, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("a.test.", g_a));
+    g_diff = DIFF;
+    /* other records, more, fewer, none; other settings; and all of it at once */
+    for (int i = 0; i < 30; i++) {
+        t_seed = i % 4 ? 7 : (uint64_t)i;       /* (the first ones are those of the version before last) */
+        uz_t *const z = has(&U[0], "a.test.", ++g_a, i % 5 ? 30 + (unsigned)i : 0, i % 4 == 1 ? "allow-transfer { 192.0.2.0/24; };\n" : NULL);
+        t_seed = seed + (uint64_t)i;
+        z->there = true;
+        manifest(&U[0]);
+        root(s);
+        UNTIL(served("a.test.", g_a) && in_force(s) && !s->token);
+        CHECK(content_is("a.test.", z->id));
+    }
+    printf("    (%u differences)\n", g_diffs);
+    CHECK(g_diffs > 12);
+    /* something is wrong with it */
+    static const struct { int diff; int done; } M[] = { { DIFF_FROM, CTL_KCA_MISFIT }, { DIFF_TO, CTL_KCA_WRONG }, { DIFF_CUT, CTL_KCA_WRONG }, { DIFF_NOTHING, CTL_KCA_WRONG }, { DIFF_LONG, CTL_KCA_REFUSED } };
+    for (size_t i = 0; i < sizeof(M) / sizeof(M[0]) + 40; i++) {
+        const bool one = i < sizeof(M) / sizeof(M[0]);
+        const unsigned all = D.done[CTL_KCA_WRONG] + D.done[CTL_KCA_MISFIT] + D.done[CTL_KCA_REFUSED] + D.done[CTL_KCA_LATER];
+        g_diff = NO_DIFF;
+        a_wanted(s, 20);
+        CHECK(!ctl_is_zero(s->want[0].has, 48) && content_is("a.test.", s->want[0].has));
+        memcpy(was, s->want[0].has, 48);
+        g_diff = one ? M[i].diff : DIFF_OCTET;
+        const unsigned done = one ? D.done[M[i].done] : 0;
+        CHECK(serve_one(s));
+        g_mode = HOLD;                           /* (what is needed next) */
+        UNTIL(!s->token && s->nwant == 1);
+        g_mode = SERVE;
+        CHECK(!one || D.done[M[i].done] == done + 1);
+        CHECK(D.done[CTL_KCA_WRONG] + D.done[CTL_KCA_MISFIT] + D.done[CTL_KCA_REFUSED] + D.done[CTL_KCA_LATER] == all + 1);
+        CHECK(content_is("a.test.", was) && ctl_is_zero(s->want[0].has, 48) && memcmp(s->want[0].id, uz(&U[0], "a.test.")->id, 48) == 0);
+        const unsigned diffs = g_diffs;
+        UNTIL(served("a.test.", g_a));
+        CHECK(g_diffs == diffs && content_is("a.test.", uz(&U[0], "a.test.")->id));
+    }
+    CHECK(logged("its difference leads to another version than it was given with") > 0);
+    /* a difference for a need that has named no version */
+    g_diff = DIFF_FROM;
+    a_wanted(s, 40);
+    memcpy(was, s->want[0].has, 48);
+    CHECK(serve_one(s));
+    g_mode = HOLD;
+    UNTIL(!s->token && s->nwant == 1 && ctl_is_zero(s->want[0].has, 48));
+    g_mode = SERVE;
+    memcpy(s->want[0].has, was, 48);
+    g_diff = DIFF;
+    unsigned wrong = D.done[CTL_KCA_WRONG];
+    CHECK(serve_one(s));
+    UNTIL(!s->token);
+    CHECK(D.done[CTL_KCA_WRONG] == wrong + 1);
+    UNTIL(served("a.test.", g_a));
+    g_diff = DIFF;
+    /* a rule of this server refuses what comes out */
+    conf("options { max-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    go(60);
+    s = sub_named("one");
+    const unsigned refused = D.done[CTL_KCA_REFUSED];
+    a_wanted(s, 40);
+    CHECK(serve_one(s));
+    UNTIL(D.done[CTL_KCA_REFUSED] == refused + 1);
+    unsigned needs = D.needs;
+    go(200);
+    CHECK(D.needs == needs && served("a.test.", g_a - 1));
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(served("a.test.", g_a));
+    /* no memory, wherever */
+    int n = 0;
+    for (bool all = false; !all; ) {
+        a_wanted(s, 40);
+        const unsigned diffs = g_diffs, later = D.done[CTL_KCA_LATER];
+        atomic_store(&t_krs_fail, ++n);
+        CHECK(serve_one(s) && g_diffs == diffs + 1);
+        UNTIL(!s->token);
+        all = krs_test_fail_alloc > 0;
+        krs_test_fail_alloc = 0;
+        CHECK(D.done[CTL_KCA_LATER] == later + !all && (all || served("a.test.", g_a - 1)));
+        UNTIL(served("a.test.", g_a));
+        CHECK(content_is("a.test.", uz(&U[0], "a.test.")->id));
+    }
+    printf("    (%d allocations)\n", n - 1);
+    CHECK(n > 5);
+    /* the zone goes to the configuration while the difference is on its way, and comes back without the version that it starts from */
+    a_wanted(s, 5);
+    conf(RC "replicate \"one\" { " UP " };\nzone \"a.test\" { type master; };");
+    UNTIL(zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
+    go(60);
+    const unsigned later = D.done[CTL_KCA_LATER];
+    s = sub_named("one");
+    if (s->nwant) CHECK(serve_one(s));
+    UNTIL(!s->token);
+    CHECK(D.done[CTL_KCA_LATER] >= later && zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(served("a.test.", g_a));
+    CHECK(content_is("a.test.", uz(&U[0], "a.test.")->id));
+    g_diff = NO_DIFF;
+    go(60);
+}
+
 /* The time of the zones: FRESH moves that of the versions that the manifest names, and of no other */
 static void set_ok(const char *zone, time_t t) {
     rcu_aux_read_lock();
@@ -1515,6 +1700,15 @@ static void relay(void) {
     UNTIL(confirmed_since(then));
     go(60);
     CHECK(relay_is(U[0].id, false));
+    /* ... and is a little younger, but still older than the feed */
+    go(1500);
+    fresh(s);
+    go(60);
+    CHECK(relay_is(U[0].id, false));
+    g_nlist = 0;
+    older("r1.test.", 1);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    RELAY(U[0].id, true);
     g_nlist = 0;
     CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
     fresh(s);
@@ -2168,10 +2362,11 @@ static void life_second(void) {                  /* without an upstream: what wa
     *uz(&U[0], "b.test.") = *uz(&U[1], "b.test.");
     has_not(&U[0], "c.test.");
     manifest(&U[0]);
+    g_diff = DIFF;                               /* (from the version of the stored copy) */
     root(s);
     UNTIL(in_force(s) && served("b.test.", 3));
     go(60);
-    CHECK(D.zone_needs == 1 && served("a.test.", 5) && !zone_is(VIEW, "b.test.").none);
+    CHECK(g_diffs == 1 && D.zone_needs == 1 && served("a.test.", 5) && !zone_is(VIEW, "b.test.").none);
     UNTIL(stored("b.test.", 3, false));
     /* the upstream has a new version of a, and it does not come: what is there stands still.  And no room for its settings: the next life has none */
     has(&U[0], "a.test.", 6, 1, NULL);
@@ -2442,10 +2637,15 @@ static void stores(void) {
     CHECK(mkdtemp(t_dir));
     zone_file();
     has(&U[0], "a.test.", 5, 3, NULL);
+    const uint64_t seed = t_seed;
+    t_seed = 9;                                  /* (version 3 of b has the records of version 1, and more) */
     has(&U[0], "b.test.", 1, 3000, NULL);
+    t_seed = seed;
     has(&U[0], "c.test.", 1, 1, NULL);
     manifest(&U[0]);
-    has(&U[1], "b.test.", 3, 100, "allow-transfer { 192.0.2.0/24; };\n");      /* (what a life has to find again in the next one is made here: the contents are made at random) */
+    t_seed = 9;
+    has(&U[1], "b.test.", 3, 3050, "allow-transfer { 192.0.2.0/24; };\n");      /* (what a life has to find again in the next one is made here: the contents are made at random) */
+    t_seed = seed + 1;
     has(&U[1], "d.test.", 1, 1, "allow-transfer { any; };\n");
     for (size_t i = 0; i < sizeof(LIFE) / sizeof(LIFE[0]); i++) {
         int st;
@@ -2491,6 +2691,7 @@ static void crash_scene(void) {
     has_not(&U[0], "c.test.");
     has(&U[0], "a.test.", 2, 3, NULL);
     manifest(&U[0]);
+    g_diff = DIFF;                               /* (version 2 of a comes as one) */
     atomic_store(&t_now, 3000);
     root(two);                                   /* (two lists b before one lets it go, as when a zone moves between them) */
     UNTIL(in_force(two));
@@ -2569,6 +2770,7 @@ int main(void) {
     RUN(bad_zone);
     RUN(long_name);
     RUN(changes);
+    RUN(differences);
     RUN(times);
     RUN(ages);
     RUN(relay);

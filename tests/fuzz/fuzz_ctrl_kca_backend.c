@@ -119,7 +119,7 @@ static uint8_t g_out[CTL_KCA_MAX * 2];           /* the last frame that goes out
 static size_t g_nout;
 /* what the Backend has said, and what was sent to it */
 #define WANTS 64
-static struct { uint32_t need, sub; uint8_t object, id[48], zone[256]; uint16_t zone_len; } W[WANTS];
+static struct { uint32_t need, sub; uint8_t object, id[48], has[48], zone[256]; uint16_t zone_len; } W[WANTS];
 static unsigned g_nw;
 static uint32_t g_sub[4], g_need;
 static unsigned g_nsub;
@@ -138,6 +138,7 @@ static void went_out(const ctl_kca_t *f) {
             W[g_nw].sub = f->sub;
             W[g_nw].object = f->object;
             memcpy(W[g_nw].id, f->id, 48);
+            memcpy(W[g_nw].has, f->has, 48);
             W[g_nw].zone_len = f->zone_len;
             if (f->zone) memcpy(W[g_nw].zone, f->zone, f->zone_len);
             g_nw++;
@@ -183,13 +184,13 @@ static ssize_t f_read(int fd, void *p, size_t n) {
 
 static uint8_t *in(void) { return g_in + g_nin; }
 /* a whole object, or a part of one: s says what is wrong with it */
-static void object(uint32_t sub, uint32_t need, uint8_t kind, const uint8_t id[48], const uint8_t *zone, size_t zone_len, const uint8_t *p, size_t n, uint8_t s) {
+static void object(uint32_t sub, uint32_t need, uint8_t kind, const uint8_t id[48], const uint8_t *zone, size_t zone_len, const uint8_t *p, size_t n, uint8_t s, bool diff) {
     uint8_t other[48];
     memcpy(other, id, 48);
     if ((s & 0xE0) == 0x20) other[next() % 48] ^= 1;
     if (n > 30000 || g_token + 2 > sizeof(g_done)) return;
     g_done[++g_token] = 1;
-    g_nin += ctl_kca_put_begin(in(), g_token, sub, need, kind, kind == CTL_KCA_ZONE ? &(ctl_kca_zone_t){ (s & 0xF0) == 0xB0, s & 1, s & 2 ? s * 100000u : 0 } : NULL, other, zone, zone_len);
+    g_nin += ctl_kca_put_begin(in(), g_token, sub, need, kind, kind == CTL_KCA_ZONE ? &(ctl_kca_zone_t){ diff != ((s & 0xF0) == 0xB0), s & 1, s & 2 ? s * 100000u : 0 } : NULL, other, zone, zone_len);
     const size_t cut = (s & 0xE0) == 0x40 ? next() * n / 256 : n;
     if (cut) {
         const size_t h = ctl_kca_put_data(in(), g_token, cut);
@@ -214,7 +215,13 @@ static void answer(uint8_t s) {                  /* to one of the needs */
                 if (up->z[k].there && wire(up->z[k].name, b) == W[i].zone_len && memcmp(b, W[i].zone, W[i].zone_len) == 0) p = up->z[k].s.p, n = up->z[k].s.n, id = up->z[k].id;
         }
     }
-    if (p && s % 8 != 7) object(W[i].sub, W[i].need, W[i].object, id, W[i].object == CTL_KCA_ZONE ? W[i].zone : NULL, W[i].zone_len, p, n, s);
+    /* a difference, when the version is known that it starts from: the right one, one that says something else of itself, one with another octet, one that starts elsewhere */
+    static buf_t d;
+    const uint8_t k = p && W[i].object == CTL_KCA_ZONE && stream_of(W[i].has) ? next() : 0;
+    const bool diff = (k & 1) && diff_make(k & 8 ? id : W[i].has, id, k & 2 ? id : W[i].has, k & 4 ? W[i].has : id, &d);
+    if (diff && k & 16) d.p[(next() * 257u + next()) % d.n] ^= (uint8_t)(1u << next() % 8);
+    if (diff) p = d.p, n = d.n;
+    if (p && s % 8 != 7) object(W[i].sub, W[i].need, W[i].object, id, W[i].object == CTL_KCA_ZONE ? W[i].zone : NULL, W[i].zone_len, p, n, s, diff);
     else g_nin += ctl_kca_put_not_there(in(), W[i].need, W[i].sub);
     if (!(s & 0x10)) W[i] = W[--g_nw];           /* (else it is answered once more, some time) */
 }
@@ -238,15 +245,15 @@ static int f_poll(struct pollfd *p, nfds_t np, int ms) {
             const up_t *const u = UPS[which];
             const uint8_t k = s & 0x30 ? 0 : next();
             if (k % 8 == 2 && k & 0x10) {        /* a list of zones that are older */
-                object(sub, 0, CTL_KCA_TIMES, u->id, NULL, 0, OLDER[which % 3].b, OLDER[which % 3].n, k);
+                object(sub, 0, CTL_KCA_TIMES, u->id, NULL, 0, OLDER[which % 3].b, OLDER[which % 3].n, k, false);
                 break;
             }
             if (k % 8 == 1 && k & 0x10) {
                 const unsigned a = next() % 3, b = next() % 3;
-                object(sub, 0, CTL_KCA_CHANGES, UPS[b]->id, NULL, 0, CH[a][b].b, CH[a][b].n, k);
+                object(sub, 0, CTL_KCA_CHANGES, UPS[b]->id, NULL, 0, CH[a][b].b, CH[a][b].n, k, false);
                 break;
             }
-            object(sub, 0, k % 8 == 1 ? CTL_KCA_CHANGES : k % 8 == 2 ? CTL_KCA_TIMES : CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, k);
+            object(sub, 0, k % 8 == 1 ? CTL_KCA_CHANGES : k % 8 == 2 ? CTL_KCA_TIMES : CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, k, false);
             break;
         }
         case 4: case 5: case 6: case 7: answer(0); break;

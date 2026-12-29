@@ -69,7 +69,7 @@ CONF_ZFIRST_SRCS = src/config/dns_config_parser.c src/lib/dns_diag.c $(ZONE_WIRE
 # KRS1, the canonical record stream of a zone and its content id (docs/krs1-spec.md)
 KRS_SRCS = src/zone/dns_zone_krs.c src/zone/dns_zone_krs_image.c src/config/dns_zone_settings.c
 # the zones of the feeds of other servers (replicate), in the Backend
-REPL_SUB_DEP_SRCS = src/server/xfr/dns_repl_manifest.c src/zone/dns_zone_krs_build.c src/lib/dns_krm.c src/ctl/ctl_kca.c
+REPL_SUB_DEP_SRCS = src/server/xfr/dns_repl_manifest.c src/zone/dns_zone_krs_build.c src/zone/dns_zone_krs_diff.c src/lib/dns_krm.c src/ctl/ctl_kca.c
 REPL_SUB_SRCS = src/server/xfr/dns_repl_sub.c $(REPL_SUB_DEP_SRCS)
 # what karicheck adds to the configuration parser
 CHECK_SRCS = src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/db/dns_db_checkproto.c src/lib/dns_mem_advice.c src/tls/tls_ctx.c src/zone/dns_zone_image.c $(KRS_SRCS)

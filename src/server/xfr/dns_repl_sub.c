@@ -149,6 +149,7 @@ typedef struct zone {
   const char *view;                        /* interned (zone_view_name()): compared as a pointer */
   uint64_t refused;                        /* the first octets of the id that a rule of this server refused, and the configuration that had this rule */
   uint64_t refused_gen;
+  uint64_t whole;                          /* the first octets of the needed id that no difference has led to: its next need names no version, so that the whole zone comes.  0: none */
   int64_t at;                              /* it waits until then */
   uint64_t over;                           /* held over: since then (moment()) */
   uint32_t hash;
@@ -172,6 +173,7 @@ typedef struct {
   uint8_t object;
   uint16_t bucket;
   zone_t *z;
+  bool has;                                /* it has named the version that is held: a difference may come */
   uint8_t id[CTL_KCA_ID];
 } need_t;
 
@@ -186,7 +188,8 @@ typedef struct {
   int64_t began;                           /* TIMES: the ages count from then */
   ctl_when_t when;                         /* a zone: of this version; and whether it is in the list of the last TIMES */
   bool listed;
-  uint8_t *b;                              /* a root, a bucket, or changes */
+  bool diff;                               /* the zone comes as a difference from the version that is held */
+  uint8_t *b;                              /* a root, a bucket, changes, or a difference */
   size_t len, cap;
   krs_build_t *zone;
   uint8_t entry[CTL_KCA_NAME_MAX + TIME_FIX], last[CTL_KCA_NAME_MAX];      /* TIMES: the entry that has not come to its end, and the name before it */
@@ -580,11 +583,13 @@ static uint32_t need_open(sub_t *s, uint8_t object, uint16_t bucket, zone_t *z, 
   uint8_t w[CTL_KCA_NAME_MAX];
   const int i = need_find(s, 0);
   if (++T.need == 0) T.need = 1;
+  const bool has = z && z->k.known && z->whole != ctl_get64(id);
+  if (z) z->whole = 0;
   s->need[i] = T.need;
-  s->what[i] = (need_t){ .object = object, .bucket = bucket, .z = z };
+  s->what[i] = (need_t){ .object = object, .bucket = bucket, .z = z, .has = has };
   memcpy(s->what[i].id, id, CTL_KCA_ID);
   s->nneeds++;
-  out_put(ctl_kca_put_need(out_tail(), T.need, s->num, object, id, z && z->k.known ? z->k.held : NULL, z ? w : NULL, z ? name_wire(z->name, w) : 0));
+  out_put(ctl_kca_put_need(out_tail(), T.need, s->num, object, id, has ? z->k.held : NULL, z ? w : NULL, z ? name_wire(z->name, w) : 0));
   return T.need;
 }
 
@@ -771,34 +776,49 @@ static void pass_some(void) {
 
 /* ---- the zones that are there before their feed has said anything: copies of the start ---- */
 
-/* The id of the version that a stored copy has brought: its settings are the text that came with it.  Unknown: it is fetched */
-static void zone_id(zone_t *z) {
-  xfr_repl_copy_t c;
-  zone_db_entry_t *const e = zone_entry_held(z);
-  if (!e) return;
-  zone_x_t *const x = zone_x(e);
+/* The version that an entry serves, with the settings that came with it, until version_unpin(): NULL when it has no data; *sh can be NULL too */
+static zone_version_t *version_pin(zone_db_entry_t *e, zone_ext_shared_t **sh) {
+  *sh = NULL;
+  if (!e) return NULL;
+  const zone_x_t *const x = zone_x(e);
   pthread_mutex_lock(&e->writer_lock);
-  zone_ext_shared_t *const sh = x && x->rx_sh ? zone_ext_shared_ref(x->rx_sh) : NULL;
+  if (x && x->rx_sh) *sh = zone_ext_shared_ref(x->rx_sh);
   rcu_aux_read_lock();
   zone_version_t *v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
   if (v && v->image && v->image->n_rrs > 0) atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
   else v = NULL;
   rcu_aux_read_unlock();
   pthread_mutex_unlock(&e->writer_lock);
+  return v;
+}
+static void version_unpin(zone_version_t *v, zone_ext_shared_t *sh) {
+  if (v) atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+  zone_ext_shared_unref(sh);
+}
+/* ... as the content that a feed has given.  false: it did not come from one, or has no data */
+static bool version_opts(const zone_t *z, const zone_version_t *v, const zone_ext_shared_t *sh, krs_image_opts_t *o) {
+  *o = (krs_image_opts_t){ .apex = z->name };
+  return v && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &o->settings, &o->settings_len) == 1;
+}
+
+/* The id of the version that a stored copy has brought: its settings are the text that came with it.  Unknown: it is fetched */
+static void zone_id(zone_t *z) {
+  xfr_repl_copy_t c;
+  zone_ext_shared_t *sh;
+  zone_db_entry_t *const e = zone_entry_held(z);
+  if (!e) return;
+  zone_x_t *const x = zone_x(e);
+  zone_version_t *const v = version_pin(e, &sh);
   const bool copy = xfr_store_replica_look(e, &c) && c.image && c.mine, lost = x && atomic_exchange(&x->xfr_axfr_once, false);
   know_t k = know(z, e);
   k.stored = v && copy && c.serial == atomic_load_explicit(&e->serial, memory_order_relaxed);
   if (z->k.unread && v) k.when = entry_stored(e);      /* (the copy was read later than the others) */
   k.unread = !v && copy && !c.useless;
-  const char *text = NULL, *why;
-  size_t len = 0;
-  if (v && !lost && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &text, &len) == 1) {
-    const krs_image_opts_t o = { .apex = z->name, .settings = text, .settings_len = len };
-    k.known = krs_image_id(v->image, &o, k.held, NULL, &why) == KRS_OK;
-  }
+  krs_image_opts_t o;
+  const char *why;
+  if (!lost && version_opts(z, v, sh, &o)) k.known = krs_image_id(v->image, &o, k.held, NULL, &why) == KRS_OK;
   know_set(z, k);
-  if (v) atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
-  zone_ext_shared_unref(sh);
+  version_unpin(v, sh);
   xfr_entry_release(e);
 }
 
@@ -970,6 +990,86 @@ static void zone_refused(sub_t *s, const uint8_t *id, const char *why) {
   object_done(s, CTL_KCA_REFUSED, AFTER_OK);
 }
 
+/* ---- a difference (KRD1) from the version that is held ---- */
+
+#define DIFF_MAX (1u << 20)                /* octets: a longer one is not made */
+
+/* No difference leads to the version that is needed from the one that is held: the whole zone has to come */
+static void diff_misfit(sub_t *s, uint8_t result, int how) {
+  s->what[s->o.need].z->whole = ctl_get64(s->what[s->o.need].id);
+  object_done(s, result, how);
+}
+
+/* Its VERSIONS, which say from which version to which one it leads: krs_diff_apply() looks only at what comes out */
+static krs_rc_t diff_versions(const object_t *o, krs_item_t *v, const char **why) {
+  krs_reader_t *const r = krs_reader_new(true);
+  if (!r) return KRS_E_INTERNAL;
+  krs_reader_feed(r, o->b, o->len);
+  krs_rc_t rc = krs_reader_next(r, v);
+  if (rc == KRS_OK) rc = krs_reader_next(r, v);
+  *why = rc == KRS_MORE ? "it is cut off" : krs_reader_why(r);
+  krs_reader_free(r);
+  return rc;
+}
+
+static int diff_sink(void *ud, const uint8_t *data, size_t len) {
+  if (dns_mono_ms() - g_worked >= WORK_MS) rest();
+  return krs_build_add(ud, data, len) != KRS_OK;
+}
+
+/* The version that is held, with the difference, is the stream of the new one, which goes the way of a whole zone from there on.  KRS_E_SINK: the build of the zone says what is wrong */
+static krs_rc_t diff_apply(const object_t *o, const zone_image_t *img, const krs_image_opts_t *opts, const char **why) {
+  uint8_t id[KRS_ID_LEN];
+  krs_image_t *const im = krs_image_new(img, opts);
+  krs_reader_t *const r = krs_reader_new(true);
+  krs_writer_t *const w = krs_writer_new(false, diff_sink, o->zone);
+  krs_rc_t rc = KRS_E_INTERNAL;
+  if (im && r && w) {
+    krs_reader_feed(r, o->b, o->len);
+    krs_src_t old = krs_image_src(im), diff = krs_reader_src(r);
+    rc = krs_diff_apply(&old, &diff, w, id, why);
+  }
+  krs_writer_free(w);
+  krs_reader_free(r);
+  krs_image_free(im);
+  return rc;
+}
+
+/* The difference is whole.  false: the object has ended */
+static bool diff_whole(sub_t *s) {
+  const object_t *const o = &s->o;
+  zone_t *const z = s->what[o->need].z;
+  krs_item_t v;
+  const char *why = "";
+  if (!zone_takes(s, z, o->id)) return object_done(s, CTL_KCA_LATER, zone_again(s, z)), false;
+  krs_rc_t rc = diff_versions(o, &v, &why);
+  if (rc == KRS_OK && (!z->k.known || memcmp(v.u.versions.from, z->k.held, KRS_ID_LEN) != 0)) return diff_misfit(s, CTL_KCA_MISFIT, AFTER_OK), false;
+  if (rc == KRS_OK && memcmp(v.u.versions.to, o->id, KRS_ID_LEN) != 0) {
+    why = "its difference leads to another version than it was given with";
+    rc = KRS_E_MISMATCH;
+  }
+  if (rc == KRS_OK) {
+    zone_ext_shared_t *sh;
+    krs_image_opts_t opts;
+    zone_db_entry_t *const e = zone_entry_held(z);
+    zone_version_t *const have = version_pin(e && e->id == z->k.of ? e : NULL, &sh);
+    const bool there = version_opts(z, have, sh, &opts);
+    if (there) rc = diff_apply(o, have->image, &opts, &why);
+    version_unpin(have, sh);
+    if (e) xfr_entry_release(e);
+    if (!there) return diff_misfit(s, CTL_KCA_MISFIT, AFTER_OK), false;      /* (a reload has let it go) */
+  }
+  if (rc == KRS_E_SINK) {
+    rc = krs_build_add(o->zone, NULL, 0);
+    why = krs_build_why(o->zone);
+  }
+  if (rc == KRS_OK) return true;
+  if (rc == KRS_E_INTERNAL) return object_no_memory(s), false;
+  if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, why), false;
+  note(N_WRONG, 1, "%s of feed '%s': %s", z->name, s->feed, why);
+  return diff_misfit(s, CTL_KCA_WRONG, AFTER_FAILURE), false;
+}
+
 static void sub_confirm(sub_t *s);
 static void zone_whole(sub_t *s) {
   object_t *const o = &s->o;
@@ -978,6 +1078,7 @@ static void zone_whole(sub_t *s) {
   zone_image_t *img = NULL;
   size_t len;
   krm_entry_t e;
+  if (o->diff && !diff_whole(s)) return;
   const krs_rc_t rc = krs_build_finish(o->zone, id, &img);
   if (rc == KRS_E_INTERNAL) return object_no_memory(s);
   if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, krs_build_why(o->zone));
@@ -1197,7 +1298,6 @@ static void frame_begin(const ctl_kca_t *f) {
   }
   *o = (object_t){ .open = true, .object = f->object, .token = f->token, .need = need };
   memcpy(o->id, f->id, CTL_KCA_ID);
-  if (f->kind != CTL_KCA_WHOLE) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (not there yet) */
   if (f->object == CTL_KCA_CHANGES && !s->now) return object_done(s, CTL_KCA_LATER, AFTER_OK);
   if (f->object == CTL_KCA_TIMES) {        /* (of another manifest than the one in force: it comes again after the STATE) */
     if (!s->now || memcmp(repl_manifest_id(s->now), f->id, CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);
@@ -1206,10 +1306,12 @@ static void frame_begin(const ctl_kca_t *f) {
   }
   o->when = ctl_when(dns_mono_ms(), f->age);
   o->listed = f->listed;
+  o->diff = f->kind == CTL_KCA_KRD1;
   if (f->object == CTL_KCA_BUCKET && !bucket_missing(s, s->what[need].bucket, s->what[need].id)) return object_done(s, CTL_KCA_LATER, AFTER_OK);
   if (f->object == CTL_KCA_BUCKET && memcmp(f->id, s->what[need].id, CTL_KCA_ID) != 0) return object_wrong(s, object_name(s), "it is another one than the one that is needed");
   if (f->object != CTL_KCA_ZONE) return;
   const zone_t *const z = s->what[need].z;
+  if (o->diff && !s->what[need].has) return object_wrong(s, z->name, "a difference, and no version was named that it could start from");
   if (!zone_takes(s, z, f->id)) return object_done(s, CTL_KCA_LATER, zone_again(s, z));
   uint64_t records, bytes;
   rcu_aux_read_lock();
@@ -1230,7 +1332,7 @@ static void frame_data(const ctl_kca_t *f) {
   sub_t *const s = object_of(f->token);
   if (!s) return;
   object_t *const o = &s->o;
-  if (o->object == CTL_KCA_ZONE) {
+  if (o->object == CTL_KCA_ZONE && !o->diff) {
     const krs_rc_t rc = krs_build_add(o->zone, f->data, f->len);
     if (rc == KRS_E_INTERNAL) return object_no_memory(s);
     if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, krs_build_why(o->zone));
@@ -1238,7 +1340,8 @@ static void frame_data(const ctl_kca_t *f) {
     return;
   }
   if (o->object == CTL_KCA_TIMES) return times_data(s, f->data, f->len);
-  const size_t max = o->object == CTL_KCA_ROOT ? KRM_ROOT_MAX : o->object == CTL_KCA_CHANGES ? CHANGES_MAX : KRM_BUCKET_MAX;
+  const size_t max = o->object == CTL_KCA_ROOT ? KRM_ROOT_MAX : o->object == CTL_KCA_CHANGES ? CHANGES_MAX : o->diff ? DIFF_MAX : KRM_BUCKET_MAX;
+  if (o->diff && o->len + f->len > max) return diff_misfit(s, CTL_KCA_REFUSED, AFTER_OK);
   if (o->len + f->len > max) return object_wrong(s, object_name(s), "it is too long");
   if (o->len + f->len > o->cap) {
     size_t cap = o->cap ? o->cap : 4096;
