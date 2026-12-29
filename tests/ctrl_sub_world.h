@@ -360,7 +360,7 @@ static void u_want(wup_t *u, const ctl_kcr_t *f) {
     const wz_t now = *z;                         /* (a turn below can change it) */
     uint8_t *const c = malloc(now.size + 1);
     w_content((unsigned)i, now.version, c, now.size);
-    u_raw(u, h, ctl_kcr_put_token(h, CTL_KCR_BEGIN, token));
+    u_raw(u, h, ctl_kcr_put_begin(h, token, CTL_KCR_WHOLE));
     for (size_t at = 0, n; at < now.size; at += n) {
         n = now.size - at < CTL_KCR_DATA_MAX ? now.size - at : CTL_KCR_DATA_MAX;
         memcpy(b + CTL_KCR_HDR + 8, c + at, n);
@@ -494,7 +494,7 @@ static void b_list(void) {
 }
 static void b_state(const bsub_t *x) {
     uint8_t b[128];
-    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL));
+    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, x->have ? 0 : CTL_AGE_NONE));
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {

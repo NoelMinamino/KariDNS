@@ -761,7 +761,7 @@ static void feed_operations(void) {
     backend(CTL_R_ALL);
     X->be_asked = 0;
     for (int i = 0; i < 4; i++) CHECK(one_status("feed1", 5, OP[i]) == CTL_ST_BAD_REQUEST && one_status("feed2", 5, OP[i]) == CTL_ST_DENIED);      /* (no feed is named) */
-    CHECK(one_status("feed1", 5, 0x0405) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
+    CHECK(one_status("feed1", 5, 0x0406) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
     give_set(CTL_R_ALL & ~CTL_R_BULK_GET, false, 0, 100000000);
     CHECK(said("retransfer rollback; ") && one_status("feed1", 5, CTL_OP_REPL_HEAD) == CTL_ST_DENIED);
     CHECK(ended(SIGTERM) == 0);
@@ -822,7 +822,7 @@ static void zones_of_others(void) {
     ctl_kca_up_t up = { .name = "other", .addr = up_give(port) };
     kca_say(b, ctl_kca_put_sub(b, 1, "all", &up, 1));
     kca_say(b, ctl_kca_put_subs(b, 1));
-    kca_say(b, ctl_kca_put_state(b, 1, NULL));
+    kca_say(b, ctl_kca_put_state(b, 1, NULL, CTL_AGE_NONE));
     usleep(300000);
     X->mono += 20 * CTL_SEC;
     CHECK(kca_next(false) == CTL_KCA_LINK && F.sub == 1 && F.state == 0 && memmem(F.data, F.len, "client.key", 10));

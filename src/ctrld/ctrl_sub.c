@@ -597,7 +597,8 @@ static size_t out_frame(ctrl_subs_t *s, sub_t *x, uint8_t *b) {
     if (o->state == O_BEGIN) {
         o->state = o->ended ? O_END : O_OPEN;
         o->token = ++s->token;
-        return ctl_kca_put_begin(b, o->token, x->number, d ? d->number : 0, o->object, o->id, o->object == CTL_KCA_ZONE ? d->zone : NULL, d ? d->zone_len : 0);
+        static const ctl_kca_zone_t WHOLE = { .kind = CTL_KCA_WHOLE, .age = 0 };
+        return ctl_kca_put_begin(b, o->token, x->number, d ? d->number : 0, o->object, o->object == CTL_KCA_ZONE ? &WHOLE : NULL, o->id, o->object == CTL_KCA_ZONE ? d->zone : NULL, d ? d->zone_len : 0);
     }
     if (o->state == O_OPEN && o->src) {
         const size_t left = o->src->len - o->at;
@@ -1497,7 +1498,7 @@ static size_t frame_next(ctrl_subs_t *s, sub_t *x) {
     }
     if (x->fresh) {
         x->fresh = false;
-        return ctl_kca_put_fresh(s->ob, x->number, x->fresh_id);
+        return ctl_kca_put_fresh(s->ob, x->number, x->fresh_id, 0);
     }
     if (x->link_due) {
         x->link_due = false;

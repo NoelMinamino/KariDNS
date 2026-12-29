@@ -276,7 +276,7 @@ The formats above will travel as objects of the bulk layer of KDCTL/1 ([kdctl1-s
 - the entries of a list of changes are entries of section 8.1;
 - objects may be compressed; ids never depend on it.
 
-The operations, the types of the objects and their limits are in [kdctl1-spec.md](kdctl1-spec.md) 13.5. The path of servers in front of a manifest is not defined yet.
+The operations, the types of the objects and their limits are in [kdctl1-spec.md](kdctl1-spec.md) 13.5. A manifest has no path of servers: what keeps servers that take from each other from bringing back an old version is the age, which travels beside it.
 
 ## 10. Errors
 

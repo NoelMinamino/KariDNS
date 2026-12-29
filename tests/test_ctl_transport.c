@@ -1053,10 +1053,11 @@ static void rpc_tables(void) {
     }
     CHECK(all == CTL_R_ALL && !ctl_right_from_name("stop") && !ctl_right_from_name("") && !ctl_right_name(3) && !ctl_right_name(0) && !ctl_right_name(256) && !ctl_right_from_name("bulk-put"));
     static const struct { uint16_t op; const char *name; uint8_t right; bool changes; } WANT[] = {
-        { 0x0001, "hello", 0, false }, { 0x0002, "result", 0, false }, { 0x0101, "status", 1, false }, { 0x0109, "plugins", 1, false },
+        { 0x0001, "hello", 0, false }, { 0x0002, "result", 0, false }, { 0x0101, "status", 1, false }, { 0x0109, "plugins", 1, false }, { 0x010a, "replstatus", 1, false },
         { 0x0201, "reload", 2, true }, { 0x0202, "reload-zone", 4, true }, { 0x0203, "reconfig", 8, true }, { 0x0204, "notify", 16, true },
         { 0x0205, "retransfer", 32, true }, { 0x0206, "rollback", 64, true }, { 0x0301, "key-rotate", 0, true }, { 0x0303, "enroll-confirm", 0, false },
-        { 0x0401, "repl-head", 128, false }, { 0x0402, "repl-changes", 128, false }, { 0x0403, "repl-plan", 128, false }, { 0x0404, "repl-buckets", 128, false }
+        { 0x0401, "repl-head", 128, false }, { 0x0402, "repl-changes", 128, false }, { 0x0403, "repl-plan", 128, false }, { 0x0404, "repl-buckets", 128, false },
+        { 0x0405, "repl-expire", 128, false }
     };
     for (unsigned i = 0; i < sizeof(WANT) / sizeof(WANT[0]); i++) {
         const ctl_op_t *o = ctl_op_find(WANT[i].op);
@@ -1064,7 +1065,7 @@ static void rpc_tables(void) {
     }
     static const char *const NEVER[] = { "stop", "allow-update", "remote", "log-level", "" };      /* 12.3: only local */
     for (unsigned i = 0; i < 5; i++) CHECK(!ctl_op_by_name(NEVER[i]));
-    CHECK(!ctl_op_find(0) && !ctl_op_find(0x0400) && !ctl_op_find(0x0405));
+    CHECK(!ctl_op_find(0) && !ctl_op_find(0x0400) && !ctl_op_find(0x0406) && !ctl_op_find(0x010b));
     /* only TEXT is cut, between two characters (12.5) */
     uint8_t in[1000], o[CTL_IDEM_RESULT];
     char text[400];

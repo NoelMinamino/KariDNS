@@ -744,15 +744,17 @@ typedef struct {
   uint32_t count;
 } zone_cfg_index_t;
 
-/* publish-feed "name" { peers { ... }; zones { ... }; };  in a view, or outside every view (0.8 B3): the zones that peers of the remote control channel can fetch */
+/* publish-feed "name" { peers { ... }; zones { ... }; secondaries yes; replicated "feed"; };  in a view, or outside every view (0.8 B3): the zones that peers of the remote control channel can fetch */
 #define KARIDNS_FEEDS_MAX 16              /* of the server; as CTL_KCR_FEEDS */
 #define KARIDNS_FEED_PEERS_MAX 64         /* as CTL_KCR_PEERS */
 typedef struct publish_feed {
   char *name;                  /* A-Z a-z 0-9 . _ -, at most 63 characters, as the names of the peers */
   char **peers;
   int npeers;
-  char **zones;                /* absolute names in lower case, sorted with strcmp(); NULL: every primary zone of the view */
+  char **zones;                /* absolute names in lower case, sorted with strcmp(), primary and secondary zones; NULL: every primary zone of the view ... */
   int nzones;
+  bool secondaries;            /* ... and every secondary zone too, the members of its catalog zones as well */
+  char *replicated;            /* the feed of a `replicate` of the same view: exactly its zones are given on (a relay), and neither of the two above is there; NULL: no relay */
   char loc[240];
   struct publish_feed *next;
 } publish_feed_t;

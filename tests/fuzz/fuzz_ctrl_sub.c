@@ -587,14 +587,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     MUST((R = ctrl_subs_open(C, -1, 3, 4, -1, no_watch, NULL)) != NULL);
     say(b, ctl_kca_put_hello(b));
     list();
-    for (unsigned s = 0; s < g_nsub; s++) if (g_sub[s].on) say(b, ctl_kca_put_state(b, g_sub[s].number, NULL));
+    for (unsigned s = 0; s < g_nsub; s++) if (g_sub[s].on) say(b, ctl_kca_put_state(b, g_sub[s].number, NULL, CTL_AGE_NONE));
     while (N && g_nin < sizeof(g_in) - 10000) {
         const uint8_t x = next();
         const int s = g_nsub ? sub_any(next()) : -1;
         switch (x & 15) {
             case 0: if (x == 0) { g_raw = true; for (size_t c = next() % 100; c && N; c--) g_in[g_nin++] = next(); } break;
             case 1: list(); break;
-            case 2: if (s >= 0) say(b, ctl_kca_put_state(b, g_sub[s].number, x & 0x10 ? NULL : id_any(REPL_OBJ_ROOT))); break;
+            case 2: if (s >= 0) say(b, ctl_kca_put_state(b, g_sub[s].number, x & 0x10 ? NULL : id_any(REPL_OBJ_ROOT), x & 0x20 ? CTL_AGE_NONE : x)); break;
             case 3: case 4: for (int k = 0; s >= 0 && k <= x >> 6; k++) need(s); break;
             case 5: if (s >= 0) done(s, next()); break;
             case 6: done_all(); break;

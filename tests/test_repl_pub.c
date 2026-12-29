@@ -317,7 +317,7 @@ static void ask(unsigned feed, const char *zone) {
 }
 static void cancel(uint64_t token) {
     uint8_t b[32];
-    send_out(NULL, b, ctl_kcr_put_token(b, CTL_KCR_CANCEL, token));
+    send_out(NULL, b, ctl_kcr_put_cancel(b, token));
 }
 /* The stream until its END; the status of that.  The octets are a stream with the id of the END */
 static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
@@ -615,7 +615,7 @@ static void hostile(void) {
     hands();
     b[0] = 0;
     const size_t l = ctl_kcr_put_hello(b);
-    b[13] = 2;                                   /* version */
+    b[13] = CTL_KCR_VERSION + 1;
     send_out(NULL, b, l);
     ended();
     CHECK(logged("speaks another version of KCR1") == 1);
@@ -732,7 +732,7 @@ static double cpu_s(clockid_t c) {
 static double noise(unsigned ms) {               /* what the others take of a CPU while it says CANCEL again and again */
     static uint8_t b[4000];
     size_t n = 0, at = 0;
-    while (n + 100 < sizeof(b)) n += ctl_kcr_put_token(b + n, CTL_KCR_CANCEL, 0);
+    while (n + 100 < sizeof(b)) n += ctl_kcr_put_cancel(b + n, 0);
     const double t0 = cpu_s(CLOCK_MONOTONIC), all = cpu_s(CLOCK_PROCESS_CPUTIME_ID), mine = cpu_s(CLOCK_THREAD_CPUTIME_ID);
     double is = 0;
     while (is == 0 || at) {                      /* (to the end of a frame) */

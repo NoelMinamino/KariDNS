@@ -297,7 +297,7 @@ static void ended(void) {
 static void begin(csub_t *s, const want_t *w, uint8_t object, const uint8_t *id) {
     s->token = ++D.token;
     s->object = object;
-    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
+    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, object == CTL_KCA_ZONE ? &(ctl_kca_zone_t){ .age = 0 } : NULL, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
 }
 static void data(uint64_t token, const uint8_t *p, size_t n) {
     static uint8_t b[CTL_KCA_MAX];
@@ -318,7 +318,7 @@ static void root(csub_t *s) {
     data(s->token, s->from->root, s->from->root_len);
     end(s->token, CTL_KCA_OK);
 }
-static void fresh(const csub_t *s) { FRAME(ctl_kca_put_fresh(f_, s->num, s->from->id)); }
+static void fresh(const csub_t *s) { FRAME(ctl_kca_put_fresh(f_, s->num, s->from->id, 0)); }
 
 /* The next object that the sub needs, when none is on its way */
 static bool serve_one(csub_t *s) {
@@ -524,6 +524,18 @@ static void many(void) {
     manifest(&U[0]);
     root(s);
     UNTIL(in_force(s) && !zone_is(VIEW, "m1.many.test.").in);
+    /* and the last one: a whole list without any zone is as right as every other one */
+    has_not(&U[0], "a.test.");
+    has_not(&U[0], "lost.test.");
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "a.test.").in && !zone_is(VIEW, "lost.test.").in);
+    CHECK(zone_is(VIEW, "own.test.").in);
+    has(&U[0], "a.test.", 2, 3, NULL);
+    uz(&U[0], "lost.test.")->in = true;
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("a.test.", 2) && zone_is(VIEW, "lost.test.").in);
 }
 
 /* The thread leaves half of a CPU to others, and more when queries come and there are few CPUs */
@@ -838,7 +850,7 @@ static void times(void) {
     set_ok("a.test.", 1000);
     set_ok("c.test.", 1000);
     uint8_t other[48] = { 1 };
-    FRAME(ctl_kca_put_fresh(f_, s->num, other));
+    FRAME(ctl_kca_put_fresh(f_, s->num, other, 0));
     go(100);
     CHECK(zone_is(VIEW, "a.test.").ok == 1000);
     fresh(s);
@@ -987,7 +999,7 @@ static void hostile(void) {
         want_t need = { .need = 4000000, .object = CTL_KCA_BUCKET };
         switch (k) {
             case 0: put_out((const uint8_t *)"xxxxxxxxxxxxxxxxxxxxxxxx", 20); break;
-            case 1: FRAME(ctl_kca_put_fresh(f_, 77, id)); break;
+            case 1: FRAME(ctl_kca_put_fresh(f_, 77, id, 0)); break;
             case 2: begin(s, NULL, CTL_KCA_ROOT, id), begin(s, NULL, CTL_KCA_ROOT, id); break;
             case 3: begin(s, NULL, CTL_KCA_ROOT, id), D.token--, begin(t, NULL, CTL_KCA_ROOT, id); break;
             case 4: begin(s, &need, CTL_KCA_BUCKET, id); break;
@@ -1011,7 +1023,7 @@ static void hostile(void) {
                 g_ended = false;
                 hands();
                 (void)ctl_kca_put_hello(w);
-                w[13] = 2;
+                w[13] = CTL_KCA_VERSION + 1;
                 put_out(w, CTL_KCA_HDR + 4);
                 break;
             default:
@@ -1039,10 +1051,10 @@ static void hostile(void) {
     conf(RC "view \"in\" { match-clients { 192.0.2.0/24; }; replicate \"one\" { " UP " }; };\nview \"out\" { match-clients { any; }; zone \"x.test\" { type master; }; };\n");
     UNTIL(D.nsub == 1);
     uint8_t id[48] = { 1 };
-    FRAME(ctl_kca_put_begin(f_, 1000000, gone, 0, CTL_KCA_ROOT, id, NULL, 0));
+    FRAME(ctl_kca_put_begin(f_, 1000000, gone, 0, CTL_KCA_ROOT, NULL, id, NULL, 0));
     data(1000000, id, 48);
     end(1000000, CTL_KCA_OK);
-    FRAME(ctl_kca_put_fresh(f_, gone, id));
+    FRAME(ctl_kca_put_fresh(f_, gone, id, 0));
     FRAME(ctl_kca_put_not_there(f_, 5, gone));
     go(100);
     CHECK(!g_ended && !zone_is("out", "c.test.").in && zone_is("in", "b.test.").data && logged("ctrl.link.broken") == sizeof(WHY) / sizeof(WHY[0]));

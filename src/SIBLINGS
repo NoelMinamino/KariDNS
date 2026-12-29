@@ -564,6 +564,7 @@ src/server/xfr/dns_repl_manifest.h
 tests/test_repl_manifest.c
 src/server/xfr/dns_repl_pub.c
 src/server/xfr/dns_repl_pub.h
+src/server/xfr/dns_repl_link.h
 src/server/dbsync/dns_db_repl.c
 src/server/dbsync/dns_db_repl.h
 tests/test_repl_pub.c

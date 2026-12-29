@@ -2258,6 +2258,8 @@ publish\-feed "customers" {                   # or inside a view
     peers { "replica1"; "replica2"; };
     zones { "example.com"; "example.org"; };
 };
+publish\-feed "all" { peers { "replica1"; }; secondaries yes; };       # primary and secondary zones
+publish\-feed "on" { peers { "leaf1"; }; replicated "partner"; };       # a relay: exactly what `replicate "partner"` takes
 .fi
 .RE
 .PP
@@ -2284,14 +2286,27 @@ peer also needs the right \fBbulk\-get\fR, from \fBenroll \-\-allow\fR and in
 \fBzones { "<name>"; ... };\fR
 \fIDefault:\fR every primary zone of the view, also those of the database
 .br
-Only these. A name that is not a primary zone of the view is an error; in a view
-that takes zones from the database, a name that the file does not have may come
-from there.
+Only these, primary and secondary ones. A name that is neither is an error; in a
+view that takes zones from the database, or has a catalog zone, a name that the
+file does not have may come from there.
+.TP 8
+\fBsecondaries <bool>;\fR
+\fIDefault:\fR \fBno\fR
+.br
+Without \fBzones\fR: every secondary zone of the view as well, and the members
+of its catalog zones.
+.TP 8
+\fBreplicated "<name>";\fR
+\fIDefault:\fR none
+.br
+A \fBrelay\fR: exactly the zones that the \fBreplicate\fR of this name in the
+same view takes, as they came. It stands alone: neither \fBzones\fR nor
+\fBsecondaries\fR go with it.
 .IP \(bu 2
 \fBWhere.\fR In a view, or outside every view when there are none. 16 feeds at
 most, and the names of all feeds of the server are different. A zone can be in
-several feeds. Secondary zones, members of a catalog zone, forward and program
-zones and \fBin\-view\fR zones are in no feed.
+several feeds. Forward and program zones and \fBin\-view\fR zones are in no
+feed.
 .IP \(bu 2
 It needs a \fBremote\-control\fR block. A reload changes feeds: a peer that is
 taken out gets nothing more, also not the rest of what it is fetching, and a new

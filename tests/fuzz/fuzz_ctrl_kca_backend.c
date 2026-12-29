@@ -188,7 +188,7 @@ static void object(uint32_t sub, uint32_t need, uint8_t kind, const uint8_t id[4
     if ((s & 0xE0) == 0x20) other[next() % 48] ^= 1;
     if (n > 30000 || g_token + 2 > sizeof(g_done)) return;
     g_done[++g_token] = 1;
-    g_nin += ctl_kca_put_begin(in(), g_token, sub, need, kind, other, zone, zone_len);
+    g_nin += ctl_kca_put_begin(in(), g_token, sub, need, kind, kind == CTL_KCA_ZONE ? &(ctl_kca_zone_t){ (s & 0xF0) == 0xB0, s & 1, s & 2 ? s * 100000u : 0 } : NULL, other, zone, zone_len);
     const size_t cut = (s & 0xE0) == 0x40 ? next() * n / 256 : n;
     if (cut) {
         const size_t h = ctl_kca_put_data(in(), g_token, cut);
@@ -234,12 +234,13 @@ static int f_poll(struct pollfd *p, nfds_t np, int ms) {
         case 1: g_nin += ctl_kca_put_hello(in()); break;
         case 2: case 3: {
             const up_t *const u = UPS[next() % 4];
-            object(sub, 0, CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, s & 0x30 ? 0 : next());
+            const uint8_t k = s & 0x30 ? 0 : next();
+            object(sub, 0, k % 8 == 1 ? CTL_KCA_CHANGES : k % 8 == 2 ? CTL_KCA_TIMES : CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, k);
             break;
         }
         case 4: case 5: case 6: case 7: answer(0); break;
         case 8: answer(next()); break;
-        case 9: g_nin += ctl_kca_put_fresh(in(), sub, UPS[next() % 4]->id); break;
+        case 9: g_nin += ctl_kca_put_fresh(in(), sub, UPS[next() % 4]->id, s & 0x10 ? next() * 100000u : 0); break;
         case 10: g_nin += ctl_kca_put_link(in(), sub, next() % 4, s >> 7, "a reason"); break;
         case 11: g_nin += ctl_kca_put_end(in(), g_token - next() % 3, next() % 2); break;
         case 12: g_ms += next() * 1000; break;

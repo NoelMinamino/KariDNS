@@ -780,6 +780,7 @@ static void feeds_free(publish_feed_t *f) {
     publish_feed_t *const next = f->next;
     catz_names_free(f->peers, f->npeers);
     catz_names_free(f->zones, f->nzones);
+    free(f->replicated);
     free(f->name);
     free(f);
     f = next;
@@ -7967,7 +7968,7 @@ static int remote_listen_check(token_ctx_t *ctx, const server_config_t *cfg) {
   return 0;
 }
 
-/* ---- publish-feed "name" { peers { "peer"; ... }; zones { "zone"; ... }; };  (0.8 B3) ---- */
+/* ---- publish-feed "name" { peers { "peer"; ... }; zones { "zone"; ... }; secondaries yes; replicated "feed"; };  (0.8 B3) ---- */
 
 /* The form in which zone names are compared and looked up (dns_wire.h), absolute: true, or it is no name of a zone */
 static bool zone_name_absolute(const char *name, char norm[DNS_NAME_TEXT_SIZE]) {
@@ -8039,6 +8040,25 @@ static int feed_names(token_ctx_t *ctx, const char *what, const char *key, char 
   return cfg_expect_semi(ctx, what, "'}'");
 }
 
+/* replicated "feed";  the keyword has been read */
+static int feed_replicated(token_ctx_t *ctx, const char *what, publish_feed_t *f) {
+  char db[96];
+  if (f->replicated) {
+    conf_error(ctx, what, "'replicated' is given twice");
+    return -1;
+  }
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type != TOKEN_STRING || !tok.value || !feed_name_ok(tok.value)) {
+    conf_error(ctx, what, "replicated: expected the name of a replicate of this view but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  }
+  f->replicated = tok.value;
+  tok.value = NULL;
+  free_token(&tok);
+  return cfg_expect_semi(ctx, what, "the name");
+}
+
 /* The keyword has been read.  The feed is in the list from the start, so its owner frees it after an error too */
 static int parse_publish_feed(token_ctx_t *ctx, publish_feed_t **list) {
   char db[96], what[96] = "publish-feed";
@@ -8061,6 +8081,7 @@ static int parse_publish_feed(token_ctx_t *ctx, publish_feed_t **list) {
   free_token(&tok);
   ctx_location(ctx, f->loc, sizeof(f->loc));
   snprintf(what, sizeof(what), "publish-feed '%s'", f->name);
+  bool secondaries = false;                /* written */
   if (read_block_open(ctx, what) != 0) return -1;
   for (;;) {
     tok = get_next_token(ctx);
@@ -8072,9 +8093,20 @@ static int parse_publish_feed(token_ctx_t *ctx, publish_feed_t **list) {
     int rc = -1;
     if (key && strcmp(key, "peers") == 0) rc = feed_names(ctx, what, key, &f->peers, &f->npeers);
     else if (key && strcmp(key, "zones") == 0) rc = feed_names(ctx, what, key, &f->zones, &f->nzones);
-    else conf_error(ctx, what, "expected peers, zones or '}' but found %s", tok_desc(&tok, db, sizeof(db)));
+    else if (key && strcmp(key, "replicated") == 0) rc = feed_replicated(ctx, what, f);
+    else if (key && strcmp(key, "secondaries") == 0 && secondaries) conf_error(ctx, what, "'secondaries' is given twice");
+    else if (key && strcmp(key, "secondaries") == 0) rc = parse_bool_statement(ctx, what, key, &f->secondaries), secondaries = true;
+    else conf_error(ctx, what, "expected peers, zones, secondaries, replicated or '}' but found %s", tok_desc(&tok, db, sizeof(db)));
     free_token(&tok);
     if (rc != 0) return -1;
+  }
+  if (f->replicated && (f->zones || secondaries)) {
+    conf_error(ctx, what, "'replicated' stands alone: the feed has exactly the zones of that replicate, so 'zones' and 'secondaries' are not for it");
+    return -1;
+  }
+  if (f->zones && f->secondaries) {
+    conf_error(ctx, what, "'zones' and 'secondaries yes' exclude each other: 'zones' names the secondary zones too");
+    return -1;
   }
   if (!f->peers) {
     conf_error(ctx, what, "'peers' has to be written");
@@ -8244,16 +8276,20 @@ static int feeds_check(token_ctx_t *ctx, const server_config_t *cfg) {
       for (const view_config_t *o = cfg->views; o && o != v->next && !wrong; o = o->next)
         for (const publish_feed_t *e = o->feeds; e && e != f && !wrong; e = e->next)
           if (strcmp(e->name, f->name) == 0) wrong = "another feed has this name (the names of all views are one set)";
+      const replicate_t *from = v->replicates;
+      while (f->replicated && from && strcasecmp(from->name, f->replicated) != 0) from = from->next;
+      if (f->replicated && !from && !wrong) wrong = "replicated: this view has no replicate of that name";
       if (wrong) {
         aml_report(ctx, f->loc, what, "%s", wrong);
         return -1;
       }
+      bool more = cfg->database.enabled && !v->database_none;      /* a zone that the view does not have can be one of the database, which nobody has asked yet, or a member of a catalog zone */
+      for (const zone_config_t *z = v->zones; z && f->nzones; z = z->next) more = more || z->is_catalog;
       for (int i = 0; i < f->nzones; i++) {
         const zone_config_t *const z = view_find_zone_config(v, f->zones[i]);
-        /* a zone that the view does not have can be one of the database, which nobody has asked yet */
         const bool unknown = !z && !view_find_in_view(v, f->zones[i]);
-        if (z ? z->type && strcmp(z->type, "master") == 0 : unknown && cfg->database.enabled && !v->database_none) continue;
-        aml_report(ctx, f->loc, what, unknown ? "zones: there is no zone '%.255s' here" : "zones: '%.255s' is not a primary zone of this view", f->zones[i]);
+        if (z ? z->type && (strcmp(z->type, "master") == 0 || strcasecmp(z->type, "slave") == 0 || strcasecmp(z->type, "secondary") == 0) : unknown && more) continue;
+        aml_report(ctx, f->loc, what, unknown ? "zones: there is no zone '%.255s' here" : "zones: '%.255s' is neither a primary nor a secondary zone of this view", f->zones[i]);
         return -1;
       }
     }

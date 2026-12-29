@@ -149,7 +149,7 @@ static void flush(void) {
         g_nout -= (size_t)k;
     }
 }
-static void state(void) { g_nout += ctl_kca_put_state(tail(100), S->number, S->have ? S->id : NULL); }
+static void state(void) { g_nout += ctl_kca_put_state(tail(100), S->number, S->have ? S->id : NULL, S->have ? 0 : CTL_AGE_NONE); }
 
 /* a bucket, or a zone */
 static void ask(unsigned bucket, const uint8_t *want, const zone_t *z) {

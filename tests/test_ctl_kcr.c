@@ -35,9 +35,9 @@ static void whole(void) {
 static void header(void) {
     from = CTL_KCR_BACKEND;
     n = ctl_kcr_put_hello(b);
-    CHECK(n == 16 && memcmp(b, "KCR1\1\0\0\0\0\0\0\4\0\1\0\0", 16) == 0);
+    CHECK(n == 16 && memcmp(b, "KCR1\1\0\0\0\0\0\0\4\0\2\0\0", 16) == 0);
     whole();
-    CHECK(f.version == 1);
+    CHECK(f.version == 2);
     from = CTL_KCR_DAEMON;
     whole();
     for (int i = 0; i < 4; i++) {                /* the magic is looked at from the first octet on */
@@ -111,10 +111,12 @@ static void zones(void) {
 
 static void streams(void) {
     from = CTL_KCR_BACKEND;
-    n = ctl_kcr_put_token(b, CTL_KCR_BEGIN, 0x0102030405060708ULL);
-    whole();
-    CHECK(f.type == CTL_KCR_BEGIN && f.token == 0x0102030405060708ULL);
-    BAD_LEN(7); BAD_LEN(9);
+    for (uint8_t k = CTL_KCR_WHOLE; k <= CTL_KCR_KRD1; k++) {
+        n = ctl_kcr_put_begin(b, 0x0102030405060708ULL, k);
+        whole();
+        CHECK(f.type == CTL_KCR_BEGIN && f.token == 0x0102030405060708ULL && f.kind == k);
+    }
+    BAD(20, 2); BAD(21, 1); BAD(27, 1); BAD_LEN(8); BAD_LEN(15); BAD_LEN(17);
     n = ctl_kcr_put_data(b, 5, CTL_KCR_DATA_MAX);
     CHECK(n == CTL_KCR_MAX);
     whole();
@@ -137,10 +139,80 @@ static void streams(void) {
     n = ctl_kcr_put_want(b, 6, 3, ZONE, ZLEN, g_id, NULL);
     whole();
     CHECK(ctl_is_zero(f.has, 48));
-    n = ctl_kcr_put_token(b, CTL_KCR_CANCEL, 6);
+    n = ctl_kcr_put_cancel(b, 6);
     whole();
     CHECK(f.type == CTL_KCR_CANCEL && f.token == 6);
     BAD_LEN(7);
+}
+
+/* how old, and from which version there is a difference */
+static void ages(void) {
+    from = CTL_KCR_BACKEND;
+    n = ctl_kcr_put_age(b, 3, 0x01020304);
+    whole();
+    CHECK(f.type == CTL_KCR_AGE && f.feed == 3 && f.age == 0x01020304);
+    BAD(13, 16); BAD(14, 1); BAD(15, 1); BAD_LEN(4); BAD_LEN(9);
+    n = ctl_kcr_put_age(b, 3, CTL_AGE_NONE);
+    whole();
+    CHECK(f.age == CTL_AGE_NONE);
+    n = ctl_kcr_put_old(b, 3, ZONE, ZLEN, 77);
+    CHECK(n == 12 + 8 + ZLEN);
+    whole();
+    CHECK(f.type == CTL_KCR_OLD && f.feed == 3 && f.state == 1 && f.age == 77 && f.zone_len == ZLEN && memcmp(f.zone, ZONE, ZLEN) == 0);
+    BAD(13, 16); BAD(14, 0); BAD(14, 2); BAD(15, 1); BAD(20, 6); BAD(21, 'E'); BAD_LEN(8); BAD_LEN(8 + 256);
+    n = ctl_kcr_put_old(b, 3, ZONE, ZLEN, CTL_AGE_NONE);
+    whole();
+    CHECK(f.state == 0 && f.age == 0);
+    BAD(16, 1); BAD(19, 1);
+    n = ctl_kcr_put_old(b, 3, ZONE, ZLEN, CTL_AGE_MAX);
+    whole();
+    BAD(19, 0xff);                               /* (one that nobody has confirmed cannot be named) */
+    n = ctl_kcr_put_diff(b, 3, ZONE, ZLEN, g_has, g_id, 0x100000001ULL);
+    CHECK(n == 12 + 108 + ZLEN);
+    whole();
+    CHECK(f.type == CTL_KCR_DIFF && f.feed == 3 && memcmp(f.has, g_has, 48) == 0 && memcmp(f.id, g_id, 48) == 0 && f.size == 0x100000001ULL && f.zone_len == ZLEN);
+    BAD(13, 16); BAD(14, 1); BAD(15, 1); BAD(120, 6); BAD_LEN(108); BAD_LEN(108 + 256);
+    n = ctl_kcr_put_diff(b, 3, ZONE, ZLEN, g_has, g_id, 1);
+    BAD(119, 0);                                 /* (without a size there are no ids) */
+    n = ctl_kcr_put_diff(b, 3, ZONE, ZLEN, g_has, g_id, 0);
+    whole();
+    CHECK(f.size == 0 && ctl_is_zero(f.has, 48) && ctl_is_zero(f.id, 48));
+    BAD(16, 1); BAD(111, 1);
+    n = ctl_kcr_put_diff(b, 3, ZONE, ZLEN, g_id, g_id, 5);
+    CHECK(ctl_kcr_next(b, n, from, false, &f) == CTL_ERR);
+}
+
+/* ctl_age.h: at its ends, and what a mistake there would do */
+static void moments(void) {
+    const int64_t now = 10000;                   /* the host has just started: everything that is older than 10 s is in front of 0 */
+    CHECK(ctl_when(now, 3600) == -3590000 && ctl_age(now, ctl_when(now, 3600)) == 3600 && ctl_when(now, 3600) < ctl_when(now, 3599));
+    CHECK(ctl_when(now, CTL_AGE_MAX) < 0 && ctl_age(now, ctl_when(now, CTL_AGE_MAX)) == CTL_AGE_MAX && ctl_when(now, CTL_AGE_MAX) > CTL_WHEN_NEVER);
+    CHECK(ctl_when(now, CTL_AGE_NONE) == CTL_WHEN_NEVER && ctl_age(now, CTL_WHEN_NEVER) == CTL_AGE_NONE && ctl_age(INT64_MAX, CTL_WHEN_NEVER) == CTL_AGE_NONE);
+    CHECK(ctl_age(now, now) == 0 && ctl_age(now, now + 5000) == 0 && ctl_age(now, now - 1) == 1 && ctl_age(now, now - 1000) == 1 && ctl_age(now, now - 1001) == 2);
+    CHECK(ctl_age(INT64_MAX, CTL_WHEN_NEVER + 1) == CTL_AGE_MAX);
+    CHECK(ctl_when_later(CTL_WHEN_NEVER, -5) == -5 && ctl_when_later(7, -5) == 7);
+    /* it stops only when nobody makes it anew: a chain of three, and each one waits half a second longer than a second */
+    ctl_when_t w = ctl_when(0, 0);
+    for (int i = 1; i <= 3; i++) w = ctl_when(i * 1500, ctl_age(i * 1500, w));
+    CHECK(w <= 0 && w > -3000);
+    /* the clock of the wall: never 0, which would be "it does not expire" */
+    const time_t wall = 1800000000;
+    CHECK(ctl_when_wall(now, now, wall) == wall && ctl_when_wall(now, now - 1000, wall) == wall - 1 && ctl_when_wall(now, ctl_when(now, 0x80000000u), wall) == 1);
+    CHECK(ctl_when_wall(now, CTL_WHEN_NEVER, wall) == 1 && ctl_when_wall(now, now, 0) == 1 && ctl_when_wall(now, now, -5) == 1 && ctl_when_wall(now, ctl_when(now, (uint32_t)wall), wall) == 1);
+    CHECK(ctl_when_stored(now, 0, wall) == CTL_WHEN_NEVER && ctl_when_stored(now, -1, wall) == CTL_WHEN_NEVER && ctl_when_stored(now, wall + 86400, wall) == now && ctl_when_stored(now, wall, wall) == now);
+    CHECK(ctl_when_stored(now, wall - 100, wall) == now - 100000 && ctl_age(now, ctl_when_stored(now, 1, (time_t)1 << 40)) == CTL_AGE_MAX);
+    /* which upstream may take the place of another one */
+    const ctl_when_t have = ctl_when(now, 60);
+    CHECK(ctl_when_takes(now, 0, false, false, now) && ctl_when_takes(now, 5000, true, false, now) && ctl_when_takes(now, 5000, false, false, CTL_WHEN_NEVER));
+    CHECK(!ctl_when_takes(now, CTL_AGE_NONE, true, true, have) && !ctl_when_takes(now, 60, false, false, have) && !ctl_when_takes(now, 57, false, false, have) && ctl_when_takes(now, 56, false, false, have));
+    CHECK(ctl_when_takes(now, 63, false, true, have) && !ctl_when_takes(now, 64, false, true, have) && !ctl_when_takes(now, CTL_AGE_MAX, false, true, have));
+    /* two that have lost their origin never both take from each other, whatever they have and however long the way is */
+    for (int i = 0; i < 100000; i++) {
+        const ctl_when_t a = -(int64_t)(t_rand() % 100000), b = -(int64_t)(t_rand() % 100000);
+        const int64_t late = (int64_t)(t_rand() % 2000);         /* the answer was made so long after the question */
+        const bool ab = ctl_when_takes(now, ctl_age(now + late, b), false, false, a), ba = ctl_when_takes(now, ctl_age(now + late, a), false, false, b);
+        CHECK(!(ab && ba) && (!ab || b > a) && (!ba || a > b));
+    }
 }
 
 int main(void) {
@@ -151,6 +223,8 @@ int main(void) {
     RUN(feeds);
     RUN(zones);
     RUN(streams);
+    RUN(ages);
+    RUN(moments);
     printf("PASS: test_ctl_kcr\n");
     return 0;
 }

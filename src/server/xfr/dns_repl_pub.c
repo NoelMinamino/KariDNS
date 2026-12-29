@@ -18,6 +18,7 @@
 #include "dns_db_repl.h"
 #include "dns_epoch_rcu.h"
 #include "dns_long_work.h"
+#include "dns_repl_link.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_thread_name.h"
@@ -69,6 +70,12 @@ static void published(const char *view, const char *zone) {
   pthread_mutex_unlock(&M.mu);
 }
 
+/* (not there yet) */
+size_t repl_pub_status(repl_status_t out[REPL_STATUS_MAX]) {
+  (void)out;
+  return 0;
+}
+
 static void ends_close(int in, int out) {
   if (in >= 0) close(in);
   if (out >= 0) close(out);
@@ -116,6 +123,7 @@ typedef struct {
   char name[CTL_NAME_LEN];
   uint64_t def, peers;                     /* what decides which zones it has: another one is another feed, whatever its name; a hash of its peers */
   uint8_t view;
+  bool later;                              /* a feed of a kind that this server does not give yet (a relay, secondaries): it never has a whole set */
   bool owed;                               /* something was said of it since its last COMPLETE, or it had none, or it has other peers: a new one waits for it */
   bool told;                               /* in the log: that it had a whole set ... */
   const char *said;                        /* ... and the reason why it has none for long.  NULL: it is not in the log, or it is over */
@@ -294,7 +302,7 @@ static int view_index(const pub_table_t *t, const char *name) {
 static uint16_t feeds_with(const pub_table_t *t, unsigned vi, const char *name) {
   uint16_t feeds = 0;
   for (unsigned i = 0; i < t->nfeeds; i++)
-    if (t->feed[i].view == vi && (!t->feed[i].zones || bsearch(name, t->feed[i].zones, (size_t)t->feed[i].nzones, sizeof(char *), name_cmp))) feeds |= (uint16_t)(1u << i);
+    if (t->feed[i].view == vi && !t->feed[i].later && (!t->feed[i].zones || bsearch(name, t->feed[i].zones, (size_t)t->feed[i].nzones, sizeof(char *), name_cmp))) feeds |= (uint16_t)(1u << i);
   return feeds;
 }
 
@@ -332,7 +340,8 @@ static uint64_t feed_def(const server_config_t *cfg, const view_config_t *v, con
     h = hash_text(h, v->database_schema ? v->database_schema : db->schema);
     h = hash_text(h, db->conninfo_file);
   }
-  h = hash_text(h, f->zones ? "these" : "all");
+  h = hash_text(h, f->replicated ? "replicated" : f->zones ? "these" : f->secondaries ? "all, and secondaries" : "all");
+  if (f->replicated) h = hash_text(h, f->replicated);
   for (int i = 0; f->zones && i < f->nzones; i++) h = hash_text(h, f->zones[i]);
   return h;
 }
@@ -378,6 +387,7 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
       p->peers = HASH_START;
       for (int i = 0; i < f->npeers; i++) p->peers = hash_text(p->peers, f->peers[i]);
       p->view = (uint8_t)vi;
+      p->later = f->replicated || f->secondaries;
       p->owed = true;
       for (unsigned i = 0; i < T.nfeeds; i++) {      /* what the log has heard of it stays */
         if (strcmp(T.feed[i].name, p->name) != 0 || T.feed[i].def != def) continue;
@@ -774,7 +784,7 @@ static bool want_serve(void) {
     L.sent = 0;
     L.slow = 0;
     status = CTL_KCR_FAILED;
-    if (put(b, ctl_kcr_put_token(b, CTL_KCR_BEGIN, L.token)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
+    if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
     L.serving = false;
     pin_drop(&p);
   }
@@ -827,7 +837,7 @@ static bool data_comes(pub_feed_t *f, unsigned i, int64_t now) {
 static const char *feed_state(pub_feed_t *f, unsigned i, int64_t now) {
   pub_view_t *const v = &T.view[f->view];
   uint64_t token;
-  const char *const why = repl_set_state(v->name, &token);
+  const char *const why = f->later ? "this version does not give feeds of this kind yet" : repl_set_state(v->name, &token);
   if (why) return why;
   if (token != v->token) {
     if (v->db) v->walked = false;

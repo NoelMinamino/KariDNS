@@ -1250,6 +1250,18 @@ static void test_publish_feed(void) {
         CHECK_STR(cfg.views->next->feeds->zones[0], ".");
         free_server_config_fields(&cfg);
     }
+    /* secondaries, all or by name, and members of a catalog zone, which nobody knows yet; and a relay */
+#define REPLICATE_C "replicate \"C\" { upstreams { \"ns1\" 192.0.2.1; }; }; "
+    if (parse_ok(RC(RC_MIN) FEED_ZONES "publish-feed a { peers { r; }; secondaries yes; }; publish-feed b { peers { r; }; zones { \"s.test\"; \"a.test\"; }; secondaries no; }; publish-feed c { replicated c; peers { r; }; }; " REPLICATE_C, &cfg)) {
+        const publish_feed_t *const f = cfg.views->feeds;
+        CHECK(f->secondaries && !f->zones && !f->replicated && !f->next->secondaries && f->next->nzones == 2 && !f->next->next->secondaries && !f->next->next->zones);
+        CHECK_STR(f->next->next->replicated, "c");
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("options { catalog-zones { zone \"s.test\"; }; remote-control { " RC_MIN " }; };" FEED_ZONES "publish-feed f { peers { r; }; zones { \"some.member\"; }; };", &cfg)) {
+        CHECK_STR(cfg.views->feeds->zones[0], "some.member.");
+        free_server_config_fields(&cfg);
+    }
     /* a zone that is not in the file can be one of the database, when the view takes zones from there */
 #define FEED_DB "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { " RC_MIN " }; };"
     if (parse_ok(FEED_DB "publish-feed \"f\" { peers { r; }; zones { \"not.here\"; }; };", &cfg)) {
@@ -1266,7 +1278,13 @@ static void test_publish_feed(void) {
         { "a feed twice", RC(RC_MIN) "publish-feed f { peers { r; }; }; publish-feed f { peers { r; }; };" },
         { "a feed twice, in two views", RC(RC_MIN) "view a { publish-feed f { peers { r; }; }; }; view b { publish-feed f { peers { r; }; }; };" },
         { "a feed outside the views", RC(RC_MIN) "view a { }; publish-feed f { peers { r; }; };" }, { "a bad feed in a view", RC(RC_MIN) "view a { publish-feed f { }; };" },
-        { "a zone that is not there", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"c.test\"; }; };" }, { "a secondary", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"s.test\"; }; };" },
+        { "a zone that is not there", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"c.test\"; }; };" }, { "a forward zone", RC(RC_MIN) "zone \"f.test\" { type forward; forwarders { 192.0.2.9; }; }; publish-feed f { peers { r; }; zones { \"f.test\"; }; };" },
+        { "a relay without its replicate", RC(RC_MIN) "publish-feed f { peers { r; }; replicated c; };" }, { "a relay of another view", RC(RC_MIN) "view a { " REPLICATE_C "}; view b { publish-feed f { peers { r; }; replicated C; }; };" },
+        { "a relay with zones", RC(RC_MIN) FEED_ZONES REPLICATE_C "publish-feed f { peers { r; }; replicated C; zones { \"a.test\"; }; };" }, { "a relay with secondaries", RC(RC_MIN) REPLICATE_C "publish-feed f { peers { r; }; secondaries no; replicated C; };" },
+        { "a relay twice", RC(RC_MIN) REPLICATE_C "publish-feed f { peers { r; }; replicated C; replicated C; };" }, { "a relay without a name", RC(RC_MIN) REPLICATE_C "publish-feed f { peers { r; }; replicated; };" },
+        { "a relay without ;", RC(RC_MIN) REPLICATE_C "publish-feed f { peers { r; }; replicated C };" }, { "a relay of a name that is none", RC(RC_MIN) REPLICATE_C "publish-feed f { peers { r; }; replicated \"a b\"; };" },
+        { "secondaries twice", RC(RC_MIN) "publish-feed f { peers { r; }; secondaries yes; secondaries yes; };" }, { "secondaries maybe", RC(RC_MIN) "publish-feed f { peers { r; }; secondaries maybe; };" },
+        { "zones and all secondaries", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"a.test\"; }; secondaries yes; };" },
         { "a zone twice", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"a.test\"; \"A.TEST.\"; }; };" }, { "a zone that is no name", RC(RC_MIN) "publish-feed f { peers { r; }; zones { \"a..test\"; }; };" },
         { "the zone of another view", RC(RC_MIN) "view a { " FEED_ZONES " }; view b { zone \"a.test\" { in-view a; }; publish-feed f { peers { r; }; zones { \"a.test\"; }; }; };" },
         { "a zone that is not there, in a view without the database", FEED_DB "view a { database none; publish-feed f { peers { r; }; zones { \"not.here\"; }; }; };" },

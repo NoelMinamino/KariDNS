@@ -88,6 +88,8 @@ void xfr_store_replicas_start(const server_config_t *cfg);
 /* copies can be written now, and every one of the start has been tried once */
 bool xfr_store_replicas_on(void);
 bool xfr_store_replicas_tried(void);
+/* every stored copy of a secondary was tried, those of the database and of the members of catalogs too, or there are none in this run: what has no version now needs a transfer */
+bool xfr_store_secondaries_tried(void);
 /* the records of the feeds that the start found: *n of them, valid from xfr_store_replicas_tried() on, for one caller */
 typedef struct { uint32_t tag; time_t last_ok; char feed[64]; } xfr_repl_sub_t;
 xfr_repl_sub_t *xfr_store_replica_subs(size_t *n);

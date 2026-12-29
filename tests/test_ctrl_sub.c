@@ -538,14 +538,14 @@ static void rules(void) {
         if (c != 0) CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
         b_quiet = true;
         switch (c) {
-            case 0: B.nout = 0; n = ctl_kca_put_hello(g_bad); ctl_put16(g_bad + CTL_KCA_HDR, 2); want = "another version"; break;
+            case 0: B.nout = 0; n = ctl_kca_put_hello(g_bad); ctl_put16(g_bad + CTL_KCA_HDR, CTL_KCA_VERSION + 1); want = "another version"; break;
             case 1: memset(g_bad, 'x', n = 20); want = "no frame"; break;
             case 2: n = ctl_kca_put_subs(g_bad, 3); want = "not whole"; break;
             case 3: n = ctl_kca_put_sub(g_bad, 1, "all", up, 1); n += ctl_kca_put_sub(g_bad + n, 1, "all", up, 1); want = "twice"; break;
             case 4: n = ctl_kca_put_sub(g_bad, 1, "other", up, 1); n += ctl_kca_put_subs(g_bad + n, 1); want = "number of another"; break;
             case 5: n = ctl_kca_put_subs(g_bad, 0); n += ctl_kca_put_sub(g_bad + n, 1, "all", up, 1); n += ctl_kca_put_subs(g_bad + n, 1); want = "used before"; break;
             case 6: for (unsigned i = 0; i < MANY; i++) n += ctl_kca_put_sub(g_bad + n, 10 + i, "all", up, 1); want = "too many feeds"; break;
-            case 7: n = ctl_kca_put_state(g_bad, 9, id); want = "not there"; break;
+            case 7: n = ctl_kca_put_state(g_bad, 9, id, 0); want = "not there"; break;
             case 8: n = ctl_kca_put_need(g_bad, 5000, 9, CTL_KCA_BUCKET, id, NULL, NULL, 0); want = "not there"; break;
             case 9: n = ctl_kca_put_done(g_bad, B.last_token + 1, 0); want = "that there was not"; break;
             case 10: n = ctl_kca_put_done(g_bad, 0, 0); want = "that there was not"; break;

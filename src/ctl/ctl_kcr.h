@@ -13,18 +13,25 @@
  *   ZONE      Backend: feed (2), state (1), reserved (1), serial (4), size (8), content id (48), name.  The last four of an unavailable zone: 0 and the name
  *   GONE      Backend: feed (2), reserved (2), name
  *   COMPLETE  Backend: feed (2), reserved (2).  What was said of this feed until here is a whole set
- *   BEGIN     Backend: token (8).  The octets of this stream follow, as DATA
+ *   BEGIN     Backend: token (8), kind (1), reserved (7).  The octets of this stream follow, as DATA: KRS1, or with kind 1 KRD1, the difference from the version that the peer has
  *   DATA      Backend: token (8), 1 to 65,536 octets
- *   END       Backend: token (8), status (1), reserved (3), size (8), content id (48).  Without CTL_KCR_OK the last two are 0
+ *   END       Backend: token (8), status (1), reserved (3), size (8), content id (48).  Without CTL_KCR_OK the last two are 0.  The size is that of the stream that was sent, the id that of the
+ *             zone: with kind 1 the size of the difference, and the id of the version that it makes
  *   WANT      karidns-ctrl: token (8), feed (2), reserved (6), the content id it wants (48), the one that the peer has or 0 (48), name
  *   CANCEL    karidns-ctrl: token (8)
+ *   AGE       Backend: feed (2), reserved (2), age (4).  The zones of the feed that OLD does not name were confirmed so long ago; without this frame it is 0 (13.5).  It goes on from there
+ *   OLD       Backend: feed (2), state (1), reserved (1), age (4), name.  State 1: this zone was confirmed so long ago; 0: it is as all others again, and the age is 0
+ *   DIFF      Backend: feed (2), reserved (2), content id of the version before (48), that of the present one (48), size (8), name: there is a difference between the two, of so many octets.
+ *             It holds until the next ZONE or GONE of this zone, or a DIFF with size 0 and ids of 0: there is none any more
  *
+ * An age: ctl_age.h.  AGE and OLD of a set stand behind its last ZONE and GONE and in front of its COMPLETE; outside a set they hold at once.  GONE, and a ZONE that is unavailable, end the OLD of a zone.
  * Names are domain names in wire form, lower case (docs/krs1-spec.md 2).
  */
 
+#include "ctl_age.h"
 #include "ctl_wire.h"
 
-#define CTL_KCR_VERSION 1
+#define CTL_KCR_VERSION 2
 #define CTL_KCR_HDR 12
 #define CTL_KCR_DATA_MAX 65536
 #define CTL_KCR_FEEDS 16
@@ -34,7 +41,9 @@
 #define CTL_KCR_WANT_MAX (CTL_KCR_HDR + 112 + CTL_KCR_NAME_MAX)          /* ... and of karidns-ctrl */
 #define CTL_KCR_ID 48
 
-enum { CTL_KCR_HELLO = 1, CTL_KCR_FEED, CTL_KCR_FEEDS_ARE, CTL_KCR_ZONE, CTL_KCR_GONE, CTL_KCR_COMPLETE, CTL_KCR_BEGIN, CTL_KCR_DATA, CTL_KCR_END, CTL_KCR_WANT, CTL_KCR_CANCEL };
+enum { CTL_KCR_HELLO = 1, CTL_KCR_FEED, CTL_KCR_FEEDS_ARE, CTL_KCR_ZONE, CTL_KCR_GONE, CTL_KCR_COMPLETE, CTL_KCR_BEGIN, CTL_KCR_DATA, CTL_KCR_END, CTL_KCR_WANT, CTL_KCR_CANCEL,
+       CTL_KCR_AGE, CTL_KCR_OLD, CTL_KCR_DIFF };
+enum { CTL_KCR_WHOLE = 0, CTL_KCR_KRD1 = 1 };    /* BEGIN: the kind of the stream, as in a batch (13.5) */
 enum { CTL_KCR_OK = 0, CTL_KCR_NOT_THERE = 1, CTL_KCR_FAILED = 2 };      /* END: the zone is not in the feed or unavailable; it could not be written */
 typedef enum { CTL_KCR_DAEMON, CTL_KCR_BACKEND } ctl_kcr_side_t;
 
@@ -46,11 +55,13 @@ typedef struct {
     char name[CTL_NAME_LEN];                     /* FEED */
     uint64_t def;                                /* FEED: its definition, what decides which zones it has */
     const uint8_t *peers;
-    uint8_t state;                               /* ZONE: 0 there, 1 unavailable; END: CTL_KCR_OK ... */
+    uint8_t state;                               /* ZONE: 0 there, 1 unavailable; END: CTL_KCR_OK ...; OLD: 1 it is, 0 no longer */
+    uint8_t kind;                                /* BEGIN */
     uint32_t serial;
+    uint32_t age;                                /* AGE, OLD */
     uint64_t size, token;
-    const uint8_t *id, *has;                     /* ZONE, END, WANT: 48 octets; WANT */
-    const uint8_t *zone;                         /* ZONE, GONE, WANT: in the buffer */
+    const uint8_t *id, *has;                     /* ZONE, END, WANT, DIFF: 48 octets; WANT, DIFF: the version of the peer, the one before */
+    const uint8_t *zone;                         /* ZONE, GONE, WANT, OLD, DIFF: in the buffer */
     uint16_t zone_len;
     const uint8_t *data;                         /* DATA */
     size_t len;
@@ -71,10 +82,16 @@ size_t ctl_kcr_put_feeds(uint8_t *out, uint16_t feeds);
 size_t ctl_kcr_put_zone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t serial, uint64_t size, const uint8_t *id);
 size_t ctl_kcr_put_gone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len);
 size_t ctl_kcr_put_complete(uint8_t *out, uint16_t feed);
-size_t ctl_kcr_put_token(uint8_t *out, uint8_t type, uint64_t token);    /* BEGIN, CANCEL */
+size_t ctl_kcr_put_begin(uint8_t *out, uint64_t token, uint8_t kind);
+size_t ctl_kcr_put_cancel(uint8_t *out, uint64_t token);
 /* The CTL_KCR_HDR + 8 octets in front of len octets of data, which the writer puts behind them */
 size_t ctl_kcr_put_data(uint8_t *out, uint64_t token, size_t len);
 size_t ctl_kcr_put_end(uint8_t *out, uint64_t token, uint8_t status, uint64_t size, const uint8_t *id);
 size_t ctl_kcr_put_want(uint8_t *out, uint64_t token, uint16_t feed, const uint8_t *zone, size_t zone_len, const uint8_t want[CTL_KCR_ID], const uint8_t *has);
+size_t ctl_kcr_put_age(uint8_t *out, uint16_t feed, uint32_t age);
+/* age CTL_AGE_NONE: the zone is as all others again */
+size_t ctl_kcr_put_old(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t age);
+/* size 0: there is none any more, and the ids are not looked at */
+size_t ctl_kcr_put_diff(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, const uint8_t from[CTL_KCR_ID], const uint8_t to[CTL_KCR_ID], uint64_t size);
 
 #endif

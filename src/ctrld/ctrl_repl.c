@@ -424,7 +424,7 @@ static void build_want(ctrl_repl_t *r) {
 static void build_frame(ctrl_repl_t *r, const ctl_kcr_t *f) {
     uint8_t t[16 + CTL_HASH_LEN] = { 0 };
     const bool ok = f->type == CTL_KCR_END && f->state == CTL_KCR_OK;
-    if (!r->b.asked || f->token != r->token || (f->type == CTL_KCR_BEGIN && r->b.begun) || ((f->type == CTL_KCR_DATA || ok) && !r->b.begun)) return broken(r, "a zone that was not asked for");
+    if (!r->b.asked || f->token != r->token || (f->type == CTL_KCR_BEGIN && (r->b.begun || f->kind != CTL_KCR_WHOLE)) || ((f->type == CTL_KCR_DATA || ok) && !r->b.begun)) return broken(r, "a zone that was not asked for");
     if (f->type == CTL_KCR_BEGIN) {              /* name, kind (1) 0 KRS1, reserved (3) */
         r->b.begun = true;
         build_pack(r, r->b.name, r->b.name_len, false);
@@ -584,7 +584,7 @@ static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
     if (!waited_for(r, j)) build_fail(r, CTL_ST_TIMEOUT);                /* nobody will hear of it */
     if (r->b.asked) {
         uint8_t b[CTL_KCR_HDR + 8];
-        if (r->b.fail && !r->b.cancelled) put(r, b, ctl_kcr_put_token(b, CTL_KCR_CANCEL, r->token));
+        if (r->b.fail && !r->b.cancelled) put(r, b, ctl_kcr_put_cancel(b, r->token));
         r->b.cancelled = r->b.fail != 0;
     } else if (r->b.fail || r->b.at == j->len) {
         build_end(r, mono);
@@ -876,6 +876,7 @@ void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t 
     if (k->op->op == CTL_OP_REPL_HEAD) head(r, k, now, f, body, len);
     else if (k->op->op == CTL_OP_REPL_CHANGES) changes(r, k, now.mono, f, body, len);
     else if (k->op->op == CTL_OP_REPL_BUCKETS) buckets(r, k, now.mono, f, body, len);
+    else if (k->op->op == CTL_OP_REPL_EXPIRE) finish(r, k, now.mono, CTL_ST_UNKNOWN_OP, NULL, 0);      /* (not there yet) */
     else plan(r, k, now.mono, f, body, len);
 }
 
@@ -1090,6 +1091,11 @@ static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t l
         case CTL_KCR_COMPLETE:
             if (f->feed >= r->nfeeds) broken(r, "a feed that is not there");
             else feed_whole(&r->feed[f->feed]);
+            break;
+        case CTL_KCR_AGE:
+        case CTL_KCR_OLD:
+        case CTL_KCR_DIFF:
+            if (f->feed >= r->nfeeds) broken(r, "a feed that is not there");     /* (nothing is made of them yet) */
             break;
         default: build_frame(r, f); break;
     }

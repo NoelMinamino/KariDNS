@@ -895,6 +895,9 @@ TLV: `tag (2) || length (4) || value`. If bit 15 of a tag is set, the receiver M
 | 0x8023 | ZONES | entries, one after the other; their form depends on the operation |
 | 0x8024 | BATCH | 48 bytes: the `object_id` of a batch |
 | 0x8025 | BUCKETS | request: ids of buckets, 48 bytes each; answer: buckets, each with its length in front (13.5) |
+| 0x8026 | ENTRIES | entries, one after the other (13.5) |
+| 0x8027 | AGE | u32: seconds (13.5) |
+| 0x8028 | TIMES | u64: the number of a list of ages, never 0 (13.5) |
 | 0x0010 | TEXT | UTF-8 message for people |
 | 0x0011 | DETAIL_CODE | text, a stable code (B4) |
 | 0x0020 | NAMED_U64 | name length (1), name, u64; repeatable |
@@ -922,6 +925,7 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0107 | STORE | read | no | `store` (reading forms) |
 | 0x0108 | IPCSTATS | read | no | `ipcstats` |
 | 0x0109 | PLUGINS | read | no | `plugins [zone [view]]` |
+| 0x010a | REPLSTATUS | read | no | `replstatus`: the feeds that this server gives and takes |
 | 0x0201 | RELOAD | reload | yes | `reload` |
 | 0x0202 | RELOAD_ZONE | reload-zone | yes | `reload <zone> [view] [force]` |
 | 0x0203 | RECONFIG | reconfig | yes | `reconfig` |
@@ -935,11 +939,14 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0402 | REPL_CHANGES | bulk-get | no | new: what has changed in it |
 | 0x0403 | REPL_PLAN | bulk-get | no | new: zones of it as one object |
 | 0x0404 | REPL_BUCKETS | bulk-get | no | new: many buckets of a manifest in one answer |
-| 0x0400, 0x0405-0x04ff | reserved for bulk operations | bulk-* | | |
+| 0x0405 | REPL_EXPIRE | bulk-get | no | new: the zones that are older than their feed |
+| 0x0400, 0x0406-0x04ff | reserved for bulk operations | bulk-* | | |
 
 **What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
 
 **ZONESTATUS** has the numbers as NAMED_* and behind them, as TEXT, the lines of `karictl zonestatus`: rolled back, the settings of the primary, the refresh times, the last error, the plugin. A secondary also has `expired`: a zone that has expired must not look healthy to a program.
+
+**REPLSTATUS** has one RECORD for each feed that is taken or given (NAMED_TEXT `side` = `take` or `give`, `view`, `feed`, `state` = `ok`, `behind`, `stale`, `no-list` or `refused`, `why`; NAMED_U64 `zones`, `missing`, `unavailable`, `refused`, `held`, `age` when it is known; `take`: NAMED_TEXT `upstream`, `first`, NAMED_I64 `expires`; `give`: NAMED_BOOL `relay`, NAMED_I64 `whole`), and behind them, as TEXT, the lines of `karictl replstatus`.
 
 **Local only. No operation number exists for these, so they cannot be expressed on the wire:** `stop`, `trace` / `notrace`, `store compact | checkpoint | scrub`, `enroll`, `approve`, `cancel`, `peers`, `revoke`, `remove`, `rotate --server-key`, and the test-only commands (`evict`, `xfr-delay`, `xfr-fail`, `rcu-hold`). `reload -force` is also local only: it releases the zone store's guard against mass deletion.
 
@@ -1069,17 +1076,23 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 
 | Operation | Request | Answer |
 |---|---|---|
-| REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. It comes at once when it is another one than in the request, else after WAIT |
+| REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. With it AGE, TIMES when there is a list, and WAIT: the milliseconds that the question has waited, rounded down, missing: 0 (see "The age"). It comes at once when it is another one than in the request, else after WAIT |
 | REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, or this manifest is older than the time of the peer in the feed, and the peer compares root and buckets |
 | REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them no zone of the plan is there any more, or none can be read now |
 | REPL_BUCKETS | BUCKETS: 1 to 128 ids, each once, else BAD_REQUEST | BUCKETS: for each id, in the same order, length (4) and that many octets of KRM1. It ends where the next one has no room in 64 KiB: the peer asks for the others again. Length 0: this one is not in the present manifest of the feed, or is too long for an answer, and BULK_GET says which |
+| REPL_EXPIRE | TIMES: the number of the list, as REPL_HEAD said it; CURSOR: the last name of the page before, none: from the beginning | TIMES: the same number; ENTRIES: for each zone name, age (4), in the order of KRM1, 64 KiB at most; CURSOR: the last name of this page, only when there are more. PRECONDITION: this list is no longer kept, and the peer goes on with what its next REPL_HEAD says. The server keeps the present list and the one before at least |
 
 - **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
 - **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
 - **A zone that no batch can hold** (512 MiB as it is packed) is unavailable in the manifests from then on, until it has another version. A plan that finds no room in the spool is answered with BUSY.
-- **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows. What the peer says that it wants or has therefore decides nothing yet: two plans with the same names are one.
+- **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows. What the peer says that it wants decides nothing, and what it has only whether a zone comes as a difference: two plans with the same names, and the same zones as differences, are one.
 - **Only a manifest says that a zone has gone.** A zone that a plan leaves out, or that is broken in a batch, could not be read, did not fit or has gone: the peer keeps what it has and compares with the manifest.
 - **Who can fetch a batch:** a peer that was in the feed when it was made, or whose own plan was answered with it, as long as every zone in it is in this feed. Everybody else gets NOT_FOUND, also with the right id.
+- **The age.** A zone expires at the server that holds it, when the server where it begins, its primary, was not heard of for the SOA EXPIRE. So a feed says how long ago that was, and a server that gives on what it took adds what has passed at it. AGE is the time since the zones of this manifest were last known to be the present ones. **Only a feed whose zones all begin at this server has the age 0**, which is also what a missing AGE means; every other one says 1 at least. Seconds, rounded up, by a clock that nobody sets, made anew for each answer; no server ever says a time of day. An age that does not fit is 0xfffffffe, and stays that. 0xffffffff is not sent here, and an answer with it confirms nothing.
+- **What a receiver does with it.** The time of a version is `when REPL_HEAD was asked + WAIT of the answer - AGE`: so neither the way of the answer makes a zone younger, nor a question that waited for 30 s makes it older. A later answer about the same version never makes it earlier. A new version brings its own time with it, which can be earlier than that of the version before; it is never "now", because a server can give on what it got long ago. So nothing is confirmed by a manifest or a zone that arrives, only by an answer to REPL_HEAD.
+- **Zones that are older than their feed** are in a list, and TIMES is its number, which is another one when a zone came into the list or left it, or was confirmed again: with the next manifest, and once a minute at most while the manifest stays the same; without TIMES there is no list. It names a zone of a relay whose version was confirmed earlier than the manifest, and a zone that came by AXFR or IXFR when its age was more than 0 at its last refresh, its last refresh failed, or it is late. The age of such a zone is what the EXPIRE option (RFC 7314) of its primary has left of the SOA EXPIRE. All pages of a list have one number, and the ages in them are those of the moment of the answer. A receiver that sees a new number fetches the list before it takes the AGE for any zone; when it cannot be had, nothing is confirmed. The list has only zones of the manifest that this peer may see, and never one that is unavailable.
+- **Which upstream may take the place of another one.** One that is not in use has to give the manifest that is in force at the receiver, or one that was confirmed more than 3 s later than its own (ages are rounded, and the way takes a moment). One with an AGE of 0 is always taken: the zones begin there. A server that was started again has no manifest, but the time of its copies: then one that is as old is good enough, 3 s earlier at most. An older one is not taken, whatever it has, and is asked again with the others. So servers that take from each other and have lost the one where the zones begin never bring back an old version, and their zones expire.
+- **A relay** gives every name of the manifest that it has in force itself: with the id of the version that it holds when that is the one of its manifest, else as unavailable. An older version is never given: a server that is ahead would go back to it. It says its list when every zone of a new manifest is there, or 5 s after the manifest came into force. Before one came into force it answers without a MANIFEST, and so it does while the manifest names zones and it has none of them, so that its peers go on to their next upstream. A manifest without any zone is as right as every other one: the last zone has left the feed. A zone that is unavailable is confirmed by nobody: whoever has it goes on with it until it expires.
 - **REPL_BUCKETS is BULK_GET for many buckets:** the same peers may ask for the same buckets, those of the present manifest. A bucket has an object of its own otherwise, which takes two round trips, and a feed of 10,000 zones has 1,024 of them.
 - **While the next manifest is made** a bucket gets BUSY, also with REPL_BUCKETS, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
 - **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two REPL_BUCKETS, of which the server answers one in a turn, over all peers; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
@@ -1091,11 +1104,11 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 | 0x0003 | BATCH | SHA-384 of the content | zones, one after the other |
 
 - **Object:** `"KRO1" || type (2) || codec (1) || reserved (1) || content`. Codec 0: the content as it is, 1: as one zlib stream (RFC 1950). A batch has always codec 1. The chunks of a batch have 64 KiB, so a peer that takes only smaller ones gets TOO_LARGE.
-- **A zone in a batch:** `name || kind (1) || reserved (3)`, then pieces `length (4) || octets`, then `0 (4) || state (1) || reserved (3) || size (8) || content id (48)`. Kind 0 is a KRS1 stream, and no other one is defined. With state 1 the zone could not be read to its end: size and id are zeros, and the peer throws the pieces away.
+- **A zone in a batch:** `name || kind (1) || reserved (3)`, then pieces `length (4) || octets`, then `0 (4) || state (1) || reserved (3) || size (8) || content id (48)`. Kind 0 is a KRS1 stream; kind 1 is a KRD1 difference (docs/krs1-spec.md 7) from the version that the plan says the peer has. It is given only when the server has it, and the peer that gets one that does not fit asks again without naming a version. The size is that of the octets that were sent, with kind 1 those of the difference, 1 MiB at most; the content id is that of the new version in both cases. With state 1 the zone could not be read to its end: size and id are zeros, and the peer throws the pieces away.
 - **The peer believes nothing:** it computes the id of every root, bucket, batch and zone.
 - An object can be fetched by the peers of the feeds that it belongs to. A peer that is taken out of a feed gets nothing more of it, also not the rest of a transfer.
 
-Reserved now so that they need no wire change: operations 0x0400 and 0x0404-0x04ff, object types 0x0004-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
+Reserved now so that they need no wire change: operations 0x0400 and 0x0406-0x04ff, object types 0x0004-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
 
 ## 14. Architecture
 
@@ -1331,20 +1344,25 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 
 | Type | Direction | Body |
 |---|---|---|
-| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
+| 1 HELLO | both, the first frame and only the first | version (2) = 2, reserved (2) |
 | 2 FEED | Backend to `karidns-ctrl` | number (2), number of peers (2), definition (8), name (64), the names of the peers (64 each, at most 64) |
 | 3 FEEDS | Backend | how many feeds there are (2, at most 16), reserved (2). The list is whole now, and a feed that is not in it is gone |
 | 4 ZONE | Backend | feed (2), state (1): 0 there, 1 unavailable; reserved (1), serial (4), size (8), content id (48), name. With state 1 only the name |
 | 5 GONE | Backend | feed (2), reserved (2), name |
 | 6 COMPLETE | Backend | feed (2), reserved (2). **What was said of this feed until here is a whole set**: only now can it be given to peers |
-| 7 BEGIN | Backend | token (8) |
-| 8 DATA | Backend | token (8), 1 to 65,536 octets of a KRS1 stream |
-| 9 END | Backend | token (8), status (1): 0 whole, 1 the zone is not there, 2 it could not be read or written, which says nothing about the feed; reserved (3), size (8), content id (48) |
+| 7 BEGIN | Backend | token (8), kind (1) as in a batch (13.5), reserved (7) |
+| 8 DATA | Backend | token (8), 1 to 65,536 octets of the stream |
+| 9 END | Backend | token (8), status (1): 0 whole, 1 the zone is not there, 2 it could not be read or written, which says nothing about the feed; reserved (3), size (8) of the stream that was sent, content id (48) of the version that it is or makes |
 | 10 WANT | `karidns-ctrl` to Backend | token (8), feed (2), reserved (6), the content id wanted (48), the one that the peer has, or 0 (48), name |
 | 11 CANCEL | `karidns-ctrl` | token (8) |
+| 12 AGE | Backend | feed (2), reserved (2), age (4): of the zones of the feed that OLD does not name, now. It goes on from there by the clock of `karidns-ctrl`, unless it is 0: 0 is said only of a feed whose zones begin here, and stays. A feed for which it was not said has the age 0. 0xffffffff: that is not known, and nothing of the feed is given out until it is |
+| 13 OLD | Backend | feed (2), state (1): 1 this zone is older than the feed, 0 no longer; reserved (1), age (4), with state 0: 0; name |
+| 14 DIFF | Backend | feed (2), reserved (2), content id of the version before (48), that of the present one (48), size (8), name: a difference between the two is there. It holds until the next ZONE or GONE for this zone, or until a DIFF with size 0 and zeros as ids: there is none any more |
 
 - **Another definition is another feed.** The definition stands for what decides which zones a feed has: the view, its `zones`, and the database of the view. When a list has another one under the same number and name, `karidns-ctrl` throws away the manifest, the changes, the batches and every transfer of the feed before it serves anybody from the new list, and has no manifest for it until the next COMPLETE. So when a view gets another database, every peer, also one that had the feed before, is answered without a MANIFEST until the new one has been read, and keeps the zones that it has.
 - **A new peer waits for the next COMPLETE** also of a feed that stays the same, and is answered without a MANIFEST until then: the manifest in force can have zones that left with the same reload. The Backend therefore says COMPLETE again when only the peers have changed. A peer that was there before goes on with the manifest that there is.
+- **Ages.** AGE and OLD of a set stand behind its last ZONE and GONE and in front of its COMPLETE, and hold from the manifest that is made of it on. Outside a set they hold at once. OLD ends with GONE, with state 0 and with a ZONE of state 1, and is said for a zone of the set only.
+- **A difference** (kind 1) is an answer only to a WANT whose peer has the version that DIFF has named. The Backend can answer with the whole zone all the same.
 - **One stream at a time.** Every WANT gets one END, with a BEGIN and DATA before it when the zone is there; only then comes the next WANT. A CANCEL makes that END come soon; one for a stream that has ended is no error. ZONE, GONE and COMPLETE can stand between two DATA frames.
 - **The Backend decides what is in a feed**, again for every WANT. When the zone has changed since the id was named, the stream is the one of now, and END says which it is.
 - **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.
@@ -1366,17 +1384,17 @@ Three numbers name what a frame is about, and **none is used again on a connecti
 
 | Type | Direction | Body |
 |---|---|---|
-| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
+| 1 HELLO | both, the first frame and only the first | version (2) = 2, reserved (2) |
 | 2 SUB | Backend to `karidns-ctrl` | sub (4), number of upstreams (1, 1 to 4), reserved (3), name of the feed (64); for each upstream, in the order of the configuration: name of its profile (64), family (1) 4 or 6, reserved (1), port (2), address (16) |
 | 3 SUBS | Backend | how many subs there are (4, at most 16). The list is whole now, and a sub that is not in it is gone |
-| 4 STATE | Backend | sub (4), reserved (4), id of the manifest that is in force, zeros: none (48) |
+| 4 STATE | Backend | sub (4), age (4) of what this server has of the feed, 0xffffffff: nothing; id of the manifest that is in force, zeros: none (48); reserved (4). After a start there is an age, from the stored copies, and no manifest |
 | 5 NEED | Backend | need (4), sub (4), object (1): 2 bucket, 3 zone; reserved (3), the id wanted (48), the one that is held, or 0 (48), name of the zone |
-| 6 BEGIN | `karidns-ctrl` to Backend | token (8), sub (4), need (4), object (1): 1 root, 2 bucket, 3 zone; kind (1) = 0; reserved (2), id (48), name of the zone. The need is 0 for a root, which nobody asks for |
+| 6 BEGIN | `karidns-ctrl` to Backend | token (8), sub (4), need (4), object (1): 1 root, 2 bucket, 3 zone, 4 changes, 5 times; kind (1): 1 a zone as KRD1, else 0; listed (1): 1 this zone is in the list of ages; reserved (1), id (48), age (4) of this version of a zone, 0xffffffff for every other object; reserved (4), name of the zone. The need is 0 for 1, 4 and 5, which nobody asks for |
 | 7 DATA | `karidns-ctrl` | token (8), 1 to 65,536 octets, unpacked |
 | 8 END | `karidns-ctrl` | token (8), status (1): 0 whole, 1 it broke off; reserved (3) |
-| 9 DONE | Backend | token (8), result (1): 0 taken, 1 it is not what its id says, 2 refused by a rule of this server, 3 not now (no memory, a reload); reserved (3) |
+| 9 DONE | Backend | token (8), result (1): 0 taken, 1 it is not what its id says, 2 refused by a rule of this server, 3 not now (no memory, a reload), 4 only for kind 1: the difference is not one from the version that is held; reserved (3) |
 | 10 NOT_THERE | `karidns-ctrl` | need (4), sub (4): the upstream does not give it now |
-| 11 FRESH | `karidns-ctrl` | sub (4), reserved (4), id of a manifest (48): the upstream has just said that this is the present one |
+| 11 FRESH | `karidns-ctrl` | sub (4), age (4) of the zones that the last object 5 of this sub did not name, id of a manifest (48): the upstream has just said that this is the present one; reserved (4) |
 | 12 LINK | `karidns-ctrl` | sub (4), upstream (1), state (1): 1 it is in use, 0 it does not answer, or does not give what is needed; reserved (2), at most 200 printable ASCII characters, for the log and `zonestatus`: with 1 "in use", or which upstream in front of it is left alone, until when and why |
 
 Names of zones are in wire form and lower case, and stand in a frame only when the object is a zone.
@@ -1395,6 +1413,16 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 - After another DONE for a root it asks with the id of this root all the same, and brings the root again after 5 s, then after twice as long each time, 60 s at most.
 - **A manifest that cannot come into force** (a bucket that cannot be had, no memory, too many zones): the Backend says STATE again with the id that is in force, when it is ready to try again, after 1 s to 60 s or when there is room. The root comes again then.
 - FRESH is what an answer with the same id means. It can be about a manifest that is not in force yet; then it confirms no zone.
+
+**Changes** (object 4) take the place of a root and its buckets when little has changed. The id is that of the new manifest; the content is the id of the one that it starts from (48), then the ZONES of REPL_CHANGES as they came. The Backend makes the buckets and the root new and compares the hash of the root with the id, so the manifest is as whole as one that came in buckets. DONE 1: the hash is another one. DONE 3: the manifest in force is not the one that it starts from, or too much of it would have to be made new. After both `karidns-ctrl` brings the root at once, and neither says anything against the upstream. Manifests between the two are never brought.
+
+**Times** (object 5): the entries of REPL_EXPIRE, all pages, one after the other; the id is that of the manifest in force. It takes the place of the list before, and one without octets says that there is none.
+
+- **Only FRESH confirms.** Neither a manifest that comes into force nor a zone that is installed does. `karidns-ctrl` says FRESH as soon as a STATE names the manifest that the upstream has just given: it has the answer already.
+- The order is always STATE, the times of the list that belongs to the answer, FRESH. After every STATE the list is brought again, when there is one, because the manifest is another one. When it cannot be had, FRESH is not said.
+- The Backend marks the zones of the list, and FRESH goes past them until the next object 5. The ages in it count from its BEGIN. A zone that arrives has its age, and whether it is in the list, in its BEGIN; so no zone comes before the list is here.
+- STATE, FRESH and BEGIN are made at the moment when they are sent: both sides keep moments, never ages.
+- DONE 1: the entries are not in order, or a name is no name. DONE 3: no memory. After both the same list is brought again with the pauses of a root.
 
 **Subs.**
 

@@ -580,6 +580,10 @@ struct zone_x_s {
   char *catalog_member_unique_id;               /* S5: malloc.  NULL when the zone is not a catalog member (zone_entry_catalog_uid() reads it as "") */
   char *owning_catalog_domain;                  /* S5: malloc, the same */
   _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone, or had it last; NULL: none did, it was a zone { } (zone_view_name() keeps the text) */
+  _Atomic int64_t replica_confirmed;            /* ... when the server where the zone begins was last known to have the version that is served: a ctl_when_t (ctl_age.h) by dns_mono_ms(); 0: that is not known (dns_repl_link.h) */
+  _Atomic uint64_t catalog_made;                /* 0.8 B3, a catalog zone: the publish_order of its version of which all members were made last; 0: of none yet, and nobody may say which there are.  Also of a broken version that came after a good one */
+  _Atomic int64_t xfr_ok_ms;                    /* 0.8 B3, a secondary: dns_mono_ms() of its last refresh that succeeded; 0: none has since the start */
+  _Atomic bool xfr_failed;                      /* ... the last one that was tried did not */
   _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
   int catalog_member_count;
   int group_count;

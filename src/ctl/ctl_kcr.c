@@ -7,6 +7,8 @@ static const uint8_t MAGIC[4] = { 'K', 'C', 'R', '1' };
 #define ZONE_FIX 64                              /* what stands before the name */
 #define WANT_FIX 112
 #define END_LEN 68
+#define OLD_FIX 8
+#define DIFF_FIX 108
 
 static size_t hdr_put(uint8_t *out, uint8_t type, size_t body) {
     memcpy(out, MAGIC, 4);
@@ -28,9 +30,12 @@ static bool hdr_ok(uint8_t type, size_t n, ctl_kcr_side_t from, bool first) {
         case CTL_KCR_FEEDS_ARE: case CTL_KCR_COMPLETE: return n == 4;
         case CTL_KCR_ZONE: return n > ZONE_FIX && n <= ZONE_FIX + CTL_KCR_NAME_MAX;
         case CTL_KCR_GONE: return n > 4 && n <= 4 + CTL_KCR_NAME_MAX;
-        case CTL_KCR_BEGIN: return n == 8;
+        case CTL_KCR_BEGIN: return n == 16;
         case CTL_KCR_DATA: return n > 8 && n <= 8 + CTL_KCR_DATA_MAX;
         case CTL_KCR_END: return n == END_LEN;
+        case CTL_KCR_AGE: return n == 8;
+        case CTL_KCR_OLD: return n > OLD_FIX && n <= OLD_FIX + CTL_KCR_NAME_MAX;
+        case CTL_KCR_DIFF: return n > DIFF_FIX && n <= DIFF_FIX + CTL_KCR_NAME_MAX;
         default: return false;
     }
 }
@@ -60,6 +65,13 @@ static bool end_get(const uint8_t *p, ctl_kcr_t *f) {
     f->size = ctl_get64(p + 12);
     f->id = p + 20;
     return f->state <= CTL_KCR_FAILED && ctl_is_zero(p + 9, 3) && (f->state == CTL_KCR_OK ? f->size > 0 : ctl_is_zero(p + 12, END_LEN - 12));
+}
+
+/* the name at the end of a body */
+static bool name_get(const uint8_t *p, size_t n, size_t fix, ctl_kcr_t *f) {
+    f->zone = p + fix;
+    f->zone_len = (uint16_t)(n - fix);
+    return f->feed < CTL_KCR_FEEDS && ctl_zone_name_ok(f->zone, f->zone_len);
 }
 
 int ctl_kcr_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first, ctl_kcr_t *f) {
@@ -101,7 +113,26 @@ int ctl_kcr_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first, 
             f->zone_len = (uint16_t)(n - WANT_FIX);
             ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 10, 6) && ctl_zone_name_ok(f->zone, f->zone_len);
             break;
-        default: ok = true; break;               /* BEGIN, CANCEL: hdr_ok() lets nothing else through */
+        case CTL_KCR_BEGIN:
+            f->kind = p[8];
+            ok = f->kind <= CTL_KCR_KRD1 && ctl_is_zero(p + 9, 7);
+            break;
+        case CTL_KCR_AGE:
+            f->age = ctl_get32(p + 4);
+            ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 2, 2);
+            break;
+        case CTL_KCR_OLD:
+            f->state = p[2];
+            f->age = ctl_get32(p + 4);
+            ok = f->state <= 1 && p[3] == 0 && (f->state ? f->age != CTL_AGE_NONE : f->age == 0) && name_get(p, n, OLD_FIX, f);
+            break;
+        case CTL_KCR_DIFF:
+            f->has = p + 4;
+            f->id = p + 4 + CTL_KCR_ID;
+            f->size = ctl_get64(p + 4 + 2 * CTL_KCR_ID);
+            ok = ctl_is_zero(p + 2, 2) && (f->size ? memcmp(f->has, f->id, CTL_KCR_ID) != 0 : ctl_is_zero(f->has, 2 * CTL_KCR_ID)) && name_get(p, n, DIFF_FIX, f);
+            break;
+        default: ok = true; break;               /* CANCEL: hdr_ok() lets nothing else through */
     }
     return ok ? (int)(CTL_KCR_HDR + n) : CTL_ERR;
 }
@@ -153,9 +184,46 @@ size_t ctl_kcr_put_zone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t
     return hdr_put(out, CTL_KCR_ZONE, ZONE_FIX + zone_len);
 }
 
-size_t ctl_kcr_put_token(uint8_t *out, uint8_t type, uint64_t token) {
+size_t ctl_kcr_put_begin(uint8_t *out, uint64_t token, uint8_t kind) {
+    uint8_t *const p = out + CTL_KCR_HDR;
+    memset(p, 0, 16);
+    ctl_put64(p, token);
+    p[8] = kind;
+    return hdr_put(out, CTL_KCR_BEGIN, 16);
+}
+
+size_t ctl_kcr_put_cancel(uint8_t *out, uint64_t token) {
     ctl_put64(out + CTL_KCR_HDR, token);
-    return hdr_put(out, type, 8);
+    return hdr_put(out, CTL_KCR_CANCEL, 8);
+}
+
+size_t ctl_kcr_put_age(uint8_t *out, uint16_t feed, uint32_t age) {
+    (void)put_number(out, CTL_KCR_AGE, feed);
+    ctl_put32(out + CTL_KCR_HDR + 4, age);
+    return hdr_put(out, CTL_KCR_AGE, 8);
+}
+
+size_t ctl_kcr_put_old(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t age) {
+    uint8_t *const p = out + CTL_KCR_HDR;
+    memset(p, 0, OLD_FIX);
+    ctl_put16(p, feed);
+    p[2] = age != CTL_AGE_NONE;
+    if (p[2]) ctl_put32(p + 4, age);
+    memcpy(p + OLD_FIX, zone, zone_len);
+    return hdr_put(out, CTL_KCR_OLD, OLD_FIX + zone_len);
+}
+
+size_t ctl_kcr_put_diff(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, const uint8_t from[CTL_KCR_ID], const uint8_t to[CTL_KCR_ID], uint64_t size) {
+    uint8_t *const p = out + CTL_KCR_HDR;
+    memset(p, 0, DIFF_FIX);
+    ctl_put16(p, feed);
+    if (size) {
+        memcpy(p + 4, from, CTL_KCR_ID);
+        memcpy(p + 4 + CTL_KCR_ID, to, CTL_KCR_ID);
+    }
+    ctl_put64(p + 4 + 2 * CTL_KCR_ID, size);
+    memcpy(p + DIFF_FIX, zone, zone_len);
+    return hdr_put(out, CTL_KCR_DIFF, DIFF_FIX + zone_len);
 }
 
 size_t ctl_kcr_put_data(uint8_t *out, uint64_t token, size_t len) {

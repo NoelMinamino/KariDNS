@@ -195,7 +195,7 @@ static void complete(unsigned no) {
 }
 static void begin(void) {
     uint8_t b[32];
-    raw(b, ctl_kcr_put_token(b, CTL_KCR_BEGIN, W.token));
+    raw(b, ctl_kcr_put_begin(b, W.token, CTL_KCR_WHOLE));
 }
 /* n octets of the content of a zone: they can be packed, but not to nothing */
 static void data(unsigned seed, size_t n) {

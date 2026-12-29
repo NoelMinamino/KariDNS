@@ -19,6 +19,7 @@
 #include "dns_epoch_rcu.h"
 #include "dns_long_work.h"
 #include "dns_notify.h"
+#include "dns_repl_link.h"
 #include "dns_repl_manifest.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
@@ -37,7 +38,7 @@ _Static_assert(KARIDNS_REPLICATES_MAX == CTL_KCA_SUBS && KARIDNS_UPSTREAMS_MAX =
 #define OUT_ROOM (OUT_NEEDS + 16384)       /* ... and everything else always finds room: SUB, SUBS and STATE of 16 subs, and a DONE for each */
 #define NEED_LEN (CTL_KCA_HDR + 12 + 2 * CTL_KCA_ID + CTL_KCA_NAME_MAX)
 #define DONE_LEN (CTL_KCA_HDR + 12)
-#define STATE_LEN (CTL_KCA_HDR + 8 + CTL_KCA_ID)
+#define STATE_LEN (CTL_KCA_HDR + 12 + CTL_KCA_ID)
 
 /* ---- what other threads leave here ---- */
 
@@ -72,6 +73,19 @@ size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   if (dbreg_own_zone(view, e->domain, false) == DBREG_OWN_KNOWN && n > 0 && (size_t)n < cap)
     n += snprintf(out + n, cap - (size_t)n, "Database: it has a zone of this name too, and no version yet that can be served\n");
   return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
+/* (nothing of dns_repl_link.h is there yet) */
+bool repl_relay_get(const char *view, const char *feed, repl_relay_t *out) {
+  (void)view;
+  (void)feed;
+  memset(out, 0, sizeof(*out));
+  return false;
+}
+void repl_relay_drop(repl_relay_t *r) { memset(r, 0, sizeof(*r)); }
+size_t repl_sub_status(repl_status_t out[REPL_STATUS_MAX]) {
+  (void)out;
+  return 0;
 }
 
 static void ends_close(int in, int out) {
@@ -958,15 +972,17 @@ static void frame_begin(const ctl_kca_t *f) {
   object_t *const o = &s->o;
   if (o->open) return link_over("sends two objects of a feed at a time");
   for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].o.open && S[T.order[i]].o.token == f->token) return link_over("sends two objects with one number");
-  const int need = f->object == CTL_KCA_ROOT ? -1 : need_find(s, f->need);
+  const bool asked = f->object == CTL_KCA_BUCKET || f->object == CTL_KCA_ZONE;
+  const int need = asked ? need_find(s, f->need) : -1;
   uint8_t w[CTL_KCA_NAME_MAX];
-  if (f->object != CTL_KCA_ROOT) {
+  if (asked) {
     if (need < 0) return link_over("sends what is not needed");
     const need_t *const n = &s->what[need];
     if (n->object != f->object || (n->z && (name_wire(n->z->name, w) != f->zone_len || memcmp(w, f->zone, f->zone_len) != 0))) return link_over("sends another object than the one that is needed");
   }
   *o = (object_t){ .open = true, .object = f->object, .token = f->token, .need = need };
   memcpy(o->id, f->id, CTL_KCA_ID);
+  if (f->object == CTL_KCA_CHANGES || f->object == CTL_KCA_TIMES || f->kind != CTL_KCA_WHOLE) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (not there yet) */
   if (f->object == CTL_KCA_BUCKET && !bucket_missing(s, s->what[need].bucket, s->what[need].id)) return object_done(s, CTL_KCA_LATER, AFTER_OK);
   if (f->object == CTL_KCA_BUCKET && memcmp(f->id, s->what[need].id, CTL_KCA_ID) != 0) return object_wrong(s, object_name(s), "it is another one than the one that is needed");
   if (f->object != CTL_KCA_ZONE) return;
@@ -1460,7 +1476,7 @@ static void say(int64_t now) {
       s->state_at = 0;
     }
     if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(L.ob)) {
-      out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL));
+      out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, s->now ? 0 : CTL_AGE_NONE));
       s->state = false;
     }
     sub_ask(s, now);

@@ -175,7 +175,7 @@ static int f_poll(struct pollfd *p, nfds_t np, int ms) {
             n = ctl_kcr_put_want(b, ++token, next() % 4, (const uint8_t *)z, strlen(z) + 1, id, s & 0x20 ? id : NULL);
             break;
         }
-        case 5: n = ctl_kcr_put_token(b, CTL_KCR_CANCEL, token - (s & 0x20 ? 1 : 0)); break;
+        case 5: n = ctl_kcr_put_cancel(b, token - (s & 0x20 ? 1 : 0)); break;
         case 6: g_room += (size_t)next() * (s & 0x20 ? 4096 : 16); break;
         default: g_room += 1u << 20; break;
     }

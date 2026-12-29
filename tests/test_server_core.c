@@ -9169,7 +9169,7 @@ static void test_remote_operations(void) {
         if (o && o->flags & CTL_OPF_BACKEND) { ops++; continue; }
         assert(rx((uint16_t)op, NULL, NULL, 0, 0) == CTL_ST_UNKNOWN_OP);
     }
-    assert(ops == 15);
+    assert(ops == 16 && rx(CTL_OP_REPLSTATUS, NULL, NULL, 0, 0) == CTL_ST_UNKNOWN_OP);           /* (its number is there, and its answer is not yet) */
     const db_reload_result_t none = { .id = 5, .ok = true };
     assert(!ctrl_remote_result(&none));                      /* (nobody waits) */
     ctrl_remote_timeouts(time(NULL) + 100000);

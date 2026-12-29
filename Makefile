@@ -122,7 +122,7 @@ OBJS = $(SRCS:.c=.o)
 # (-z now), and it links nothing but libc
 CTRL_TX_TARGET = karidns-ctrl-tx
 CTRL_TX_SRCS = src/ctrld/ctrl_tx.c $(CTL_TXREC_SRCS)
-CTRL_HDRS = src/ctl/ctl_txrec.h src/ctl/ctl_kcw.h src/ctl/ctl_kcr.h src/ctl/ctl_kca.h src/ctrld/ctrl_sub.h src/ctrld/ctrl_up.h src/ctrld/ctrl_obj.h src/ctrld/ctrl_kcw.h src/ctrld/ctrl_bulk_reg.h src/lib/dns_parent_watch.h
+CTRL_HDRS = src/ctl/ctl_age.h src/ctl/ctl_txrec.h src/ctl/ctl_kcw.h src/ctl/ctl_kcr.h src/ctl/ctl_kca.h src/ctrld/ctrl_sub.h src/ctrld/ctrl_up.h src/ctrld/ctrl_obj.h src/ctrld/ctrl_kcw.h src/ctrld/ctrl_bulk_reg.h src/lib/dns_parent_watch.h
 # karidns-ctrl: `serve` for the manager (FreeBSD), and the client commands, which also build on Linux.  It needs an OpenSSL with ML-KEM and ML-DSA (3.5) at run time: with an
 # older one it builds, and every command and `serve` says what is missing.  CTRL_OPENSSL: the prefix of another OpenSSL than that of the system, for example
 # /usr/local on FreeBSD 14 (make CTRL_OPENSSL=/usr/local karidns-ctrl).  Only these sources see its headers
@@ -1205,14 +1205,14 @@ ctrl_feed_test: test_ctrl_feed
 	./test_ctrl_feed
 
 TEST_CTL_KCR_SRCS = tests/test_ctl_kcr.c src/ctl/ctl_kcr.c src/ctl/ctl_wire.c
-test_ctl_kcr: $(TEST_CTL_KCR_SRCS) src/ctl/ctl_kcr.h tests/ctl_test.h
+test_ctl_kcr: $(TEST_CTL_KCR_SRCS) src/ctl/ctl_age.h src/ctl/ctl_kcr.h tests/ctl_test.h
 	$(CC_DEPS) $(CFLAGS) -I. $(TEST_CTL_KCR_SRCS) -o test_ctl_kcr $(LDFLAGS)
 
 ctl_kcr_test: test_ctl_kcr
 	./test_ctl_kcr
 
 TEST_CTL_KCA_SRCS = tests/test_ctl_kca.c src/ctl/ctl_kca.c src/ctl/ctl_wire.c
-test_ctl_kca: $(TEST_CTL_KCA_SRCS) src/ctl/ctl_kca.h tests/ctl_test.h
+test_ctl_kca: $(TEST_CTL_KCA_SRCS) src/ctl/ctl_age.h src/ctl/ctl_kca.h tests/ctl_test.h
 	$(CC_DEPS) $(CFLAGS) -I. $(TEST_CTL_KCA_SRCS) -o test_ctl_kca $(LDFLAGS)
 
 ctl_kca_test: test_ctl_kca

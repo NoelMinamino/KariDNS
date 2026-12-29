@@ -2171,6 +2171,12 @@ static bool wait_start_over(void) {                   /* (X.mu held) */
   return X.first_done && X.req_gen == X.done_gen &&
          atomic_load_explicit(&X.dbj_done, memory_order_acquire) >= atomic_load_explicit(&X.dbj_posted, memory_order_acquire);
 }
+bool xfr_store_secondaries_tried(void) {
+  pthread_mutex_lock(&X.mu);
+  const bool r = X.thr_started ? wait_start_over() : atomic_load_explicit(&g_xfr_store_mode, memory_order_acquire) != XFRM_WANTED;
+  pthread_mutex_unlock(&X.mu);
+  return r;
+}
 void xfr_store_wait_start(unsigned budget_ms) {
   if (!X.thr_started) return;
   struct timespec ts;
