@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include "dns_zone_canon.h"
+#include "dns_zone_cut.h"
 
 #define ZD_MAX_LABELS 127
 
@@ -31,6 +32,7 @@
 #define ZD_KEYFLAG_ZONE 0x0100u        /* bit 7: Zone Key */
 #define ZD_KEYFLAG_REVOKE 0x0080u      /* bit 8: REVOKE */
 #define ZD_KEYFLAG_SEP 0x0001u         /* bit 15: Secure Entry Point */
+#define ZD_KEYFLAG_ADT DNS_DNSKEY_FLAG_ADT   /* bit 14: Authoritative Delegation Types (draft-ietf-dnsop-delext-14 section 6.1) */
 /* The keys of one algorithm and key tag that are tried for one RRSIG.  RFC 4035 section 5.3.1 has each one tried, and a zone made to have many of them makes the work grow as keys x signatures
  * (CVE-2023-50387, KeyTrap).  Two keys of a zone meet by chance once in 65536 pairs; the bound is far above what is not made on purpose */
 #define ZD_SAME_TAG_MAX 16
@@ -51,7 +53,7 @@ const uint8_t *zd_rr_rdata(const zone_canon_rr_t *rr, size_t *rdlen);
 
 typedef enum {
     ZD_AUTH = 0,          /* authoritative: at or below the apex, not below a delegation point or a DNAME */
-    ZD_DELEG,             /* a delegation point (NS below the apex): only NS and DS are the zone's own */
+    ZD_DELEG,             /* a delegation point (dns_zone_cut.h: NS or an NS-Omitting Delegation Type below the apex): only NS, DS and the Delegation Types are the zone's own */
     ZD_OCCLUDED           /* below a delegation point (glue included) or below a DNAME owner: not the zone's data */
 } zd_kind_t;
 
@@ -62,6 +64,7 @@ typedef struct {
     uint8_t kind;              /* zd_kind_t */
     uint8_t labels;            /* the RRSIG Labels field of the name (RFC 4034 section 3.1.3) */
     bool apex, has_ds, has_dname;
+    bool has_signed;           /* at a delegation point: an RRset that the parent signs (DS, a Delegation Type), so it is no insecure delegation without records of its own (zone_cut_signs()) */
 } zd_name_t;
 
 typedef struct {

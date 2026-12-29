@@ -134,17 +134,19 @@ bool zd_zone_build(zd_zone_t *z, const zone_canon_rr_t *rrs, size_t nrr, const u
         nm->wlen = ol;
         nm->apex = (ol == apex_len && memcmp(ow, apex, ol) == 0);
         nm->labels = zd_rrsig_labels(ow, ol);
-        bool has_ns = false;
+        const bool wildcard = ow[0] == 1 && ow[1] == '*';
+        bool cuts = false;
         for (size_t k = i; k < j; k++) {
             uint16_t t = zd_rr_type(&rrs[k]);
-            if (t == 2) has_ns = true;
-            else if (t == 43) nm->has_ds = true;
+            if (zone_cut_makes(t, wildcard)) cuts = true;
+            if (zone_cut_signs(t)) nm->has_signed = true;
+            if (t == 43) nm->has_ds = true;
             else if (t == 39) nm->has_dname = true;
         }
         if (cut && !(ol > cut_len && zd_name_in(ow, ol, cut, cut_len))) cut = NULL;   /* sub-names of a name follow it: once outside, always */
         if (cut) {
             nm->kind = ZD_OCCLUDED;
-        } else if (!nm->apex && has_ns) {
+        } else if (!nm->apex && cuts) {
             nm->kind = ZD_DELEG;
             cut = ow;
             cut_len = ol;
@@ -256,7 +258,7 @@ bool zd_nsec3_set(const zd_zone_t *z, bool optout, const uint8_t *salt, size_t s
     for (size_t i = 0; ok && i < z->nnames; i++) {
         const zd_name_t *nm = &z->names[i];
         if (nm->kind == ZD_OCCLUDED) continue;
-        if (optout && nm->kind == ZD_DELEG && !nm->has_ds) continue;     /* RFC 5155 section 7.1: an insecure delegation is not in an opt-out chain */
+        if (optout && nm->kind == ZD_DELEG && !nm->has_signed) continue;     /* RFC 5155 section 7.1: an insecure delegation is not in an opt-out chain; one with a Delegation Type is (delext-14 section 6.4) */
         size_t nn = label_offsets(nm->wire, nm->wlen, no);
         /* the labels N shares with the previous name P from the right */
         size_t common = 0;
@@ -620,6 +622,11 @@ void zd_fmt_rr(zd_str_t *s, const char *owner, uint32_t ttl, uint16_t type, cons
     } else if (type == 63 && len >= 6) {
         zd_str_printf(s, "%u %u %u ", rd32(rd), rd[4], rd[5]);
         str_hex(s, rd + 6, len - 6);
+    } else if (dns_type_has_deleginfos(type)) {
+        char *t = dns_deleg_text_dup(rd, len);
+        if (t) zd_str_mem(s, t, strlen(t));
+        else s->oom = true;
+        free(t);
     } else {
         zd_str_printf(s, "\\# %zu ", len);
         if (len) str_hex(s, rd, len);

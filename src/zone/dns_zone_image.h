@@ -42,6 +42,7 @@
 #define ZONE_IMAGE_F_VIEW     0x40u /* B8t-1: some RR is seen only by some clients or at some times (tinydns location / time stamp / countdown, $LOCATION / $ECS-SUBNET tag); an ext[] entry that only keeps an owner spelling (alt text) does not count */
 #define ZONE_IMAGE_F_ALIAS 0x80u /* B9a: some owner has an ALIAS RRset (TYPE 65401 of CLASS IN): lets the alias module and the engine skip a zone without one */
 #define ZONE_IMAGE_F_CUT 0x100u /* E3: some owner other than the apex has an NS RR (a zone cut, ZONE_IMAGE_NAME_CUT): lets find_delegation() skip the walk up the name of a zone without one */
+#define ZONE_IMAGE_F_DELEG 0x200u /* some owner has an NS-Omitting Delegation Type that makes a zone cut (ZONE_IMAGE_NAME_DELEG). An image of an older version that has such an RR lacks the flag: zone_image_validate() refuses it */
 
 /* zone_image_name_t.rr_count_flags: low 24 bits RR count, high 8 bits flags */
 #define ZONE_IMAGE_NAME_COUNT_MASK 0x00FFFFFFu
@@ -52,6 +53,7 @@
 #define ZONE_IMAGE_NAME_NSEC       (1u << 28) /* has an NSEC RR */
 #define ZONE_IMAGE_NAME_GLUE       (1u << 29) /* prelinked glue target: among the first MAX_PRELINK_TARGETS (256) distinct NS/MX/SRV targets in record order and has A/AAAA RRs here (what zone_glue_track_build() links); the engine answers it with the RRs in RR order (see append_glue_records) */
 #define ZONE_IMAGE_NAME_ALIAS      (1u << 30) /* B9a: has an ALIAS RR (TYPE 65401, CLASS IN) */
+#define ZONE_IMAGE_NAME_DELEG      (1u << 31) /* an RR of an NS-Omitting Delegation Type (DELEG) that makes a zone cut (dns_zone_cut.h: below the apex, not at a wildcard) */
 
 /* zone_image_rr_t.flags */
 #define ZONE_IMAGE_RR_RAW        0x1u /* RDATA written as is (generic_data / KARIDNS_EXT class): never compressed */

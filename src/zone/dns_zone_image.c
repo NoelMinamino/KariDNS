@@ -22,6 +22,7 @@
 
 #include "dns_zone_image.h"
 #include "dns_long_work.h"
+#include "dns_zone_cut.h"
 #include "dns_utils.h"
 #include "dns_cidr.h"
 
@@ -35,6 +36,7 @@ _Static_assert(sizeof(zone_image_t) % 8 == 0, "zone_image_t alignment");
 #define IMG_MAX_PRELINK_TARGETS 256 /* MAX_PRELINK_TARGETS in dns_snapshot_rcu.c */
 #define IMG_MAX_SINGLETONS 1024     /* the most CNAME, DNAME and RESINFO RRs the policy check takes at one owner */
 static bool image_soa_restricted(const zone_image_t *img);
+static inline bool text_is_wildcard(const char *t) { return t[0] == '*' && t[1] == '.'; }
 #define IMG_FAIL() do { syslog(LOG_ERR, "[Image] freeze failed at dns_zone_image.c:%d", __LINE__); goto out; } while (0)
 
 /* ------------------------------------------------------------------------------------------------------------
@@ -358,6 +360,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
     bool has_dname = false;
     bool has_alias = false;
     bool has_cut = false;
+    bool has_deleg = false;   /* ZONE_IMAGE_F_DELEG */
 
     /* strings area: offset 0 is "none", so the first 8 octets are padding */
     { uint8_t pad[8] = { 0 }; sb_add(&sb, pad, sizeof(pad)); }
@@ -567,6 +570,12 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
             names[id].rr_count_flags |= ZONE_IMAGE_NAME_DNAME;
             has_dname = true;
         }
+        else if (dns_type_ns_omitting(rrs[k].type)) {
+            if (id != apex_id && zone_cut_makes(rrs[k].type, text_is_wildcard(ix.names[id].text))) {
+                names[id].rr_count_flags |= ZONE_IMAGE_NAME_DELEG;
+                has_deleg = true;
+            }
+        }
         else if (rrs[k].type == 47) names[id].rr_count_flags |= ZONE_IMAGE_NAME_NSEC;
         else if (rrs[k].type == DNS_TYPE_PDNS_ALIAS && rrs[k].class_val == 1) {   /* not the Extended AXFR record of CLASS 65302 */
             names[id].rr_count_flags |= ZONE_IMAGE_NAME_ALIAS;
@@ -574,8 +583,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
         }
     }
     for (uint32_t id = 0; id < n_names; id++) {
-        const char *t = ix.names[id].text;
-        if (t[0] == '*' && t[1] == '.') {
+        if (text_is_wildcard(ix.names[id].text)) {
             names[id].rr_count_flags |= ZONE_IMAGE_NAME_WILDCARD;
             has_wild = true;
         }
@@ -757,7 +765,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
         img->magic = ZONE_IMAGE_MAGIC;
         img->version = ZONE_IMAGE_VERSION;
         img->total_size = (uint32_t)off;
-        img->flags = (a->is_tinydns_format ? ZONE_IMAGE_F_TINYDNS : 0) | (n_ext ? ZONE_IMAGE_F_EXT : 0) | (has_view ? ZONE_IMAGE_F_VIEW : 0) | (has_wild ? ZONE_IMAGE_F_WILDCARD : 0) | (has_dname ? ZONE_IMAGE_F_DNAME : 0) | (has_alias ? ZONE_IMAGE_F_ALIAS : 0) | (has_cut ? ZONE_IMAGE_F_CUT : 0) | (perm ? ZONE_IMAGE_F_PERM : 0);
+        img->flags = (a->is_tinydns_format ? ZONE_IMAGE_F_TINYDNS : 0) | (n_ext ? ZONE_IMAGE_F_EXT : 0) | (has_view ? ZONE_IMAGE_F_VIEW : 0) | (has_wild ? ZONE_IMAGE_F_WILDCARD : 0) | (has_dname ? ZONE_IMAGE_F_DNAME : 0) | (has_alias ? ZONE_IMAGE_F_ALIAS : 0) | (has_cut ? ZONE_IMAGE_F_CUT : 0) | (has_deleg ? ZONE_IMAGE_F_DELEG : 0) | (perm ? ZONE_IMAGE_F_PERM : 0);
         img->off_perm = perm ? (uint32_t)o_perm : 0;
         img->n_names = n_names; img->n_rrs = n_rrs; img->n_ext = (uint32_t)n_ext;
         img->n_canon = (uint32_t)n_canon; img->n_nsec = n_nsec;
@@ -1693,9 +1701,9 @@ out:
  * the hash table, the glue list and the file order; it is made after the cheap header and layout checks.
  * ------------------------------------------------------------------------------------------------------------ */
 #define V_IMG_FLAGS (ZONE_IMAGE_F_TINYDNS | ZONE_IMAGE_F_EXT | ZONE_IMAGE_F_WILDCARD | ZONE_IMAGE_F_DNAME | ZONE_IMAGE_F_PERM | \
-                     ZONE_IMAGE_F_SOA_ATTR | ZONE_IMAGE_F_VIEW | ZONE_IMAGE_F_ALIAS | ZONE_IMAGE_F_CUT)
+                     ZONE_IMAGE_F_SOA_ATTR | ZONE_IMAGE_F_VIEW | ZONE_IMAGE_F_ALIAS | ZONE_IMAGE_F_CUT | ZONE_IMAGE_F_DELEG)
 #define V_NAME_FLAGS (ZONE_IMAGE_NAME_WILDCARD | ZONE_IMAGE_NAME_CUT | ZONE_IMAGE_NAME_DNAME | ZONE_IMAGE_NAME_APEX | \
-                      ZONE_IMAGE_NAME_NSEC | ZONE_IMAGE_NAME_GLUE | ZONE_IMAGE_NAME_ALIAS)
+                      ZONE_IMAGE_NAME_NSEC | ZONE_IMAGE_NAME_GLUE | ZONE_IMAGE_NAME_ALIAS | ZONE_IMAGE_NAME_DELEG)
 #define V_MAX_TAG 1024u    /* octets of a tag name in ext[] (the zone file token limit is far below it) */
 
 typedef struct {
@@ -1895,7 +1903,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
     /* names, their RRs and the extras of those RRs, one owner at a time: the owners partition rrs[] in order */
     uint64_t run = 0;
     uint32_t next_ext = 1, n_glue_flag = 0;
-    bool any_wild = false, any_dname = false, any_alias = false, any_cut = false, any_view = false, soa_attr = false;
+    bool any_wild = false, any_dname = false, any_alias = false, any_cut = false, any_deleg = false, any_view = false, soa_attr = false;
     for (uint32_t id = 0; id < n_names; id++) {
         const zone_image_name_t *nm = &names[id];
         const char *text = v_owner(&vs, nm->text_off, nm->wire_off);
@@ -1905,7 +1913,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         uint32_t count = nm->rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK;
         if (count == 0 || nm->first_rr != run || run + count > n_rrs) BAD("name %u: RRs [%u, +%u) of %u", id, nm->first_rr, count, n_rrs);
         if (nm->canon_rank >= img->n_canon) BAD("name %u: canon_rank %u", id, nm->canon_rank);
-        bool has_ns = false, has_dname = false, has_nsec = false, has_alias = false, has_addr = false;
+        bool has_ns = false, has_deleg = false, has_dname = false, has_nsec = false, has_alias = false, has_addr = false;
         for (uint32_t k = nm->first_rr; k < nm->first_rr + count; k++) {
             const zone_image_rr_t *r = &rrs[k];
             if (r->name_id != id) BAD("RR %u: name_id %u, in the range of name %u", k, r->name_id, id);
@@ -1928,6 +1936,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
             if (r->type == 50 && !dns_nsec3_owner_text_ok(text)) BAD("RR %u: NSEC3 owner is not a base32hex hash (RFC 5155 3)", k);   /* (every builder refuses it) */
             if (r->type == 2) has_ns = true;
             else if (r->type == 39) has_dname = true;
+            else if (dns_type_ns_omitting(r->type)) has_deleg |= zone_cut_makes(r->type, text_is_wildcard(text));
             else if (r->type == 47) has_nsec = true;
             else if (r->type == DNS_TYPE_PDNS_ALIAS && r->class_val == 1) has_alias = true;
             if (r->type == 1 || r->type == 28) has_addr = true;
@@ -1965,10 +1974,11 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         }
         uint32_t want = 0;
         if (has_ns && id != apex) want |= ZONE_IMAGE_NAME_CUT;
+        if (has_deleg && id != apex) want |= ZONE_IMAGE_NAME_DELEG;
         if (has_dname) want |= ZONE_IMAGE_NAME_DNAME;
         if (has_nsec) want |= ZONE_IMAGE_NAME_NSEC;
         if (has_alias) want |= ZONE_IMAGE_NAME_ALIAS;
-        if (text[0] == '*' && text[1] == '.') want |= ZONE_IMAGE_NAME_WILDCARD;
+        if (text_is_wildcard(text)) want |= ZONE_IMAGE_NAME_WILDCARD;
         if (id == apex) want |= ZONE_IMAGE_NAME_APEX;
         if ((nm->rr_count_flags & V_NAME_FLAGS & ~ZONE_IMAGE_NAME_GLUE) != want) BAD("name %u: flags %x, the RRs give %x", id, nm->rr_count_flags & V_NAME_FLAGS, want);
         if (nm->rr_count_flags & ZONE_IMAGE_NAME_GLUE) {
@@ -1978,6 +1988,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         any_dname |= has_dname;
         any_alias |= has_alias;
         any_cut |= (want & ZONE_IMAGE_NAME_CUT) != 0;
+        any_deleg |= (want & ZONE_IMAGE_NAME_DELEG) != 0;
         run += count;
     }
     if (run != n_rrs) BAD("the names hold %llu of %u RRs", (unsigned long long)run, n_rrs);
@@ -1986,7 +1997,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         uint32_t want = (img->flags & (ZONE_IMAGE_F_TINYDNS | ZONE_IMAGE_F_PERM)) | (n_ext ? ZONE_IMAGE_F_EXT : 0) |
                         (any_view ? ZONE_IMAGE_F_VIEW : 0) | (any_wild ? ZONE_IMAGE_F_WILDCARD : 0) |
                         (any_dname ? ZONE_IMAGE_F_DNAME : 0) | (any_alias ? ZONE_IMAGE_F_ALIAS : 0) |
-                        (any_cut ? ZONE_IMAGE_F_CUT : 0) | (soa_attr ? ZONE_IMAGE_F_SOA_ATTR : 0);
+                        (any_cut ? ZONE_IMAGE_F_CUT : 0) | (any_deleg ? ZONE_IMAGE_F_DELEG : 0) | (soa_attr ? ZONE_IMAGE_F_SOA_ATTR : 0);
         if (img->flags != want) BAD("flags %x, the contents give %x", img->flags, want);
     }
 

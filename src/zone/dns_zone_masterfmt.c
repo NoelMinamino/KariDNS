@@ -201,11 +201,8 @@ static void rd_hex(zd_str_t *b, const style_t *s, char **t, size_t n, size_t lea
 }
 
 static int type_code(const char *t) {
-    if (strncmp(t, "TYPE", 4) == 0) return atoi(t + 4);
-    static const int extra[] = { 32768, 32769 };
-    for (int c = 1; c < 400; c++) { const char *m = dns_type_to_string((uint16_t)c); if (m && strcmp(m, t) == 0) return c; }
-    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) { const char *m = dns_type_to_string((uint16_t)extra[i]); if (m && strcmp(m, t) == 0) return extra[i]; }
-    return -1;
+    const uint16_t c = get_type_code(t);
+    return c ? c : -1;
 }
 
 /* algorithm flags iterations salt next-hash types...: the hash on a line of its own, then one line for each window of the type bitmap (typemap_totext() with a line break) */

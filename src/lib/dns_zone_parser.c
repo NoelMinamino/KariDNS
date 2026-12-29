@@ -1587,6 +1587,38 @@ static bool zone_text_numeric_fields(dns_record_t *rec, zone_arena_t *arena) {
   return true;
 }
 
+/* The DelegInfos of DELEG / DELEGPARAM (dns_deleg.h) are kept as the RDATA octets from here on, like a record written as "\#": the names in them are never compressed (draft-ietf-deleg-13 3.4) and
+ * no reader wants them as fields.  dns_deleg_to_text() gives the text again. */
+static int zone_deleg_to_wire(dns_record_t *rec, const bool *quoted, const char *origin, zone_arena_t *arena, parse_context_t *ctx, size_t err_off, size_t err_len) {
+  const char *why = NULL;
+  for (int j = 0; j < rec->rdata_count; j++)
+    if (quoted[j]) why = "a quoted string where a DelegInfo stands: only its value is quoted, key=\"value\" (RFC 9460 2.1)";
+  uint8_t *tmp = why ? NULL : malloc(65535);
+  size_t len = 0;
+  if (!why && !tmp) why = "Out of memory";
+  if (!why) why = dns_deleg_from_text((const char *const *)rec->rdata, rec->rdata_count, origin, tmp, 65535, &len);
+  uint8_t *blob = (uint8_t *)"";
+  if (!why && len > 0) {
+    blob = (uint8_t *)arena_alloc(arena, len);
+    if (blob) memcpy(blob, tmp, len);
+    else why = "Out of memory";
+  }
+  free(tmp);
+  if (why) {
+    if (ctx && ctx->err_out) {
+      ctx->err_out->error_message = why;
+      ctx->err_out->error_offset = err_off;
+      ctx->err_out->token_length = err_len;
+      ctx->err_out->diag_code = (int)DC_ZONE_DELEG_RDATA;
+    }
+    return -1;
+  }
+  rec->generic_data = blob;
+  rec->generic_len = (uint16_t)len;
+  rec->rdata_count = 0;
+  return 0;
+}
+
 /* A text record whose RDATA, written in wire form, breaks the structure of its type (dns_rdata_structure_check()): an error of its
  * line, with the karicheck code of the rule (parse_error_t.diag_code).  The buffer is taken only for a type that has rules. */
 bool (*zone_unencodable_explainer)(const dns_record_t *rec, char *out, size_t cap);
@@ -2411,16 +2443,17 @@ PROCESS_RECORD:
    * only SVCB / HTTPS read).  In any other field BIND ends the token at the quote ("x TXT a=\"b\"" is the two strings a= and b, "x CAA 0
    * issue a=\"b\"" extra input text), where KariDNS kept one field with the quotes in it; the line is refused, as "ab\"c\"" is (review Z-6) */
   if (!pdns_type) {
-    const bool svc = rec->type_code == 64 || rec->type_code == 65;
+    const bool svc = rec->type_code == 64 || rec->type_code == 65 || dns_type_has_deleginfos(rec->type_code);
+    const int svc_from = rdata_first + (dns_type_has_deleginfos(rec->type_code) ? 0 : 2);   /* (SVCB: behind the priority and the target) */
     const int last = txt_wire_from >= 0 ? txt_wire_to : field_idx;   /* (the ALIAS / LUA rewrite has other rdata[] than the fields) */
     /* (an inherited owner is the name of the record before, written without the escapes of a zone file: a '"' in it is a label octet, not a quote of this line) */
     for (int k = owner_inherited ? 1 : 0; k < last; k++) {
-      if (!fields[k] || field_quoted[k] || (svc && k >= rdata_first + 2)) continue;
+      if (!fields[k] || field_quoted[k] || (svc && k >= svc_from)) continue;
       const char *q = fields[k];
       while (*q && *q != '"') q += (*q == '\\' && q[1]) ? 2 : 1;
       if (*q) {
         if (ctx && ctx->err_out) {
-          ctx->err_out->error_message = "a '\"' inside a field (only a SvcParam of SVCB / HTTPS is written key=\"value\"; a quoted string must be a field of its own: put a blank before it)";
+          ctx->err_out->error_message = "a '\"' inside a field (only a SvcParam of SVCB / HTTPS and a DelegInfo of DELEG / DELEGPARAM are written key=\"value\"; a quoted string must be a field of its own: put a blank before it)";
           ctx->err_out->error_offset = (size_t)(fields[k] - buf);
           ctx->err_out->token_length = strlen(fields[k]);
         }
@@ -2515,6 +2548,8 @@ PROCESS_RECORD:
       bool is_domain_name = zone_rdata_name_field(rec->type_code, j);
       if ((rec->type_code == 64 || rec->type_code == 65) && j >= 2) {
           txt_len[j] = 0;   /* a SvcParam: put in its canonical form below, not unescaped */
+      } else if (dns_type_has_deleginfos(rec->type_code)) {
+          txt_len[j] = 0;   /* a DelegInfo: zone_deleg_to_wire() reads the escapes */
       } else if (!is_domain_name) {
           const char *bad = unescape_string_in_place(rec->rdata[j], txt_like, &txt_len[j]);
           if (bad) {
@@ -2634,6 +2669,9 @@ PROCESS_RECORD:
     }
     rec->rdata[j] = canon;
   }
+  if (dns_type_has_deleginfos(rec->type_code) && !raw_generic &&
+      zone_deleg_to_wire(rec, field_quoted + rdata_first, *origin_io, arena, ctx, (size_t)(type_src - buf), strlen(type_src)) != 0)
+    return -1;
   if (!raw_generic && !zone_text_numeric_fields(rec, arena)) {
     if (ctx && ctx->err_out) {
       ctx->err_out->error_message = "Out of memory";

@@ -84,6 +84,8 @@ static const type_mnemonic_t TYPE_MNEMONICS[] = {
     {"CERT", 37},
     {"CNAME", 5},
     {"CSYNC", 62},
+    {"DELEG", 61440},
+    {"DELEGPARAM", 54},
     {"DHCID", 49},
     {"DLV", 32769},
     {"DNAME", 39},
@@ -285,6 +287,7 @@ static const type_name_entry_t TYPE_NAMES[] = {
     {51, "NSEC3PARAM"},
     {52, "TLSA"},
     {53, "SMIMEA"},
+    {54, "DELEGPARAM"},
     {55, "HIP"},
     {56, "NINFO"},
     {57, "RKEY"},
@@ -327,6 +330,7 @@ static const type_name_entry_t TYPE_NAMES[] = {
     {262, "WALLET"},
     {32768, "TA"},
     {32769, "DLV"},
+    {61440, "DELEG"},
 };
 
 static const char *lookup_type_name(uint16_t type) {
