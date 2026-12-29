@@ -3604,6 +3604,7 @@ typedef struct un_zone {
   char *name;                    /* canonical, with the trailing dot */
   int64_t sid;
   bool stamped, has_serial, done, seen;
+  bool have, ref;                /* as a bit of RC.np_have, of RC.sec_ref */
   bool held;                     /* as a bit of RC.sec_hold (db_recon_hold()) */
   bool np;                       /* a secondary or catalog zone */
   uint64_t own_gen;              /* as a bit of g_own: the change of the source (src_entry()) that was in force when it was listed */
@@ -3629,6 +3630,9 @@ static struct {
   /* the secondary and catalog records that the scan has asked for since the start (the zone loads once a run unless it changes) */
   bits_t np_done;
   bits_t sec_hold;                 /* the zones whose settings were refused, or whose body or settings could not be had and are asked for at a time of their own (db_recon_hold()): the scan passes them over */
+  bits_t np_have;                  /* 0.8: ... whose settings were taken as the record wants them (db_recon_took()); cleared with np_done */
+  bits_t sec_ref;                  /* 0.8: of the zones of sec_hold: refused, not only put off */
+  bits_t rec_fail;                 /* 0.8: the last entry of the zone could not be recorded: the record is not what the database has (db_store_served()) */
   bits_t wr_hold;                  /* the zones whose version the store did not take (db_recon_write_hold()): the scan passes them over until a write works */
   /* signer-wait: the records held for the signer (DBR_HELD) since the loader connected (db_recon_held_reset()) */
   bits_t sig_held;
@@ -3886,7 +3890,7 @@ static int un_apply(const char *view, const db_recon_entry_t *e) {
       u->time = e->time;
       u->has_serial = e->has_serial;
       u->serial = e->serial;
-      u->done = u->held = false;
+      u->done = u->held = u->have = false;
       res = old[0] ? DBR_RENAMED : DBR_CHANGED;
     }
   }
@@ -4158,9 +4162,17 @@ static void rec_noroom_note(int r) {
   if (r == -ENOSPC || r == -EDQUOT) atomic_store_explicit(&g_rec_noroom, true, memory_order_release);
 }
 bool db_recon_noroom_take(void) { return atomic_exchange_explicit(&g_rec_noroom, false, memory_order_acq_rel); }
+static void rec_fail_mark(uint32_t zid, bool on) {
+  if (zid == STORE_NONE) return;
+  rc_lock();
+  if (on) (void)bits_set(&RC.rec_fail, zid);
+  else bits_clear(&RC.rec_fail, zid);
+  rc_unlock();
+}
 static void np_clear(uint32_t zid) {
   rc_lock();
   bits_clear(&RC.np_done, zid);
+  bits_clear(&RC.np_have, zid);
   rc_unlock();
 }
 
@@ -4395,6 +4407,10 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     /* the version of the record: the same stamp, or for an entry without one (a plain pass: no karidns_zone_state, or no change log) the serial of an image the record has */
     const bool same = e->stamped ? stamp_eq : (!other && !back && e->has_serial && rs.state == STORE_STATE_STORED && rs.serial == e->serial);
     const bool held = (rs.flags & STORE_F_SIGNER_HELD) != 0;
+    /* 0.8: a zone's generation only goes up in one database.  One that does not (or another time with the same one, or none at all) is of a database that was exchanged or set back, and the generation of
+     * the image says nothing about its versions any more (STORE_F_IMG_OTHER, db_store_served()).  An exchanged database whose generation is above the record's needs no mark: every version it will be asked about
+     * is above the image's as well */
+    const uint16_t fo = stored && !stamp_eq && (!e->stamped || e->gen <= rs.stamp_gen) ? STORE_F_IMG_OTHER : 0;
     if (t_pass_apply && lk_has(zid)) {                      /* the record is what a lookup's answer made during this pass: newer than this entry's page, which stays unapplied */
       res = DBR_SAME;
     } else if (e->kind == KDB_ZK_SECONDARY && stored && !hidden) {
@@ -4405,18 +4421,18 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
       if (asked) {
         res = rej ? DBR_KEPT : DBR_PENDING;
       } else {
-        r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_STALE | STORE_F_KIND_CHG, STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
+        r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_STALE | STORE_F_KIND_CHG | fo, STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
         res = DBR_CHANGED;
         if (held && r == 0) (void)dbreg_signer_hold(view, dname, false);      /* (the signer has no part in a secondary) */
       }
     } else if (!kind_eq && e->kind == KDB_ZK_SECONDARY && stored) {
       /* ... was to become a primary again, and is a secondary still */
-      r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, 0, STORE_F_KIND_CHG | STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
+      r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, fo, STORE_F_KIND_CHG | STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_SIGNER_UNSIGNED);
       res = DBR_CHANGED;
     } else if (!kind_eq && !np && stored && db_copy_state_of(view, name) != XFR_COPY_TRANSFER) {
       /* ... is a primary again before the copy of the secondary was stored (db_store_handover_open()): the secondary goes on answering, and the record keeps the data the zone had, which is what a restart without a
        * copy answers with, until the body of the new version is here.  (Once a transfer was stored that data is the older one: below, or the write of that copy takes it away, db_store_handover_done().) */
-      r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_KIND_CHG | STORE_F_STALE | (e->hold ? STORE_F_SIGNER_UNSIGNED : 0),
+      r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_KIND_CHG | STORE_F_STALE | fo | (e->hold ? STORE_F_SIGNER_UNSIGNED : 0),
                           STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | (e->hold ? 0 : STORE_F_SIGNER_UNSIGNED));
       res = DBR_CHANGED;
       mark_unsigned = r == 0 && e->hold && !was_unsigned;
@@ -4436,7 +4452,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
       /* 0.7 signer-wait (d): held before this loader connected (or before the server started again), and its first batch has not said yet whether the zone still waits: an entry without the flag
        * (a manifest pass, the drain of a start) does not let go of it.  Its stamp is recorded, the body is not asked for; the batch's entry with KDB_EF_HOLD confirms the hold, the end of the
        * batch lets go of it otherwise (db_recon_held_carry_end(): the scan then asks for the body, which is read as it is). */
-      if (!stamp_eq) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW);
+      if (!stamp_eq) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD | fo, STORE_F_STALE | STORE_F_REJECTED_NEW);
       res = DBR_HELD;
     } else if (e->hold && !e->force && !(same && !held) && recon_hold_keeps(view, dname, &rs, &mem)) {
       /* signer-wait (KDB_EF_HOLD): a signed version keeps serving, the image or the version in memory (whatever the record says: a KNOWN record whose image the scrub, the cleaner or a degraded
@@ -4447,7 +4463,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
        * held) is nothing to wait for: the branches below.  A held record that the hold names again is not written: the same stamp, or an entry without one (a source without a change log
        * lists every zone at every change, and its pass names the waiting zones each time: a stamp of 0 was written, and a journal record made and the counters moved, at every pass). */
       const bool again = held && (stamp_eq || !e->stamped);
-      if (!again) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD, STORE_F_STALE | STORE_F_REJECTED_NEW | kclr);
+      if (!again) r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, STORE_F_SIGNER_HELD | fo, STORE_F_STALE | STORE_F_REJECTED_NEW | kclr);
       res = DBR_HELD;
       if (r == 0) {
         if (held) sig_carry_note(zid);                     /* (a hold of before the start that this loader says again) */
@@ -4471,7 +4487,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
       /* another version: the stamp is recorded, the body is asked for; the image (if any) keeps serving until then (a held version too: the loader released it, and the version in memory is let go).
        * A held version comes here when nothing signed is here to keep (no image, nothing in memory): it is read as it is and marked (STORE_F_SIGNER_UNSIGNED, said once: availability first); a
        * version that is not held (the signer's, or no signer's) clears the mark. */
-      r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, (known ? 0 : STORE_F_STALE) | (e->hold ? STORE_F_SIGNER_UNSIGNED : 0),
+      r = store_set_stamp(st, zid, m.stamp_gen, m.stamp_time, (known ? 0 : STORE_F_STALE) | fo | (e->hold ? STORE_F_SIGNER_UNSIGNED : 0),
                           STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | kclr | (e->hold ? 0 : STORE_F_SIGNER_UNSIGNED));
       res = DBR_CHANGED;
       if (held) (void)dbreg_signer_hold(view, dname, false);
@@ -4483,8 +4499,10 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     note_error(ERRC_RECORD, "the record of zone", e->name, r);
     rec_noroom_note(r);
     if (zid_out && zid != STORE_NONE) *zid_out = zid;       /* (a record that exists but could not be changed was listed by the database: the pass must not sweep it) */
+    rec_fail_mark(zid, true);
     return DBR_ERROR;
   }
+  rec_fail_mark(zid, false);
   (void)src_entry(vid, zid, NULL, true);
   if (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED) hold_clear_changed(zid);      /* (after the write: the scan reads the record before the bit) */
   if (np && (res == DBR_NEW || res == DBR_CHANGED || res == DBR_RENAMED)) np_clear(zid);
@@ -4553,6 +4571,7 @@ static void rg_flush(store_t *st, const char *view, rc_group_t *g, int *res, uin
       res[k] = DBR_ERROR;                                   /* (zid[k] stays STORE_NONE: a record that was new and was not made) */
       continue;
     }
+    rec_fail_mark(sz[i], false);
     (void)src_entry(g->vid, sz[i], NULL, true);
     dmax_raise(g->vid, store_name_labels(g->name[i], g->in[i].len));
     hold_clear_changed(sz[i]);
@@ -5254,6 +5273,158 @@ bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, in
   return true;
 }
 
+/* ---- 0.8: which version of a zone does the server answer from (SERVED_ASK) ---- */
+
+void db_recon_took(const char *view, const char *zone, const db_stamp_t *asked) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !view || !zone) return;
+  rec_lock();                                               /* (no writer of the record between the look and the bit) */
+  if (!db_store_name_ok(zone)) {
+    rc_lock();
+    const int i = un_find_locked(view, 0, zone);
+    if (i >= 0 && RC.un[i].gen == asked->gen && RC.un[i].time == asked->time) RC.un[i].have = true;
+    rc_unlock();
+  } else {
+    store_zone_t z;
+    if (ho_look(st, view, zone, &z) && rec_memory(z.flags) && z.stamp_gen == asked->gen && z.stamp_time == asked->time) {
+      rc_lock();
+      (void)bits_set(&RC.np_have, z.zid);
+      rc_unlock();
+    }
+  }
+  rec_unlock();
+}
+
+/* Is a version (gen, time) the one that is asked about, or a newer one?  Without a stamp in the question: whatever the record wants */
+static bool sv_at_least(uint64_t gen, uint64_t time, const db_served_ask_t *a) { return !a->stamped || gen > a->gen || (gen == a->gen && time == a->time); }
+
+/* The record z (in the caller's read section).  Installed is
+ *   - a record with an image that wants no other body (not STALE, held, refused): the image is the record's version;
+ *   - an image of its own generation G' with asked <= G' < the record's: a newer change waits (its body is on its way, held for the signer, or was refused), and what was asked for came before it.  Such an image
+ *     can be a version that the signer has not signed only when somebody asked for that (`reload <zone> force`, `signer-wait no`), or when there was nothing signed to keep.  It counts all the same: the question is
+ *     whether the server has left the versions before the one that is asked about, and what the database had after it holds the DNSKEY RRset of that signature, or a later one.  The generations are compared
+ *     within one database only (STORE_F_IMG_OTHER).
+ * Everything else is `not yet`, held or refused: a doubt is never an answer. */
+static int sv_record(store_t *st, const store_zone_t *z, const db_served_ask_t *a) {
+  const bool asked = sv_at_least(z->stamp_gen, z->stamp_time, a);
+  rc_lock();
+  const bool fail = bits_get(&RC.rec_fail, z->zid), have = bits_get(&RC.np_have, z->zid), ref = bits_get(&RC.sec_hold, z->zid) && bits_get(&RC.sec_ref, z->zid);
+  rc_unlock();
+  if (fail || !asked) return KDB_SV_PENDING;                /* (the record is of an older version than the one asked about, or says it could not be written) */
+  const uint16_t over = STORE_F_STALE | STORE_F_REJECTED_NEW | STORE_F_SIGNER_HELD | STORE_F_KIND_CHG;
+  if (rec_memory(z->flags)) return ref || (z->flags & STORE_F_REJECTED_NEW) ? KDB_SV_REFUSED : have ? KDB_SV_SERVED : KDB_SV_PENDING;
+  if (z->state == STORE_STATE_STORED && !(z->flags & over)) return KDB_SV_SERVED;
+  uint64_t ig = 0;
+  if (z->state == STORE_STATE_STORED && a->stamped && !a->force && a->gen != 0 && !(z->flags & (STORE_F_IMG_OTHER | STORE_F_KIND_CHG | STORE_F_NONSTORE)) &&
+      store_image_stamp(st, z->zid, &ig) == 0 && ig >= a->gen && ig < z->stamp_gen)
+    return KDB_SV_SERVED;
+  if (ref || (z->flags & STORE_F_REJECTED_NEW)) return KDB_SV_REFUSED;
+  if (z->flags & STORE_F_SIGNER_HELD) return KDB_SV_HELD;
+  return KDB_SV_PENDING;
+}
+
+/* the reason of a refusal (outside the read section) */
+static void sv_why(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *why, size_t whylen) {
+  if (!dbreg_err_get_version(view, zone, zid, gen, time, why, whylen) || !why[0]) snprintf(why, whylen, "the server refused this version (its log says why)");
+}
+
+int db_store_served(const char *view, const db_served_ask_t *a, char *why, size_t whylen) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  char name[DBS_NAME_MAX], dname[DBS_NAME_MAX + 1];
+  size_t nlen;
+  why[0] = '\0';
+  if (!st) return KDB_SV_PENDING;
+  if (!store_name(a->name, name, sizeof(name), &nlen)) {
+    int s = KDB_SV_NONE;
+    uint64_t gen = 0, time = 0;
+    rc_lock();
+    const int i = un_find_locked(view, a->source_id, NULL);
+    if (i >= 0) {
+      const un_zone_t *const u = &RC.un[i];
+      gen = u->gen;
+      time = u->time;
+      s = !sv_at_least(gen, time, a) ? KDB_SV_PENDING : u->have ? KDB_SV_SERVED : u->held && u->ref ? KDB_SV_REFUSED : KDB_SV_PENDING;
+    }
+    rc_unlock();
+    if (s == KDB_SV_REFUSED) sv_why(view, a->name, STORE_NONE, gen, time, why, whylen);
+    return s;
+  }
+  store_zone_t z;
+  int s = KDB_SV_NONE;
+  store_read_lock();
+  const int vid = store_view_id(st, view);
+  const uint32_t zid = vid >= 0 ? store_find(st, (uint16_t)vid, name, nlen) : STORE_NONE;
+  if (zid != STORE_NONE) s = store_zone_get(st, zid, &z) != 0 ? KDB_SV_PENDING : z.source_id != a->source_id ? KDB_SV_NONE : sv_record(st, &z, a);
+  store_read_unlock();
+  if (s != KDB_SV_REFUSED) return s;
+  snprintf(dname, sizeof(dname), "%s.", name);
+  sv_why(view, dname, zid, z.stamp_gen, z.stamp_time, why, whylen);
+  return s;
+}
+
+/* (*pos: a zone id, or from UN_ZID_BASE on the id of an entry of RC.un) */
+bool db_store_unserved(const char *view, uint32_t *pos, unsigned budget, db_unserved_t *out, unsigned max, unsigned *n) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  *n = 0;
+  if (!st || !max) return false;
+  bool more = true;
+  const db_served_ask_t any = { .stamped = false };
+  store_read_lock();
+  const int vid = store_view_id(st, view);
+  while (vid >= 0 && *pos < UN_ZID_BASE && *n < max && budget) {
+    store_zone_t z;
+    budget--;
+    const int it = store_iter(st, pos, &z);
+    if (it == 0) {
+      *pos = UN_ZID_BASE;
+      break;
+    }
+    if (it > 0 && ((int)z.view != vid || (z.flags & STORE_F_XFR))) continue;
+    if (it < 0) continue;                                   /* (a cell that cannot be read names no zone; the scrub finds it) */
+    const int s = sv_record(st, &z, &any);
+    if (s == KDB_SV_SERVED) continue;
+    db_unserved_t *const o = &out[*n];
+    memset(o, 0, sizeof(*o));
+    snprintf(o->name, sizeof(o->name), "%s.", z.name);
+    o->source_id = z.source_id;
+    o->zid = z.zid;
+    o->gen = z.stamp_gen;
+    o->time = z.stamp_time;
+    o->state = s;
+    (*n)++;
+  }
+  store_read_unlock();
+  if (vid < 0) return true;                                 /* (the first pass of the view makes it: before that nothing is known of its zones; the same place again) */
+  if (*pos >= UN_ZID_BASE && *n < max) {
+    more = false;
+    rc_lock();
+    for (;;) {                                              /* (in the order of their ids: an entry that goes moves the last one into its place) */
+      const un_zone_t *b = NULL;
+      for (size_t i = 0; i < RC.un_n; i++)
+        if (RC.un[i].id >= *pos - UN_ZID_BASE && strcasecmp(RC.un[i].view, view) == 0 && !RC.un[i].have && (!b || RC.un[i].id < b->id)) b = &RC.un[i];
+      if (!b) break;
+      if (*n == max) {
+        more = true;
+        break;
+      }
+      db_unserved_t *const o = &out[*n];
+      memset(o, 0, sizeof(*o));
+      snprintf(o->name, sizeof(o->name), "%s", b->name);
+      o->source_id = b->sid;
+      o->zid = STORE_NONE;
+      o->gen = b->gen;
+      o->time = b->time;
+      o->state = b->held && b->ref ? KDB_SV_REFUSED : KDB_SV_PENDING;
+      (*n)++;
+      *pos = UN_ZID_BASE + b->id + 1;
+    }
+    rc_unlock();
+  }
+  for (unsigned i = 0; i < *n; i++)
+    if (out[i].state == KDB_SV_REFUSED) sv_why(view, out[i].name, out[i].zid, out[i].gen, out[i].time, out[i].why, sizeof(out[i].why));
+  return more;
+}
+
 /* The commit of a body (the install into the entry has been made; what follows is dbreg_commit(): the version goes to the store with the record's stamp, the registry takes the zone) is one step with
  * the writers of the stamp.  expect: what it was asked for (NULL: no condition, the body is a batch's).  The record having another stamp or being of the other kind (the database changed the zone again after the request: the
  * CHANGES entry marked the record wanted) or none (the zone was deleted) takes nothing from this body: DBC_STALE, DBC_GONE.  Always followed by db_store_commit_end(); until then the store takes no version
@@ -5339,13 +5510,15 @@ bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t 
  * db_recon_unhold(), and for all zones when the configuration changes or a loader connects, for those of the view when a pass begins (db_recon_unhold_all()).  Not set when the record has another stamp than the settings were asked for with:
  * STORE_NONE. */
 static _Atomic bool g_hold_any;                          /* a zone is held, or was since the last db_recon_unhold_all() of all views */
-int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, uint32_t *zid) {
+int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, bool refused, uint32_t *zid) {
   *zid = STORE_NONE;
   const int gd = db_store_commit_begin(view, zone, want);
   if (gd == DBC_OK) {
     store_zone_t z;
     if (ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) {
       rc_lock();
+      if (!refused) bits_clear(&RC.sec_ref, z.zid);
+      else (void)bits_set(&RC.sec_ref, z.zid);
       if (bits_set(&RC.sec_hold, z.zid)) {
         *zid = z.zid;
         atomic_store_explicit(&g_hold_any, true, memory_order_relaxed);
@@ -5356,6 +5529,7 @@ int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, ui
       const int i = un_find_locked(view, 0, zone);
       if (i >= 0) {
         RC.un[i].held = RC.un[i].done = true;
+        RC.un[i].ref = refused;
         *zid = UN_ZID_BASE + RC.un[i].id;
         atomic_store_explicit(&g_hold_any, true, memory_order_relaxed);
       }
@@ -5582,6 +5756,7 @@ bool db_store_handover_open(const char *view, const char *zone, bool *made) {
       *made = !(z.flags & STORE_F_NONSTORE);                 /* (else it was to become a primary again, and is a secondary still) */
       rc_lock();
       (void)bits_set(&RC.np_done, z.zid);                    /* (its settings have just been read: the scan does not ask for them once more) */
+      (void)bits_set(&RC.np_have, z.zid);
       rc_unlock();
     }
   }

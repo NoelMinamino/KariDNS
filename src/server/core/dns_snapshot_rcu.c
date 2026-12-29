@@ -4234,6 +4234,10 @@ bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t
 bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, size_t cap) { return dbreg_err_get_st(view, zone, zid, 0, out, cap); }
 /* the version stamp of a record as the file ring keeps it with a text: the text is for that version of the zone, and is not shown for another */
 static uint64_t dbreg_err_stamp(const dbdir_rec_t *r) { return r->stamp_gen ^ (r->stamp_time * 0x9E3779B97F4A7C15ull); }
+bool dbreg_err_get_version(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *out, size_t cap) {
+    const dbdir_rec_t r = { .stamp_gen = gen, .stamp_time = time };
+    return dbreg_err_get_st(view, zone, zid, dbreg_err_stamp(&r), out, cap);
+}
 
 void dbreg_err_stats(size_t *n, uint64_t *noted, uint64_t *dropped) {
     if (n) *n = atomic_load_explicit(&g_err.n, memory_order_relaxed);

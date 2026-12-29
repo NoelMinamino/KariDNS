@@ -827,10 +827,13 @@ static void cmd_reload(const ctrl_cmd_t *x) {
     reload_wait_tls(&rr);
     char reply[CTRL_RELOAD_REPLY_SIZE];
     int rlen = format_reload_reply(&rr, "OK reloaded", reply, sizeof(reply));
-    if (rid && rlen > 0 && reply[rlen - 1] == '\n' && (size_t)rlen + 64 < sizeof(reply)) {
+    if (rid && rlen > 0 && reply[rlen - 1] == '\n' && (size_t)rlen + 160 < sizeof(reply)) {
       rlen--;
-      rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; DB reload requested (request %llu)\n",
-                       (unsigned long long)rid);
+      const uint32_t held = all_force ? 0 : db_ingest_signer_waiting();      /* (what is known now: the loader reads after this answer) */
+      rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; DB reload requested (request %llu)", (unsigned long long)rid);
+      if (held) rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; %u zone(s) held for the signer (dbstatus names them, reload -force reads them as they are)", (unsigned)held);
+      reply[rlen++] = '\n';
+      reply[rlen] = '\0';
     }
     if (x->remote) x->remote->status = ctrl_enc_reload(x->remote->a, &rr, reply);
     else (void)ctl_send_all(x->cfd, reply, (size_t)rlen);

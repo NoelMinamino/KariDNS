@@ -4595,6 +4595,12 @@ static void p_plain_pass(int fd, kdb_enc_t *e, uint64_t batch, const pz_t *z, in
     kdb_enc_end(e);
     ch_send(fd, e);
 }
+/* 0.8: what the server says of the version (gen, time) of the zone sid (KDB_SV_*); gen 0: of the version its record wants */
+static int sv_is(int64_t sid, const char *name, uint64_t gen, uint64_t time, bool force) {
+    const db_served_ask_t a = { .source_id = sid, .name = name, .stamped = gen != 0, .force = force, .gen = gen, .time = time };
+    char why[200];
+    return db_store_served("default", &a, why, sizeof(why));
+}
 typedef struct { int64_t sid; uint8_t op; char name[400]; bool has_name; uint8_t kind; bool stamped; uint64_t gen, time; bool force, hold, has_serial; uint32_t serial; } pc_t;
 static void p_changes(int fd, kdb_enc_t *e, uint64_t batch, uint64_t cursor, bool last, const pc_t *c, int n) {
     kdb_enc_begin(e, KDB_T_CHANGES);
@@ -5619,6 +5625,33 @@ static int run_proto(int phase, const char *dir) {
             have = false;
             for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
             CHECK(have && rr.id == r2 && rr.ok && strstr(rr.text, "serial 1") != NULL && strstr(rr.text, "applied") != NULL);
+            /* 0.8: the database changes the zone again while its body is on its way: that body is dropped, and the answer is not "unchanged" (karidns-signer took it for the version it had asked for) */
+            uint64_t r3 = db_ingest_reload(false, "default", "m0300.test.", false);
+            bool got3 = false;
+            while (!got3 && ch_next(&mainc, &m, ANSWER_WAIT_MS)) got3 = m.type == KDB_T_RELOAD_REQ;
+            CHECK(got3 && m.u.reload_req.request_id == r3);
+            c1[0].gen = 2;
+            c1[0].time = 20;
+            p_batch_begin(a[0], &e, 22, KDB_BATCH_ZONE, r3);
+            p_changes(a[0], &e, 22, 0, false, c1, 1);
+            p_batch_end(a[0], &e, 22, 1, 0);
+            char n300[64];
+            pn_name(n300, sizeof(n300), 300);
+            uint64_t q3 = 0;
+            while (!q3 && ch_next(&fetchc, &m, ANSWER_WAIT_MS))
+                if (m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, n300) == 0) q3 = m.u.fetch_req.request_id;
+            CHECK(q3 != 0);
+            for (int k = 3; k >= 1; k -= 2) {                            /* (3,30), and back to (1,10), the stamp that the rest of the phase has for the zone */
+                const db_recon_entry_t again = { .source_id = p_sid(300), .name = n300, .kind = KDB_ZK_PRIMARY, .stamped = true, .gen = (uint64_t)k, .time = (uint64_t)k * 10 };
+                CHECK(db_recon_change("default", &again, NULL) == DBR_CHANGED);
+            }
+            if (q3) send_zone(f[0], &e, n300, 1, q3, p_sid(300));
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+            have = false;
+            for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
+            CHECK_MSG(have && rr.id == r3 && !rr.ok && strstr(rr.text, "changed again") != NULL, "a reload whose body was out of date when it came: '%s'", rr.text);
+            for (int w = 0; w < 20 && sv_is(p_sid(300), n300, 1, 10, true) != KDB_SV_SERVED; w++) (void)serve_fetches(&fetchc, f[0], &e, 500, -1, -1);
+            CHECK(sv_is(p_sid(300), n300, 1, 10, true) == KDB_SV_SERVED);
         }
 
         /* -- H3. the root zone, which the store cannot name: no record; the Backend asks for the body like a secondary zone's (it becomes a zone of the heap directory), counts it
@@ -6866,10 +6899,10 @@ static int run_signer_hold(const char *dir) {
     g_query_bg_fetch = no_bg_fetch;
     g_query_bg_attach = no_bg_fetch;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_SERVED | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
-    CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
+    CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto && m.u.config.served);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_DEBUG);
     store_zone_t z;
     rq_t rq[16];
@@ -6893,6 +6926,11 @@ static int run_signer_hold(const char *dir) {
     CHECK(n == 1 && rq_find(rq, n, nh));
     if (n == 1) send_zone(f[0], &e, nh, 1, rq[0].id, p_sid(ZH));
     CHECK(wait_rec(st, rh, STORE_STATE_STORED, 1, 1, false, 10000));
+    /* 0.8: installed is the version of the image: not a newer one, not another one with its generation, no other zone */
+    CHECK(sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 1, 10, true) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 0, 0, false) == KDB_SV_SERVED);
+    CHECK(sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_PENDING && sv_is(p_sid(ZH), nh, 1, 11, false) == KDB_SV_PENDING);
+    CHECK(sv_is(p_sid(ZN), nn, 1, 10, false) == KDB_SV_NONE && sv_is(p_sid(ZN), nh, 1, 10, false) == KDB_SV_NONE);
+
 
     /* -- held: H with the stamp (2,20) keeps its image; N (new to the store) is read as it is and answered */
     memset(c, 0, sizeof(c));
@@ -6910,6 +6948,29 @@ static int run_signer_hold(const char *dir) {
     CHECK(wait_rec(st, rn, STORE_STATE_STORED, 1, 1, false, 10000));
     CHECK(zrec(st, rh, &z) && z.state == STORE_STATE_STORED && z.serial == 1 && z.stamp_gen == 2 && z.stamp_time == 20 && (z.flags & STORE_F_SIGNER_HELD) && !(z.flags & STORE_F_STALE));
     CHECK(!scan_wants(p_sid(ZH)));                                      /* (held for this loader: the scan passes it) */
+    /* 0.8: H has the version (1,10), and (2,20) is held; a body that was asked for by force is not the image of before */
+    CHECK(sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 1, 10, true) == KDB_SV_HELD);
+    CHECK(sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_HELD && sv_is(p_sid(ZH), nh, 0, 0, false) == KDB_SV_HELD && sv_is(p_sid(ZH), nh, 3, 30, false) == KDB_SV_PENDING);
+    /* ... the same as questions of the loader: of zones, of every zone; a view that is not configured is "not yet" */
+    for (int q = 0; q < 3; q++) {
+        kdb_enc_begin(&e, KDB_T_SERVED_ASK);
+        kdb_enc_u64(&e, 1, 70 + (uint64_t)q); kdb_enc_str(&e, 2, q == 2 ? "gone" : "default");
+        if (q == 1) kdb_enc_u32(&e, 3, 0);
+        for (int k = 0; k < 2 && q != 1; k++) {
+            kdb_enc_nest_begin(&e, 4);
+            kdb_enc_i64(&e, 1, p_sid(ZH)); kdb_enc_name(&e, 2, nh); kdb_enc_u64(&e, 3, 1 + (uint64_t)k); kdb_enc_u64(&e, 4, 10 + 10 * (uint64_t)k); kdb_enc_u8(&e, 5, KDB_EF_STAMPED);
+            kdb_enc_nest_end(&e);
+        }
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_SERVED && m.u.served.seq == 70 + (uint64_t)q && m.u.served.n_entries == (q == 1 ? 1u : 2u) && !m.u.served.has_pos);
+        kdb_iter_t it;
+        kdb_served_entry_t en;
+        kdb_served_entries(&m, &it);
+        CHECK(kdb_served_next(&it, &en) && en.state == (q == 0 ? KDB_SV_SERVED : q == 1 ? KDB_SV_HELD : KDB_SV_PENDING) && en.has_zone == (q == 1));
+        if (q == 1) CHECK(en.source_id == p_sid(ZH) && strcmp(en.name, nh) == 0 && en.stamped && en.stamp_gen == 2 && en.stamp_time == 20);
+        else CHECK(kdb_served_next(&it, &en) && en.state == (q == 0 ? KDB_SV_HELD : KDB_SV_PENDING));
+    }
 
     /* -- again: H with the same stamp stays held (no answer, nothing asked for); N with the version it has is nothing to wait for (UNCHANGED) */
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
@@ -6928,11 +6989,39 @@ static int run_signer_hold(const char *dir) {
     p_batch_end(a[0], &e, bid++, 1, 0);
     CHECK(p_result_holds(&mainc, &m, STORE_IO_WAIT_MS, bid - 1, hs, hst, 8) == 0);
     CHECK(zrec(st, rh, &z) && (z.flags & STORE_F_STALE) && !(z.flags & STORE_F_SIGNER_HELD));
+    CHECK(sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_PENDING);
     n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
     CHECK(n == 1 && rq_find(rq, n, nh));
     if (n == 1) send_zone(f[0], &e, nh, 2, rq[0].id, p_sid(ZH));
     CHECK(wait_rec(st, rh, STORE_STATE_STORED, 2, 2, false, 10000));
     CHECK(zrec(st, rh, &z) && !(z.flags & STORE_F_SIGNER_HELD));
+
+    CHECK(sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED);
+
+    /* -- 0.8: the database is exchanged, or set back: the generation of the zone goes down, (1,99), and up again, (5,500), and both versions are held.  The image of (2,20) is of the other count: it is no
+     *    answer to (2,200), which it would be by its number */
+    for (int k = 0; k < 2; k++) {
+        c[0].hold = true;
+        c[0].gen = k ? 5 : 1;
+        c[0].time = k ? 500 : 99;
+        p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+        p_changes(a[0], &e, bid, ++cur, true, c, 1);
+        p_batch_end(a[0], &e, bid++, 1, 0);
+        CHECK(p_result_holds(&mainc, &m, STORE_IO_WAIT_MS, bid - 1, hs, hst, 8) == 0);
+        CHECK(zrec(st, rh, &z) && (z.flags & STORE_F_SIGNER_HELD) && (z.flags & STORE_F_IMG_OTHER) && z.stamp_gen == c[0].gen);
+        CHECK(sv_is(p_sid(ZH), nh, 1, 99, false) == KDB_SV_HELD && sv_is(p_sid(ZH), nh, 2, 200, false) == (k ? KDB_SV_HELD : KDB_SV_PENDING));
+    }
+    /* ... until the next image: (6,600) is read, then (7,700) is held */
+    c[0].hold = false; c[0].gen = 6; c[0].time = 600;
+    p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+    p_changes(a[0], &e, bid, ++cur, true, c, 1);
+    p_batch_end(a[0], &e, bid++, 1, 0);
+    CHECK(p_result_holds(&mainc, &m, STORE_IO_WAIT_MS, bid - 1, hs, hst, 8) == 0);
+    n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
+    CHECK(n == 1 && rq_find(rq, n, nh) && sv_is(p_sid(ZH), nh, 6, 600, false) == KDB_SV_PENDING);
+    if (n == 1) send_zone(f[0], &e, nh, 2, rq[0].id, p_sid(ZH));
+    CHECK(wait_rec(st, rh, STORE_STATE_STORED, 2, 6, false, 10000));
+    CHECK(zrec(st, rh, &z) && !(z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) && sv_is(p_sid(ZH), nh, 6, 600, false) == KDB_SV_SERVED);
 
     /* -- held again (3,30), then a new loader: the held record is wanted by the scan (the version is read as it is) */
     c[0].hold = true;
@@ -12922,6 +13011,41 @@ static void ku_cases(void) {
             CHECK_MSG(kc_scan_over(10000), "the scan did not end");
             for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
         }
+    }
+    if (kc_case("reload-noview", "a reload of one zone whose new version cannot be asked for: a configuration without the view came between the request and the loader's entry.  The answer is no `unchanged`")) {
+        static server_config_t ncfg;
+        static view_config_t nview;
+        db_reload_result_t rr;
+        kdb_msg_t m;
+        const int64_t s = kc_new("rn.test.", 1);
+        const uint64_t id = db_ingest_reload(false, "default", "rn.test.", false);
+        bool got = false, cfg = false;
+        while (id && !got && ch_next(&g_kmain, &m, ANSWER_WAIT_MS)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+        CHECK(got);
+        nview = *g_kcfg.views;
+        nview.database_none = true;
+        ncfg = g_kcfg;
+        ncfg.views = &nview;
+        ncfg.generation += 200;
+        atomic_store_explicit(&g_config_db.active, &ncfg, memory_order_release);
+        db_ingest_config_changed();
+        while (!cfg && ch_next(&g_kmain, &m, ANSWER_WAIT_MS)) cfg = m.type == KDB_T_CONFIG;
+        CHECK(cfg);
+        const int n = kc_count("rn.test.");
+        g_kreq = id;
+        g_kforce = true;
+        kc_change("rn.test.", s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 2, false);
+        g_kforce = false;
+        g_kreq = 0;
+        const bool have = kc_reload_result(&rr);
+        CHECK_MSG(have && rr.id == id && !rr.ok && strstr(rr.text, "cannot be read now") != NULL && kc_count("rn.test.") == n, "answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        db_ingest_config_changed();
+        kc_req_t *const r = kc_want("rn.test.", 10000);                  /* (the view is back: the version is read in the background, as the answer says) */
+        CHECK(r != NULL);
+        kc_send_pri(r, s, 2);
+        CHECK_MSG(!r || kw_stored("rn.test.", 2, 10000), "%s", kc_recstr("rn.test."));
+        CHECK(kc_scan_over(10000));
     }
     if (kc_case("limit-late", "a limit was raised, and the loader still has the old one when the zone is asked for again: it is asked for once more when the loader has the new configuration")) {
         static server_config_t lcfg;
