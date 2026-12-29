@@ -70,7 +70,11 @@ www() { "$DAG" @127.0.0.1 -p "$RP" "www.$1" A +short +tries=1 +time=2 2>/dev/nul
 says() { _i=0; while [ "$(www "$1")" != "$2" ] && [ $_i -lt $(($3 * 5)) ]; do sleep 0.2; _i=$((_i + 1)); done; [ "$(www "$1")" = "$2" ]; }
 loop_start() {
     : > "$RW/loop.out"; rm -f "$RW/loop.stop"
-    ( while [ ! -e "$RW/loop.stop" ]; do for z in "$@"; do www "$z" | grep -q '^1' || echo "$(date +%T) $z" >> "$RW/loop.out"; done; done ) & LOOP=$!
+    # (without an answer: what came instead, and after how long: a zone that is not there is another thing than a host that was busy for 2 s)
+    ( while [ ! -e "$RW/loop.stop" ]; do for z in "$@"; do
+        _t=$(date +%s); _a=$("$DAG" @127.0.0.1 -p "$RP" "www.$z" A +tries=1 +time=2 2>&1)
+        echo "$_a" | grep -qE "^www[^;]*IN[[:space:]]+A[[:space:]]+[0-9]" || echo "$(date +%T) $z after $(($(date +%s) - _t)) s: $(echo "$_a" | grep "status:\|timed out\|no servers\|failed" | head -2 | tr "\n" " ")" >> "$RW/loop.out"
+    done; done ) & LOOP=$!
 }
 loop_end() { : > "$RW/loop.stop"; wait "$LOOP" 2>/dev/null; LOOP=""; [ ! -s "$RW/loop.out" ]; }
 u_log() { kari_wait_log "$UW/s.log" "$1" "$2" "${3:-1}"; }
