@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 #include "dns_log.h"
 #include "dns_utils.h"
+#include "dns_zone_parser.h"
 
 #include <string.h>
 #include <strings.h>
@@ -1051,6 +1052,75 @@ bool zone_transfer_acl_allows_in_view(const server_config_t *cfg, const zone_con
     logev_post(LOGC_XFER_OUT, why == k_unproved ? LOG_LVL_INFO : 1, client_ip, 0, "transfer of '%s' (view '%s')%s: %s by %s%s%s", zcfg->domain ? zcfg->domain : "", view_name ? view_name : "",
                via->transport == XFR_OVER_TLS ? " over TLS" : "", ok ? "allowed" : "refused", why, key_name ? ", request signed with key " : ", unsigned request", key_name ? key_name : "");
     return ok;
+}
+
+/* ---- the rules for the transfers of a zone, as a number (zone_transfer_rules()) ---- */
+
+static uint64_t rules_data(const void *p, size_t n, uint64_t h) { return zone_build_hash_data(p, n, h); }
+static uint64_t rules_text(const char *t, uint64_t h) { return t ? rules_data(t, strlen(t) + 1, h) : rules_data("", 0, h); }
+static uint64_t rules_num(uint64_t v, uint64_t h) { return rules_data(&v, sizeof(v), h); }
+
+/* The key of this name as the view sees it: its secret counts too, who has the new one is let in */
+static uint64_t rules_key(const server_config_t *cfg, const char *view_name, const char *name, uint64_t h) {
+    const tsig_key_t *const k = name ? find_tsig_key_in_view(cfg, view_name, name) : NULL;
+    h = rules_text(name, h);
+    return k ? rules_data(k->secret_decoded, k->secret_decoded_len, rules_text(k->algorithm, h)) : rules_num(0, h);
+}
+
+static uint64_t rules_list(const server_config_t *cfg, const char *view_name, const aml_t *l, uint64_t h, int depth) {
+    h = rules_num(l ? (uint64_t)l->count + 1 : 0, h);
+    for (int i = 0; l && i < l->count && depth < AML_MAX_DEPTH; i++) {
+        const aml_elem_t *const e = &l->elems[i];
+        h = rules_num((uint64_t)e->kind << 1 | e->neg, h);
+        if (e->kind == AML_E_KEY) h = rules_key(cfg, view_name, e->text, h);
+        else if (e->kind == AML_E_LIST) h = rules_list(cfg, view_name, e->u.list, h, depth + 1);
+        else if (e->kind == AML_E_NET) h = rules_data(e->u.net.addr, sizeof(e->u.net.addr), rules_num((uint64_t)e->u.net.is_any << 32 | (uint64_t)(e->u.net.family == AF_INET6) << 8 | e->u.net.prefix, h));
+    }
+    return h;
+}
+
+static uint64_t rules_flat(char **list, int n, uint64_t h) {
+    h = rules_num((uint64_t)n, h);
+    for (int i = 0; i < n; i++) h = rules_text(list[i], h);
+    return h;
+}
+
+/* everything that transfer_acl_decide() looks at for a request that comes through this view */
+static uint64_t rules_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, uint64_t h) {
+    const zone_ext_t *const x = zext(zcfg);
+    xfr_only_t only = { 0, 0 };
+    h = rules_num(config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL) != NULL, h);
+    h = rules_num((uint64_t)x->db_acl_ceiling << 1 | (x->acl.transfer != NULL), rules_num(zcfg->db, h));
+    h = rules_flat(x->allow_transfer, x->allow_transfer_count, h);
+    h = rules_num((uint64_t)x->tsig_keys_count, h);
+    for (int i = 0; i < x->tsig_keys_count; i++) h = rules_key(cfg, view_name, x->tsig_keys[i], h);
+    h = rules_num((uint64_t)x->allow_transfer_only.port << 8 | x->allow_transfer_only.transport, rules_num(x->transfer_acl_match, h));
+    if (x->db_acl_ceiling || zcfg->db == ZONE_DB_UNSEEN) {
+        const database_config_t *const d = &cfg->database;
+        h = rules_flat(d->acl_ceiling, d->acl_ceiling_count, rules_num(d->acl_ceiling_match, h));
+        h = rules_num((uint64_t)d->acl_ceiling_keys_count, h);
+        for (int i = 0; i < d->acl_ceiling_keys_count; i++) h = rules_key(cfg, view_name, d->acl_ceiling_keys[i], h);
+    }
+    h = rules_list(cfg, view_name, config_transfer_acl_for(cfg, zcfg, view_name, &only), h, 0);
+    h = rules_num((uint64_t)only.port << 8 | only.transport, rules_num((uint64_t)config_transfer_match(cfg, zcfg, view_name), h));
+    return rules_key(cfg, view_name, config_transfer_zone_key(cfg, zcfg, view_name), h);
+}
+
+uint64_t zone_transfer_rules(const server_config_t *cfg, const zone_config_t *zcfg, const char *domain, const char *owner_view) {
+    if (!cfg || !zcfg) return 1;
+    uint64_t h = 0, clients = 0;
+    bool any = false;
+    for (const view_config_t *v = cfg->views; v; v = v->next) {
+        /* who comes to a view: its own lists, and those of the views before it, which take their clients first */
+        clients = rules_flat(v->match_clients, v->match_clients_count, rules_list(cfg, v->name, v->acl.match_dst, rules_list(cfg, v->name, v->acl.match, clients, 0), 0));
+        const bool own = v->name && owner_view && strcasecmp(v->name, owner_view) == 0;
+        const zone_config_t *const stub = own ? NULL : view_find_in_view(v, domain);
+        if (!own && !(stub && stub->ext->iv->view && owner_view && strcasecmp(stub->ext->iv->view, owner_view) == 0)) continue;
+        h = rules_in_view(cfg, zcfg, v->name, rules_num(clients, rules_text(v->name, h)));
+        any = true;
+    }
+    if (!any) h = rules_in_view(cfg, zcfg, owner_view, h);
+    return h > 1 ? h : 2;
 }
 
 bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name,

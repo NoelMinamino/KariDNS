@@ -600,23 +600,25 @@ static void apply_in_force(server_config_t *cfg, bool published) {
 }
 static void test_fi_reload_in_force(void) {
     server_config_t *cfg[2];
-    char conf[1024];
+    char conf[1024], cat[1024];
     snprintf(g_cdir, sizeof(g_cdir), "/tmp/karidns_fi_apply_XXXXXX");
     assert(mkdtemp(g_cdir));
     fi_reset();
     for (int i = 0; i < 2; i++) {
-        snprintf(conf, sizeof(conf), "view \"default\" { match-clients { any; };\n  zone \"stay.test\" { type master; file \"%s/stay.zone\"; allow-query { %s; }; };\n  zone \"%s.test\" { type master; file \"%s/z.zone\"; };\n};\n", g_cdir,
-                 i ? "any" : "none", i ? "new" : "gone", g_cdir);
+        snprintf(conf, sizeof(conf), "view \"default\" { match-clients { any; };\n  zone \"stay.test\" { type master; file \"%s/stay.zone\"; allow-query { %s; }; };\n  zone \"%s.test\" { type master; file \"%s/z.zone\"; };\n  zone \"cat9.test\" { type master; file \"%s/cat9.zone\"; catalog-zone yes; masters { 192.0.2.9; }; };\n};\n", g_cdir,
+                 i ? "any" : "none", i ? "new" : "gone", g_cdir, g_cdir);
         cfg[i] = calloc(1, sizeof(*cfg[i]));
         assert(cfg[i]);
         if (parse_named_conf(conf, cfg[i]) != 0) { fprintf(stderr, "config rejected:\n%s", conf); abort(); }
     }
     cwrite("z.zone", "$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
-    unsigned runs = 0, failed = 0, kept = 0;
+    unsigned runs = 0, failed = 0, kept = 0, members_back = 0, members_lost = 0;
     uint64_t gen = 1;
     FI_SWEEP({
         fi_pause();
         cwrite("stay.zone", "$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+        snprintf(cat, sizeof(cat), CATHDR("cat9.test.") "version IN TXT \"2\"\na.zones IN PTR m1.test.\nb.zones IN PTR m2.test.\n", 1);
+        cwrite("cat9.zone", cat);
         cfg[0]->generation = gen; cfg[0]->rules_gen = gen++;
         atomic_store_explicit(&g_config_db.active, cfg[0], memory_order_release);
         rebuild_zone_db_from_config(cfg[0], false);
@@ -625,6 +627,8 @@ static void test_fi_reload_in_force(void) {
         assert(e && e->serial == 1 && s0->cfg == cfg[0]);
         zone_version_t *const v = atomic_load(&e->rcu.active);
         cwrite("stay.zone", "$TTL 300\n@ IN SOA ns h 2 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.2\n");
+        snprintf(cat, sizeof(cat), CATHDR("cat9.test.") "version IN TXT \"2\"\nb.zones IN PTR m2.test.\n", 2);
+        cwrite("cat9.zone", cat);
         cfg[1]->generation = gen; cfg[1]->rules_gen = gen++;
         g_apply_calls = 0;
         fi_resume();
@@ -633,8 +637,12 @@ static void test_fi_reload_in_force(void) {
         zone_db_snapshot_t *const s1 = acquire_retained_zone_snapshot();
         if (r < 0) {
             failed++;
-            assert(s1 == s0 && g_apply_calls == 0 && atomic_load(&g_config_db.active) == cfg[0] && atomic_load(&e->rcu.active) == v && e->serial == 1);
+            /* (a member that the catalog would have lost is back: another snapshot, of the same configuration) */
+            if (find_zone_in_view(&s1->views[0], "m1.test.")) members_back++;
+            else members_lost++;
+            assert(s1->cfg == cfg[0] && g_apply_calls == 0 && atomic_load(&g_config_db.active) == cfg[0] && atomic_load(&e->rcu.active) == v && e->serial == 1);
         } else {
+            assert(find_zone_in_view(&s1->views[0], "m2.test.") != NULL);
             assert(s1 != s0 && s1->cfg == cfg[1] && g_apply_calls == 2 && atomic_load(&g_config_db.active) == cfg[1]);
             assert(find_zone_in_view(&s1->views[0], "gone.test.") == NULL);
             assert(e->serial == 2 ? atomic_load(&e->rcu.active) != v : r > 0 && atomic_load(&e->rcu.active) == v);
@@ -652,8 +660,8 @@ static void test_fi_reload_in_force(void) {
     fi_reset();
     atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
     tmpdir_remove(g_cdir);
-    printf("  -> a reload with other rules: %u runs, not in force in %u, a zone kept its data in %u\n", runs, failed, kept);
-    assert(failed > 1 && kept > 1);
+    printf("  -> a reload with other rules: %u runs, not in force in %u (the member of the catalog is there in %u, no memory for it in %u), a zone kept its data in %u\n", runs, failed, members_back, members_lost, kept);
+    assert(failed > 1 && kept > 1 && members_back > 1);
 }
 
 /* ---------------------------------------------------------------------------

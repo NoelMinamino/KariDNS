@@ -36,8 +36,12 @@ void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int
 bool update_is_not_here(void);             /* not UPDATE_HERE */
 bool update_is_handed_over(void);
 bool update_passed(void);
-/* 0.8: the configuration by which this thread judges the update it does next.  When another text is in force by the time the zone is free, the update is not done and update_rules_changed() says so, once */
+/* 0.8: the configuration by which this thread judges the update it does next.  update_again() says, once, that it was not done: another text is in force by the time the zone is free (UPDATE_AGAIN: it is
+ * judged anew), or a reload has the zone (UPDATE_ASIDE: later) */
+typedef enum { UPDATE_DONE = 0, UPDATE_AGAIN, UPDATE_ASIDE } update_again_t;
 void update_judged_by(const server_config_t *cfg);
-bool update_rules_changed(void);
+update_again_t update_again(void);
+bool update_zone_is_held(const zone_db_entry_t *entry);
+#define DNS_UPDATE_HELD (-6)               /* process_dns_update_again(): UPDATE_ASIDE */
 
 #endif /* DNS_DYNAMIC_UPDATE_H */

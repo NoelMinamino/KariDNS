@@ -71,6 +71,9 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
     zone_db_entry_t *catalog_entry_to_update,
     const zone_config_t *catalog_cfg,
     catalog_member_id_t *new_desired_members, int new_desired_count);
+/* The place of (domain, unique_id) in a list of catalog members, -1: not there; the table is made by the other one (none, out of memory: the list is looked through), and the caller frees both */
+int catalog_member_index(const catalog_member_id_t *list, int count, const int *ht, const int *chain, size_t hsize, const char *domain, const char *unique_id);
+void catalog_member_hash_build(const catalog_member_id_t *list, int count, int **ht, int **chain, size_t *hsize);
 int rebuild_zone_db_from_config(server_config_t *config, bool skip_unchanged);
 int rebuild_zone_db_from_config_ext(server_config_t *config, bool skip_unchanged, char *failed, size_t failed_sz);
 /* 0.8: the same for a configuration that is not in force yet: it is called twice when nothing can fail any more, before (false) and after (true) the snapshot is published, and puts config in force the second

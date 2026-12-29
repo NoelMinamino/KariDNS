@@ -88,7 +88,9 @@ void syslog(int priority, const char *format, ...) {
     }
 }
 
+static int g_cfg_reads;                    /* how often the configuration was asked for */
 server_config_t *acquire_config_snapshot(void) {
+    g_cfg_reads++;
     return atomic_load_explicit(&g_config_db.active, memory_order_acquire);
 }
 void release_config_snapshot(server_config_t *snap) { (void)snap; }
@@ -906,7 +908,10 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
+    g_cfg_reads = 0;
     send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_ext, e_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    printf("  the configuration was asked for %d time(s)\n", g_cfg_reads);
+    assert(g_cfg_reads == 1);              /* 0.8: once: a reload can come at any moment, and the data and the settings that are sent are of one configuration */
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 100);
 

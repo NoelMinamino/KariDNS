@@ -1192,12 +1192,35 @@ static void test_zcfg_cache(void) {
     /* received settings are read only when the entry has some (rx_present); a database zone has its own block and remembers nothing */
     zone_x_t *x = zone_x(e1);
     CHECK(x != NULL);
-    zone_config_t *rx = db_zone_config_new("z1.test.", NULL);
-    CHECK(rx != NULL);
+    rx_config_t *const rxs = realloc(db_zone_config_new("z1.test.", NULL), sizeof(*rxs));
+    CHECK(rxs != NULL);
+    rxs->gen = 0;
+    rxs->before = NULL;
+    rxs->none = false;
+    const zone_config_t *const rx = &rxs->c;
     atomic_store(&x->rxcfg, rx);
     CHECK(zone_entry_config(c1, e1) == w3);                                     /* (rx_present false: the zone's own) */
     atomic_store(&e1->rx_present, true);
-    CHECK(zone_entry_config(c1, e1) == rx);
+    CHECK(zone_entry_config(c1, e1) == rx && zone_rx_on(e1));
+    /* 0.8: those of a reload are for its configuration; who reads by the one before has those of before, or none */
+    server_config_t *const old = calloc(1, sizeof(*old)), *const new = calloc(1, sizeof(*new));
+    old->generation = 7;
+    new->generation = 8;
+    rxs->gen = 8;
+    CHECK(zone_entry_config(new, e1) == rx && zone_entry_config(NULL, e1) == rx && zone_entry_config(old, e1) == NULL);
+    static rx_config_t before;
+    rxs->before = &before.c;
+    CHECK(zone_entry_config(new, e1) == rx && zone_entry_config(old, e1) == &before.c);
+    before.none = true;
+    CHECK(zone_entry_config(old, e1) == NULL);
+    before.none = false;
+    rxs->none = true;
+    CHECK(zone_entry_config(new, e1) == NULL && zone_entry_config(old, e1) == &before.c && !zone_rx_on(e1));
+    rxs->none = false;
+    rxs->before = NULL;
+    rxs->gen = 0;
+    free(old);
+    free(new);
     zone_db_entry_t *d = new_entry("a", "z1.test.");
     CHECK(zone_entry_config(c1, d) == atomic_load(&d->dbcfg) && atomic_load(&d->zcfg_token) == 0);
     free_zone_db_entry(d);

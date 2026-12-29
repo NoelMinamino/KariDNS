@@ -2689,7 +2689,10 @@ static void zone_file_served(const zone_file_read_t *r, uint64_t epoch);
 
 reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) {
   zone_file_read_t r;
+  zone_x_t *const x = entry ? zone_x_need(entry) : NULL;
+  if (x) atomic_store_explicit(&x->read_hold, true, memory_order_relaxed);
   const reload_result_t rc = zone_file_read(entry, zcfg, &r);
+  if (x) atomic_store_explicit(&x->read_hold, false, memory_order_relaxed);
   if (rc != RELOAD_OK) return rc;
   compute_ixfr_diff(entry, r.old, r.next);
   zone_file_served(&r, rcu_writer_publish(&entry->rcu.active, r.next));
@@ -3188,7 +3191,7 @@ STATIC_TEST void abort_rebuild_snapshot(zone_db_snapshot_t *new_snap, const char
 /* R-28, RFC 9432 §5.4: カタログメンバーの同一性は (メンバーゾーン名, メンバーノードのラベル) だけで決まる。
  * group (§4.3.2) は設定の選び分けにしか使わないので比較に含めない。ht/chain/hsize は
  * calc_catalog_member_hash() で作ったハッシュ表 (作れなかったときは NULL で線形探索)。 */
-static int catalog_member_index(const catalog_member_id_t *list, int count, const int *ht, const int *chain,
+int catalog_member_index(const catalog_member_id_t *list, int count, const int *ht, const int *chain,
                                 size_t hsize, const char *domain, const char *unique_id) {
     if (ht && chain) {
         size_t idx = calc_catalog_member_hash(domain, unique_id) & (hsize - 1);
@@ -3205,7 +3208,7 @@ static int catalog_member_index(const catalog_member_id_t *list, int count, cons
 
 /* catalog_member_index() 用のハッシュ表を作る。作れなければ *ht / *chain は NULL のまま
  * (catalog_member_index() は線形探索になる)。呼び出し側が free() する。 */
-static void catalog_member_hash_build(const catalog_member_id_t *list, int count,
+void catalog_member_hash_build(const catalog_member_id_t *list, int count,
                                       int **ht, int **chain, size_t *hsize) {
     *ht = NULL;
     *chain = NULL;
@@ -8893,9 +8896,14 @@ void db_entry_set_config(zone_db_entry_t *entry, const zone_config_t *cfg) {
 /* ---- settings received from the primary (B8t-2, Extended AXFR v3) ----
  * The writers are the transfer thread that applied a transfer, and the control thread (zone_rx_settings_refresh()); both hold
  * entry->writer_lock while they change rx_sh / rx_base / rx_gen / rx_note and publish rxcfg. */
-static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
-    zone_x_t *x = zone_x_need(entry);
-    if (!x) return;
+typedef struct {
+    zone_db_entry_t *entry;          /* its writer_lock is held */
+    const zone_config_t *base;
+    zone_config_t *next;             /* NULL: none are in force */
+    char *note;
+} rx_next_t;
+static void rx_make_locked(zone_db_entry_t *entry, server_config_t *cfg, rx_next_t *out) {
+    const zone_x_t *const x = zone_xr(entry);
     const zone_config_t *base = entry->source == ZONE_SRC_DB ? atomic_load_explicit(&entry->dbcfg, memory_order_acquire)
                                                               : find_zone_config_in_view(cfg, zone_vname(entry), entry->domain);
     zone_config_t *nc = NULL;
@@ -8903,17 +8911,36 @@ static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
     note[0] = '\0';
     if (x->rx_sh && !(base && zext(base)->primary_settings_off)) {
         nc = zone_config_with_received_in_view(entry->domain, zone_vname(entry), base, &x->rx_sh->ext, cfg, note, sizeof(note));
-        if (!nc) syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the settings received from the primary; they are not in force", entry->domain);
+        rx_config_t *const r = nc ? realloc(nc, sizeof(*r)) : NULL;
+        if (nc && !r) free_zone_config(nc);
+        nc = r ? &r->c : NULL;
+        if (r) {
+            r->gen = 0;
+            r->before = NULL;
+            r->none = false;
+        } else {
+            syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the settings received from the primary; they are not in force", entry->domain);
+        }
     }
+    *out = (rx_next_t){ entry, base, nc, note[0] ? strdup(note) : NULL };
+}
+/* They are in rxcfg in place of `old` since `epoch` */
+static void rx_made_locked(rx_next_t *r, const zone_config_t *old, uint64_t gen, uint64_t epoch) {
+    zone_x_t *const x = zone_x(r->entry);
     free(x->rx_note);
-    x->rx_note = note[0] ? strdup(note) : NULL;
-    x->rx_base = base;
-    x->rx_gen = cfg->generation;
+    x->rx_note = r->note;
+    x->rx_base = r->base;
+    x->rx_gen = gen;
+    if (old && !zone_retire_object(r->entry, (void *)old, free_zone_config_cb, epoch))
+        syslog(LOG_ERR, "[AXFR] zone '%s': out of memory retiring the previous received settings; they are leaked", r->entry->domain);
+}
+static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
+    zone_x_t *x = zone_x_need(entry);
+    if (!x) return;
+    rx_next_t r;
+    rx_make_locked(entry, cfg, &r);
     const zone_config_t *old = atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
-    if (!old && !nc) return;
-    uint64_t epoch = rcu_writer_publish(&x->rxcfg, nc);
-    if (old && !zone_retire_object(entry, (void *)old, free_zone_config_cb, epoch))
-        syslog(LOG_ERR, "[AXFR] zone '%s': out of memory retiring the previous received settings; they are leaked", entry->domain);
+    rx_made_locked(&r, old, cfg->generation, old || r.next ? rcu_writer_publish(&x->rxcfg, r.next) : 0);
 }
 
 zone_ext_shared_t *zone_rx_settings_parse_ex(const char *text, size_t len, char *err, size_t errlen) {
@@ -8980,7 +9007,7 @@ void zone_rx_settings_refresh(zone_db_entry_t *entry, server_config_t *cfg) {
 
 bool zone_rx_settings_status(zone_db_entry_t *entry, char *note, size_t cap) {
     const zone_x_t *x = zone_xr(entry);
-    bool on = atomic_load_explicit(&x->rxcfg, memory_order_acquire) != NULL;
+    bool on = zone_rx_on(entry);
     if (note && cap) {
         note[0] = '\0';
         if (on && pthread_mutex_trylock(&entry->writer_lock) == 0) {
@@ -9389,6 +9416,9 @@ typedef struct {
     zone_file_read_t *gate;                                   /* the zones that stay and get other data: see below */
     size_t ngate, capgate;
     config_in_force_t in_force;                               /* NULL: the configuration is in force already */
+    server_config_t *before;                                  /* the one that is in force until then */
+    rx_next_t *rx;                                            /* the zones with settings from their primary: those for the new configuration */
+    size_t nrx, caprx;
 } new_zones_t;
 
 #ifdef KARIDNS_UNIT_TEST
@@ -9499,11 +9529,14 @@ static int stay_zones_read(server_config_t *cfg, bool skip_unchanged, new_zones_
             x->read_gen = cfg->generation;                    /* (one decision for each reload) */
             if (!zone_file_is_due(entry, z, skip_unchanged)) continue;
             zone_file_read_t *const r = nz->ngate < nz->capgate ? &nz->gate[nz->ngate] : NULL;
+            atomic_store_explicit(&x->read_hold, true, memory_order_relaxed);
             if (!r || zone_file_read(entry, z, r) != RELOAD_OK) {
+                atomic_store_explicit(&x->read_hold, false, memory_order_relaxed);
                 if (!r) syslog(LOG_ERR, "[Zone] (zone.load.memory) Out of memory reloading zone '%s'", entry->domain);
                 nfailed++;
                 failed_zone_note(failed, failed_sz, z->domain);
             } else if (version_same_image(r->old, r->next)) {      /* (nothing changes for anybody) */
+                atomic_store_explicit(&x->read_hold, false, memory_order_relaxed);
                 zone_file_served(r, rcu_writer_publish(&entry->rcu.active, r->next));
                 if (++since_retire >= 1024) {
                     zone_retire_process(true);
@@ -9512,8 +9545,6 @@ static int stay_zones_read(server_config_t *cfg, bool skip_unchanged, new_zones_
             } else {
                 atomic_fetch_add_explicit(&entry->snapshot_refs, 1, memory_order_relaxed);
                 nz->ngate++;
-                /* what a catalog zone does not list any more goes now, while its members are judged by the old rules; what it lists has no data yet */
-                if (z->is_catalog) catalog_process_membership_of(entry, r->next, z, v->name);
             }
         }
     }
@@ -9521,8 +9552,70 @@ static int stay_zones_read(server_config_t *cfg, bool skip_unchanged, new_zones_
     return nfailed;
 }
 
+/* What a catalog zone does not list any more goes before the rules change, as the last step before the rebuild: its members are judged by the old rules until then.  What it lists anew comes after the
+ * rebuild, as ever: it has no data yet, and a zone { } of that name that the new configuration takes out is served until then.  undo: the rebuild failed, the members come back (without data) */
+static void catalogs_leave(const new_zones_t *nz, bool undo) {
+    for (size_t i = 0; i < nz->ngate; i++) {
+        const zone_file_read_t *const r = &nz->gate[i];
+        if (!r->zcfg->is_catalog) continue;
+        const zone_config_t *const z = undo ? zone_entry_config(nz->before, r->entry) : r->zcfg;
+        if (z) catalog_process_membership_of(r->entry, undo ? NULL : r->next, z, zone_vname(r->entry));
+    }
+}
+
+/* The settings that the primaries sent, for the new configuration (zone_entry_config()): they are in force with it, not at the next tick of the control thread.  The writer locks are held until then */
+static void rx_zones_make(server_config_t *cfg, new_zones_t *nz) {
+    zone_db_snapshot_t *const snap = acquire_retained_zone_snapshot();
+    for (size_t v = 0; snap && v < snap->view_count; v++) {
+        size_t n = 0;
+        zdir_elem_t *const *const tick = zdir_tick_list(&snap->views[v], &n);
+        for (size_t i = 0; i < n; i++) {
+            zone_db_entry_t *const entry = view_owns_elem(tick[i]) ? zdir_entry(tick[i]) : NULL;
+            if (!entry || !atomic_load_explicit(&entry->rx_present, memory_order_relaxed)) continue;
+            if (nz->nrx == nz->caprx) {
+                const size_t nc = nz->caprx ? nz->caprx * 2 : 16;
+                rx_next_t *const nr = realloc(nz->rx, nc * sizeof(*nr));
+                if (!nr) {
+                    syslog(LOG_ERR, "[AXFR] zone '%s': out of memory for the settings received from the primaries: they follow the new configuration a second later", entry->domain);
+                    release_zone_snapshot(snap);
+                    return;
+                }
+                nz->rx = nr;
+                nz->caprx = nc;
+            }
+            pthread_mutex_lock(&entry->writer_lock);
+            if (!zone_x(entry) || !zone_x(entry)->rx_sh) {
+                pthread_mutex_unlock(&entry->writer_lock);
+                continue;
+            }
+            rcu_aux_read_lock();
+            rx_make_locked(entry, cfg, &nz->rx[nz->nrx]);
+            rcu_aux_read_unlock();
+            if (!nz->rx[nz->nrx].next) {               /* (there are none any more: who reads by the new configuration has to see that at the same moment) */
+                rx_config_t *const none = calloc(1, sizeof(*none));
+                if (none) none->none = true;
+                nz->rx[nz->nrx].next = none ? &none->c : NULL;
+            }
+            atomic_fetch_add_explicit(&entry->snapshot_refs, 1, memory_order_relaxed);
+            nz->nrx++;
+        }
+    }
+    release_zone_snapshot(snap);
+}
+
 /* The new versions in place, for those who read by the new configuration */
 static void gates_set(new_zones_t *nz, const server_config_t *cfg) {
+    for (size_t i = 0; i < nz->nrx; i++) {
+        rx_next_t *const r = &nz->rx[i];
+        zone_x_t *const x = zone_x(r->entry);
+        const zone_config_t *const old = atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
+        if (r->next) {
+            rx_config_t *const n = (rx_config_t *)(void *)r->next;
+            n->gen = cfg->generation;
+            n->before = old;
+            atomic_store_explicit(&x->rxcfg, r->next, memory_order_release);
+        }
+    }
     for (size_t i = 0; i < nz->ngate; i++) {
         zone_file_read_t *const r = &nz->gate[i];
         zone_x_t *const x = zone_x(r->entry);
@@ -9534,16 +9627,39 @@ static void gates_set(new_zones_t *nz, const server_config_t *cfg) {
 }
 
 /* in_force: the configuration and the snapshot are published; the versions before are read until nobody has the configuration before any more.  Else nothing happened: the new versions go */
-static void gates_done(new_zones_t *nz, bool in_force) {
+static void gates_done(new_zones_t *nz, server_config_t *cfg, bool in_force) {
+    for (size_t i = 0; i < nz->nrx; i++) {
+        rx_next_t *const r = &nz->rx[i];
+        zone_x_t *const x = zone_x(r->entry);
+        if (in_force) {
+            const zone_config_t *const old = r->next ? ((const rx_config_t *)(const void *)r->next)->before : atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
+            if (!r->next) atomic_store_explicit(&x->rxcfg, NULL, memory_order_release);      /* (no memory for the word that there are none) */
+            rx_made_locked(r, old, cfg->generation, rcu_writer_advance_epoch());
+        } else {
+            if (r->next) free_zone_config(r->next);
+            free(r->note);
+        }
+        pthread_mutex_unlock(&r->entry->writer_lock);
+        zone_entry_unref(r->entry);
+    }
+    free(nz->rx);
+    nz->rx = NULL;
+    nz->nrx = nz->caprx = 0;
     const uint64_t epoch = in_force && nz->ngate > 0 ? rcu_writer_advance_epoch() : 0;
     for (size_t i = 0; i < nz->ngate; i++) {
         zone_file_read_t *const r = &nz->gate[i];
         zone_db_entry_t *const entry = r->entry;
         if (in_force) {
-            compute_ixfr_diff(entry, r->old, r->next);        /* (not before: the history is not of one configuration) */
+            /* (not before: the history is not of one configuration.  With other rules for its transfers not at all: what the version before had is not for who may transfer the zone now, ixfr_rules_of()) */
+            rcu_aux_read_lock();
+            const bool same_rules = nz->before && ixfr_rules_of(nz->before, entry) == ixfr_rules_of(cfg, entry);
+            rcu_aux_read_unlock();
+            if (same_rules) compute_ixfr_diff(entry, r->old, r->next);
+            atomic_store_explicit(&zone_x(entry)->read_hold, false, memory_order_relaxed);
             zone_file_served(r, epoch);
         } else {
             zone_version_free(r->next);
+            atomic_store_explicit(&zone_x(entry)->read_hold, false, memory_order_relaxed);
             pthread_mutex_unlock(&entry->writer_lock);
         }
         zone_entry_unref(entry);
@@ -10346,14 +10462,17 @@ int rebuild_zone_db_in_force(server_config_t *config, bool skip_unchanged, char 
     if (failed && failed_sz > 0) failed[0] = '\0';
     /* 新しいエントリはスナップショットを作るときに読み込む。読み込めたものを下で 2 度読まない */
     uint64_t first_new_id = atomic_load_explicit(&g_zone_entry_id, memory_order_relaxed);
-    new_zones_t nz = { .in_force = in_force };
+    new_zones_t nz = { .in_force = in_force, .before = in_force ? acquire_config_snapshot() : NULL };
     if (in_force) t_config_next = config;                     /* (what this thread builds is built for the new one) */
     new_zones_read(config, &nz);
     if (in_force && rules_change) nfailed = stay_zones_read(config, skip_unchanged, &nz, failed, failed_sz);
+    if (in_force) rx_zones_make(config, &nz);
+    catalogs_leave(&nz, false);
     zone_db_snapshot_t *new_snap = rebuild_snapshot(config, NULL, NULL, NULL, NULL, 0, &nz);
     t_config_next = NULL;
     new_zones_free(&nz);
-    gates_done(&nz, new_snap != NULL);
+    if (!new_snap) catalogs_leave(&nz, true);
+    gates_done(&nz, config, new_snap != NULL);
     if (!new_snap) {
         pthread_mutex_lock(&g_zone_db_rebuild_lock);
         g_dbreg_force_full = true;                            /* (a catalog member may have been kept for this configuration, member_waits_for_zone_locked(): the next rebuild makes the views, it does not copy them) */

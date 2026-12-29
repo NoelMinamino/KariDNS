@@ -513,11 +513,9 @@ static const ecs_tag_def_t *zone_conf_tagdefs(server_config_t *cfg, const zone_d
 }
 
 /* The definitions that count for this version of the zone now, as a number: 0 when none of its records depends on definitions of the configuration */
-static uint32_t ixfr_tags_now(const zone_db_entry_t *entry, const zone_image_t *img) {
+static uint32_t ixfr_tags_now(server_config_t *cfg, const zone_db_entry_t *entry, const zone_image_t *img) {      /* (in a read section) */
   if (!(img->flags & ZONE_IMAGE_F_VIEW)) return 0;
   uint64_t h = 0;
-  rcu_aux_read_lock();                      /* (the configuration is read in a read section only; they nest) */
-  server_config_t *cfg = acquire_config_snapshot();
   for (int kind = ZONE_IMAGE_TAGS_LOCATION; kind <= ZONE_IMAGE_TAGS_ECS; kind++) {
     zone_image_tags_t own;
     zone_image_tags_open(img, kind, &own);
@@ -539,8 +537,6 @@ static uint32_t ixfr_tags_now(const zone_db_entry_t *entry, const zone_image_t *
     }
     free(r);
   }
-  if (cfg) release_config_snapshot(cfg);
-  rcu_aux_read_unlock();
   const uint32_t v = (uint32_t)(h ^ h >> 32);
   return h <= IXFR_TAGS_UNKNOWN ? (uint32_t)h : v <= IXFR_TAGS_UNKNOWN ? v + 2 : v;
 }
@@ -577,6 +573,24 @@ static bool ixfr_tags_publish(zone_db_entry_t *entry, uint32_t now) {
 /* Design note (review dns_axfr_ixfr.c [16]): the two images are compared in full, with the zone's writer_lock held by the caller, once per
  * published version.  The cost is in proportion to the size of the two versions, also with many RRs at one name (ixfr_rrtab_t); the comparison stops after the name at which the difference passes IXFR_MAX_DELTA
  * RRs (then there is no history entry and a secondary gets an AXFR), and it is paid by the writer (UPDATE, reload, transfer), never by the query path. */
+/* ---- 0.8: the rules for the transfers and IXFR ----
+ * A difference has the records of before, those that were deleted.  Who may transfer the zone now, and could not when it had them, is not to get them.  So a history belongs to the rules it was made
+ * under (zone_transfer_rules(): allow-transfer and what decides with it, the lists and the secrets of the keys it names, who comes to the view): with other ones it is thrown away, at the next request
+ * or difference, whichever comes first, and the client gets the whole zone. */
+uint64_t ixfr_rules_of(server_config_t *cfg, const zone_db_entry_t *entry) {
+  zone_config_t member;
+  return zone_transfer_rules(cfg, zone_transfer_config(cfg, entry, &member), entry->domain, zone_vname(entry));
+}
+/* With the lock of the history.  false: no memory to note them, nothing is kept */
+static bool ixfr_rules_publish(zone_db_entry_t *entry, uint64_t rules) {
+  ixfr_history_t *const h = &entry->ixfr_history;
+  zone_x_t *const x = zone_x_need(entry);
+  if (x && x->ixfr_rules == rules) return true;
+  if (h->entries) (void)ixfr_ring_resize(h, 0);
+  if (x) x->ixfr_rules = rules;
+  return x != NULL;
+}
+
 void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, const zone_version_t *new_ver) {
   const zone_image_t *oi = old_ver ? old_ver->image : NULL, *ni = new_ver ? new_ver->image : NULL;
   if (!oi || !ni) return;
@@ -624,11 +638,16 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   txn->added_count = (int)add_count;
   atomic_init(&txn->ref_count, 1);
 
-  const uint32_t tags = ixfr_tags_now(entry, ni);
+  rcu_aux_read_lock();                      /* (the configuration is read in a read section only; they nest) */
+  server_config_t *const cfg = acquire_config_snapshot();
+  const uint32_t tags = ixfr_tags_now(cfg, entry, ni);
+  const uint64_t rules = ixfr_rules_of(cfg, entry);
+  rcu_aux_read_unlock();
   ixfr_history_t *h = &entry->ixfr_history;
   pthread_mutex_lock(&h->lock);
   depth = ixfr_history_depth(h); /* may have changed while the diff was computed */
   if (!ixfr_tags_publish(entry, tags)) depth = 0;
+  if (!ixfr_rules_publish(entry, rules)) depth = 0;
   /* the ring is made on the first diff, with the configured size; a raised depth grows it here */
   if (depth > 0 && (!h->entries || h->cap < depth) && ixfr_ring_resize(h, depth) != 0) depth = 0;
   if (depth == 0) {
@@ -2965,6 +2984,7 @@ static void xfr_log_aborted(const char *client_ip, int client_port, const char *
  *     statistics counters.
  * The error answers that are decided in the start section (FORMERR, REFUSED, SERVFAIL) are sent after it. */
 static _Thread_local uint64_t t_xfr_rules;      /* axfr_worker_args_t.rules_gen of this thread (0: not known) */
+static bool xfr_rules_changed(const server_config_t *cfg) { return t_xfr_rules && cfg && cfg->rules_gen != t_xfr_rules; }
 uint8_t send_axfr_response(const xfr_out_t *out, const char *qname, uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
                         uint8_t *req_mac, size_t req_mac_len,
@@ -3006,12 +3026,10 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   struct timespec t0;
 
   rcu_aux_read_lock();
-  {
-    /* send-extended-errors for the error answers below (with no configuration the default, yes) */
-    const server_config_t *ecfg = acquire_config_snapshot();
-    send_ede = ecfg ? ecfg->send_extended_errors : true;
-    release_config_snapshot((server_config_t *)ecfg);
-  }
+  /* (one configuration for all that is decided here: a reload can come at any moment) */
+  server_config_t *const cfg = acquire_config_snapshot();
+  /* send-extended-errors for the error answers below (with no configuration the default, yes) */
+  send_ede = cfg ? cfg->send_extended_errors : true;
   /* RFC 5936 §2.1, RFC 1995 §3: a request that is not shaped like a transfer request is answered with FORMERR and no transfer.  The TCP dispatch has
    * checked it already; this keeps a direct caller from reading a question or a serial the request does not have. */
   const xfr_shape_t shape = xfr_request_shape(req, req_len, &qtype, &q_offset, &client_serial);
@@ -3033,19 +3051,15 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     err_text = "This server is not authoritative for the queried zone";
     goto start_done;
   }
-  {
-    /* 0.8: a reload that changed both the configuration and the data of this zone came between the check of the request and now: the version that the old rules were for may be gone, and the new one was
-     * not judged.  SERVFAIL: the client asks again, or another server */
-    const server_config_t *const now = acquire_config_snapshot();
-    if (t_xfr_rules && now && now->rules_gen != t_xfr_rules && atomic_load_explicit(&entry->gated, memory_order_acquire) &&
-        t_xfr_rules < atomic_load_explicit(&zone_xr(entry)->gate_gen, memory_order_acquire)) {
-      xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: the configuration changed meanwhile (SERVFAIL)");
-      outcome = XS_ERROR;
-      err_rcode = 2;
-      goto start_done;
-    }
-    ver = zone_version_for(entry, now);
+  /* 0.8: a reload with other rules came between the check of the request and now (t_xfr_rules): the zone, or what the client may have of it, can be another one, and nobody has judged that.  SERVFAIL: the
+   * client asks again, or another server */
+  if (xfr_rules_changed(cfg)) {
+    xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: the configuration changed meanwhile (SERVFAIL)");
+    outcome = XS_ERROR;
+    err_rcode = 2;
+    goto start_done;
   }
+  ver = zone_version_for(entry, cfg);
   current_zone = ver->image;
   if (!current_zone || current_zone->n_rrs == 0) {
     /* X-19: まだデータの無いゾーン (未転送のセカンダリなど)。何も送らないとクライアントは
@@ -3066,9 +3080,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
    * query does.  The RFC 7314 EXPIRE value (0 once expired, zone_expire_option_value()) is unchanged. */
   bool stale_xfr = false;
   {
-    server_config_t *xcfg = acquire_config_snapshot();
-    const int zx = zone_expiry_state(xcfg, entry);
-    if (xcfg) release_config_snapshot(xcfg);
+    const int zx = zone_expiry_state(cfg, entry);
     if (zx == ZX_EXPIRED) {
       xfr_log(LOG_LVL_WARNING, cip, cport, entry->domain, "request denied: the zone has expired (SOA EXPIRE exceeded) and is not served stale (SERVFAIL, EDE 24)");
       ver = NULL;
@@ -3164,10 +3176,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   if (!is_extended_axfr && (current_zone->flags & ZONE_IMAGE_F_VIEW)) {
     char vip[IP_TEXT_SIZE];
     (void)client_ip_text(client_addr, vip);      /* ("" for no address; zone_client_view() gets it back without inet_pton: dns_cidr.h) */
-    server_config_t *vcfg = acquire_config_snapshot();
-    const zone_config_t *vzcfg = vcfg ? zone_entry_config(vcfg, entry) : NULL;
-    zone_client_view(current_zone, vcfg, vzcfg, vip, false, NULL, 0, &xview, NULL);
-    if (vcfg) release_config_snapshot(vcfg);
+    zone_client_view(current_zone, cfg, cfg ? zone_entry_config(cfg, entry) : NULL, vip, false, NULL, 0, &xview, NULL);
     /* R11: the tag can point into the configuration (resolve_bind_location_tag()): the stream uses a copy */
     if (xview.loc_tag && !(cp.loc_tag = strdup(xview.loc_tag))) start_why = "out of memory copying the requester's location tag";
     xview.loc_tag = cp.loc_tag;
@@ -3192,15 +3201,13 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
    * zone's, view's and options' value for this client: BIND xfrout.c) and transfer-format one-answer. */
   bool provide_ixfr = true;
   {
-    server_config_t *pcfg = acquire_config_snapshot();
-    const server_stmt_t *srv = config_server_find_sa(pcfg, zone_vname(entry), (const struct sockaddr *)client_addr);
+    const server_stmt_t *srv = config_server_find_sa(cfg, zone_vname(entry), (const struct sockaddr *)client_addr);
     one_answer = srv && (srv->set & SV_TRANSFER_FORMAT) && (srv->bools & SV_B_ONE_ANSWER);
     if (is_ixfr) {
       xfr_eff_t pe;
-      xfr_opts_effective_peer(pcfg, pcfg ? zone_entry_config(pcfg, entry) : NULL, zone_vname(entry), srv, &pe);
+      xfr_opts_effective_peer(cfg, cfg ? zone_entry_config(cfg, entry) : NULL, zone_vname(entry), srv, &pe);
       provide_ixfr = pe.provide_ixfr;
     }
-    if (pcfg) release_config_snapshot(pcfg);
   }
   /* R-15, RFC 1995 §2: 同じか新しい版 (RFC 1982 の比較) を持つクライアントには現在の SOA 1件で答える。BIND 9.20 lib/ns/xfrout.c ns_xfr_start():
    * this test (DNS_SERIAL_GE, "is_poll") comes before the provide-ixfr check, so provide-ixfr no does not change the answer to a client that is
@@ -3208,7 +3215,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   client_up_to_date = is_ixfr && (client_serial == current_serial ||
                                   serial_is_newer(client_serial, current_serial));
   /* a version 3 secondary that is behind: it gets the definitions that count now with the whole zone, or an IXFR when it has them (ixfr_tags_seen()) */
-  if (v3 && !client_up_to_date) ixfr_tags_seen(entry, ixfr_tags_now(entry, current_zone));
+  if (v3 && !client_up_to_date) ixfr_tags_seen(entry, ixfr_tags_now(cfg, entry, current_zone));
   /* provide-ixfr no (BIND 9.20 ARM: "only responds with a full zone transfer (AXFR)"; xfrout.c "IXFR delta response disabled due to
    * 'provide-ixfr no;' being set", mnemonic "AXFR-style IXFR"): a client that is behind gets the whole zone, as with ixfr-history 0 (RFC 1995 §4
    * allows an AXFR-style answer to an IXFR request) */
@@ -3235,7 +3242,9 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   } else if (is_ixfr) {
     /* RFC 1995 §4: when no incremental answer is available (no history at all with ixfr-history 0, or the client's
      * serial is older than the oldest kept diff) the whole zone is sent, AXFR style */
+    const uint64_t rules = ixfr_rules_of(cfg, entry);
     pthread_mutex_lock(&entry->ixfr_history.lock);
+    (void)ixfr_rules_publish(entry, rules);              /* (differences of other rules go) */
     if (entry->ixfr_history.count > 0) {
     int start_idx = (entry->ixfr_history.head + entry->ixfr_history.cap - entry->ixfr_history.count) % entry->ixfr_history.cap;
     int found_idx = -1;
@@ -3326,16 +3335,12 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   /* the copies of the configuration that the extension records of the stream need (R11: the stream reads no configuration) */
   if (!start_why && !send_ixfr && is_extended_axfr && zone_image_zattr_load(current_zone, &zattr) != 0) start_why = "the extended data of the zone could not be read";
   if (!start_why && v3 && ((send_ixfr && txn_count > 0) || !send_ixfr)) {
-    server_config_t *scfg = acquire_config_snapshot();
-    if (xfr_copy_settings(&cp, scfg, entry, view_name, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
-        (!send_ixfr && xfr_copy_config_tags(&cp, current_zone, entry, scfg) != 0))
+    if (xfr_copy_settings(&cp, cfg, entry, view_name, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
+        (!send_ixfr && xfr_copy_config_tags(&cp, current_zone, entry, cfg) != 0))
       start_why = "out of memory copying the settings of the zone for the transfer";
-    if (scfg) release_config_snapshot(scfg);
   }
   if (!start_why && !send_ixfr && is_extended_axfr && !v3 && zattr.bind_ecs_trusted_resolver_count == 0) {
-    server_config_t *tcfg = acquire_config_snapshot();
-    if (tcfg && xfr_copy_trusted(&cp, tcfg, zone_entry_config(tcfg, entry)) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
-    if (tcfg) release_config_snapshot(tcfg);
+    if (cfg && xfr_copy_trusted(&cp, cfg, zone_entry_config(cfg, entry)) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
   }
 start_done:
   rcu_aux_read_unlock();
@@ -3497,6 +3502,10 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
    * (ZDIR_F_TICK shares its bit with ZDIR_F_BGLOAD), so there is no check on it here yet. */
   const zone_db_entry_t *ee = zdir_entry(a->elem);
   if (ee && zone_entry_ticks(ee)) return false;
+  rcu_aux_read_lock();
+  const bool other_rules = xfr_rules_changed(acquire_config_snapshot());
+  rcu_aux_read_unlock();
+  if (other_rules) return false;           /* (send_axfr_response() says so) */
   const zdir_apex_t *ap = atomic_load_explicit(&a->elem->apex, memory_order_acquire);
   if (!ap || ap->serial != zdir_serial(a->elem)) return false;
   char zname[DNS_NAME_TEXT_SIZE];
@@ -3605,6 +3614,16 @@ void *axfr_worker_thread(void *arg) {
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
   g_out_place = true;
   axfr_worker_args_t *args = (axfr_worker_args_t *)arg;
+  t_xfr_rules = args->rules_gen;
+#ifdef KARIDNS_TEST_EVICT
+  {
+    /* TEST ONLY (karidns-evict, and ./karidns of `make coverage`): the time between the check of the request and the beginning of the transfer (tests/run_reload_transfer_rules_test.sh) */
+    const char *const d = getenv("KARIDNS_TEST_XFR_START_MS");
+    const long ms = d ? atol(d) : 0;
+    const struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
+    if (ms > 0) nanosleep(&ts, NULL);
+  }
+#endif
   zone_db_entry_t *entry = args->entry;
 
   tsig_key_t key_val;
@@ -3672,7 +3691,6 @@ void *axfr_worker_thread(void *arg) {
   args->snap = NULL;
   if (!answered) {
     xfr_arm_out_limits(args);
-    t_xfr_rules = args->rules_gen;
     log_rcode = send_axfr_response_in_view(&args->out, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
                        pkey, entry, args->acl_view[0] ? args->acl_view : NULL, args->tsig_mac, args->tsig_mac_len,
                        &args->client_addr, args->client_len,

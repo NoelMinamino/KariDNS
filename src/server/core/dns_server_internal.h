@@ -636,7 +636,9 @@ struct zone_x_s {
    * before `gated` of the entry is set; gate_old lives as long as those configurations do */
   _Atomic(zone_version_t *) gate_old;
   _Atomic uint64_t gate_gen;                    /* (written after gate_old) */
+  _Atomic bool read_hold;                       /* a reload holds the writer_lock of the zone for as long as it reads files: an update goes aside (dns_update_queue.c) */
   uint64_t read_gen;                            /* (the control thread) server_config_t.generation of the reload that has read the file before it put the configuration in force */
+  uint64_t ixfr_rules;                          /* (ixfr_history.lock) 0.8: the rules for the transfers of the zone when the kept differences were made (zone_transfer_rules()); 0: none yet.  See ixfr_rules_now() */
   uint32_t ixfr_tags;                           /* (ixfr_history.lock) the tag definitions of the configuration that count for the zone, as a number (ixfr_tags_now()): 0 = none do, IXFR_TAGS_UNKNOWN = a secondary may have others.  See ixfr_tags_seen() */
 };
 struct zone_db_entry_s {
@@ -1405,9 +1407,25 @@ void zone_zcfg_remember(zone_db_entry_t *e, uint64_t tok, const zone_config_t *z
  * 無ければ NULL。返した物は cfg を保持している間 (DB のゾーンは読み取り区間の中) だけ有効
  * 0.7 (NSD gap 5): the received settings are looked at only when the entry has some (rx_present, in the core: a zone without them does not read the extension), and the
  * zone { } of a parsed configuration is remembered in the entry (zcfg, zcfg_token): the name is looked up once per entry and configuration, not per query. */
+/* 0.8: what rxcfg points to: the settings of the zone with the received ones, for the configuration of generation `gen`.  A reload makes them for the new configuration before it is in force; who still
+ * reads by the one before gets `before` (NULL: there were none), which lives as long as that configuration does.  gen 0: for any.  none: the received settings are not in force (primary-settings no) */
+typedef struct {
+  zone_config_t c;               /* (first: rxcfg is freed as a zone_config_t) */
+  uint64_t gen;
+  const zone_config_t *before;
+  bool none;
+} rx_config_t;
+static inline const zone_config_t *rx_config_for(const zone_config_t *rx, const server_config_t *cfg) {
+  const rx_config_t *r = (const rx_config_t *)(const void *)rx;
+  if (r && cfg && cfg->generation < r->gen) r = (const rx_config_t *)(const void *)r->before;
+  return r && !r->none ? &r->c : NULL;
+}
+/* are received settings in force for the zone? */
+static inline bool zone_rx_on(const zone_db_entry_t *e) { return rx_config_for(atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire), NULL) != NULL; }
 static inline const zone_config_t *zone_entry_config(server_config_t *cfg, const zone_db_entry_t *entry) {
   if (atomic_load_explicit(&entry->rx_present, memory_order_acquire)) {   /* B8t-2 (set before rxcfg is published, and while rx_sh is: rxcfg is NULL without it) */
     const zone_config_t *rx = atomic_load_explicit(&zone_xr(entry)->rxcfg, memory_order_acquire);
+    if (rx) rx = rx_config_for(rx, cfg);
     if (rx) return rx;
   }
   if (entry->source == ZONE_SRC_DB) return atomic_load_explicit(&entry->dbcfg, memory_order_acquire);
@@ -1465,6 +1483,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(server_config_t *config,
 int thaw_zone_arena(const zone_version_t *src, zone_arena_t *dst);
 void zone_arena_clear_data_pools(zone_arena_t *arena);
 void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, const zone_version_t *new_ver);
+/* 0.8: zone_transfer_rules() of the zone in cfg (read section) */
+uint64_t ixfr_rules_of(server_config_t *cfg, const zone_db_entry_t *entry);
 void free_ixfr_txn(ixfr_txn_t *txn);
 /* B-3: set the IXFR history depth of a zone (0..MAX_IXFR_HISTORY); a lower depth drops the oldest diffs now */
 void ixfr_history_set_depth(zone_db_entry_t *entry, int depth);

@@ -473,7 +473,7 @@ static bool rx_in_force(const zone_db_entry_t *e) {
   const zone_x_t *x = zone_x(e);
   /* (xfr_axfr_once: the settings of this copy are still lost, as the restore found it, until the whole transfer it asks for has come: a state write meanwhile keeps the bit.  Not when the
    * AXFR is asked for because the zone was a primary (xfr_take_any_serial, P1-B): no settings were received, XFR_SF_ANY_SERIAL asks for the AXFR after a restart) */
-  return x && (atomic_load_explicit(&x->rxcfg, memory_order_acquire) != NULL ||
+  return x && (zone_rx_on(e) ||
                (atomic_load_explicit(&x->xfr_axfr_once, memory_order_relaxed) && !atomic_load_explicit(&x->xfr_take_any_serial, memory_order_relaxed)));
 }
 

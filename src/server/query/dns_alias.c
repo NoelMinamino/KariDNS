@@ -986,8 +986,8 @@ static void scan_zones(void) {
         g_jobs[i]->scan_cap = 0;
     }
     rcu_aux_read_lock();
-    server_config_t *cfg = acquire_config_snapshot();
     zone_db_snapshot_t *snap = acquire_zone_snapshot();
+    server_config_t *cfg = snapshot_config(snap);          /* (the settings that go with these zones) */
     if (cfg && snap && snap->views) {
         for (size_t v = 0; v <= snap->view_count; v++) {
             const bool att = v == snap->view_count;       /* 0.7 S3: after the views' directories, the zones of the zone store that are in memory (the attach table: a zone that is not has no ALIAS targets to resolve) */
@@ -1004,7 +1004,7 @@ att_restart:;
             for (zdir_elem_t *zel; (zel = att ? dbdir()->attach_next(&apos) : zdir_iter_next(&zit));) {
                 zone_db_entry_t *e = zdir_entry(zel);
                 if (!e || !view_owns_elem(zel) || e->kind == ZONE_KIND_FORWARD || e->kind == ZONE_KIND_PROGRAM) continue;   /* a shared zone is scanned in its owner view */
-                zone_version_t *ver = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+                zone_version_t *ver = zone_version_for(e, cfg);
                 const zone_image_t *img = ver ? ver->image : NULL;
                 if (!img || !(img->flags & ZONE_IMAGE_F_ALIAS)) continue;
                 if (att) {                                /* (the table also has the zones of a view that says "database none;" since a reconfiguration: they are not served) */
@@ -1183,5 +1183,7 @@ int64_t alias_test_next_try(const uint8_t *name, size_t nlen, uint16_t qtype) {
 }
 
 void alias_test_pass(void) { run_pass(); }
+
+void alias_test_scan(void) { scan_zones(); }
 
 size_t alias_test_job_count(void) { return g_njobs; }

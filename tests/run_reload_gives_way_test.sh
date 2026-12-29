@@ -8,7 +8,8 @@
 #   1. without a query: the reload does not pause
 #   2. beside queries over UDP: at least one pause for 12 ms of its CPU time; all the queries are answered, the zone is the new one
 #   3. karictl gives up before the reload is done (-t 1): the server goes on and serves the new zone; a second reload that comes meanwhile waits for its turn and reads the file as it is then
-#   4. the server is stopped while it reloads beside queries: it ends as ever
+#   4. dynamic updates during a reload: that of the zone waits, those of another zone do not
+#   5. the server is stopped while it reloads beside queries: it ends as ever
 # SKIP without procstat (FreeBSD) or perl.
 # ==============================================================================
 
@@ -57,8 +58,8 @@ printf '$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.
 cat > "$T/s.conf" <<E
 options { port $P; directory "$T"; pid-file "none"; $USER_OPT worker-threads 1; zone-store none; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; };
 control-channel { socket "$T/c.sock"; secret "$SECRET"; };
-zone "small.test" { type master; file "$T/small.zone"; };
-zone "big.test" { type master; file "$T/big.zone"; };
+zone "small.test" { type master; file "$T/small.zone"; allow-update { 127.0.0.1; }; };
+zone "big.test" { type master; file "$T/big.zone"; allow-update { 127.0.0.1; }; };
 E
 ctl() { ./karictl -s "$T/c.sock" -f "$T/ctl.conf" "$@" 2>&1; }
 serial() { ./dag @127.0.0.1 -p "$P" big.test SOA +short +nohexdump +time=5 +tries=3 2>/dev/null | awk '{print $3}' | head -1; }
@@ -92,7 +93,8 @@ until ($stop) {
 open my $h, '>', $out or die; printf $h "%d %d %d\n", $n, $lost, $max * 1000; close $h;
 E
 ask() { rm -f "$T/q.out"; perl "$T/q.pl" "$P" "$T/q.out" & QRY=$!; sleep 0.5; }
-asked() { kill "$QRY"; wait "$QRY" 2>/dev/null; QRY=""; cat "$T/q.out"; }
+# (not in a subshell: the client has written its file when it has been waited for)
+asked() { kill "$QRY"; wait "$QRY" 2>/dev/null; QRY=""; Q=$(cat "$T/q.out"); }
 
 echo "=== a reload gives way to the queries ==="
 KARIDNS_NOSYSLOG=1 ./karidns -f -c "$T/s.conf" > "$T/s.log" 2>&1 &
@@ -108,7 +110,7 @@ sleep 0.5
 
 # reload_counted: "<ms> <switches> <ms of CPU> <reply>" of one reload
 reload_counted() {
-    a=$(control); t0=$(now_ms); r=$(ctl -t 300 reload big.test | head -1); t1=$(now_ms); b=$(control)
+    a=$(control); : > "$T/go"; t0=$(now_ms); r=$(ctl -t 300 reload big.test | head -1); t1=$(now_ms); b=$(control)
     echo "$((t1 - t0)) $((${b% *} - ${a% *})) $((${b#* } - ${a#* })) $r"
 }
 
@@ -123,7 +125,7 @@ echo "== 2. beside queries"
 zone 3
 ask
 set -- $(reload_counted)
-Q=$(asked)
+asked
 echo "  $1 ms, $3 ms of CPU, $2 times left the CPU; queries: $Q (asked, lost, longest ms)"
 [ "$4 $(serial)" = "OK 3" ] && pass "the zone is loaded again" || fail "the reload: $4, serial $(serial)"
 [ "$2" -ge $(($3 / 12)) ] && pass "it leaves the CPU to the queries again and again" || fail "it does not pause often enough"
@@ -147,12 +149,37 @@ else
     echo "  (the reload takes less than a second here: $R)"
     wait_serial 4 10 || fail "the reload: serial $(serial)"
 fi
-Q=$(asked)
+asked
 Q=${Q#* }
 [ "${Q% *}" = 0 ] && pass "every query is answered" || fail "queries without an answer: $Q"
 
-echo "== 4. a stop while it reloads"
+echo "== 4. updates while it reloads: that of the zone waits, those of another zone do not (one thread does them)"
+cat > "$T/u.pl" <<'E'
+use strict; use IO::Socket::INET; use Time::HiRes qw(time sleep);
+my ($port, $stop) = @ARGV; my ($id, $n, $max) = (0, 0, 0);
+sub update { my ($s, $z) = @_; my $name = sub { join('', map { pack('C/a', $_) } split /\./, $_[0]) . "\0" }; $id++;
+  $s->send(pack('n6', $id, 5 << 11, 1, 0, 1, 0) . $name->($z) . pack('n2', 6, 1) . $name->("u$id.$z") . pack('n2Nn', 1, 1, 60, 4) . "\1\2\3\4"); return $id }
+sub answer { my ($s, $i, $t) = @_; my $end = time + $t; while ((my $w = $end - time) > 0) { my $r = ''; vec($r, fileno($s), 1) = 1; select($r, undef, undef, $w) > 0 or next; $s->recv(my $a, 512); return ord(substr $a, 3, 1) & 15 if unpack('n', $a) == $i } -1 }
+my ($big, $small) = map { IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'udp') } 1 .. 2;
+my $t0 = time; my $b = update($big, 'big.test');
+until (-e $stop) { my $t = time; my $r = answer($small, update($small, 'small.test'), 30); $r == 0 or die "small.test: $r\n"; last if -e $stop; my $d = time - $t; $max = $d if $d > $max; $n++; sleep 0.02 }      # (the last one may have waited for the update of big.test, which begins when the reload has ended)
+my $r = answer($big, $b, 60); printf "%d %d %d %d\n", $n, $max * 1000, $r, (time - $t0) * 1000;
+E
 zone 7
+rm -f "$T/stop" "$T/go"
+(while [ ! -e "$T/go" ]; do sleep 0.05; done; sleep 0.3; exec perl "$T/u.pl" "$P" "$T/stop") > "$T/u.out" 2>&1 &
+U=$!
+set -- $(reload_counted)
+touch "$T/stop"
+wait $U
+echo "  the reload $1 ms; updates of small.test, the longest wait, the RCODE of big.test and its wait: $(cat "$T/u.out")"
+MS=$1
+set -- $(cat "$T/u.out")
+[ "${1:-x}" -ge 5 ] 2>/dev/null && [ "$2" -lt $((MS / 3 + 50)) ] && pass "the updates of another zone are done meanwhile" || fail "the updates of another zone waited for the reload"
+[ "${3:-x}" = 0 ] && pass "the update of the zone is done after it" || fail "the update of the zone that was loaded: ${3:-none}"
+
+echo "== 5. a stop while it reloads"
+zone 8
 ask
 ctl -t 1 reload big.test > /dev/null &
 C=$!

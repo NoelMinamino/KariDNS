@@ -5769,10 +5769,16 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
     release_config_snapshot(cfg);
     return DNS_UPDATE_NO_ZONE;
   }
+  if (route.entry && !update_is_not_here() && update_zone_is_held(route.entry)) {      /* (nothing is said and nothing counted: it comes again soon) */
+    release_config_snapshot(cfg);
+    return DNS_UPDATE_HELD;
+  }
   update_judged_by(cfg);
   const int ret = process_dns_query_impl_cap_routed(req, req_len, res, max_res_len, res_cap, qname, qtype, client_ip, comp_ctx, is_tcp, out_rrl_cfg, snap, cfg, NULL, &route, not_ready);
   release_config_snapshot(cfg);
-  if (update_rules_changed() && can_wait) return DNS_UPDATE_NO_ZONE;      /* (nothing was done: again, by the new rules) */
+  const update_again_t again = update_again();
+  if (again == UPDATE_ASIDE) return DNS_UPDATE_HELD;
+  if (again == UPDATE_AGAIN && can_wait) return DNS_UPDATE_NO_ZONE;       /* (nothing was done: again, by the new rules) */
   *entry = route.entry;
   if (ret >= DNS_HEADER_SIZE) {
     record_observatory_response(route.entry, res[3] & 0x0F, 0);

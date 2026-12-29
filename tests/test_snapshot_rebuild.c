@@ -1664,6 +1664,7 @@ static void rf_in_force(server_config_t *cfg, bool published) {
     if (!published) {
         assert(snapshot_config(s) == g_rf_old && rf_has(s, "rfgone.example.") && !rf_has(s, "rfnew.example."));
         assert(!rf_has(s, "rfm1.example.") && rf_has(s, "rfm2.example."));      /* (what the catalog lists no more is gone, the rules are the old ones) */
+        assert(rf_has(s, "rfstat.example.") && !snapshot_get_zone(s, "rfstat.example.")->is_catalog_member && nz_serial(s, "rfstat.example.") == 1);      /* (a zone { } that the catalog lists now is served) */
         assert(v == g_rf_v1 && rf_locked(g_rf_stay) && !rf_locked(g_rf_same));
         return;
     }
@@ -1682,7 +1683,7 @@ static void test_reload_in_force(void) {
     #define RF(n) "zone \"" n ".example\" { type master; file \"%s/" n ".zone\"; };\n"
     #define RFCAT "zone \"rfcat.example\" { type master; file \"%s/rfcat.zone\"; catalog-zone yes; masters { 192.0.2.9; }; };\n"
     #define RFCATZ(s, m) "$ORIGIN rfcat.example.\n$TTL 60\n@ IN SOA ns h " s " 7200 3600 1209600 60\n@ IN NS ns\nversion IN TXT \"2\"\n" m "b.zones IN PTR rfm2.example.\n"
-    static const char *const z[] = { "rfstay", "rfsame", "rfgone", "rfnew", "rfbad" };
+    static const char *const z[] = { "rfstay", "rfsame", "rfgone", "rfnew", "rfbad", "rfstat" };
     char f[40], d[40];
     for (size_t i = 0; i < sizeof(z) / sizeof(z[0]); i++) {
         snprintf(f, sizeof(f), "%s.zone", z[i]);
@@ -1690,7 +1691,7 @@ static void test_reload_in_force(void) {
         zone_with_serial(f, d, 1);
     }
     wfile("rfcat.zone", RFCATZ("1", "a.zones IN PTR rfm1.example.\n"));
-    server_config_t *const a = load_conf("view \"v\" { match-clients { any; };\n" RF("rfstay") RF("rfsame") RF("rfgone") RF("rfbad") RFCAT "};\n", g_dir, g_dir, g_dir, g_dir, g_dir);
+    server_config_t *const a = load_conf("view \"v\" { match-clients { any; };\n" RF("rfstay") RF("rfsame") RF("rfgone") RF("rfbad") RF("rfstat") RFCAT "};\n", g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
     server_config_t *const b = load_conf("view \"v\" { match-clients { any; };\n" RF("rfstay") RF("rfsame") RF("rfnew") RF("rfbad") RFCAT "};\n", g_dir, g_dir, g_dir, g_dir, g_dir);
     assert(a->text_hash != 0 && a->text_hash != b->text_hash);
     a->generation = 101; a->rules_gen = 11;
@@ -1706,7 +1707,7 @@ static void test_reload_in_force(void) {
     release_zone_snapshot(s);
     zone_with_serial("rfstay.zone", "rfstay.example.", 2);
     wfile("rfbad.zone", "$ORIGIN rfbad.example.\n@ IN SOA ns h 2 2 3 4 5\nwww IN A\n");
-    wfile("rfcat.zone", RFCATZ("2", ""));
+    wfile("rfcat.zone", RFCATZ("2", "c.zones IN PTR rfstat.example.\n"));
 
     /* the new configuration */
     char failed[200];
@@ -1718,6 +1719,7 @@ static void test_reload_in_force(void) {
     assert(!rf_locked(g_rf_stay) && !rf_locked(bad) && atomic_load(&bad->rcu.active) == bad_v1);      /* (a file with an error: the zone keeps its data) */
     s = acquire_retained_zone_snapshot();
     assert(snapshot_get_zone(s, "rfstay.example.") == g_rf_stay && s->cfg == b && !rf_has(s, "rfm1.example.") && rf_has(s, "rfm2.example."));
+    assert(rf_has(s, "rfstat.example.") && snapshot_get_zone(s, "rfstat.example.")->is_catalog_member);
     release_zone_snapshot(s);
     rb_settle();
     assert(zone_version_for(g_rf_stay, b) == atomic_load(&g_rf_stay->rcu.active));

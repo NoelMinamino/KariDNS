@@ -7988,7 +7988,7 @@ static void secondary_status(status_ctx_t *c, const zone_db_entry_t *e, const zo
   else
     st_append(c, "  transfer: no transfer has succeeded yet (%s)\n", xfr_store_active() ? "the first one is kept in the zone store" : "kept in memory only");
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR version 3); the statements of the zone's own metadata win */
-  if (atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire))
+  if (zone_rx_on(e))
     st_append(c, "  settings from the primary: in force (what the zone's own metadata sets wins over them)\n");
   /* 0.7 P4 (secondary store 11): the lines of `karictl zonestatus` about the copy in the store (Store:, Last-refresh:, Expired:), indented.  Under the registry's lock and in a read
    * section: they read the store's index and the configuration only (no lock, no write) */
