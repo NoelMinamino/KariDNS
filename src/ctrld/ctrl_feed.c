@@ -461,6 +461,11 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
     return CTL_OK;
 }
 
+uint32_t feed_bucket_len(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]) {
+    for (unsigned i = 0; i < KRM_BUCKETS && !f->making; i++) if (krm_root_has(f->work, i) && memcmp(f->work->id[i], id, KRM_ID_LEN) == 0) return f->bucket[i].len;
+    return 0;
+}
+
 const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc) {
     *rc = f->making ? CTL_ERR_BUSY : 0;
     for (unsigned i = 0; i < KRM_BUCKETS && !f->making; i++) {

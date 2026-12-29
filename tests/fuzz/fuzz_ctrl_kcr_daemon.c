@@ -154,7 +154,7 @@ static size_t answer(uint8_t s, uint8_t *b) {
 }
 static void ask(uint8_t s, uint64_t mono) {
     static uint8_t b[CTL_RPC_REQ_MAX], t[CTL_RPC_REQ_MAX];
-    static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN };
+    static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN, CTL_OP_REPL_BUCKETS };
     static ctl_session_t session;
     const uint8_t x = next();
     size_t n = 0, tn = 0, i = 0;
@@ -180,8 +180,17 @@ static void ask(uint8_t s, uint64_t mono) {
         if (s & 0x40 && tn) t[(next() * 256u + next()) % tn] = next();
         MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_ZONES, t, tn) == CTL_OK);
     }
+    if (OP[(s >> 4) % 4] == CTL_OP_REPL_BUCKETS) {      /* buckets that are there, and ids that nobody has */
+        const uint8_t y = next();
+        const ctrl_feed_t *const have = R->nfeeds ? &R->feed[y & 1] : NULL;
+        tn = 0;
+        for (unsigned k = 0; have && have->used && have->have && k < KRM_BUCKETS && tn < (y >> 1) * 48u; k++) if (krm_root_has(have->work, k)) memcpy(t + tn, have->work->id[k], 48), tn += 48;
+        if (y & 2) id_of(next(), t + tn), tn += 48;
+        if (y == 0xfc) memset(t + tn, 1, 3000), tn += 3000;
+        MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_BUCKETS, t, tn) == CTL_OK);
+    }
     if (ctl_tlv_check(b, n) != CTL_OK) return;   /* (ctl_rpc.c refuses it) */
-    P->rpc.call[i] = (ctl_call_t){ .used = true, .running = true, .peer = x >> 4 & 3, .s = &session, .op = ctl_op_find(OP[(s >> 4) % 3]) };
+    P->rpc.call[i] = (ctl_call_t){ .used = true, .running = true, .peer = x >> 4 & 3, .s = &session, .op = ctl_op_find(OP[(s >> 4) % 4]) };
     g_told[i] = false;
     uint8_t *const body = malloc(n + 1);         /* (its end is seen by ASan) */
     MUST(body);

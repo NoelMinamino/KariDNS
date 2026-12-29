@@ -402,6 +402,7 @@ static const struct tag_rule {
     { CTL_T_WAIT, 0, 4, 4 },
     { CTL_T_ZONES, 0, 0, UINT32_MAX },
     { CTL_T_BATCH, 0, CTL_HASH_LEN, CTL_HASH_LEN },
+    { CTL_T_BUCKETS, 0, 0, UINT32_MAX },
     { CTL_T_TEXT, 0, 0, UINT32_MAX },
     { CTL_T_DETAIL_CODE, 0, 0, UINT32_MAX },
     { CTL_T_NAMED_U64, 1, 10, 264 },

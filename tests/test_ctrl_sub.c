@@ -651,6 +651,7 @@ static void hostile(uint16_t type, int how, unsigned times, const uint8_t *data,
     H.data = data;
     H.len = len;
     U[0].open = h_open;
+    U[0].many = type == REPL_OBJ_BUCKET ? W_MANY_ALONE : W_MANY_REAL;
 }
 
 /* Manifests and buckets that are not what their id says: the server never sees one, and everything is right as soon as the upstream is */
@@ -685,6 +686,53 @@ static void false_tables(void) {
     b_state(x);
     UNTIL(x->have, 40);
     free(c);
+    world_end();
+}
+
+/* Buckets come many in one answer.  Whatever is in place of the right answer: the server never sees a wrong bucket, and what does not come so is fetched by itself */
+static void many_buckets(void) {
+    bsub_t *x = simple(1, 600, 60);
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC) && x->buckets > 300 && x->not_there == 0 && x->broke == 0);
+    CHECK(U[0].manys >= x->buckets / 128 && U[0].manys <= x->buckets / 128 + 4 && U[0].gets == 1 + U[0].plans);      /* (the manifest and the batches) */
+    printf("    %u buckets in %llu answers\n", x->buckets, (unsigned long long)U[0].manys);
+    world_end();
+    for (int how = W_MANY_ALONE; how < W_MANY_N; how++) for (unsigned zones = 1; zones <= 40; zones += 39) {
+        world(1);
+        u_feed(&U[0], 0, "all", zones, 100);
+        u_start(&U[0]);
+        U[0].many = how;
+        x = b_take(0, "all", ONE);
+        b_begin();
+        if (how == W_MANY_BUSY) {                /* later: it is not fetched in another way meanwhile */
+            run(20 * CTL_SEC);
+            CHECK(!x->have && U[0].gets == 1 && U[0].manys >= 4 && U[0].manys <= 6);
+            U[0].many = W_MANY_REAL;
+        }
+        if (!until_same(x, &U[0], 0, (how == W_MANY_SILENT ? 75 : 20) * CTL_SEC)) fprintf(stderr, "answer %d, %u zones\n", how, zones), dump();
+        CHECK(same(x, &U[0], 0) && x->broke == 0 && x->not_there == 0 && r_goes_on());
+        const uint64_t alone = U[0].gets - 1 - U[0].plans;
+        const uint64_t most = how == W_MANY_BIT || how == W_MANY_CUT || how == W_MANY_LONG || (zones == 1 && how == W_MANY_OTHER) ? 1 : how == W_MANY_BUSY || how == W_MANY_BEHIND ? 0 : x->buckets;
+        if (alone > most) fprintf(stderr, "answer %d, %u zones: %llu of %u buckets by themselves\n", how, zones, (unsigned long long)alone, x->buckets);
+        CHECK(alone <= most && (most != x->buckets || zones == 1 || alone > 0));
+        /* the next change finds an upstream that is right */
+        U[0].many = W_MANY_REAL;
+        u_set(&U[0], 0, 0, 2, 100);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+        world_end();
+    }
+    /* it is gone, or leaves the feed, while the answer is waited for */
+    x = simple(1, 40, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].many = W_MANY_SILENT;
+    u_set(&U[0], 0, 0, 2, 100);
+    u_told(&U[0]);
+    run(3 * CTL_SEC);
+    u_stop(&U[0]);
+    run(5 * CTL_SEC);
+    U[0].many = W_MANY_REAL;
+    u_start(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->broke == 0);
     world_end();
 }
 
@@ -1359,6 +1407,7 @@ static void lack_on(unsigned c, wup_t *u) {
     H.data = (const uint8_t *)LACK[c].what;
     H.len = strlen(LACK[c].what);
     g_status = LACK[c].plan;
+    u->many = LACK[c].type == REPL_OBJ_BUCKET ? W_MANY_ALONE : W_MANY_REAL;
     if (LACK[c].type) u->open = h_open;
     else if (LACK[c].plan) u->exec = plan_status;
     else w_full = u->rp;
@@ -1366,6 +1415,7 @@ static void lack_on(unsigned c, wup_t *u) {
 static void lack_off(wup_t *u) {
     u->open = NULL;
     u->exec = NULL;
+    u->many = W_MANY_REAL;
     w_full = NULL;
 }
 static void change(unsigned n, unsigned version) {
@@ -2095,7 +2145,7 @@ static void storms(void) { for (uint64_t i = 1; i <= 4; i++) storm(i, 300); }
 int main(int argc, char **argv) {
 #define T(f) { #f, f }
     static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
-        T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
+        T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(many_buckets), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
         T(beside_rotate), T(lacking), T(wrong_zones), T(unreadable), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");
     if (argc == 5 && strcmp(argv[1], "storm") == 0) {

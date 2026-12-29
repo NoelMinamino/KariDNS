@@ -116,9 +116,13 @@ typedef struct wup {
     /* hostile, or in trouble: true: the call was answered, or the object is another one */
     bool (*exec)(struct wup *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len);
     int (*open)(struct wup *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len);      /* CTL_ERR_AGAIN: the real one; CTL_OK: the packed octets at *p, of malloc() */
+    int many;                                    /* how REPL_BUCKETS is answered, W_MANY_* */
+    uint64_t manys;                              /* how many of them there were */
     ctrl_bulk_type_t type[3];
     const ctrl_bulk_type_t *real[3];
 } wup_t;
+/* as it is; every bucket is to be fetched by itself; then what is wrong, or no answer */
+enum { W_MANY_REAL = 0, W_MANY_ALONE, W_MANY_BIT, W_MANY_OTHER, W_MANY_CUT, W_MANY_LONG, W_MANY_BEHIND, W_MANY_NONE, W_MANY_NO_TLV, W_MANY_BUSY, W_MANY_FAILED, W_MANY_SILENT, W_MANY_N };
 static wup_t U[W_UPS];
 static ctl_sigkey_t g_me;                        /* the key of the one that is tested */
 static uint8_t g_seed[32];
@@ -134,9 +138,55 @@ static int u_replay(void *arg, size_t off, const uint8_t rec[CTL_REPLAY_REC]) {
     memcpy(((wup_t *)arg)->replay + off, rec, CTL_REPLAY_REC);
     return CTL_OK;
 }
+/* A bucket as the real server gives it out by itself, unpacked; NULL: there is none */
+static uint8_t *u_bucket(wup_t *u, const uint8_t id[48], uint32_t *len) {
+    static uint8_t p[2000000];
+    ctl_bulk_desc_t d = { .chunk_size = CTL_CHUNK_DEFAULT };
+    ctl_bulk_io_t io;
+    void *o;
+    if (u->real[1]->get_open(u->real[1]->arg, "me", id, &d, &io, &o) != CTL_OK) return NULL;
+    CHECK(d.total_len <= sizeof(p) && io.read(io.arg, 0, p, (size_t)d.total_len) == CTL_OK);
+    u->real[1]->end(u->real[1]->arg, o, CTL_BULK_COMPLETE, 0);
+    uLongf n = KRM_BUCKET_MAX;
+    uint8_t *const c = malloc(n);
+    if (p[6]) CHECK(uncompress(c, &n, p + 8, (uLong)(d.total_len - 8)) == Z_OK);
+    else memcpy(c, p + 8, n = (uLongf)(d.total_len - 8));
+    *len = (uint32_t)n;
+    return c;
+}
+/* An answer to REPL_BUCKETS that is not the real one.  The second bucket is the wrong one, if there is a second one */
+static void w_many(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    static uint8_t t[CTL_RPC_REQ_MAX];
+    ctl_tlv_t z;
+    size_t n = CTL_TLV_HDR, last = 0;
+    CHECK(ctl_tlv_find(body, len, CTL_T_BUCKETS, &z) && z.len && z.len % 48 == 0 && z.len <= 128 * 48);
+    if (u->many == W_MANY_SILENT) return;        /* (its place is free when nobody waits any more: u_turn()) */
+    const unsigned all = (unsigned)(z.len / 48), bad = all > 1;
+    for (unsigned i = 0; i < all; i++) {
+        uint32_t l = 0;
+        uint8_t *const p = u_bucket(u, z.val + 48 * (u->many == W_MANY_OTHER ? all - 1 - i : i), &l);
+        if (!p || u->many == W_MANY_ALONE || n + 4 + l > 60000) l = 0;
+        ctl_put32(t + n, l);
+        if (l) memcpy(t + n + 4, p, l);
+        free(p);
+        if (l && i == bad && u->many == W_MANY_BIT) t[n + 4 + l / 2] ^= 1;
+        last = n;
+        n += 4 + l;
+    }
+    if (u->many == W_MANY_CUT) n -= 1;
+    if (u->many == W_MANY_LONG) ctl_put32(t + last, 0xffffffffu);
+    if (u->many == W_MANY_BEHIND) memset(t + n, 0, 400), n += 400;
+    if (u->many == W_MANY_NONE) n = CTL_TLV_HDR;
+    ctl_put16(t, u->many == W_MANY_NO_TLV ? CTL_T_ZONES : CTL_T_BUCKETS);
+    ctl_put32(t + 2, (uint32_t)(n - CTL_TLV_HDR));
+    const uint16_t status = u->many == W_MANY_BUSY ? CTL_ST_BUSY : u->many == W_MANY_FAILED ? CTL_ST_FAILED : CTL_ST_OK;
+    ctl_rpc_finish(&u->r->rpc, k, now.mono, status, t, status ? 0 : n);
+}
 static void u_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     wup_t *const u = arg;
     u->rpcs++;
+    u->manys += k->op->op == CTL_OP_REPL_BUCKETS;
+    if (u->many && k->op->op == CTL_OP_REPL_BUCKETS) return w_many(u, k, now, body, len);
     u->plans += k->op->op == CTL_OP_REPL_PLAN;
     if (u->exec && u->exec(u, k, now, body, len)) return;
     ctrl_repl_exec(u->rp, k, now, body, len);

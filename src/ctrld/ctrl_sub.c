@@ -27,6 +27,7 @@
 #define FETCHES 2
 #define WAIT_US (30 * CTL_SEC)                   /* of a REPL_HEAD: so often FRESH comes */
 #define ANSWER_US (15 * CTL_SEC)                 /* beyond WAIT, until an answer is not awaited any more */
+#define BUCKETS 128                              /* of a REPL_BUCKETS */
 #define PLAN_US (600 * CTL_SEC)                  /* a batch of 512 MiB is packed in this time */
 #define PLAN_ENTRIES (CTL_RPC_REQ_MAX - CTL_ENV_LEN - 2 * CTL_TLV_HDR - CTL_NAME_LEN)    /* octets of the entries of a REPL_PLAN */
 #define BATCH_MAX (512ull << 20)                 /* packed */
@@ -48,7 +49,7 @@
 typedef struct {
     ctrl_up_t *u;                                /* NULL: free */
     bool wanted;
-    unsigned heads, fetches, plans;
+    unsigned heads, fetches, plans, buckets;
     uint64_t chunk_at;                           /* when a chunk came from there the last time, for any feed */
 } peer_t;
 
@@ -92,9 +93,22 @@ typedef struct {
     enum { N_FREE = 0, N_OPEN, N_TAKEN, N_NOT_THERE } state;             /* TAKEN: something is under way for it; NOT_THERE: that is to be said */
     uint32_t number;
     uint8_t object, zone_len;
+    bool alone;                                  /* a bucket that does not come in an answer with others: by BULK_GET */
     uint64_t order;                              /* as they came */
     uint8_t want[CTL_KCA_ID], has[CTL_KCA_ID], zone[CTL_KCA_NAME_MAX];
 } need_t;
+
+/* buckets that are asked for together, and the answer, from which one after the other is taken */
+typedef struct {
+    ask_t ask;
+    need_t *need[BUCKETS];                       /* in the order of the question */
+    unsigned n, at;                              /* at: the next one that is read; those before it are not in its hands any more */
+    uint8_t *mem;                                /* NULL: there is no answer */
+    size_t len, off;
+    uint64_t came;
+    small_t one;                                 /* the one that goes to the server, for this need; NULL: there is none */
+    need_t *one_need;
+} many_t;
 
 /* the object that is on its way to the server */
 typedef struct {
@@ -113,7 +127,7 @@ typedef struct {
     bool full;                                   /* it can be written */
 } out_t;
 
-enum { P_HEAD, P_PLAN, P_ROOT, P_FETCH, P_KINDS };                       /* what a sub can have to wait for at an upstream */
+enum { P_HEAD, P_PLAN, P_BUCKETS, P_ROOT, P_FETCH, P_KINDS };                       /* what a sub can have to wait for at an upstream */
 
 typedef struct {
     uint32_t number;
@@ -142,6 +156,8 @@ typedef struct {
     need_t need[CTL_KCA_NEEDS];
     unsigned nneeds, not_there, open[CTL_KCA_ZONE + 1];                  /* in all; those that are NOT_THERE; those that are OPEN, for each kind of object */
     uint64_t orders;
+    many_t many[FETCHES];
+    uint64_t many_at, many_pause;
     small_t bucket[FETCHES];
     need_t *bucket_need[FETCHES];
     ask_t plan, again;                           /* again: the same one, asked while there is no answer */
@@ -262,7 +278,7 @@ static void stream_end(ctl_conn_t *c, uint32_t stream) {
     ctl_stream_sweep(c, st);
 }
 
-static unsigned *ask_count(const ask_t *a) { return a->op == CTL_OP_REPL_PLAN ? &a->at->plans : &a->at->heads; }
+static unsigned *ask_count(const ask_t *a) { return a->op == CTL_OP_REPL_PLAN ? &a->at->plans : a->op == CTL_OP_REPL_BUCKETS ? &a->at->buckets : &a->at->heads; }
 
 static void ask_free(ask_t *a) {
     --*ask_count(a);
@@ -471,11 +487,11 @@ static void need_is(sub_t *x, need_t *n, int state) {
 }
 
 /* The first bucket that is wanted and that nobody fetches */
-static need_t *need_bucket(sub_t *x) {
+static need_t *need_bucket(sub_t *x, bool alone) {
     need_t *b = NULL;
     for (unsigned i = 0; x->open[CTL_KCA_BUCKET] && i < CTL_KCA_NEEDS; i++) {
         need_t *const n = &x->need[i];
-        if (n->state == N_OPEN && n->object == CTL_KCA_BUCKET && (!b || n->order < b->order)) b = n;
+        if (n->state == N_OPEN && n->object == CTL_KCA_BUCKET && n->alone == alone && (!b || n->order < b->order)) b = n;
     }
     return b;
 }
@@ -559,6 +575,11 @@ static void out_over(ctrl_subs_t *s, sub_t *x, int result) {
         if (x->bucket_need[i] != n) continue;
         small_drop(&x->bucket[i]);
         x->bucket_need[i] = NULL;
+    }
+    for (int i = 0; i < FETCHES; i++) {
+        if (x->many[i].one_need != n) continue;
+        small_drop(&x->many[i].one);
+        x->many[i].one_need = NULL;
     }
     need_is(x, n, N_FREE);
 }
@@ -806,11 +827,96 @@ static void batch_go_on(ctrl_subs_t *s, sub_t *x) {
     }
 }
 
+/* Nothing more is read of this answer, or there was none.  Those that are left are wanted as before; alone: one by one */
+static void many_end(ctrl_subs_t *s, sub_t *x, many_t *m, bool alone) {
+    ask_drop(&m->ask);
+    for (; m->at < m->n; m->at++) {
+        m->need[m->at]->alone = alone;
+        need_is(x, m->need[m->at], N_OPEN);
+    }
+    free(m->mem);
+    m->mem = NULL;
+    m->n = m->at = 0;
+    s->moved = true;
+}
+
+static void many_ask(ctrl_subs_t *s, sub_t *x) {
+    uint8_t t[2 * CTL_TLV_HDR + CTL_NAME_LEN + BUCKETS * CTL_KCA_ID];
+    size_t n = 0, front;
+    many_t *m = x->many;
+    need_t *d;
+    while (m->ask.at || m->mem) m++;             /* (there is one: wants()) */
+    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
+    front = n += CTL_TLV_HDR;
+    for (m->n = m->at = 0; m->n < BUCKETS && (d = need_bucket(x, false)); n += CTL_KCA_ID) {
+        memcpy(t + n, d->want, CTL_KCA_ID);
+        need_is(x, d, N_TAKEN);
+        m->need[m->n++] = d;
+    }
+    ctl_put16(t + front - CTL_TLV_HDR, CTL_T_BUCKETS);
+    ctl_put32(t + front - 4, (uint32_t)(n - front));
+    if (ask(s, &m->ask, x->up[x->cur], CTL_OP_REPL_BUCKETS, t, n, SMALL_US)) return;
+    many_end(s, x, m, false);
+    x->many_pause = longer(x->many_pause);
+    x->many_at = s->now.mono + x->many_pause;
+}
+
+/* The answer is here, or there is none: BUSY means later.  With anything else, and with one that has nothing in it, each of them is asked for by itself, and that says what is wrong */
+static void many_came(ctrl_subs_t *s, sub_t *x, many_t *m) {
+    ctl_env_t e;
+    const uint8_t *body;
+    ctl_tlv_t t;
+    peer_t *const p = m->ask.at;
+    const int r = answer(s, &m->ask, &e, &body);
+    if (r == 0) return;
+    const bool busy = r > 0 && e.status == CTL_ST_BUSY;
+    x->many_pause = busy ? longer(x->many_pause) : 0;
+    x->many_at = s->now.mono + x->many_pause;
+    if (r > 0 && e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_BUCKETS, &t) && t.len >= 4 && (m->mem = malloc(t.len)) != NULL) {
+        memcpy(m->mem, t.val, m->len = t.len);
+        m->off = 0;
+        m->came = p->chunk_at = s->now.mono;
+    }
+    if (busy) lacks(x, "a part of its manifest: busy");
+    if (r > 0) answer_done(&m->ask, &e);
+    if (!m->mem) many_end(s, x, m, !busy);
+}
+
+/* The next one of the answer: only one that has the id that is wanted, which is that of the root, is used.  false: there is none any more */
+static bool many_next(sub_t *x, many_t *m) {
+    uint8_t id[KRM_ID_LEN];
+    while (m->at < m->n && m->len - m->off >= 4) {
+        need_t *const d = m->need[m->at];
+        const uint8_t *const p = m->mem + m->off + 4;
+        const size_t len = ctl_get32(p - 4);
+        if (len > m->len - m->off - 4) return false;
+        m->off += 4 + len;
+        m->at++;
+        if (len && len <= KRM_BUCKET_MAX && krm_bucket_id(p, len, id) && memcmp(id, d->want, sizeof(id)) == 0 && (m->one.mem = malloc(len)) != NULL) {
+            memcpy(m->one.mem, p, m->one.len = m->one.cap = len);
+            m->one_need = d;
+            return true;
+        }
+        d->alone = true;                         /* it is not in an answer, or not what the id says */
+        need_is(x, d, N_OPEN);
+    }
+    return false;
+}
+
+static void many_go_on(ctrl_subs_t *s, sub_t *x) {
+    for (int i = 0; i < FETCHES; i++) {
+        many_t *const m = &x->many[i];
+        if (m->ask.at) many_came(s, x, m);
+        if (m->mem && !m->one_need && !many_next(x, m)) many_end(s, x, m, m->at == 0);
+        if (m->one_need && x->out.state == O_NONE && x->root_is != R_READY) out_start(s, x, CTL_KCA_BUCKET, m->one_need->want, m->one_need, &m->one);
+    }
+}
+
 static void buckets_go_on(ctrl_subs_t *s, sub_t *x) {
     for (int i = 0; i < FETCHES; i++) {
         small_t *const m = &x->bucket[i];
         need_t *n = x->bucket_need[i];
-        if (!n && (n = need_bucket(x))) {
+        if (!n && (n = need_bucket(x, true))) {
             x->bucket_need[i] = n;
             need_is(x, n, N_TAKEN);
             small_start(s, m, x->up[x->cur], REPL_OBJ_BUCKET, n->want);
@@ -989,9 +1095,16 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
         small_drop(&x->bucket[i]);
         x->bucket_need[i] = NULL;
     }
+    for (int i = 0; i < FETCHES; i++) {
+        many_t *const m = &x->many[i];
+        many_end(s, x, m, false);
+        if (m->one_need && m->one_need->state == N_TAKEN && !(x->out.state != O_NONE && x->out.need == m->one_need)) need_is(x, m->one_need, N_NOT_THERE);
+        small_drop(&m->one);
+        m->one_need = NULL;
+    }
     for (unsigned i = 0; i < CTL_KCA_NEEDS; i++) if (x->need[i].state == N_OPEN) need_is(x, &x->need[i], N_NOT_THERE);
-    x->head_at = x->plan_at = 0;
-    x->head_pause = x->plan_pause = x->root_pause = 0;
+    x->head_at = x->plan_at = x->many_at = 0;
+    x->head_pause = x->plan_pause = x->many_pause = x->root_pause = 0;
     x->quiet = x->lack = 0;
     x->owed = x->refused = false;
     x->trouble[0] = x->lacks[0] = x->late[0] = '\0';
@@ -1076,12 +1189,13 @@ static bool behind_others(const ctrl_subs_t *s, const sub_t *x) {
     const peer_t *const p = x->up[x->cur];
     unsigned own = 0, want = 0;
     if (s->now.mono - p->chunk_at >= LEAVE_US) return false;
-    const fetch_t *const f[] = { &x->batch, &x->bucket[0].f, &x->bucket[1].f };
-    for (unsigned i = 0; i < 3; i++) {
+    const fetch_t *const f[] = { &x->batch, &x->bucket[0].f, &x->bucket[1].f, &x->root.f };
+    for (unsigned i = 0; i < 4; i++) {
         own += f[i]->state == F_RUN;
         want += f[i]->state == F_WANT && s->now.mono >= f[i]->again;
     }
-    return own == 0 && ((want && p->fetches >= FETCHES) || (x->nplanned == 0 && x->open[CTL_KCA_ZONE] && p->plans));
+    for (int i = 0; i < FETCHES; i++) own += x->many[i].ask.at != NULL;
+    return own == 0 && ((want && p->fetches >= FETCHES) || (x->nplanned == 0 && x->open[CTL_KCA_ZONE] && p->plans) || (x->open[CTL_KCA_BUCKET] && p->buckets >= FETCHES));
 }
 
 /* The next one after a failure of the one in use; cur: there is none that is better.  heard: the one in use has answered */
@@ -1129,6 +1243,11 @@ static void clock_go_on(ctrl_subs_t *s, sub_t *x) {
         const bool comes = fetch_comes(s, f[i]);
         x->on_way = x->on_way || comes;
         if (i < 3 && f[i]->state != F_NONE && f[i]->state != F_GONE && (comes || f[i]->type == REPL_OBJ_BATCH) && f[i]->chunk_at > chunk) chunk = f[i]->chunk_at;
+    }
+    for (int i = 0; i < FETCHES; i++) {
+        const many_t *const m = &x->many[i];
+        x->on_way = x->on_way || (m->ask.at && s->now.mono - m->ask.since < SMALL_US);
+        if ((m->mem || m->one_need) && m->came > chunk) chunk = m->came;
     }
     x->on_way = x->on_way && alive;
     if (x->nneeds) x->needed_at = s->now.mono;
@@ -1477,6 +1596,7 @@ static void session_over(void *arg, ctrl_up_t *u) {
         if (x->front_ask.at == p) ask_drop(&x->front_ask);
         if (x->head.at == p) ask_drop(&x->head);
         if (x->plan.at == p) plan_end(s, x, true);
+        for (int k = 0; k < FETCHES; k++) if (x->many[k].ask.at == p) many_end(s, x, &x->many[k], false);
     }
 }
 
@@ -1496,6 +1616,11 @@ static bool wants(ctrl_subs_t *s, sub_t *x, const peer_t *p, int kind) {
     if (kind == P_ROOT || kind == P_FETCH) return wants_fetch(s, x, p, kind) != NULL;
     if (x->up[x->cur] != p) return false;
     if (kind == P_HEAD) return x->stated && !x->head.at && (x->root_is == R_NONE || x->root_is == R_AGAIN) && due(s, x->head_at);
+    if (kind == P_BUCKETS) {
+        int i = 0;
+        while (i < FETCHES && (x->many[i].ask.at || x->many[i].mem)) i++;
+        return i < FETCHES && need_bucket(x, false) && due(s, x->many_at);
+    }
     return x->nplanned == 0 && x->open[CTL_KCA_ZONE] && due(s, x->plan_at);
 }
 
@@ -1518,6 +1643,7 @@ static void peer_go_on(ctrl_subs_t *s, peer_t *p) {
     if (!conn_of(p)) return;
     while (p->heads < HEADS && (x = first(s, p, P_HEAD))) head_begin(s, x);
     while (p->plans == 0 && (x = first(s, p, P_PLAN))) plan_ask(s, x);
+    while (p->buckets < FETCHES && (x = first(s, p, P_BUCKETS))) many_ask(s, x);
     for (int kind = P_ROOT; kind <= P_FETCH; kind++) while (p->fetches < FETCHES && (x = first(s, p, kind))) fetch_begin(s, wants_fetch(s, x, p, kind));
 }
 
@@ -1525,6 +1651,7 @@ static void sub_go_on(ctrl_subs_t *s, sub_t *x) {
     head_go_on(s, x);
     plan_go_on(s, x);
     root_go_on(s, x);
+    many_go_on(s, x);
     buckets_go_on(s, x);
     batch_go_on(s, x);
     front_go_on(s, x);

@@ -82,7 +82,7 @@ static size_t name_len(const uint8_t *p, size_t n) {
     return i + 1;
 }
 static int f_send(ctl_conn_t *c, uint64_t mono, uint16_t op, const uint8_t id[CTL_REQID_LEN], uint32_t ms, const uint8_t *tlv, size_t len, uint32_t *stream) {
-    unsigned i = 0, waits = 0, plans = 0, all = 0;           /* plans: others than this one */
+    unsigned i = 0, waits = 0, plans = 0, all = 0, many = 0;             /* plans: others than this one */
     ctl_tlv_t t;
     (void)mono;
     MUST(c && ctl_tlv_check(tlv, len) == CTL_OK && len <= CTL_RPC_REQ_MAX - CTL_ENV_LEN && ms >= CTL_DEADLINE_MIN && ms <= CTL_DEADLINE_MAX && ctl_tlv_find(tlv, len, CTL_T_FEED, &t));
@@ -90,9 +90,11 @@ static int f_send(ctl_conn_t *c, uint64_t mono, uint16_t op, const uint8_t id[CT
     for (unsigned k = 0; k < ASKS; k++) {
         if (g_ask[k].c != c) continue;
         waits += g_ask[k].op == CTL_OP_REPL_HEAD && ctl_tlv_find(g_ask[k].tlv, g_ask[k].len, CTL_T_WAIT, &t) && ctl_get32(t.val);
+        many += g_ask[k].op == CTL_OP_REPL_BUCKETS;
         plans += g_ask[k].op == CTL_OP_REPL_PLAN && (++all, g_ask[k].len != len || memcmp(g_ask[k].tlv, tlv, len) != 0);
     }
     if (op == CTL_OP_REPL_HEAD) MUST(ctl_tlv_find(tlv, len, CTL_T_WAIT, &t) && ctl_get32(t.val) <= 30000 && (waits < 6 || ctl_get32(t.val) == 0));
+    else if (op == CTL_OP_REPL_BUCKETS) MUST(many < 2 && ctl_tlv_find(tlv, len, CTL_T_BUCKETS, &t) && t.len && t.len % 48 == 0 && t.len <= 128 * 48);
     else MUST(op == CTL_OP_REPL_PLAN && plans == 0 && all <= 1 && ctl_tlv_find(tlv, len, CTL_T_ZONES, &t) && t.len);
     const uint8_t *last = NULL;
     size_t last_len = 0, zones = 0;
@@ -131,7 +133,7 @@ static void f_recv_done(ctl_conn_t *c, uint32_t stream, const ctl_env_t *e) {
 /* --- objects and transfers ------------------------------------------------------------------------------------------------------------------------------------------- */
 
 #define OBJS 24
-static struct { uint16_t type; uint8_t id[48]; uint8_t *p; size_t n; } g_obj[OBJS];
+static struct { uint16_t type; uint8_t id[48]; uint8_t *p, *raw; size_t n, nraw; } g_obj[OBJS];      /* raw: as it is unpacked */
 static unsigned g_nobj;                          /* that there were: the last OBJS of them are there */
 static unsigned g_flow;                          /* chunks that may arrive */
 #define XFERS 128
@@ -148,6 +150,9 @@ static const uint8_t *obj_make(uint16_t type, const uint8_t *c, size_t n) {
     uLongf z = compressBound((uLong)n);
     for (int x = 0; x < XFERS; x++) if (g_x[x].b && g_x[x].obj == (int)i) g_x[x].obj = -1;
     free(g_obj[i].p);
+    free(g_obj[i].raw);
+    MUST((g_obj[i].raw = malloc(n + 1)) != NULL);
+    memcpy(g_obj[i].raw, c, g_obj[i].nraw = n);
     g_obj[i].type = type;
     MUST((g_obj[i].p = malloc(OBJ_HDR + z + n + 1)) != NULL);
     memcpy(g_obj[i].p, "KRO1", 4);
@@ -458,6 +463,21 @@ static void answer_one(void) {
             id = m.val;
         }
         if (id) MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, id, 48) == CTL_OK);
+    } else if (a->op == CTL_OP_REPL_BUCKETS) {   /* those that there are, or nearly */
+        ctl_tlv_t z;
+        size_t k = 0;
+        MUST(ctl_tlv_find(a->tlv, a->len, CTL_T_BUCKETS, &z));
+        for (size_t at = 0; at < z.len && !(y & 0x20 && at / 48 == (y & 3u)); at += 48) {
+            const int o = obj_find(REPL_OBJ_BUCKET, z.val + (y & 0x10 ? z.len - 48 - at : at));
+            const size_t len = o >= 0 && k + 4 + g_obj[o].nraw < 60000 ? g_obj[o].nraw : 0;
+            ctl_put32(l + k, (uint32_t)len);
+            if (len) memcpy(l + k + 4, g_obj[o].raw, len);
+            k += 4 + len;
+        }
+        if (k > 0 && y & 4) l[(next() * 256u + next()) % k] ^= (uint8_t)(1 + next());
+        if (k > 0 && y & 8) k -= next() % k;
+        if (y & 0x40) memset(l + k, y, 200), k += 200;
+        if (y != 0x81) MUST(ctl_tlv_put(t, sizeof(t), &n, CTL_T_BUCKETS, l, k) == CTL_OK);
     } else if (!(y & 1)) {                       /* a batch with zones of the plan, or nearly */
         ctl_tlv_t z;
         size_t k = 0, m = 0;
@@ -602,7 +622,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     ctrl_subs_free(R);
     for (unsigned i = 0; i < ASKS; i++) if (g_ask[i].c) ask_end(&g_ask[i]);
     for (unsigned i = 0; i < 64; i++) MUST(!g_up[i]);
-    for (unsigned i = 0; i < OBJS; i++) free(g_obj[i].p), g_obj[i].p = NULL;
+    for (unsigned i = 0; i < OBJS; i++) free(g_obj[i].p), g_obj[i].p = NULL, free(g_obj[i].raw), g_obj[i].raw = NULL;
     for (unsigned i = 0; i < SUBS; i++) free(g_sub[i].mem);
     memset(g_sub, 0, sizeof(g_sub));
     return 0;

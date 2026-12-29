@@ -894,6 +894,7 @@ TLV: `tag (2) || length (4) || value`. If bit 15 of a tag is set, the receiver M
 | 0x8022 | WAIT | u32: milliseconds |
 | 0x8023 | ZONES | entries, one after the other; their form depends on the operation |
 | 0x8024 | BATCH | 48 bytes: the `object_id` of a batch |
+| 0x8025 | BUCKETS | request: ids of buckets, 48 bytes each; answer: buckets, each with its length in front (13.5) |
 | 0x0010 | TEXT | UTF-8 message for people |
 | 0x0011 | DETAIL_CODE | text, a stable code (B4) |
 | 0x0020 | NAMED_U64 | name length (1), name, u64; repeatable |
@@ -933,7 +934,8 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0401 | REPL_HEAD | bulk-get | no | new: has a feed changed? (13.5) |
 | 0x0402 | REPL_CHANGES | bulk-get | no | new: what has changed in it |
 | 0x0403 | REPL_PLAN | bulk-get | no | new: zones of it as one object |
-| 0x0400, 0x0404-0x04ff | reserved for bulk operations | bulk-* | | |
+| 0x0404 | REPL_BUCKETS | bulk-get | no | new: many buckets of a manifest in one answer |
+| 0x0400, 0x0405-0x04ff | reserved for bulk operations | bulk-* | | |
 
 **What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
 
@@ -1069,7 +1071,8 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 |---|---|---|
 | REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. It comes at once when it is another one than in the request, else after WAIT |
 | REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, or this manifest is older than the time of the peer in the feed, and the peer compares root and buckets |
-| REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them the first zone of the plan is not there any more, or cannot be read now; this says nothing of the others, which may have found no room in the same batch |
+| REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them no zone of the plan is there any more, or none can be read now |
+| REPL_BUCKETS | BUCKETS: 1 to 128 ids | BUCKETS: for each id, in the same order, length (4) and that many octets of KRM1. It ends where the next one has no room in 64 KiB: the peer asks for the others again. Length 0: this one is not in the present manifest of the feed, or is too long for an answer, and BULK_GET says which |
 
 - **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
 - **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
@@ -1077,8 +1080,9 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 - **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows. What the peer says that it wants or has therefore decides nothing yet: two plans with the same names are one.
 - **Only a manifest says that a zone has gone.** A zone that a plan leaves out, or that is broken in a batch, could not be read, did not fit or has gone: the peer keeps what it has and compares with the manifest.
 - **Who can fetch a batch:** a peer that was in the feed when it was made, or whose own plan was answered with it, as long as every zone in it is in this feed. Everybody else gets NOT_FOUND, also with the right id.
-- **While the next manifest is made** a bucket gets BUSY, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
-- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
+- **REPL_BUCKETS is BULK_GET for many buckets:** the same peers may ask for the same buckets, those of the present manifest. A bucket has an object of its own otherwise, which takes two round trips, and a feed of 10,000 zones has 1,024 of them.
+- **While the next manifest is made** a bucket gets BUSY, also with REPL_BUCKETS, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
+- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two REPL_BUCKETS, of which the server answers one in a turn, over all peers; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
 
 | Object type | Name | `object_id` | Content |
 |---|---|---|---|
@@ -1352,6 +1356,8 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 
 A server that takes feeds from others (13.5) has two more pipes between its Backend and `karidns-ctrl`. **The Backend decides, `karidns-ctrl` fetches:** the Backend knows what it holds, checks each manifest itself, and names what is missing; nothing is deleted because a frame says so. Frame: `"KCA1" || type (1) || reserved (3) || length of the body (4)`, then the body.
 
+**A server without `replicate`** keeps both pipes open and says nothing on them, so that a later reload can bring the first one. `karidns-ctrl` waits for the HELLO without a limit, and serves its peers meanwhile. If the pipes end before a HELLO it goes on without them; after one the end of a pipe is the end of the connection.
+
 Three numbers name what a frame is about, and **none is used again on a connection**, so what is still under way for something that is gone is never taken for something else. None of them is 0.
 
 - **sub** (4): a feed that this server takes. The Backend counts them up as long as it lives, and a sub keeps its number as long as its view and the name of the feed stay. 16 at a time.
@@ -1416,6 +1422,7 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 
 - **REPL_HEAD** has WAIT 30 s. After an answer that is no news and comes before its time, or no answer, the next one goes out after 1 s, then after twice as long each time, 30 s at most. An upstream lets six wait (13.5): with *n* > 6 feeds from one they take turns, each is asked for about once in 30 s, and WAIT is chosen so that a place becomes free every 30/*n* s.
 - **REPL_PLAN** can take minutes, when a zone is large or others are before this one. After 120 s without an answer the same plan is asked for again, beside the first request, and so on with pauses of 1 s to 60 s. An upstream that still works at the first one says BUSY to the second; it would throw its work away if the first one were given up. One that has lost it answers the second. The first one ends after 600 s.
+- **REPL_BUCKETS** is how every bucket is asked for first, up to 128 at once and two requests at a time at an upstream, over all feeds. Each bucket of the answer is hashed, and only one with the id that is wanted, which is the one that the root has, is given to the Backend. One that is not in the answer, or is not what its id says, is asked for with BULK_GET; so are all of them after an answer that is no answer. BUSY means later (1 s to 60 s). An answer counts as a chunk does for the 120 s above, as long as something of it is on its way to the Backend.
 - **Two transfers at a time** at an upstream, over all feeds: manifests first, then the one that has waited longest. One that breaks off goes on behind its last chunk, also in another session; after three without a chunk the object cannot be had. BUSY, for a plan or an object, means later (1 s to 60 s) and never that something is not there.
 - **What is given to the Backend:** a manifest and a bucket only when they have the id that was asked for. The id of a zone is what the upstream says, and the Backend computes it. A zone that the Backend does not want to its end is skipped, up to 16 MiB; behind that the batch is given up, and the zones that are left are asked for again.
 - **While there is no session** needs stay open: they end with NOT_THERE when the next upstream is used. With only one upstream they, and what is under way, go on when it is back.

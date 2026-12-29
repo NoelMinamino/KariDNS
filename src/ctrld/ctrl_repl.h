@@ -26,6 +26,7 @@
 #define REPL_ALONE (1u << 20)                    /* a zone with a longer stream is a batch of its own */
 #define REPL_WAITS 6                             /* REPL_HEAD of a peer that wait */
 #define REPL_WAIT_MAX 60000                      /* milliseconds */
+#define REPL_BUCKETS 128                         /* of a REPL_BUCKETS */
 #define REPL_FETCHES 2                           /* objects that a peer fetches at the same time, over all its sessions */
 #define REPL_UNREAD (1 * CTL_SEC)                /* a root or a bucket that was not read to its end holds its place so long */
 #ifndef REPL_SPOOL_MAX                           /* (a unit test has a smaller one) */
