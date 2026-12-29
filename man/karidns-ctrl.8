@@ -212,9 +212,13 @@ its list of zones, but for two minutes nothing of the zones that are needed, for
 example because its disk is full: then it is left alone for ten minutes, and
 \fBkarictl zonestatus\fR of a zone of the feed says until when, and why. The
 ones in front are asked once a minute, and are used again as soon as one of them
-gives its list of zones. An upstream that is slow, or is busy now and then,
-stays in use. When all of them have the same trouble, the one in use stays, and
-is asked again and again.
+gives its list of zones. \fBAn upstream that got its zones from another server
+itself is only used when what it has is not older than what is here\fR, so a
+change never brings back an older state. An upstream where the zones are primary
+zones is always right, also with an older state: before an old backup goes into
+service there, take its \fBpublish\-feed\fR out. An upstream that is slow, or is
+busy now and then, stays in use. When all of them have the same trouble, the one
+in use stays, and is asked again and again.
 .IP \(bu 2
 \fBA change\fR is here as soon as the upstream says so. Six feeds from the same
 upstream can wait for that at the same time. With more of them they take turns,
@@ -271,6 +275,13 @@ T{
 \fBit has no whole manifest of this feed yet\fR
 T}	T{
 the upstream has just started, and still reads its zones
+T}
+T{
+\fBit has an older state than this server\fR
+T}	T{
+it takes the feed from another server itself, and has not heard of the first one
+for longer than this server. The zones stay as they are, and their time runs. It
+is asked again every minute
 T}
 T{
 \fBit gives its manifest, but not what is in it: ...\fR

@@ -134,6 +134,16 @@ bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame) {
 
 bool feed_has_peer(const ctrl_feed_t *f, const char *peer) { return peer_of(f, peer) != NULL; }
 
+void feed_heard(ctrl_feed_t *f, const char *peer, const uint8_t has[KRM_ID_LEN], uint64_t mono) {
+    for (unsigned i = 0; i < f->npeers; i++) {
+        feed_peer_t *const p = &f->peers[i];
+        if (strcmp(p->name, peer) != 0) continue;
+        p->asked = mono;
+        memcpy(p->has, has, KRM_ID_LEN);
+        if (f->have && memcmp(has, f->id, KRM_ID_LEN) == 0) p->right = mono;
+    }
+}
+
 bool feed_serves(const ctrl_feed_t *f, const char *peer) {
     const feed_peer_t *const p = f->have && !f->unsaid ? peer_of(f, peer) : NULL;
     return p && !p->fresh;

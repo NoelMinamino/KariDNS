@@ -293,6 +293,19 @@ static void c_peers(ctrl_serve_t *s, admin_conn_t *k) {
     finish(s, k, "OK", t);
 }
 
+static void c_feeds(ctrl_serve_t *s, admin_conn_t *k) {
+    static const char *const STATE[] = { [REPL_PEER_OK] = "ok", [REPL_PEER_BEHIND] = "behind", [REPL_PEER_SILENT] = "silent", [REPL_PEER_NEVER] = "never", [REPL_PEER_NO_LIST] = "no-list" };
+    const ctl_now_t now = serve_now();
+    ctrl_repl_row_t w;
+    for (unsigned i = 0; ctrl_repl_row(s->repl, &i, now, &w);) {
+        char asked[24] = "-", right[24] = "-";
+        if (w.asked != UINT64_MAX) snprintf(asked, sizeof(asked), "%llu", (unsigned long long)w.asked);
+        if (w.right != UINT64_MAX) snprintf(right, sizeof(right), "%llu", (unsigned long long)w.right);
+        say(k, "ROW peer=%s feed=%s state=%s asked=%s right=%s fetches=%u enrolled=%s\n", w.peer, w.feed, STATE[w.state], asked, right, w.fetches, ctl_resp_find_peer(s->r, w.peer) >= 0 ? "yes" : "no");
+    }
+    finish(s, k, "OK", "end");
+}
+
 static void row(admin_conn_t *k, const char *item, uint64_t v) { say(k, "ROW item=%s value=%llu\n", item, (unsigned long long)v); }
 
 static void put_row(void *k, const char *item, uint64_t v) { row(k, item, v); }
@@ -451,6 +464,7 @@ static void command(ctrl_serve_t *s, admin_conn_t *k, char *line) {
     }
     if (a.n) return bad(s, k, "an argument that this command does not have, or a command that is not known");
     if (strcmp(c, "peers") == 0) return c_peers(s, k);
+    if (strcmp(c, "feeds") == 0) return c_feeds(s, k);
     if (strcmp(c, "show") == 0) return c_show(s, k);
     if (strcmp(c, "cancel") != 0) return bad(s, k, "a command that is not known");
     if (ctl_resp_cancel(s->r, serve_now()) != CTL_OK) return refuse(s, k, CTRL_ADMIN_E_NOT_FOUND, "no enrollment window is open");

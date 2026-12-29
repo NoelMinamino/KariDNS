@@ -723,7 +723,7 @@ static bool head_news(const ctrl_repl_t *r, const ctl_call_t *k, const waiting_t
     return feed_serves(f, r->resp->peer[k->peer].name) && memcmp(w->id, f->id, KRM_ID_LEN) != 0;
 }
 
-static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
+static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, ctrl_feed_t *f, const uint8_t *body, size_t len) {
     waiting_t *const w = &r->wait[k - r->resp->rpc.call];
     ctl_tlv_t t;
     unsigned n = 0;
@@ -732,6 +732,7 @@ static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const ctrl_feed_t
     *w = (waiting_t){ .since = now.mono, .until = now.mono + ms * CTL_MSEC };
     memcpy(w->feed, f->name, sizeof(w->feed));
     if (ctl_tlv_find(body, len, CTL_T_MANIFEST, &t)) memcpy(w->id, t.val, KRM_ID_LEN);
+    feed_heard(f, r->resp->peer[k->peer].name, w->id, now.mono);
     for (unsigned i = 0; i < CTL_CALLS; i++) {
         ctl_call_t *const o = &r->resp->rpc.call[i];
         if (r->wait[i].kind != W_HEAD || o->peer != k->peer) continue;
@@ -1386,6 +1387,22 @@ int ctrl_repl_says(ctrl_repl_t *r, ctl_now_t now, char *out, size_t cap) {
         }
     }
     return REPL_QUIET;
+}
+
+static uint64_t ago(uint64_t mono, uint64_t t) { return t ? (mono - t) / CTL_SEC : UINT64_MAX; }
+bool ctrl_repl_row(const ctrl_repl_t *r, unsigned *i, ctl_now_t now, ctrl_repl_row_t *out) {
+    unsigned k = (*i)++;
+    for (unsigned n = 0; n < r->nfeeds; k -= r->feed[n++].npeers) {
+        const ctrl_feed_t *const f = &r->feed[n];
+        if (k >= f->npeers) continue;
+        const feed_peer_t *const p = &f->peers[k];
+        const bool right = p->asked && f->have && memcmp(p->has, f->id, KRM_ID_LEN) == 0;
+        *out = (ctrl_repl_row_t){ .feed = f->name, .peer = p->name, .asked = ago(now.mono, p->asked), .right = right ? 0 : ago(now.mono, p->right) };
+        for (const fetch_t *x = r->fetches; x; x = x->next) out->fetches += !x->until && x->born == f->number && strcmp(x->peer, p->name) == 0;
+        out->state = !feed_serves(f, p->name) ? REPL_PEER_NO_LIST : !p->asked ? REPL_PEER_NEVER : now.mono - p->asked >= REPL_SILENT ? REPL_PEER_SILENT : right ? REPL_PEER_OK : REPL_PEER_BEHIND;
+        return true;
+    }
+    return false;
 }
 
 /* === the start ========================================================================================================================================================= */

@@ -1169,6 +1169,63 @@ static uint16_t refused(unsigned i) {            /* a plan that finds no room */
 }
 
 /* What the administrator hears of a feed that cannot be given out completely: after a minute, once for a reason, and when it is over */
+/* How the peers stand, as `karictl remote feeds` says it */
+static ctrl_repl_row_t peer_row(unsigned n) {
+    ctrl_repl_row_t w = { .feed = NULL };
+    unsigned i = 0;
+    for (unsigned k = 0; k <= n; k++) if (!ctrl_repl_row(R, &i, (ctl_now_t){ g_mono, 0 }, &w)) w = (ctrl_repl_row_t){ .feed = NULL };
+    return w;
+}
+static void ask_head(unsigned peer, const uint8_t *has) {
+    req("one");
+    if (has) with(CTL_T_MANIFEST, has, 48);
+    call(4, peer, CTL_OP_REPL_HEAD);
+    CHECK(status(4) == CTL_ST_OK);
+}
+static void standing(void) {
+    start();
+    CHECK(!peer_row(0).feed);
+    feed(0, "one", 0, 2);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    turn();
+    ctrl_repl_row_t w = peer_row(1);
+    CHECK(strcmp(w.feed, "one") == 0 && strcmp(w.peer, "p1") == 0 && w.state == REPL_PEER_NO_LIST && w.asked == UINT64_MAX);
+    w = peer_row(2);
+    CHECK(strcmp(w.feed, "two") == 0 && strcmp(w.peer, "p1") == 0 && !peer_row(3).feed);
+    zone(0, 1, 1, 10);
+    complete(0);
+    CHECK(peer_row(0).state == REPL_PEER_NEVER);
+    ask_head(0, NULL);
+    g_mono += 5 * CTL_SEC;
+    w = peer_row(0);
+    CHECK(w.state == REPL_PEER_BEHIND && w.asked == 5 && w.right == UINT64_MAX && w.fetches == 0 && peer_row(1).state == REPL_PEER_NEVER);
+    obj_t x;
+    CHECK(fetch(&x, 0, REPL_OBJ_ROOT, R->feed[0].id, CHUNK) == CTL_OK && peer_row(0).fetches == 1 && peer_row(1).fetches == 0);
+    fetch_end(&x);
+    uint8_t id[48];
+    memcpy(id, R->feed[0].id, 48);
+    ask_head(0, id);
+    g_mono += 7 * CTL_SEC;
+    w = peer_row(0);
+    CHECK(w.state == REPL_PEER_OK && w.asked == 7 && w.right == 0 && w.fetches == 0);
+    zone(0, 1, 2, 10);
+    complete(0);
+    w = peer_row(0);
+    CHECK(w.state == REPL_PEER_BEHIND && w.right == 7);
+    /* the peers are said again: that is forgotten of none that stays */
+    feed(0, "one", 0, 3);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    complete(0);
+    CHECK(peer_row(0).state == REPL_PEER_BEHIND && peer_row(0).right == 7 && peer_row(2).state == REPL_PEER_NEVER);
+    g_mono += REPL_SILENT - 8 * CTL_SEC;
+    CHECK(peer_row(0).state == REPL_PEER_BEHIND);
+    g_mono += CTL_SEC;
+    CHECK(peer_row(0).state == REPL_PEER_SILENT);
+    stop();
+}
+
 /* A difference is asked for when the peer has the version that it starts from, and only then: what else a peer says that it has makes no other batch */
 static const char *over(void);
 static void say_diff(unsigned no, unsigned i, unsigned from, unsigned to, uint64_t size) {
@@ -1937,6 +1994,7 @@ int main(void) {
     RUN(many_buckets);
     RUN(many);
     RUN(too_many);
+    RUN(standing);
     RUN(ages);
     RUN(differences);
     RUN(wrong);
