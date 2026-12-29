@@ -114,7 +114,34 @@ expect "UDP query answered" "$TMP_DIR/ping.out" "^ping\.example\.com\.[[:space:]
 echo "=== [2/7] Transport: TC fallback, PROXY v2, keepopen ==="
 qm tc tc-fallback.example.com
 expect "TC=1 over UDP -> retried over TCP" "$TMP_DIR/tc.out" "^;; Truncated, retrying in TCP mode\.$" \
-    "ANSWER: 10," "^tc-fallback\.example\.com\.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]+192\.0\.2\.10$" "\(TCP\)$"
+    "ANSWER: 10," "^tc-fallback\.example\.com\.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]+192\.0\.2\.10$" "\(TCP\)$" "MULTI-SERVER COMPARISON"
+
+# one server, comments off: what dig prints, neither the remark of the retry nor dag's table (the name before and after the options, one and two queries)
+tc_records() { # name records
+    count_is "$1: the records of the TCP answer" "$TMP_DIR/$1.out" "^tc-fallback\.[a-z.]+[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]" "$2"
+    count_is "$1: nothing else" "$TMP_DIR/$1.out" "." "$2"
+}
+qm tc_noall tc-fallback.example.com +noall +answer;                                    tc_records tc_noall 10
+qm tc_noall_first +noall +answer tc-fallback.example.com;                              tc_records tc_noall_first 10
+qm tc_two +noall +answer tc-fallback.example.com tc-fallback.example.net;              tc_records tc_two 20
+qm tc_silent tc-fallback.example.com +noall;                                           tc_records tc_silent 0
+qm tc_ignore tc-fallback.example.com +noall +ignore;                                   tc_records tc_ignore 0
+qm tc_nocomments tc-fallback.example.com +nocomments
+expect_not "+nocomments: no comparison summary" "$TMP_DIR/tc_nocomments.out" "MULTI-SERVER COMPARISON"
+expect_not "+nocomments: no remark of the retry" "$TMP_DIR/tc_nocomments.out" "Truncated, retrying"
+qm tc_comments tc-fallback.example.com +noall +comments
+expect "+noall +comments: the remark and the summary" "$TMP_DIR/tc_comments.out" "^;; Truncated, retrying in TCP mode\.$" "MULTI-SERVER COMPARISON"
+# a truncated answer with records in it: without comments the records come once
+qm tc_partial tc-fallback-partial.example.com +noall +answer
+count_is "a truncated answer with records, +noall +answer: each record once" "$TMP_DIR/tc_partial.out" "^tc-fallback-partial\.example\.com\.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]" 10
+count_is "a truncated answer with records: nothing else" "$TMP_DIR/tc_partial.out" "." 10
+qm tc_partial_stats tc-fallback-partial.example.com +noall +stats
+count_is "+noall +stats: the statistics of the TCP answer only" "$TMP_DIR/tc_partial_stats.out" "MSG SIZE" 1
+qm tc_partial_full tc-fallback-partial.example.com
+count_is "with comments both answers are shown" "$TMP_DIR/tc_partial_full.out" "^tc-fallback-partial\.example\.com\.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]" 12
+# a list of servers is asked for to be compared: its summary stays
+qm tc_list @127.0.0.1,127.0.0.1 ping.example.com +noall +answer
+expect "a list of servers with +noall +answer: the summary" "$TMP_DIR/tc_list.out" "MULTI-SERVER COMPARISON"
 
 proxy_check() { # label name expected-log-line dag-args...
     plabel="$1"; pname="$2"; pwant="$3"; shift 3
