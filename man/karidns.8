@@ -914,12 +914,12 @@ bytes), so the plugin itself is responsible for setting TC=1 on UDP.
 to a program zone are forwarded directly to the plugin as a single
 query-response transaction. Multi-envelope streaming AXFR is not supported. A
 transfer request that is not shaped like one (RFC 5936 \[u00A7]2.1, RFC 1995
-\[u00A7]3) is answered FORMERR, and one of class CH or ANY REFUSED (EDE 20),
-before the plugin is asked (see "The class of a transfer request"; other
-classes: "The class of a query"). \fBallow\-transfer\fR does not apply to a
-program zone: whether an AXFR or IXFR is answered is the plugin's decision. It
-gets the client address with every query and can refuse (REFUSED) whom it does
-not want to serve the whole zone to.
+\[u00A7]3) is answered FORMERR, and one of class CH REFUSED (EDE 20), before the
+plugin is asked (see "The class of a transfer request"; other classes: "The
+class of a query"). \fBallow\-transfer\fR does not apply to a program zone:
+whether an AXFR or IXFR is answered is the plugin's decision. It gets the client
+address with every query and can refuse (REFUSED) whom it does not want to serve
+the whole zone to.
 .IP \(bu 2
 \fBSecurity & Isolation\fR: Plugin processes are started by the manager process
 (outside the Capsicum sandbox, as \fBkaridns\-dbloader\fR is) and drop
