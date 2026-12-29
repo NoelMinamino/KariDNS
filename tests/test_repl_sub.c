@@ -1201,11 +1201,15 @@ static void ages(void) {
     g_zone.age = 500;
     has(&U[0], "g1.test.", 1, 1, NULL);
     has(&U[0], "g2.test.", 1, 1, NULL);
-    has(&U[0], "g3.test.", 1, 1, NULL);
     manifest(&U[0]);
     unsigned states = s->states;
     root(s);
-    UNTIL(served("g1.test.", 1) && served("g2.test.", 1) && served("g3.test.", 1) && s->states > states);
+    UNTIL(served("g1.test.", 1) && served("g2.test.", 1) && s->states > states);
+    has(&U[0], "g3.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    states = s->states;
+    root(s);
+    UNTIL(served("g3.test.", 1) && s->states > states);
     go(60);
     CHECK(OLD("g1.test.", 500) && OLD("a.test.", a0) && in_force(s) && s->state_age <= a0 + 30);
     /* FRESH: nobody gets older by it, and an answer about another manifest is none */
@@ -1289,12 +1293,16 @@ static void ages(void) {
     aged(s, 1000);
     fresh_age(s, 700);                           /* (a manifest that is another one has its own time, also an earlier one) */
     go(60);
+    g_nlist = 0;
+    older("g3.test.", 900);
+    CHECK(list_send(s, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    set_ok("g3.test.", t_time() - 900);
     hello();
     UNTIL(D.lists == 1 && (s = sub_named("one"))->states == 1);
     s->from = from;
     CHECK(in_force(s) && about(s->state_age, 700));
     fresh_age(s, 30);
-    UNTIL(OLD("g1.test.", 30));
+    UNTIL(OLD("g1.test.", 30) && is_old("g3.test.") < 100);      /* (it was confirmed before, a little later) */
     /* the end: O + expire, whenever the zone came, and whatever arrives after that */
     g_zone = (ctl_kca_zone_t){ .age = 86400 + 100 };
     has(&U[0], "g4.test.", 1, 1, NULL);
