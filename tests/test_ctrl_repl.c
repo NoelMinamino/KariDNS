@@ -1276,12 +1276,15 @@ static void many_buckets(void) {
     req("one");
     call(0, 0, CTL_OP_REPL_BUCKETS);
     CHECK(status(0) == CTL_ST_BAD_REQUEST);
-    memset(g_plan, 7, 129 * 48);
+    for (unsigned k = 0; k < 129; k++) memset(g_plan + 48 * k, (int)k, 48);
     static const size_t BAD[] = { 0, 1, 47, 49, 129 * 48 };
     for (unsigned i = 0; i < 5; i++) {
         buckets_call(0, 0, "one", BAD[i]);
         CHECK(status(0) == CTL_ST_BAD_REQUEST);
     }
+    memcpy(g_plan + 127 * 48, g_plan + 48, 48);  /* one of them twice */
+    buckets_call(0, 0, "one", 128 * 48);
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
     buckets_call(1, 1, "two", 48);
     buckets_call(2, 2, "one", 48);
     CHECK(status(1) == CTL_ST_NOT_FOUND && status(2) == CTL_ST_NOT_FOUND);

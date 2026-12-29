@@ -461,17 +461,17 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
     return CTL_OK;
 }
 
-uint32_t feed_bucket_len(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]) {
-    for (unsigned i = 0; i < KRM_BUCKETS && !f->making; i++) if (krm_root_has(f->work, i) && memcmp(f->work->id[i], id, KRM_ID_LEN) == 0) return f->bucket[i].len;
-    return 0;
+int feed_bucket_no(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]) {
+    for (unsigned i = 0; i < KRM_BUCKETS && !f->making; i++) if (krm_root_has(f->work, i) && memcmp(f->work->id[i], id, KRM_ID_LEN) == 0) return (int)i;
+    return -1;
 }
 
+const uint8_t *feed_bucket_at(ctrl_feed_t *f, unsigned no, int *rc) { return bucket_octets(f, no, rc); }
+
 const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc) {
+    const int no = feed_bucket_no(f, id);
     *rc = f->making ? CTL_ERR_BUSY : 0;
-    for (unsigned i = 0; i < KRM_BUCKETS && !f->making; i++) {
-        if (!krm_root_has(f->work, i) || memcmp(f->work->id[i], id, KRM_ID_LEN) != 0) continue;
-        *len = f->bucket[i].len;
-        return bucket_octets(f, i, rc);
-    }
-    return NULL;
+    if (no < 0) return NULL;
+    *len = f->bucket[no].len;
+    return feed_bucket_at(f, (unsigned)no, rc);
 }

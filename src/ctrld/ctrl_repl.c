@@ -801,14 +801,21 @@ static void buckets_answer(ctrl_repl_t *r, unsigned i, uint64_t mono, uint16_t s
     finish(r, &r->resp->rpc.call[i], mono, status, tlv, len);
 }
 
-/* A peer has two of them at a time, and one is answered in a turn, so that the work of a turn is that for one answer, as with a plan */
+/* Each once: else one small bucket after the other could be read from the disk again and again for one answer */
+static bool buckets_ok(const uint8_t *p, size_t len) {
+    if (len == 0 || len % KRM_ID_LEN || len / KRM_ID_LEN > REPL_BUCKETS) return false;
+    for (size_t a = KRM_ID_LEN; a < len; a += KRM_ID_LEN) for (size_t b = 0; b < a; b += KRM_ID_LEN) if (memcmp(p + a, p + b, KRM_ID_LEN) == 0) return false;
+    return true;
+}
+
+/* A peer has two of them at a time, and one is answered in a turn, so that the work of a turn is that for one answer, as with a plan: 64 KiB of buckets, each read once */
 static void buckets(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
     const unsigned i = (unsigned)(k - r->resp->rpc.call);
     unsigned n = 0;
     ctl_tlv_t t;
     for (unsigned o = 0; o < CTL_CALLS; o++) n += r->wait[o].kind == W_BUCKETS && r->resp->rpc.call[o].peer == k->peer;
     r->wait[i] = (waiting_t){ .kind = W_NONE };
-    if (!ctl_tlv_find(body, len, CTL_T_BUCKETS, &t) || t.len == 0 || t.len % KRM_ID_LEN || t.len / KRM_ID_LEN > REPL_BUCKETS) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
+    if (!ctl_tlv_find(body, len, CTL_T_BUCKETS, &t) || !buckets_ok(t.val, t.len)) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
     uint8_t *const ids = n < REPL_FETCHES ? malloc(t.len) : NULL;
     if (!ids) return finish(r, k, mono, CTL_ST_BUSY, NULL, 0);
     memcpy(ids, t.val, t.len);
@@ -839,11 +846,11 @@ static bool buckets_go_on(ctrl_repl_t *r, uint64_t mono) {
     }
     int rc = f->making ? CTL_ERR_BUSY : 0;
     for (size_t k = 0; k < w->nids && rc == 0; k++) {
-        const uint8_t *const id = w->ids + k * KRM_ID_LEN;
-        uint32_t len = feed_bucket_len(f, id);
+        const int no = feed_bucket_no(f, w->ids + k * KRM_ID_LEN);
+        uint32_t len = no < 0 ? 0 : f->bucket[no].len;
         if (len > cap - CTL_TLV_HDR - 4) len = 0;
         if (cap - n < 4 + (size_t)len) break;
-        const uint8_t *const p = len ? feed_bucket(f, id, &len, &rc) : NULL;
+        const uint8_t *const p = len ? feed_bucket_at(f, (unsigned)no, &rc) : NULL;
         if (rc != 0) break;
         ctl_put32(t + n, len);
         if (p) memcpy(t + n + 4, p, len);
