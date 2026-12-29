@@ -111,7 +111,7 @@ static uint8_t next(void) { return N ? (N--, *D++) : 0; }
 
 static up_t E;                                   /* an upstream whose feed is empty */
 static up_t *const UPS[4] = { &U[0], &U[1], &E, &U[0] };
-static struct { uint8_t b[2000]; size_t n; } CH[3][3];      /* the object CHANGES that leads from one to the other */
+static struct { uint8_t b[2000]; size_t n; } CH[3][3], OLDER[3];      /* the object CHANGES that leads from one to the other; TIMES with the zones of one */
 static uint8_t g_in[CTL_KCA_MAX * 4];
 static size_t g_nin, g_room;
 static bool g_eof, g_greeted;
@@ -234,8 +234,13 @@ static int f_poll(struct pollfd *p, nfds_t np, int ms) {
             break;
         case 1: g_nin += ctl_kca_put_hello(in()); break;
         case 2: case 3: {
-            const up_t *const u = UPS[next() % 4];
+            const unsigned which = next() % 4;
+            const up_t *const u = UPS[which];
             const uint8_t k = s & 0x30 ? 0 : next();
+            if (k % 8 == 2 && k & 0x10) {        /* a list of zones that are older */
+                object(sub, 0, CTL_KCA_TIMES, u->id, NULL, 0, OLDER[which % 3].b, OLDER[which % 3].n, k);
+                break;
+            }
             if (k % 8 == 1 && k & 0x10) {
                 const unsigned a = next() % 3, b = next() % 3;
                 object(sub, 0, CTL_KCA_CHANGES, UPS[b]->id, NULL, 0, CH[a][b].b, CH[a][b].n, k);
@@ -275,6 +280,27 @@ static void conf(unsigned which) {               /* a reload, as the control thr
     MUST(rebuild_zone_db_from_config(c, true) >= 0);
     repl_sub_reload(false);
 }
+static void older_make(void) {
+    for (int a = 0; a < 3; a++) {
+        const uint8_t *last = NULL;
+        size_t last_len = 0;
+        for (;;) {                               /* the next name in the order of KRM1 */
+            uint8_t w[256], best[256];
+            size_t bl = 0;
+            for (int i = 0; i < UPS[a]->n; i++) {
+                const size_t l = wire(UPS[a]->z[i].name, w);
+                const int c = last ? memcmp(last, w, last_len < l ? last_len : l) : -1, d = bl ? memcmp(w, best, l < bl ? l : bl) : -1;
+                if (c < 0 || (c == 0 && last_len < l)) if (d < 0 || (d == 0 && l < bl)) memcpy(best, w, bl = l);
+            }
+            if (!bl) break;
+            MUST(OLDER[a].n + bl + 4 <= sizeof(OLDER[a].b));
+            last = memcpy(OLDER[a].b + OLDER[a].n, best, bl);
+            last_len = bl;
+            ctl_put32(OLDER[a].b + OLDER[a].n + bl, (uint32_t)(OLDER[a].n * 1000));
+            OLDER[a].n += bl + 4;
+        }
+    }
+}
 static void changes_make(void) {
     for (int a = 0; a < 3; a++) {
         for (int b = 0; b < 3; b++) {
@@ -310,6 +336,7 @@ static void server(void) {
     manifest(&U[1]);
     manifest(&E);
     changes_make();
+    older_make();
     atomic_store(&g_privilege_drop_complete, true);
     repl_sub_prepare();
     rcu_aux_thread_pin();
