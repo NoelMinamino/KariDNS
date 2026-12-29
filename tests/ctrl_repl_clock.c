@@ -23,6 +23,10 @@ static int w_fstatfs(int fd, struct statfs *b);
 #include "../src/ctrld/ctrl_repl.c"
 #undef fstatfs
 
+/* what REPL_CHANGES of the first feed says */
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]) { return feed_changes(&r->feed[0], "me", from, out, cap, len, to); }
+
 static int w_fstatfs(int fd, struct statfs *b) {
     const int rc = fstatfs(fd, b);
     if (rc == 0 && w_full && fd == w_full->spool) b->f_bavail = b->f_blocks / 11;

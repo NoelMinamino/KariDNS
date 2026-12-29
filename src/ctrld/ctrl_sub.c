@@ -52,7 +52,7 @@
 typedef struct {
     ctrl_up_t *u;                                /* NULL: free */
     bool wanted;
-    unsigned heads, fetches, plans, buckets;
+    unsigned heads, fetches, plans, buckets, changes;
     uint64_t chunk_at;                           /* when a chunk came from there the last time, for any feed */
 } peer_t;
 
@@ -146,8 +146,12 @@ typedef struct {
     ask_t head;
     uint8_t head_id[CTL_KCA_ID];
     uint64_t head_at, head_wait, head_pause;
-    enum { R_NONE = 0, R_COMING, R_READY, R_OUT, R_AGAIN } root_is;      /* OUT: on its way to the server; AGAIN: that did not take it, and it comes again at root_at */
+    /* ASKED: for what has changed; OUT: on its way to the server; AGAIN: that did not take it, and it comes again at root_at */
+    enum { R_NONE = 0, R_ASKED, R_COMING, R_READY, R_OUT, R_AGAIN } root_is;
+    ask_t changes;
+    uint8_t root_id[CTL_KCA_ID], root_from[CTL_KCA_ID];                  /* ... the manifest that they have to lead to, and the one that they start from */
     small_t root;
+    bool root_diff;                              /* it is not a root, but the changes from the one in force, which nobody has checked: the server does */
     uint64_t root_at, root_pause;
     /* the upstreams in front of the one in use */
     bool fronting;
@@ -283,7 +287,7 @@ static void stream_end(ctl_conn_t *c, uint32_t stream) {
     ctl_stream_sweep(c, st);
 }
 
-static unsigned *ask_count(const ask_t *a) { return a->op == CTL_OP_REPL_PLAN ? &a->at->plans : a->op == CTL_OP_REPL_BUCKETS ? &a->at->buckets : &a->at->heads; }
+static unsigned *ask_count(const ask_t *a) { return a->op == CTL_OP_REPL_PLAN ? &a->at->plans : a->op == CTL_OP_REPL_BUCKETS ? &a->at->buckets : a->op == CTL_OP_REPL_CHANGES ? &a->at->changes : &a->at->heads; }
 
 static void ask_free(ask_t *a) {
     --*ask_count(a);
@@ -544,11 +548,23 @@ static void given(sub_t *x, uint64_t mono) {
     in_use(x, mono);
 }
 
+/* The manifest with this id is fetched itself, and then its buckets */
+static void root_whole(ctrl_subs_t *s, sub_t *x, const uint8_t id[CTL_KCA_ID]) {
+    x->root_diff = false;
+    x->root_is = R_COMING;
+    small_start(s, &x->root, x->up[x->cur], REPL_OBJ_ROOT, id);
+}
+
 /* The last word on a manifest */
 static void root_over(ctrl_subs_t *s, sub_t *x, int result) {
     if (x->root_is != R_OUT) return;
     x->root_is = R_NONE;
     if (x->out.left && result != CTL_KCA_TAKEN) return small_drop(&x->root);
+    if (x->root_diff && result > CTL_KCA_TAKEN) {                        /* they do not lead there, or not from what the server has now: that says nothing about the manifest, and it comes whole */
+        uint8_t id[CTL_KCA_ID];
+        memcpy(id, x->out.id, sizeof(id));
+        return root_whole(s, x, id);
+    }
     if (result >= 0) {                           /* REPL_HEAD asks with this id from now on: so a newer one comes at once, and this one not again and again */
         memcpy(x->base, x->out.id, CTL_KCA_ID);
         x->head_at = 0;
@@ -948,6 +964,20 @@ static void head_vain(ctrl_subs_t *s, sub_t *x) {
     x->head_at = s->now.mono + x->head_pause;
 }
 
+/* What has changed since the manifest that is in force here: that is much less than a root and its buckets, as a rule.  false: there is none in force, or it cannot be asked */
+static bool changes_ask(ctrl_subs_t *s, sub_t *x, const uint8_t id[CTL_KCA_ID]) {
+    uint8_t t[2 * CTL_TLV_HDR + CTL_NAME_LEN + CTL_KCA_ID];
+    size_t n = 0;
+    if (ctl_is_zero(x->in_force, CTL_KCA_ID)) return false;
+    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
+    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, x->in_force, CTL_KCA_ID);
+    memcpy(x->root_id, id, CTL_KCA_ID);
+    memcpy(x->root_from, x->in_force, CTL_KCA_ID);
+    if (!ask(s, &x->changes, x->up[x->cur], CTL_OP_REPL_CHANGES, t, n, ANSWER_US)) return false;
+    x->root_is = R_ASKED;
+    return true;
+}
+
 /* The upstream has another manifest than the one of the question */
 static void root_new(ctrl_subs_t *s, sub_t *x, const uint8_t id[CTL_KCA_ID]) {
     x->head_at = 0;
@@ -956,8 +986,35 @@ static void root_new(ctrl_subs_t *s, sub_t *x, const uint8_t id[CTL_KCA_ID]) {
         return;
     }
     x->root_pause = 0;
-    x->root_is = R_COMING;
-    small_start(s, &x->root, x->up[x->cur], REPL_OBJ_ROOT, id);
+    if (!changes_ask(s, x, id)) root_whole(s, x, id);
+}
+
+/* What came leads from the manifest in force to the one that was named: as one object to the server.  Everything else, and an answer that ends before it because there are too many, is no way */
+static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
+    ctl_env_t e;
+    const uint8_t *body;
+    ctl_tlv_t to, zones;
+    if (!x->changes.at) return;
+    const int r = answer(s, &x->changes, &e, &body);
+    if (r == 0) return;
+    const bool good = r > 0 && e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_MANIFEST, &to) && memcmp(to.val, x->root_id, CTL_KCA_ID) == 0 &&
+                      ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && zones.len > 0;
+    uint8_t *const mem = good ? malloc(CTL_KCA_ID + zones.len) : NULL;
+    if (mem) {
+        small_drop(&x->root);
+        memcpy(mem, x->root_from, CTL_KCA_ID);
+        memcpy(mem + CTL_KCA_ID, zones.val, zones.len);
+        x->root.mem = mem;
+        x->root.len = CTL_KCA_ID + zones.len;
+        x->root.right = x->root.whole = true;
+        memcpy(x->root.f.id, x->root_id, CTL_HASH_LEN);
+        x->root_diff = true;
+        x->root_is = R_READY;
+        x->head_pause = 0;
+        s->moved = true;
+    }
+    if (r > 0) answer_done(&x->changes, &e);
+    if (!mem) root_whole(s, x, x->root_id);
 }
 
 /* REPL_HEAD: the feed, the manifest that is known, and how long it may wait */
@@ -1050,6 +1107,7 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
 }
 
 static void root_go_on(ctrl_subs_t *s, sub_t *x) {
+    changes_go_on(s, x);
     if (x->root_is == R_COMING) {
         const int r = small_go_on(s, &x->root);
         if (r > 0) {
@@ -1069,7 +1127,7 @@ static void root_go_on(ctrl_subs_t *s, sub_t *x) {
     if (x->root_is == R_AGAIN && due(s, x->root_at)) x->root_is = R_READY;
     if (x->root_is != R_READY || x->out.state != O_NONE) return;
     x->root_is = R_OUT;
-    out_start(s, x, CTL_KCA_ROOT, x->root.f.id, NULL, &x->root);
+    out_start(s, x, x->root_diff ? CTL_KCA_CHANGES : CTL_KCA_ROOT, x->root.f.id, NULL, &x->root);
 }
 
 /* === which upstream =================================================================================================================================================================== */
@@ -1087,6 +1145,7 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     out_break(x);
     x->out.left = true;
     ask_drop(&x->head);
+    ask_drop(&x->changes);
     fetch_drop(&x->root.f);
     if (x->root_is == R_AGAIN) memcpy(x->base, x->in_force, CTL_KCA_ID);                    /* (the next one is not asked with a manifest that the server has not taken) */
     if (!(x->root_is == R_OUT && out_whole(&x->out))) {
@@ -1142,6 +1201,7 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
     } else if (m.whole) {
         small_drop(&x->root);
         x->root = m;
+        x->root_diff = false;
         x->root_is = R_READY;
     }
 }
@@ -1610,6 +1670,10 @@ static void session_over(void *arg, ctrl_up_t *u) {
         for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); k++) if (f[k]->at == p) fetch_stop(f[k]);
         if (x->front_ask.at == p) ask_drop(&x->front_ask);
         if (x->head.at == p) ask_drop(&x->head);
+        if (x->changes.at == p) {
+            ask_drop(&x->changes);
+            root_whole(s, x, x->root_id);        /* (when there is a session again) */
+        }
         if (x->plan.at == p) plan_end(s, x, true);
         for (int k = 0; k < FETCHES; k++) if (x->many[k].ask.at == p) many_end(s, x, &x->many[k], false);
     }

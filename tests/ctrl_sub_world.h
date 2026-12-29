@@ -41,6 +41,7 @@ ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and c
 ctl_now_t w_now(void) { return g_now; }
 extern const ctrl_repl_t *w_full;                /* the one whose file system has less than 10 % left (ctrl_repl_clock.c) */
 const ctrl_repl_t *w_full;
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);      /* (there as well) */
 
 /* === zones ============================================================================================================================================ */
 
@@ -79,9 +80,11 @@ static pkt_t g_q[W_QUEUE];
 static unsigned g_qh, g_qn;
 static uint64_t g_delay = 1000;                  /* one way */
 static unsigned g_loss;                          /* per 1,000 */
+static uint64_t g_octets;                        /* of all datagrams, both ways */
 static uint64_t g_moved;                         /* datagrams and frames: something has gone on */
 
 static void net_put(int up, bool to_server, const uint8_t *d, size_t len) {
+    g_octets += len;
     if (t_rand() % 1000 < g_loss || g_qn == W_QUEUE) return;
     pkt_t *const p = &g_q[(g_qh + g_qn++) % W_QUEUE];
     *p = (pkt_t){ .at = g_now.mono + g_delay, .up = up, .to_server = to_server, .len = (uint16_t)len };
@@ -110,6 +113,7 @@ typedef struct wup {
     bool greeted;
     bool holds;                                  /* a zone that is asked for has to wait */
     int sock;                                    /* the other end of the socket to it; -1: none */
+    uint64_t changes;                            /* REPL_CHANGES; not in rpcs */
     uint64_t cancels;                            /* a zone that was asked for, and that nobody waits for any more */
     uint64_t rpcs, gets, plans, roots, let_go;   /* roots: of the gets; let_go: manifests and buckets whose transfer did not come to its end */
     wfeed_t *f;
@@ -124,6 +128,7 @@ typedef struct wup {
 /* as it is; every bucket is to be fetched by itself; then what is wrong, or no answer */
 enum { W_MANY_REAL = 0, W_MANY_ALONE, W_MANY_BIT, W_MANY_OTHER, W_MANY_CUT, W_MANY_LONG, W_MANY_BEHIND, W_MANY_NONE, W_MANY_NO_TLV, W_MANY_BUSY, W_MANY_FAILED, W_MANY_SILENT, W_MANY_N };
 static wup_t U[W_UPS];
+static bool g_changes;                           /* the upstreams answer REPL_CHANGES; else they do not know what has changed, and a root comes each time */
 static ctl_sigkey_t g_me;                        /* the key of the one that is tested */
 static uint8_t g_seed[32];
 
@@ -184,7 +189,12 @@ static void w_many(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, 
 }
 static void u_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     wup_t *const u = arg;
-    u->rpcs++;
+    if (k->op->op == CTL_OP_REPL_CHANGES) {
+        u->changes++;
+        if (!g_changes) return ctl_rpc_finish(&u->r->rpc, k, now.mono, CTL_ST_PRECONDITION, NULL, 0);
+    } else {
+        u->rpcs++;
+    }
     u->manys += k->op->op == CTL_OP_REPL_BUCKETS;
     if (u->many && k->op->op == CTL_OP_REPL_BUCKETS) return w_many(u, k, now, body, len);
     u->plans += k->op->op == CTL_OP_REPL_PLAN;
@@ -432,6 +442,7 @@ typedef struct {
     size_t len, cap;
     /* what was said */
     unsigned fresh, links, roots, taken, broke, not_there, deleted, buckets;
+    unsigned diffs;                              /* of the roots: those that came as changes */
     unsigned moves;                              /* from one upstream to another */
     char no_text[201];                           /* the last LINK 0 */
     uint8_t fresh_id[48];
@@ -452,6 +463,8 @@ static struct {
     unsigned roots_later, zones_wrong, zones_refused;
     bool refuse;                                 /* the next manifest, whenever it comes */
     uint8_t refused[48];
+    unsigned no_changes;                         /* it does not take the next ones: DONE 3 */
+    unsigned changes_wrong;                      /* how often they did not lead where their id says */
     unsigned at_begin;                           /* it says DONE 3 when a manifest begins */
     unsigned crossed;                            /* END 0 behind such a DONE */
     size_t enough;                               /* DONE after so many octets of a zone; 0: never */
@@ -601,10 +614,74 @@ static void b_done(bsub_t *x, uint8_t result) {
     x->taken += result == CTL_KCA_TAKEN;
 }
 
+/* The manifest in force with these changes (13.5) is the pending one, and it is whole.  false: it is not the one with this id */
+static int by_name(const void *a, const void *b) {
+    const krm_entry_t *const x = a, *const y = b;
+    const int c = memcmp(x->name, y->name, x->name_len < y->name_len ? x->name_len : y->name_len);
+    return c ? c : (int)x->name_len - (int)y->name_len;
+}
+static bool b_changes(bsub_t *x, const uint8_t *p, size_t len) {
+    static krm_entry_t e[W_ZONES + 1];
+    static uint8_t root[KRM_ROOT_MAX], b[KRM_BUCKET_MAX];
+    const char *why;
+    uint8_t id[48];
+    x->pend = x->root;
+    for (unsigned i = 0; i < KRM_BUCKETS; i++) {
+        krm_bucket_t k;
+        unsigned n = 0;
+        bool touched = false;
+        CHECK(!krm_root_has(&x->root, i) || krm_bucket_open(&k, i, x->bucket[i], x->bucket_len[i], &why));
+        while (krm_root_has(&x->root, i) && krm_bucket_next(&k, &e[n])) n++;
+        for (size_t at = 0, l; at < len; at += l) {
+            krm_entry_t c;
+            unsigned j = 0;
+            if ((l = feed_change_get(p + at, len - at, &c)) == 0) return false;
+            if (krm_bucket_of(c.name, c.name_len) != (int)i) continue;
+            touched = true;
+            while (j < n && by_name(&e[j], &c) != 0) j++;
+            if (c.state != FEED_GONE) e[j] = c, n += j == n;
+            else if (j < n) e[j] = e[--n];
+        }
+        free(x->pend_bucket[i]);
+        x->pend_bucket[i] = NULL;
+        x->got[i] = false;
+        if (!touched) continue;
+        qsort(e, n, sizeof(e[0]), by_name);
+        size_t bl = 0;
+        if (n && (!krm_bucket_encode(i, e, n, b, sizeof(b), &bl, &why) || !krm_bucket_id(b, bl, id))) return false;
+        x->pend.used[i >> 3] &= (uint8_t)~(0x80 >> (i & 7));
+        memset(x->pend.id[i], 0, 48);
+        if (!n) continue;
+        krm_root_set(&x->pend, i, id);
+        CHECK((x->pend_bucket[i] = malloc(bl)) != NULL);
+        memcpy(x->pend_bucket[i], b, x->pend_len[i] = bl);
+        x->got[i] = true;
+    }
+    const size_t rl = krm_root_encode(&x->pend, root);
+    return krm_manifest_id(root, rl, id) && memcmp(id, x->oid, 48) == 0;
+}
+
 /* END 0: what is it? */
 static void b_whole(bsub_t *x) {
     const char *why;
     uint8_t id[48];
+    if (x->object == CTL_KCA_CHANGES) {
+        x->root_at = g_now.mono;
+        CHECK(x->len > 48);
+        if (B.no_changes || !x->have || memcmp(x->mem, x->id, 48) != 0) {
+            B.no_changes -= B.no_changes > 0;
+            return b_done(x, CTL_KCA_LATER);
+        }
+        x->pending = b_changes(x, x->mem + 48, x->len - 48);
+        if (!x->pending) {
+            B.changes_wrong++;
+            return b_done(x, CTL_KCA_WRONG);
+        }
+        memcpy(x->pend_id, x->oid, 48);
+        x->retry = 0;
+        x->diffs++;
+        return b_done(x, CTL_KCA_TAKEN);
+    }
     if (x->object == CTL_KCA_ROOT) {
         x->root_at = g_now.mono;
         CHECK(krm_manifest_id(x->mem, x->len, id) && memcmp(id, x->oid, 48) == 0);           /* (that is what the other side has to see to) */
@@ -688,7 +765,8 @@ static void b_frame(const ctl_kca_t *f) {
             memcpy(x->oid, f->id, 48);
             x->len = 0;
             x->need = NULL;
-            if (f->object == CTL_KCA_ROOT) {
+            CHECK(f->kind == CTL_KCA_WHOLE);
+            if (f->object == CTL_KCA_ROOT || f->object == CTL_KCA_CHANGES) {
                 x->roots++;
                 if (B.at_begin == 0) return;
                 B.at_begin--;
@@ -987,6 +1065,7 @@ static void world(unsigned n) {
     memset(&B, 0, sizeof(B));
     CHECK((B.in = malloc(2 * CTL_KCA_MAX)) != NULL);
     w_full = NULL;
+    g_changes = false;
     g_loss = 0;
     g_delay = 1000;
     g_qn = 0;

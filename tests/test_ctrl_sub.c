@@ -220,6 +220,123 @@ static void slow_server(void) {
     world_end();
 }
 
+/* What has changed comes as changes: no root and no bucket.  Whenever that is not possible, the root comes, and everything is right all the same */
+static struct { int how; unsigned times; } G;    /* what becomes of an answer to REPL_CHANGES */
+enum { G_RIGHT, G_BUSY, G_NONE, G_OTHER, G_EMPTY, G_NO_ZONES, G_CUT, G_TURNED, G_WRONG_ENTRY, G_KINDS };
+static bool g_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    static uint8_t t[CTL_RPC_REQ_MAX], c[CTL_RPC_REQ_MAX];
+    ctl_tlv_t from;
+    uint8_t to[48];
+    size_t n = 0, m = 0;
+    if (k->op->op != CTL_OP_REPL_CHANGES || G.how == G_RIGHT || !G.times) return false;
+    G.times--;
+    if (G.how == G_BUSY) return ctl_rpc_finish(&u->r->rpc, k, now.mono, CTL_ST_BUSY, NULL, 0), true;
+    if (G.how == G_NONE) return true;            /* no answer at all */
+    CHECK(ctl_tlv_find(body, len, CTL_T_MANIFEST, &from) && u->rp && w_feed_changes(u->rp, from.val, c, sizeof(c) - 200, &m, to));
+    if (G.how == G_OTHER) to[7] ^= 1;
+    if (G.how == G_EMPTY) m = 0;
+    if (G.how == G_CUT) m -= 5;
+    if (G.how == G_TURNED) c[m - 3] ^= 0x10;     /* an id */
+    if (G.how == G_WRONG_ENTRY) c[0] = 70;       /* a label that is too long */
+    CHECK(ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, to, 48) == CTL_OK);
+    if (G.how != G_NO_ZONES) CHECK(ctl_tlv_put(t, sizeof(t), &n, CTL_T_ZONES, c, m) == CTL_OK);
+    ctl_rpc_finish(&u->r->rpc, k, now.mono, CTL_ST_OK, t, n);
+    return true;
+}
+static uint64_t change_costs(bool way, uint64_t *before) {      /* octets on the line for one zone of 2,000 that changes, and the root of the time before */
+    bsub_t *const x = simple(1, 2000, 100);
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    g_changes = way;
+    run(CTL_SEC);
+    *before = g_octets;
+    u_set(&U[0], 0, 9, 2, 100);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 3 * CTL_SEC));
+    const uint64_t o = g_octets - *before;
+    world_end();
+    return o;
+}
+static void changes(void) {
+    uint64_t at;
+    const uint64_t with = change_costs(true, &at), without = change_costs(false, &at);
+    printf("    one zone of 2,000: %llu octets both ways, %llu with a root\n", (unsigned long long)with, (unsigned long long)without);
+    CHECK(with < 8000 && without > 30000);
+    bsub_t *x = simple(1, 1000, 100);
+    g_changes = true;
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC) && x->roots == 1 && x->diffs == 0 && U[0].changes == 0);          /* (nothing was in force) */
+    uint64_t gets = U[0].gets;
+    unsigned v = 1, manys = (unsigned)U[0].manys;
+    for (unsigned i = 0; i < 60; i++) {          /* changed, new, gone, back again */
+        const unsigned z = i < 20 ? i : 1100 + (i - 20) / 2;
+        u_set(&U[0], 0, z, i < 20 || i % 2 == 0 ? ++v : 0, 80 + i);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 3 * CTL_SEC) && x->diffs == i + 1 && x->roots == i + 2);
+        run(20 * CTL_MSEC);
+    }
+    CHECK(U[0].roots == 1 && U[0].manys == manys && U[0].gets - gets <= 60 && x->broke == 0);      /* (a batch for each at most) */
+    /* a zone that has gone and is back before anybody has asked: not deleted here for a moment */
+    U[0].cut = true;
+    u_set(&U[0], 0, 500, 0, 0);
+    u_told(&U[0]);
+    run(CTL_SEC);
+    u_set(&U[0], 0, 500, 1, 100);
+    u_set(&U[0], 0, 501, ++v, 100);
+    u_told(&U[0]);
+    run(CTL_SEC);
+    const unsigned deleted = x->deleted;
+    U[0].cut = false;
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC) && x->deleted == deleted);
+    /* (the answer to REPL_HEAD can be about the one in the middle, and the changes lead to the next one then: that is a root) */
+    const uint64_t r0 = U[0].roots;
+    CHECK(r0 <= 2);
+    /* the server here does not take them: the root, at once, and that is no word against the upstream */
+    B.no_changes = 1;
+    u_set(&U[0], 0, 3, ++v, 90);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, CTL_SEC) && !B.no_changes && U[0].roots == r0 + 1 && x->link_state == 1);
+    /* more than an answer holds */
+    for (unsigned i = 0; i < 1000; i++) u_set(&U[0], 0, i, 9000, 50);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC) && U[0].roots == r0 + 2);
+    /* the upstream was started again, and knows nothing of before */
+    u_stop(&U[0]);
+    u_set(&U[0], 0, 4, ++v, 90);
+    u_start(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 80 * CTL_SEC) && U[0].roots == r0 + 3);
+    /* answers that are none, or lead somewhere else */
+    U[0].exec = g_exec;
+    for (int how = G_BUSY; how < G_KINDS; how++) {
+        const uint64_t roots = U[0].roots;
+        const unsigned wrong = B.changes_wrong;
+        G.how = how;
+        G.times = 1;
+        u_set(&U[0], 0, 5, ++v, 90);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, (how == G_NONE ? 17 : 2) * CTL_SEC) && !G.times && U[0].roots == roots + 1 && x->link_state == 1);
+        CHECK(B.changes_wrong - wrong == (how == G_CUT || how == G_TURNED || how == G_WRONG_ENTRY));
+    }
+    /* the session ends while they are asked for */
+    G.how = G_NONE;
+    G.times = 1;
+    u_set(&U[0], 0, 6, ++v, 90);
+    u_told(&U[0]);
+    UNTIL(!G.times, 5);
+    m_socket(&U[0], true);
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+    world_end();
+    /* two upstreams: the changes of one lead from the manifest that the other one gave */
+    x = simple(2, 100, 100);
+    g_changes = true;
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    for (int u = 0; u < 2; u++) u_set(&U[u], 0, 7, 2, 100), u_told(&U[u]);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    U[0].cut = true;
+    u_set(&U[1], 0, 8, 2, 100);
+    u_told(&U[1]);
+    CHECK(until_same(x, &U[1], 0, 70 * CTL_SEC) && x->link_up == 1 && x->diffs == 2 && U[1].roots == 0);
+    world_end();
+}
+
 /* === which upstream ===================================================================================================================================================== */
 
 /* the first one does not answer: the second one after 60 s; the first one again when it has a manifest, and not before */
@@ -1087,7 +1204,8 @@ static void sockets(void) {
     /* the address of this host has changed, in the middle of a transfer */
     for (unsigned i = 0; i < 20; i++) u_set(&U[0], 0, i, 2, 60000);
     u_told(&U[0]);
-    UNTIL(x->token && x->object == CTL_KCA_ZONE, 5);
+    for (int i = 0; i < 5000 && !(x->token && x->object == CTL_KCA_ZONE); i++) run(CTL_MSEC);
+    CHECK(x->token && x->object == CTL_KCA_ZONE);
     m_socket(&U[0], true);
     const uint64_t t0 = g_now.mono;
     CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && x->broke == 0);
@@ -2024,6 +2142,7 @@ static void long_life(void) {
 static void storm(uint64_t seed, uint64_t steps) {
     t_seed = seed;
     world(3);
+    g_changes = seed % 4 != 0;
     static const char *const NAME[] = { "a", "b", "c" };
     unsigned version = 1;
     uint64_t events[12] = { 0 };
@@ -2114,6 +2233,7 @@ static void memory(void) {
             u_start(&U[u]);
         }
         bsub_t *const x = b_take(0, "all", TWO);
+        g_changes = true;
         b_begin();
         t_no_memory = n;
         run(2 * CTL_SEC);
@@ -2149,7 +2269,7 @@ static void storms(void) { for (uint64_t i = 1; i <= 4; i++) storm(i, 300); }
 /* test_ctrl_sub [NAME ...]: these tests only; `storm FROM TO STEPS`: more of that one, the numbers begin its random sequence */
 int main(int argc, char **argv) {
 #define T(f) { #f, f }
-    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
+    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(changes), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(many_buckets), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
         T(beside_rotate), T(lacking), T(wrong_zones), T(unreadable), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");
