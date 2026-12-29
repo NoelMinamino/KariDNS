@@ -1,7 +1,7 @@
 #!/bin/sh
 # run_ctl_crypto_lint_test.sh - static rules and test vectors of the control channel (docs/kdctl1-spec.md 6.7, 18.2 and appendix A).
 #   1. tests/check_ctl_crypto_lint.pl passes on this tree and fails on a scratch tree for each forbidden thing, but not for a comment about it;
-#   2. tests/ctl_vectors_check.pl computes tests/vectors/kdctl1.txt again with its own HKDF, AES-GCM and P-384, and refuses a changed file.  Public
+#   2. tests/ctl_vectors_check.pl computes tests/vectors/kdctl1.txt and kdctl1_objects.txt again with its own HKDF, AES-GCM and P-384, and refuses a changed file.  Public
 #      keys, K_pq and signatures come from the openssl command: without ML-KEM / ML-DSA (before OpenSSL 3.5) that part is left out;
 #      KARIDNS_REQUIRE_MLDSA=1 makes this a failure.
 # Needs sh, perl and the openssl command.  Run from anywhere.

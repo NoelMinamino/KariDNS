@@ -218,6 +218,40 @@ static void transfers(void) {
     end();
 }
 
+/* The way out has no room: nothing is made, so nothing counts as lost, and it goes on when there is room again */
+static bool g_room;
+static unsigned g_asked;
+static bool cb_room(void *arg) { (void)arg; g_asked += !g_room; return g_room; }
+static void no_room(void) {
+    W_CB.may_send = cb_room;
+    g_room = true;
+    begin();
+    w_client_t *const a = w_peer(0, "web1", CTL_R_READ);
+    CHECK(w_handshake(a));
+    const ctl_session_t *s = NULL;
+    for (int i = 0; i < CTL_SESSIONS; i++) if (W.r->sess.s[i]) s = W.r->sess.s[i];
+    CHECK(s);
+    const ctl_bulk_desc_t d = desc(20, TYPE);
+    c_get(0, a, &d);
+    run(10 * CTL_MSEC);
+    CHECK(S[0].b.result == CTL_BULK_RUNNING);
+    for (int i = 0; i < 40 && S[0].b.result == CTL_BULK_RUNNING; i++) {
+        g_room = false;
+        g_asked = 0;
+        const uint64_t sent = s->conn.next_pn;
+        run(10 * CTL_MSEC);
+        CHECK(s->conn.next_pn == sent && g_asked);
+        g_room = true;
+        run(5 * CTL_MSEC);
+        CHECK(s->conn.next_pn > sent);
+    }
+    run(3 * CTL_SEC);
+    CHECK(S[0].b.result == CTL_BULK_COMPLETE && memcmp(S[0].data, T.last, 20 * CHUNK) == 0 && s->conn.cc.congestion_events == 0);
+    c_free_all();
+    end();
+    W_CB.may_send = NULL;
+}
+
 static void refusals(void) {
     begin();
     w_client_t *const a = w_peer(0, "web1", CTL_R_READ);
@@ -388,6 +422,7 @@ int main(void) {
     CHECK(ctl_crypto_new(&W.c) != CTL_ERR);
     RUN(registry);
     RUN(transfers);
+    RUN(no_room);
     RUN(refusals);
     RUN(session_ends);
     RUN(resume);

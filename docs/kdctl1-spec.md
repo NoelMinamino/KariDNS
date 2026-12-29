@@ -816,7 +816,8 @@ The upper limit exists to protect DNS on the same interface. A sender MUST have 
 - **Complete messages.** The size of an RPC message is known before it is sent. A sender MUST NOT start one unless the free RPC credit of session and stream covers all of it. Two half-sent requests can therefore not block each other. A receiver MUST offer at least the largest message it accepts: 64 KiB at the responder, 1 MiB at the initiator (5.6).
 - **Consumed** means: the bytes have left the receive memory. A request that waits for its turn keeps its bytes there until it has been passed on or answered; `deadline_ms` limits that time.
 - **New limits, RPC.** A receiver announces `consumed + window` for the session **after every consumed RPC message**, whatever its size, and for the stream as well when the message had the flag MORE. Waiting for half of the window would block for ever: after a request of 100 bytes the sender would have 65,436 bytes of credit, a following request of 64 KiB may not start (rule above), and nothing more would be consumed. The same holds for a small response before one of 1 MiB. With this rule the full window is free again as soon as all earlier messages have been consumed, so every permitted message can start. The frame travels with the ACK or the answer.
-- **New limits, bulk.** When half of the window is consumed, and after every control message of 13.2.
+- **New limits, bulk.** When a quarter of the window is consumed, and after every control message of 13.2. (After half of it the sender would have half a window on its way on average: 84 Mbit/s with 1 MiB and a round trip of 50 ms.)
+- **A bulk window grows** to twice its size, up to 1 MiB, when half of it was used up in less than two round trips: then the window is what limits the sender. It does not grow when the pool has no room for it.
 - MAX_* frames are retransmitted when lost. **A receiver answers a PING with its limits computed anew at that moment (`consumed + window`, for the session and for each open stream), not with a repetition of the last values it sent.** For bulk, `window` is the part for which memory is reserved. A blocked sender with nothing in flight sends a PING per PTO, so a lost limit cannot stall a session for ever.
 - **On a bulk stream, a MAX_STREAM_DATA with a higher limit than before is progress** for the 30 s limit of its sender (11.2). A repeated limit is not: it can be the answer to a PING, which says nothing about the user of the stream.
 
@@ -826,6 +827,8 @@ The upper limit exists to protect DNS on the same interface. A sender MUST have 
 |---|---|---|
 | Small answers, up to 4 KiB | 1 MiB = 256 pieces of 4 KiB | **16 pieces**, over all its sessions |
 | Larger answers and outgoing bulk data | 3 MiB | 1 MiB |
+
+An outgoing transfer begins with 128 KiB. A sender keeps what is not acknowledged, so this memory limits what is on the way as the window does. When all of it is on the way it gets twice as much, up to 768 KiB for the peer (100 Mbit/s at 50 ms need 610 KiB), but only while no more than 2 MiB of the 3 are taken: the rest is for answers and for transfers that begin. `bulk-rate-limit` is one for all, so many transfers together need no more than one.
 
 - The memory for an answer is reserved *before* the operation runs; without it the answer is BUSY and nothing is executed. The 16 pieces are for the 8 requests in progress of 12.4a and 8 more for BUSY and other short answers. If there is no piece even for BUSY, the request stays unconsumed in the receive memory until one is free, and the credit stops the peer.
 - A piece is free again when the answer has been acknowledged or its stream has been reset.
@@ -886,6 +889,11 @@ TLV: `tag (2) || length (4) || value`. If bit 15 of a tag is set, the receiver M
 | 0x8013 | NEW_LOCATOR | 16 bytes: newly assigned locator (`KEY_ROTATE` response; `HELLO` `NEXT_KEY` response) |
 | 0x8014 | SIG_OLD | 4,627 bytes: ML-DSA-87 signature by the old key (`KEY_ROTATE` request; `HELLO` `NEXT_KEY` response) |
 | 0x8015 | SIG_NEW | 4,627 bytes: ML-DSA-87 signature by the new key (`KEY_ROTATE` request; `HELLO` `NEXT_KEY` response) |
+| 0x8020 | FEED | the name of a feed, 1 to 63 characters (13.5) |
+| 0x8021 | MANIFEST | 48 bytes: the id of a manifest |
+| 0x8022 | WAIT | u32: milliseconds |
+| 0x8023 | ZONES | entries, one after the other; their form depends on the operation |
+| 0x8024 | BATCH | 48 bytes: the `object_id` of a batch |
 | 0x0010 | TEXT | UTF-8 message for people |
 | 0x0011 | DETAIL_CODE | text, a stable code (B4) |
 | 0x0020 | NAMED_U64 | name length (1), name, u64; repeatable |
@@ -922,7 +930,10 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0301 | KEY_ROTATE | any peer, own key | yes | new |
 | 0x0302 | KEY_NEXT_ACK | any peer | yes | new |
 | 0x0303 | ENROLL_CONFIRM | enrollment session, and nothing else there (9.2) | yes | new |
-| 0x0400-0x04ff | reserved for bulk operations | bulk-* | | |
+| 0x0401 | REPL_HEAD | bulk-get | no | new: has a feed changed? (13.5) |
+| 0x0402 | REPL_CHANGES | bulk-get | no | new: what has changed in it |
+| 0x0403 | REPL_PLAN | bulk-get | no | new: zones of it as one object |
+| 0x0400, 0x0404-0x04ff | reserved for bulk operations | bulk-* | | |
 
 **What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
 
@@ -934,7 +945,7 @@ A remote `reload` or `reconfig` reads the files on the server's disk. It carries
 
 ### 12.4 Rights
 
-Each peer has a bit set over: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`, and later `bulk-get`, `bulk-put`. The names follow `allow-commands` of `control-channel` where they exist.
+Each peer has a bit set over: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`, `bulk-get`, and later `bulk-put`. The names follow `allow-commands` of `control-channel` where they exist.
 
 Effective right = the peer's rights AND `permissions-ceiling` of `karidns.conf`. `karidns-ctrl` checks both. The **Backend checks the ceiling again** for every request on its own socket. A compromised `karidns-ctrl` is therefore still held to the ceiling, and never reaches a local-only command.
 
@@ -1050,9 +1061,37 @@ After a lost session, a rekey or a restart:
 
 The BULK_HEADER of a resumed transfer MUST have the same object_hash, chunk_root, chunk_size and total_len; else the receiver discards what it has and the transfer starts at chunk 0. Chunk hashes of the kept part are kept as well, or computed again from the stored data, because chunk_root covers all of them. **Reading a large kept part back can take longer than the 30 s of 11.2.** Every chunk that the receiver has read back is progress on its own side. For the sender, the receiver raises the limit of the stream by one byte with MAX_STREAM_DATA about every 10 s while this work lasts (11.5); the limit of the session, which the memory stands for, stays as it is. Before a planned rekey the sender ends at a chunk boundary with BULK_END (PARTIAL).
 
-### 13.5 Reserved for later object types
+### 13.5 Feeds, and what is reserved
 
-Reserved now so that they need no wire change: operations 0x0400-0x04ff, object types 0x0001-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
+A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer asks for them with REPL_HEAD, REPL_CHANGES and REPL_PLAN, and fetches the objects with BULK_GET; it needs the right `bulk-get` for both. `karidns-ctrl` answers these operations itself. A feed that does not exist and one that the peer may not have get the same answer, NOT_FOUND, and so does every request to a server that has no feed. Every request has FEED; the other TLVs are:
+
+| Operation | Request | Answer |
+|---|---|---|
+| REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. It comes at once when it is another one than in the request, else after WAIT |
+| REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, or this manifest is older than the time of the peer in the feed, and the peer compares root and buckets |
+| REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them nothing of the plan is there any more |
+
+- **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
+- **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
+- **A zone that no batch can hold** (512 MiB as it is packed) is unavailable in the manifests from then on, until it has another version. A plan that finds no room in the spool is answered with BUSY.
+- **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows. What the peer says that it wants or has therefore decides nothing yet: two plans with the same names are one.
+- **Only a manifest says that a zone has gone.** A zone that a plan leaves out, or that is broken in a batch, could not be read, did not fit or has gone: the peer keeps what it has and compares with the manifest.
+- **Who can fetch a batch:** a peer that was in the feed when it was made, or whose own plan was answered with it, as long as every zone in it is in this feed. Everybody else gets NOT_FOUND, also with the right id.
+- **While the next manifest is made** a bucket gets BUSY, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
+- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
+
+| Object type | Name | `object_id` | Content |
+|---|---|---|---|
+| 0x0001 | ROOT | the id of the manifest | the root of KRM1 |
+| 0x0002 | BUCKET | the id of the bucket | a bucket of KRM1 |
+| 0x0003 | BATCH | SHA-384 of the content | zones, one after the other |
+
+- **Object:** `"KRO1" || type (2) || codec (1) || reserved (1) || content`. Codec 0: the content as it is, 1: as one zlib stream (RFC 1950). A batch has always codec 1. The chunks of a batch have 64 KiB, so a peer that takes only smaller ones gets TOO_LARGE.
+- **A zone in a batch:** `name || kind (1) || reserved (3)`, then pieces `length (4) || octets`, then `0 (4) || state (1) || reserved (3) || size (8) || content id (48)`. Kind 0 is a KRS1 stream, and no other one is defined. With state 1 the zone could not be read to its end: size and id are zeros, and the peer throws the pieces away.
+- **The peer believes nothing:** it computes the id of every root, bucket, batch and zone.
+- An object can be fetched by the peers of the feeds that it belongs to. A peer that is taken out of a feed gets nothing more of it, also not the rest of a transfer.
+
+Reserved now so that they need no wire change: operations 0x0400 and 0x0404-0x04ff, object types 0x0004-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
 
 ## 14. Architecture
 
@@ -1060,7 +1099,7 @@ Reserved now so that they need no wire change: operations 0x0400-0x04ff, object 
 
 ```
 manager (root) -- creates UDP sockets, admin socket, pipes; starts and restarts
-  |-- Backend (capability mode)      <== KCW1: two pipes, one for each direction ==>  karidns-ctrl serve
+  |-- Backend (capability mode)      <== KCW1, KCR1: two pipes each, one for each direction ==>  karidns-ctrl serve
   |-- routers, broker, dbloader ...
   |-- karidns-ctrl serve   user karidns-ctrl      capability mode; keys, parsing, sessions
   |        || a pipe for the records, a second one for the answers to FLUSH
@@ -1094,7 +1133,7 @@ Both are children of the manager, each with its own binary, its own `fork` + `ex
 ```
 
 - FLUSH: the helper writes one byte to the flush pipe when every earlier record has been sent or dropped (used by 10.3). There is one FLUSH at a time; any other byte on the flush pipe ends the pair.
-- A datagram for which the pipe has no room is dropped; loss recovery handles it. A write can also take a part of a record, because a record is longer than `PIPE_BUF`. The writer then finishes this record before anything else, and drops new datagrams until it is out.
+- While the pipe has no room, no datagram of a session is made: one that is made and then dropped would count as lost on the way, and halve the window. The writer goes on when the pipe can be written. A datagram that is made all the same, an answer to a handshake, is dropped then, and the other side asks again. A write can also take a part of a record, because a record is longer than `PIPE_BUF`. The writer then finishes this record before anything else, and drops new datagrams until it is out.
 - A header that is not valid ends the helper: there is no place at which the stream could be picked up again.
 - A send that gives EAGAIN is dropped as well.
 
@@ -1138,8 +1177,11 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | admin listen socket | CAP_ACCEPT, CAP_EVENT, and what an accepted socket takes over from it: CAP_READ, CAP_WRITE, CAP_GETSOCKOPT (`getpeereid`); accepted: CAP_READ, CAP_WRITE, CAP_EVENT, CAP_GETSOCKOPT |
 | KCW1, requests (write end) | CAP_WRITE, CAP_EVENT |
 | KCW1, answers (read end) | CAP_READ, CAP_EVENT |
+| KCR1, zones of the feeds (read end) | CAP_READ, CAP_EVENT |
+| KCR1, requests for them (write end) | CAP_WRITE, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
+| directory `spool` below it, for the batches of 13.5 and the buckets of large feeds: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
 | stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
 
@@ -1151,7 +1193,7 @@ A process that is trusted less writes to the one that is trusted more on a pipe,
 
 - As for `karidns-dbloader`: the pair is restarted alone, delay 1, 2, 4 ... 60 s, reset after 10 minutes of uptime, no hard stop.
 - **The manager keeps the UDP descriptors open the whole time** (the one exception is a socket that has to be replaced, 14.2). While the daemon is down, datagrams wait in or overflow the socket buffer, and no ICMP port unreachable is sent. A scan does not see the restart.
-- New KCW1 pipes are made for each start. The Backend's **two** ends go to it in one message with `SCM_RIGHTS`, over a control pair that exists since before the forks and is one-way (manager to Backend). The manager limits them before it sends them, and the Backend checks their rights before the first use.
+- New KCW1 and KCR1 pipes are made for each start. The Backend's **four** ends go to it in one message with `SCM_RIGHTS`, over a control pair that exists since before the forks and is one-way (manager to Backend). The manager limits them before it sends them, and the Backend checks their rights before the first use.
 - **`restart-on-crash`.** When the whole server is started again after a crash, every descriptor is closed for the time of the delay (1 to 16 s). During it the port is closed and the kernel answers with ICMP. This is the same as for a server that is not running (L1).
 - Datagrams that waited in the buffer are judged as usual; old ones fail S4.
 
@@ -1271,6 +1313,33 @@ options {
 - `bulk-rate-limit` is never cut silently: the helper's ceilings are computed from it (14.2), and `karidns-ctrl` logs all of them at start and after a reload.
 - Peers are not in `karidns.conf`. A remote `reload` can therefore never change who has access, and neither can the Backend.
 - `permissions-ceiling` with `reload` or `reconfig` gives a `karicheck` note.
+
+### 14.10 The zones of the feeds (KCR1)
+
+Two more pipes between the Backend and `karidns-ctrl`, made and handed over with those of KCW1 (14.4), so that a zone of any size holds up neither the control thread nor a request: at the Backend's end they belong to a thread of their own. Frame: `"KCR1" || type (1) || reserved (3) || length of the body (4)`, then the body. The feeds are numbered from 0; names of zones are in wire form and lower case.
+
+| Type | Direction | Body |
+|---|---|---|
+| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
+| 2 FEED | Backend to `karidns-ctrl` | number (2), number of peers (2), definition (8), name (64), the names of the peers (64 each, at most 64) |
+| 3 FEEDS | Backend | how many feeds there are (2, at most 16), reserved (2). The list is whole now, and a feed that is not in it is gone |
+| 4 ZONE | Backend | feed (2), state (1): 0 there, 1 unavailable; reserved (1), serial (4), size (8), content id (48), name. With state 1 only the name |
+| 5 GONE | Backend | feed (2), reserved (2), name |
+| 6 COMPLETE | Backend | feed (2), reserved (2). **What was said of this feed until here is a whole set**: only now can it be given to peers |
+| 7 BEGIN | Backend | token (8) |
+| 8 DATA | Backend | token (8), 1 to 65,536 octets of a KRS1 stream |
+| 9 END | Backend | token (8), status (1): 0 whole, 1 the zone is not there, 2 it could not be read or written, which says nothing about the feed; reserved (3), size (8), content id (48) |
+| 10 WANT | `karidns-ctrl` to Backend | token (8), feed (2), reserved (6), the content id wanted (48), the one that the peer has, or 0 (48), name |
+| 11 CANCEL | `karidns-ctrl` | token (8) |
+
+- **Another definition is another feed.** The definition stands for what decides which zones a feed has: the view, its `zones`, and the database of the view. When a list has another one under the same number and name, `karidns-ctrl` throws away the manifest, the changes, the batches and every transfer of the feed before it serves anybody from the new list, and has no manifest for it until the next COMPLETE. So when a view gets another database, every peer, also one that had the feed before, is answered without a MANIFEST until the new one has been read, and keeps the zones that it has.
+- **A new peer waits for the next COMPLETE** also of a feed that stays the same, and is answered without a MANIFEST until then: the manifest in force can have zones that left with the same reload. The Backend therefore says COMPLETE again when only the peers have changed. A peer that was there before goes on with the manifest that there is.
+- **One stream at a time.** Every WANT gets one END, with a BEGIN and DATA before it when the zone is there; only then comes the next WANT. A CANCEL makes that END come soon; one for a stream that has ended is no error. ZONE, GONE and COMPLETE can stand between two DATA frames.
+- **The Backend decides what is in a feed**, again for every WANT. When the zone has changed since the id was named, the stream is the one of now, and END says which it is.
+- **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.
+- **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next.
+- **The Backend holds a version of a zone while it writes it**, so `karidns-ctrl` has 30 s for a frame, and 30 s and one more for every MiB for a zone, not counting the time in which the Backend itself rests. After that the connection ends, and both processes start again with the usual delays (14.4).
+- **The rights of the four ends are exact.** The Backend refuses a message with an end that is missing, has another right or one too many, and one that it has had before; the connection that stands goes on.
 
 ## 15. Logs and counters
 
@@ -1440,6 +1509,8 @@ In group H counters must prove that the attacked path was active.
 ### 18.3 Test vectors
 
 `tests/vectors/kdctl1.txt`: all seeds, both ephemeral keys, the encapsulation randomness, th1 to th4, PRK, every derived key, all datagrams, for HS, EN and a rotation. Signatures in the vectors are deterministic (FIPS 204 §3.4), so that they can be reproduced; the implementation under test verifies them.
+
+`tests/vectors/kdctl1_objects.txt`: a batch of two zones, one of which broke off, and a bucket (13.5), each with its content, id and object.
 
 The C code produces the values, and a **second implementation in Perl** (hash, HMAC, HKDF and transcript written from this text; `openssl` command line for ML-KEM, ML-DSA and GCM where it can do so) must arrive at the same ones. Public ACVP vectors cover the primitives.
 

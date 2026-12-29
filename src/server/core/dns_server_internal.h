@@ -1468,6 +1468,16 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
+/* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
+ * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
+ * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
+void zone_published_hook(void (*f)(const char *view, const char *zone));
+/* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
+void zone_published_say(const char *view, const char *zone);
+/* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */
+typedef struct { bool asked; int there; uint64_t key; } zone_seen_t;
+zone_seen_t zone_seen(const char *view, const char *zone);
+void zone_published_new(const char *view, const char *zone, const zone_seen_t *before);
 uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
 void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
 #ifdef KARIDNS_UNIT_TEST
@@ -1763,6 +1773,18 @@ typedef struct { size_t view, bucket, skip; uint64_t unlink_gen, grow_gen; bool 
  * Returns true when the end was reached. */
 typedef bool (*dbreg_walk_cb)(void *ud, const char *view, const dbreg_zone_t *z);
 bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud);
+/* 0.8 B3 (the feeds): what an element says of a primary zone of the database.  1: it is there, with data that answers (in memory, or read when a query asks); 0: its name is known and no more;
+ * -1: nothing here (another kind of zone, or its record in the store says it).  *key: 1: another value for another version, of the data or the settings; 0: DBREG_FEED_NEVER when nothing has to be
+ * waited for (rejected, hidden by a zone of karidns.conf or a catalog member), else 0.  The registry lock is held (dbreg_walk()) */
+#define DBREG_FEED_NEVER 2u
+int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key);
+/* the same for one zone.  sh: a reference of its settings (NULL: none) */
+int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh);
+static inline uint64_t dbreg_feed_key(const uint8_t digest[32]) {
+  uint64_t k;
+  memcpy(&k, digest, sizeof(k));      /* (of a hash) */
+  return k | 1;                       /* (0: no version) */
+}
 /* The zones of the registry with this name, one at most in a view (view NULL: in every view), without a walk: cb under the lock, false ends it. */
 void dbreg_each_named(const char *view, const char *name, dbreg_walk_cb cb, void *ud);
 /* The zones of the store that are in memory with this name (view NULL: in every view), as a walk with attach_next() would find them and in its order, without one.  For a read section; *out is
@@ -1845,6 +1867,7 @@ extern _Atomic int dbreg_test_rec_told_nomem;                      /* TEST ONLY:
 int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial);      /* TEST ONLY: 0: what is kept of the zone (0: nothing, 1: *serial, 2: something was announced), 1: *serial was, 2: the row goes */
 extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY: so many of the next commits of a zone that is new in memory have no memory after the store took the version */
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
+extern _Atomic int dbreg_test_add_nomem;                           /* TEST ONLY: so many of the next zones that are new in the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
 extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() and dbreg_commit_store_only() in which a query may attach the zone (0: before the look, 2: between the look and the write, 1: after the write) */

@@ -65,7 +65,7 @@ my @allow = (
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'listen', 1, 'manager', 'as bindat()'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'socket', 2, 'manager', 'as bindat() and connectat()'],
     ['src/server/core/dns_ctrl_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s word to the manager that it has a new configuration (dns_ctrl_link.h)'],
-    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 5, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; two of them between karidns-ctrl and the Backend'],
+    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 7, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; four of them between karidns-ctrl and the Backend'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'bind', 1, 'manager', 'the UDP sockets of the remote control channel; every other process closes them right after its fork'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'socket', 1, 'manager', 'as bind()'],
     ['src/server/core/dns_crash_record.c', 'crash_record_init', 'mmap', 1, 'start', 'the crash records that all processes share, no file'],
@@ -221,7 +221,7 @@ my @allow = (
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
-my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_peer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c);
+my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_peer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c src/server/xfr/dns_repl_pub.c src/server/dbsync/dns_db_repl.c);
 my @manager_only = qw(src/server/core/dns_ctrl_sup.h src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);

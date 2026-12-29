@@ -73,6 +73,7 @@
 #include "dns_tsig_acl.h"
 #include "dns_priv_sandbox.h"
 #include "dns_notify.h"
+#include "dns_repl_pub.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
@@ -552,7 +553,10 @@ config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db, bool 
   const bool was_pending = g_reload_pending;
   /* a reload while one is postponed is merged into it (full, the database request): only the short try, so that n commands do not stack n waits
    * on the control thread; the answer is "postponed" again unless the readers have left */
+  repl_pub_reload(true);
   config_reload_result_t r = perform_config_reload_wait(!full, retry || was_pending ? RELOAD_RETRY_TRY_MS : reload_previous_readers_wait_ms());
+  repl_pub_reload(false);
+  repl_pub_config();
   if (r.status == CONFIG_RELOAD_READ_ERROR || r.status == CONFIG_RELOAD_PARSE_ERROR || r.status == CONFIG_RELOAD_REJECTED ||
       r.status == CONFIG_RELOAD_ZONE_ERRORS)
     atomic_fetch_add_explicit(&g_reload_failures_total, 1, memory_order_relaxed);
@@ -1441,6 +1445,7 @@ void *control_thread_func(void *arg) {
 
   /* 0.8 B1: the pipes to every karidns-ctrl that is started (dns_ctrl_wire.c), and later the pipes themselves */
   ctrl_wire_init(&g_ctrl_wire, g_ctrl_link_fd, remote_ceiling(atomic_load_explicit(&g_config_db.active, memory_order_acquire)), ctrl_remote_exec, NULL);
+  g_ctrl_wire.feed = repl_pub_feed;
   ctrl_wire_kqueue(&g_ctrl_wire, kq);
 
   /* O-18: main() の起動処理 (権限降格・Capsicum 突入) が終わるまで、制御コマンド・SIGHUP・

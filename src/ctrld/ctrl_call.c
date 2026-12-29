@@ -99,7 +99,7 @@ static bool request_get(run_t *u, int line, const cj_doc_t *d, req_t *q) {
     memcpy(q->id, id->str, id->len);
     for (int i = 0; i < u->n; i++) if (strcmp(u->r[i].id, q->id) == 0) return complain(line, "this \"id\" was used on an earlier line", NULL);
     q->op = ctl_op_by_name(op->str);
-    if (!q->op || q->op->op == CTL_OP_KEY_ROTATE || q->op->op == CTL_OP_KEY_NEXT_ACK || q->op->op == CTL_OP_ENROLL_CONFIRM) return complain(line, "an operation that `call` does not have", NULL);
+    if (!q->op || q->op->op == CTL_OP_KEY_ROTATE || q->op->op == CTL_OP_KEY_NEXT_ACK || q->op->op == CTL_OP_ENROLL_CONFIRM || q->op->flags & CTL_OPF_FEED) return complain(line, "an operation that `call` does not have", NULL);
     const unsigned group = group_of(q->op->op);
     const bool changes = q->op->flags & CTL_OPF_CHANGES;
     uint32_t options = 0;

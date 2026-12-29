@@ -551,6 +551,16 @@ src/ctl/ctl_kcw.h
 docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
 tests/test_ctl_kcw.c
+src/ctl/ctl_kcr.c
+src/ctl/ctl_kcr.h
+tests/test_ctl_kcr.c
+src/server/xfr/dns_repl_pub.c
+src/server/xfr/dns_repl_pub.h
+src/server/dbsync/dns_db_repl.c
+src/server/dbsync/dns_db_repl.h
+tests/test_repl_pub.c
+tests/test_ctrl_repl.c
+tests/test_ctrl_feed.c
 tests/test_ctrl_kcw.c
 tests/test_ctrl_bulk.c
 tests/test_ctrl_state.c
@@ -565,6 +575,8 @@ tests/fuzz/fuzz_ctrl_json.c
 tests/fuzz/fuzz_ctrl_admin.c
 tests/fuzz/fuzz_ctrl_kcw_backend.c
 tests/fuzz/fuzz_ctrl_kcw_daemon.c
+tests/fuzz/fuzz_ctrl_kcr_backend.c
+tests/fuzz/fuzz_ctrl_kcr_daemon.c
 src/lib/dns_ctrl_admin.h
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_sup.h

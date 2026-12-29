@@ -259,17 +259,19 @@ static void input(ctrl_wire_t *w) {
 
 /* ---- the pipes from the manager ---- */
 
-/* They are what the manager meant to send, in this order, and get no more rights than that */
+/* They are what the manager meant to send, in this order: with these rights and no others.  (They are limited here all the same: this costs nothing, and does not depend on the comparison) */
 static bool fds_ok(const int fd[CTRL_LINK_FDS]) {
   cap_rights_t want[CTRL_LINK_FDS], have;
   cap_rights_init(&want[CTRL_LINK_IN], CAP_READ, CAP_EVENT);
   cap_rights_init(&want[CTRL_LINK_OUT], CAP_WRITE, CAP_EVENT);
+  want[CTRL_LINK_FEED_IN] = want[CTRL_LINK_IN];
+  want[CTRL_LINK_FEED_OUT] = want[CTRL_LINK_OUT];
   for (int i = 0; i < CTRL_LINK_FDS; i++) {
     if (cap_rights_get(fd[i], &have) != 0) {
       if (errno == ENOSYS) continue;       /* (a kernel without Capsicum) */
       return false;
     }
-    if (!cap_rights_contains(&have, &want[i]) || cap_rights_limit(fd[i], &want[i]) != 0) return false;
+    if (!cap_rights_contains(&have, &want[i]) || !cap_rights_contains(&want[i], &have) || cap_rights_limit(fd[i], &want[i]) != 0) return false;
   }
   return true;
 }
@@ -290,15 +292,22 @@ static bool take_over(ctrl_wire_t *w) {
   }
   if (!w->ib) w->ib = malloc(CTRL_WIRE_IN);
   if (!w->ob) w->ob = malloc(CTRL_WIRE_OUT);
-  const bool whole = m.magic == CTRL_LINK_MAGIC && n == CTRL_LINK_FDS;
-  if (!whole || !fds_ok(fd) || !w->ib || !w->ob) {
+  const bool whole = m.magic == CTRL_LINK_MAGIC && n == CTRL_LINK_FDS, again = whole && (int32_t)(m.start - w->start) <= 0;
+  if (!whole || again || !fds_ok(fd) || !w->ib || !w->ob) {
     for (int i = 0; i < n; i++) close(fd[i]);      /* (karidns-ctrl sees the end of its pipes, and ends) */
-    lost(!whole ? "the message of the manager is not known" : !w->ib || !w->ob ? "no memory" : "the pipes do not have the rights they need");
+    lost(!whole ? "the message of the manager is not known" : again ? "the message of the manager came twice" : !w->ib || !w->ob ? "no memory" : "the pipes do not have the rights they need");
     return true;
   }
   ctrl_wire_close(w);
+  w->start = m.start;
   w->in = fd[CTRL_LINK_IN];
   w->out = fd[CTRL_LINK_OUT];
+  if (w->feed) {
+    w->feed(fd[CTRL_LINK_FEED_IN], fd[CTRL_LINK_FEED_OUT]);
+  } else {
+    close(fd[CTRL_LINK_FEED_IN]);
+    close(fd[CTRL_LINK_FEED_OUT]);
+  }
   if (++w->link == 0) w->link = 1;
   reading(w, true);
   queued(w, ctl_kcw_put_hello(tail(w, CTL_KCW_HELLO_LEN), w->ceiling));

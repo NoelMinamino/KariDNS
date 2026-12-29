@@ -762,8 +762,20 @@ static void server_stmts_free(server_stmt_t *s) {
   }
 }
 
+static void feeds_free(publish_feed_t *f) {
+  while (f) {
+    publish_feed_t *const next = f->next;
+    catz_names_free(f->peers, f->npeers);
+    catz_names_free(f->zones, f->nzones);
+    free(f->name);
+    free(f);
+    f = next;
+  }
+}
+
 static void free_partial_view(view_config_t *view) {
   if (!view) return;
+  feeds_free(view->feeds);
   zone_cfg_index_free(&view->zone_index);
   free_view_db_fields(view);
   catz_names_free(view->catz_names, view->catz_count);
@@ -1392,6 +1404,8 @@ void free_server_config_fields(server_config_t *cfg) {
   free(cfg->tls_proxy_path);
   cfg->tls_proxy_path = NULL;
   remote_control_free(&cfg->remote);
+  feeds_free(cfg->top_feeds);
+  cfg->top_feeds = NULL;
   aml_unref(cfg->blackhole);
   cfg->blackhole = NULL;
 
@@ -1434,6 +1448,7 @@ void free_server_config_fields(server_config_t *cfg) {
   view_config_t *v = cfg->views;
   while (v) {
     view_config_t *next_v = v->next;
+    feeds_free(v->feeds);
     zone_cfg_index_free(&v->zone_index);
     free_view_db_fields(v);
     catz_names_free(v->catz_names, v->catz_count);
@@ -6233,6 +6248,7 @@ static int skip_rest_of_zone_block(token_ctx_t *ctx) {
 }
 
 static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t **zone_out);
+static bool zone_name_absolute(const char *name, char norm[DNS_NAME_TEXT_SIZE]);
 static int parse_notify_mode(token_ctx_t *ctx, const char *what, uint8_t *out);
 static int masters_build_parsed(zone_ext_t *x);
 
@@ -6268,12 +6284,7 @@ static int parse_zone_block(token_ctx_t *ctx, zone_config_t **zone_out) {
   /* ゾーン名はゾーンデータ・クエリ名と同じ正規形 (dns_wire.h) の絶対名にする (R-29)。
    * 正規形が 255 文字を超える名前はゾーン名として扱わない (ゾーンのエントリは 256 バイト)。 */
   char norm[DNS_NAME_TEXT_SIZE];
-  size_t nl = dns_name_normalize(zone->domain, norm, sizeof(norm) - 1);
-  if (nl != (size_t)-1 && (nl == 0 || dns_name_len_no_root(norm, nl) == nl)) {
-    norm[nl++] = '.'; // 相対名 (末尾ドットなし) を絶対名に。"" はルート
-    norm[nl] = '\0';
-  }
-  if (nl == (size_t)-1 || nl > 255) {
+  if (!zone_name_absolute(zone->domain, norm)) {
     syslog(LOG_ERR, "[Config] invalid zone name '%s' (bad escape, empty label, or name too long)", zone->domain);
     cfg_diag(ctx, DIAG_ERROR, DC_CONF_ZONE_NAME, "invalid zone name '%s' (bad escape, empty label, or name too long)\n", zone->domain);
     free_zone_config(zone);
@@ -7802,7 +7813,7 @@ static int remote_allow(token_ctx_t *ctx, remote_control_config_t *r) {
 }
 
 static int remote_ceiling(token_ctx_t *ctx, remote_control_config_t *r) {
-  static const char *const NAME[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback" };      /* the order of CTRL_CEIL_* */
+  static const char *const NAME[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback", "bulk-get" };      /* the order of CTRL_CEIL_* */
   char db[96];
   if (r->ceiling_set) {
     conf_error(ctx, k_remote, "'permissions-ceiling' is given twice");
@@ -7820,7 +7831,7 @@ static int remote_ceiling(token_ctx_t *ctx, remote_control_config_t *r) {
     uint32_t bit = 0;
     for (size_t i = 0; tok.type == TOKEN_STRING && tok.value && i < sizeof(NAME) / sizeof(NAME[0]); i++)
       if (strcmp(tok.value, NAME[i]) == 0) bit = 1u << i;
-    if (!bit) conf_error(ctx, k_remote, "permissions-ceiling: expected read, reload, reload-zone, reconfig, notify, retransfer or rollback but found %s", tok_desc(&tok, db, sizeof(db)));
+    if (!bit) conf_error(ctx, k_remote, "permissions-ceiling: expected read, reload, reload-zone, reconfig, notify, retransfer, rollback or bulk-get but found %s", tok_desc(&tok, db, sizeof(db)));
     free_token(&tok);
     if (!bit || cfg_expect_semi(ctx, k_remote, "a right") != 0) return -1;
     r->ceiling |= bit;
@@ -7918,6 +7929,149 @@ static int remote_listen_check(token_ctx_t *ctx, const server_config_t *cfg) {
       if (a->family != d->family || a->port != d->port || !(d->wildcard || memcmp(a->addr, d->addr, a->family == AF_INET ? 4 : 16) == 0)) continue;
       aml_report(ctx, cfg->remote.loc, k_remote, "listen-on: %s port %d is used for DNS (listen-on %s)", a->text, (int)a->port, d->text);
       return -1;
+    }
+  return 0;
+}
+
+/* ---- publish-feed "name" { peers { "peer"; ... }; zones { "zone"; ... }; };  (0.8 B3) ---- */
+
+/* The form in which zone names are compared and looked up (dns_wire.h), absolute: true, or it is no name of a zone */
+static bool zone_name_absolute(const char *name, char norm[DNS_NAME_TEXT_SIZE]) {
+  size_t n = dns_name_normalize(name, norm, DNS_NAME_TEXT_SIZE - 1);
+  if (n != (size_t)-1 && (n == 0 || dns_name_len_no_root(norm, n) == n)) {
+    norm[n++] = '.'; // 相対名 (末尾ドットなし) を絶対名に。"" はルート
+    norm[n] = '\0';
+  }
+  return n != (size_t)-1 && n <= 255;
+}
+
+/* A name of a feed or of a peer: what karidns-ctrl takes as one (ctl_name_ok()) */
+static bool feed_name_ok(const char *s) {
+  const size_t n = strlen(s);
+  return n >= 1 && n <= 63 && strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") == n;
+}
+
+static int feed_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* { "name"; ... };  behind the word `key`, which has been read */
+static int feed_names(token_ctx_t *ctx, const char *what, const char *key, char ***names, int *count) {
+  const bool peers = strcmp(key, "peers") == 0;
+  char db[96];
+  int cap = 0;
+  if (*names) {
+    conf_error(ctx, what, "'%s' is given twice", key);
+    return -1;
+  }
+  if (read_block_open(ctx, what) != 0) return -1;
+  for (;;) {
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      break;
+    }
+    char norm[DNS_NAME_TEXT_SIZE];
+    const char *const t = tok.type == TOKEN_STRING ? tok.value : NULL;
+    const bool good = t && (peers ? feed_name_ok(t) : zone_name_absolute(t, norm));
+    if (!good) conf_error(ctx, what, "%s: expected the name of a %s but found %s", key, peers ? "peer (1 to 63 characters of A-Z a-z 0-9 . _ -)" : "zone", tok_desc(&tok, db, sizeof(db)));
+    if (good && *count == cap) {
+      char **const more = realloc(*names, (size_t)(cap = cap ? cap * 2 : 8) * sizeof(char *));
+      if (more) *names = more;
+      else ctx->error_occurred = true;
+    }
+    char *const s = good && !ctx->error_occurred ? strdup(peers ? t : norm) : NULL;
+    free_token(&tok);
+    if (!s) {
+      ctx->error_occurred = true;
+      return -1;
+    }
+    if (!peers) for (char *p = s; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p | 0x20);
+    (*names)[(*count)++] = s;
+    if (cfg_expect_semi(ctx, what, "a name") != 0) return -1;
+  }
+  if (*count == 0) {
+    conf_error(ctx, what, "'%s' is empty", key);
+    return -1;
+  }
+  qsort(*names, (size_t)*count, sizeof(char *), feed_name_cmp);
+  for (int i = 1; i < *count; i++)
+    if (strcmp((*names)[i - 1], (*names)[i]) == 0) {
+      conf_error(ctx, what, "%s: '%.255s' is written twice", key, (*names)[i]);
+      return -1;
+    }
+  if (peers && *count > KARIDNS_FEED_PEERS_MAX) {
+    conf_error(ctx, what, "peers: more than %d", KARIDNS_FEED_PEERS_MAX);
+    return -1;
+  }
+  return cfg_expect_semi(ctx, what, "'}'");
+}
+
+/* The keyword has been read.  The feed is in the list from the start, so its owner frees it after an error too */
+static int parse_publish_feed(token_ctx_t *ctx, publish_feed_t **list) {
+  char db[96], what[96] = "publish-feed";
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type != TOKEN_STRING || !tok.value || !feed_name_ok(tok.value)) {
+    conf_error(ctx, what, "expected a name (1 to 63 characters of A-Z a-z 0-9 . _ -) but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  }
+  publish_feed_t *const f = safe_calloc_or_die(1, sizeof(*f));
+  if (!f) {
+    free_token(&tok);
+    ctx->error_occurred = true;
+    return -1;
+  }
+  while (*list) list = &(*list)->next;
+  *list = f;
+  f->name = tok.value;
+  tok.value = NULL;
+  free_token(&tok);
+  ctx_location(ctx, f->loc, sizeof(f->loc));
+  snprintf(what, sizeof(what), "publish-feed '%s'", f->name);
+  if (read_block_open(ctx, what) != 0) return -1;
+  for (;;) {
+    tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      break;
+    }
+    const char *const key = tok.type == TOKEN_STRING ? tok.value : NULL;
+    int rc = -1;
+    if (key && strcmp(key, "peers") == 0) rc = feed_names(ctx, what, key, &f->peers, &f->npeers);
+    else if (key && strcmp(key, "zones") == 0) rc = feed_names(ctx, what, key, &f->zones, &f->nzones);
+    else conf_error(ctx, what, "expected peers, zones or '}' but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    if (rc != 0) return -1;
+  }
+  if (!f->peers) {
+    conf_error(ctx, what, "'peers' has to be written");
+    return -1;
+  }
+  return cfg_expect_semi(ctx, what, "'}'");
+}
+
+/* When everything has been read: the feeds against the zones of their views */
+static int feeds_check(token_ctx_t *ctx, const server_config_t *cfg) {
+  int count = 0;
+  for (const view_config_t *v = cfg->views; v; v = v->next)
+    for (const publish_feed_t *f = v->feeds; f; f = f->next) {
+      char what[96];
+      snprintf(what, sizeof(what), "publish-feed '%s'", f->name);
+      const char *wrong = !cfg->remote.present ? "it needs a remote-control block in options { }: there is no way for its peers without one" : ++count > KARIDNS_FEEDS_MAX ? "more than 16 feeds" : NULL;
+      for (const view_config_t *o = cfg->views; o && o != v->next && !wrong; o = o->next)
+        for (const publish_feed_t *e = o->feeds; e && e != f && !wrong; e = e->next)
+          if (strcmp(e->name, f->name) == 0) wrong = "another feed has this name (the names of all views are one set)";
+      if (wrong) {
+        aml_report(ctx, f->loc, what, "%s", wrong);
+        return -1;
+      }
+      for (int i = 0; i < f->nzones; i++) {
+        const zone_config_t *const z = view_find_zone_config(v, f->zones[i]);
+        /* a zone that the view does not have can be one of the database, which nobody has asked yet */
+        const bool unknown = !z && !view_find_in_view(v, f->zones[i]);
+        if (z ? z->type && strcmp(z->type, "master") == 0 : unknown && cfg->database.enabled && !v->database_none) continue;
+        aml_report(ctx, f->loc, what, unknown ? "zones: there is no zone '%.255s' here" : "zones: '%.255s' is not a primary zone of this view", f->zones[i]);
+        return -1;
+      }
     }
   return 0;
 }
@@ -10636,6 +10790,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           char cwhat[KARIDNS_VIEW_NAME_MAX + 16];
           snprintf(cwhat, sizeof(cwhat), "view '%s'", view->name);
           if (parse_catalog_zones(ctx, cwhat, &view->catz_names, &view->catz_count) != 0) { free_partial_view(view); return -1; }
+        } else if (strcmp(tok.value, "publish-feed") == 0) {
+          free_token(&tok);
+          if (parse_publish_feed(ctx, &view->feeds) != 0) { free_partial_view(view); return -1; }
         } else if (strcmp(tok.value, "max-udp-size") == 0 || strcmp(tok.value, "require-server-cookie") == 0 || strcmp(tok.value, "nocookie-udp-size") == 0) {
           /* batch 7: replaces options' for the clients of this view */
           bool is_udp = tok.value[0] == 'm';
@@ -10989,6 +11146,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
       conf_warn_loc(loc, "statistics-channels", "KariDNS has no statistics channel; the statement is accepted and ignored");
       free_token(&tok);
       skip_unknown_block(ctx);
+    } else if (strcmp(tok.value, "publish-feed") == 0) {
+      free_token(&tok);
+      if (parse_publish_feed(ctx, &config->top_feeds) != 0) return -1;
     } else if (strcmp(tok.value, "remote-control") == 0) {
       /* skipped like another unknown statement it would leave the operator without the channel, and without a word why */
       free_token(&tok);
@@ -11055,6 +11215,8 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     }
     default_view->match_clients_count = 1;
     default_view->match_clients_parsed = acl_list_parse(default_view->match_clients, default_view->match_clients_count);
+    default_view->feeds = config->top_feeds;
+    config->top_feeds = NULL;
     default_view->zones = config->zones;
     default_view->zone_index = config->top_zone_index;
     memset(&config->top_zone_index, 0, sizeof(config->top_zone_index));
@@ -11065,6 +11227,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
    * which refuses an in-view zone whose target is a catalog zone */
   catz_apply(ctx, config);
   if (in_view_resolve(ctx, config) != 0) return -1;
+  if (config->top_feeds) {
+    aml_report(ctx, config->top_feeds->loc, "publish-feed", "with views it belongs inside one of them: it gives away the zones of a view");
+    return -1;
+  }
+  if (feeds_check(ctx, config) != 0) return -1;
   if (upd_policy_check(ctx, config) != 0) return -1;
 
   if (validate_database_config(ctx, config) != 0) return -1;

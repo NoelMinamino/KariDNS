@@ -2317,6 +2317,13 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
   return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
 }
 
+static _Atomic(void (*)(const char *, const char *)) g_published;
+void zone_published_hook(void (*f)(const char *view, const char *zone)) { atomic_store_explicit(&g_published, f, memory_order_release); }
+void zone_published_say(const char *view, const char *zone) {
+  void (*const tell)(const char *, const char *) = atomic_load_explicit(&g_published, memory_order_acquire);
+  if (tell) tell(view, zone);
+}
+
 /* next を公開する。entry->writer_lock を持って呼ぶ (S2)。退いた版は解放待ちに積む (S5 B-3: 版は heap のものだけ。
  * 空の版とテストが自分で持つ版は積まない)。他のゾーンのグルーに使われているゾーン、または初めて公開するゾーン
  * なら、制御スレッドに依存するゾーンの応答の版の更新を頼む。
@@ -2360,6 +2367,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
     zone_glue_note_arrival(zone_vname(entry), entry->domain);            /* a new zone: the tick looks at the zones that can use it (not the whole directory) */
   if (alias_touch)
     alias_notify();
+  if (!entry->is_secondary && (!first || entry->source != ZONE_SRC_DB))      /* (no feed has a secondary; and a new entry of the database is not registered yet: dbreg_commit() says it, if the version is new) */
+    zone_published_say(zone_vname(entry), entry->domain);
 }
 
 void zone_publish(zone_db_entry_t *entry, zone_version_t *next) {
@@ -3747,7 +3756,13 @@ static dbreg_zone_t *dbreg_find(const dbreg_view_t *rv, const char *name, uint32
 /* The generations of the registry that a walk (dbreg_walk()) looks at: a zone left a chain / the tables were rehashed since the cursor was set. */
 static _Atomic uint64_t g_walk_unlink_gen, g_walk_grow_gen;
 
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int dbreg_test_add_nomem;
+#endif
 static dbreg_zone_t *dbreg_add(dbreg_view_t *rv, const char *name, uint32_t h) {
+#ifdef KARIDNS_UNIT_TEST
+    if (atomic_load(&dbreg_test_add_nomem) > 0 && atomic_fetch_sub(&dbreg_test_add_nomem, 1) > 0) return NULL;
+#endif
     if (rv->count >= rv->nb) {
         size_t nnb = rv->nb ? rv->nb * 2 : 64;
         dbreg_zone_t **nt = calloc(nnb, sizeof(*nt));
@@ -5534,14 +5549,42 @@ int dbreg_store_again(const char *view, const char *name, uint32_t serial, const
     return rc;
 }
 
+zone_seen_t zone_seen(const char *view, const char *name) {
+    zone_seen_t s = { .there = -1 };
+    if (!atomic_load_explicit(&g_published, memory_order_acquire)) return s;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const dbreg_view_t *const rv = dbreg_view_get(view, false);
+    const dbreg_zone_t *const z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    if (z) s.there = dbreg_feed_look(z, &s.key);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    const dbdir_ops_t *const ops = dbdir();
+    dbdir_rec_t r;
+    s.asked = true;
+    if (s.there >= 0 || !ops || !ops->rec_get(view, name, &r)) return s;
+    const bool other = (r.flags & STORE_F_NONSTORE) != 0, change = (r.flags & STORE_F_KIND_CHG) != 0;      /* (as db_store_feed_one() has it) */
+    s.there = other != change ? -1 : !other && r.state == STORE_STATE_STORED;
+    s.key = s.there == 1 ? dbreg_feed_key(r.digest) : r.flags & STORE_F_REJECTED_NEW ? DBREG_FEED_NEVER : 0;
+    return s;
+}
+
+void zone_published_new(const char *view, const char *name, const zone_seen_t *before) {
+    const zone_seen_t now = zone_seen(view, name);
+    if (now.asked && !(before->asked && now.there == before->there && now.key == before->key)) zone_published_say(view, name);
+}
+
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed) {
-    return dbreg_commit_x(view, name, entry, created, source_id, serial, digest, shadowed, NULL, 0);
+    const zone_seen_t was = zone_seen(view, name);
+    const int rc = dbreg_commit_x(view, name, entry, created, source_id, serial, digest, shadowed, NULL, 0);
+    zone_published_new(view, name, &was);
+    return rc;
 }
 
 int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,
                           const zone_db_entry_t *old, uint64_t copied) {
-    return dbreg_commit_x(view, name, entry, true, source_id, serial, digest, shadowed, old, copied);
+    const int rc = dbreg_commit_x(view, name, entry, true, source_id, serial, digest, shadowed, old, copied);
+    zone_published_say(view, name);
+    return rc;
 }
 
 /* 0.7 M3: the body of a zone that nobody waits for (the background fetch of the wanted bodies) goes to the store as it is, as an image: no entry, no element of the registry, no change for the
@@ -5622,6 +5665,7 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
     }
     if (lost) syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): no NOTIFY is sent: there is no memory to remember it (the secondaries find the change at their next refresh)", name, view);
     if (old || member) return DBREG_STORE_ENTRY;                /* (the entry in memory is updated in place; or a member came that has to go) */
+    zone_published_say(view, name);
     if (so.notify) zone_glue_note_arrival(view, name);          /* (its addresses may be the glue of other zones) */
     if (dbreg_err_forget(view, name)) dbreg_err_sink_clear(zid);
     return DBREG_STORE_ONLY;
@@ -5633,6 +5677,7 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
  * DBREG_COLD_RESIDENT: the version that was offered is not what the Backend has, so the caller has the loader send it again.  0: recorded; -1: out of memory. */
 int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared) {
     const cfg_look_t look = dbreg_config_look(view, name);
+    const zone_seen_t was = zone_seen(view, name);
     int rc = -1;
     bool err_sink = false;
     uint32_t err_zid = ZREF_NOZID;
@@ -5718,6 +5763,7 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
 out:
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (err_sink) dbreg_err_sink_clear(err_zid);
+    if (rc == 0) zone_published_new(view, name, &was);
     return rc;
 }
 
@@ -5808,6 +5854,7 @@ uint16_t dbreg_reject_flags(const char *reason) {
 }
 
 bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) {
+    const zone_seen_t was = zone_seen(view, name);
     bool ok = false;
     uint32_t zid = 0xFFFFFFFFu;
     const dbdir_ops_t *ops = dbdir();
@@ -5848,6 +5895,7 @@ bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, cons
     }
     /* a body that was refused for a stamp the record no longer has (mark_record false) is not a rejection of the version that the record has now: no text is kept for it, in either ring */
     if (ok && mark_record) dbreg_err_note_st(view, name, zid, stamp, reason && reason[0] ? reason : "rejected");
+    zone_published_new(view, name, &was);
     return ok;
 }
 
@@ -8467,6 +8515,37 @@ bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud) {
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     return done;
+}
+
+int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key) {
+    const zone_db_entry_t *const e = zdir_entry(z);
+    *key = 0;
+    if ((z->flags & ZDIR_F_DELETED) || (e && (e->is_secondary || e->source != ZONE_SRC_DB))) return -1;
+    if (!e && (z->kind & ZDIR_K_STORED)) return -1;            /* (on its way into memory, or out of it) */
+    if (z->shadowed || !dbreg_zone_known(z)) {
+        if (z->shadowed || z->last_result == DBREG_REJECTED) *key = DBREG_FEED_NEVER;
+        return 0;
+    }
+    if (e && (atomic_load_explicit(&e->updated, memory_order_relaxed) || !z->digest)) *key = atomic_load_explicit(&e->publish_order, memory_order_seq_cst) << 1;      /* (a dynamic UPDATE changed it, and the digest is that of the database: never odd) */
+    else *key = dbreg_feed_key(z->digest);
+    return *key != 0;
+}
+
+int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh) {
+    int r = -1;
+    *key = 0;
+    *sh = NULL;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const dbreg_view_t *const rv = dbreg_view_get(view, false);
+    const dbreg_zone_t *const z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    if (z) r = dbreg_feed_look(z, key);
+    if (r == 1) {
+        rcu_aux_read_lock();
+        if ((*sh = zdir_entry(z) ? store_entry_settings(zdir_entry(z)) : zdir_settings(z, NULL)) != NULL) zone_ext_shared_ref(*sh);
+        rcu_aux_read_unlock();
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    return r;
 }
 
 void dbreg_each_named(const char *view, const char *name, dbreg_walk_cb cb, void *ud) {

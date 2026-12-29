@@ -707,7 +707,7 @@ static uint32_t rights_of(const ctl_resp_t *r, const ctl_session_t *s) { return 
 static void flush(ctl_resp_t *r, ctl_session_t *s, uint64_t mono) {
     uint8_t d[CTL_DGRAM_MAX];
     size_t n;
-    for (int i = 0; i < CTL_GOV_BATCH && (n = ctl_session_tx(r->c, s, mono, d)) > 0; i++) r->cb.send(r->cb.arg, &s->remote, &s->local, d, n);
+    for (int i = 0; i < CTL_GOV_BATCH && (!r->cb.may_send || r->cb.may_send(r->cb.arg)) && (n = ctl_session_tx(r->c, s, mono, d)) > 0; i++) r->cb.send(r->cb.arg, &s->remote, &s->local, d, n);
 }
 
 /* v1 has no object type (13.1) */

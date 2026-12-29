@@ -92,6 +92,7 @@ enum { CTL_LOG_CRIT = 0, CTL_LOG_ERROR = 1, CTL_LOG_WARNING = 2, CTL_LOG_NOTICE 
 
 typedef struct {
     ctl_send_fn send;
+    bool (*may_send)(void *arg);                                 /* is there room for a datagram of a session?  false: none is made now, and the caller comes with ctl_resp_tick() when there is; NULL: always */
     bool (*allowed)(void *arg, const ctl_addr_t *src);           /* allow-from (S3); NULL: everyone */
     /* save_peers / save_server MUST write to a temp file + fsync + atomic rename (and fsync dir):
      * returning an error MUST mean the previous on-disk file is still intact (never report failure

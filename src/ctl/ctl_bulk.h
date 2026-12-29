@@ -15,7 +15,6 @@
 #define CTL_BULK_WAITING (4u << 20)              /* bytes requested again and not repeated yet */
 #define CTL_BULK_REPEATED 1024                   /* different chunks in one transfer */
 #define CTL_BULK_VERIFY_EXTRA 64
-#define CTL_BULK_SEND_MEM (128u * 1024)
 #define CTL_BULK_ALIVE (10 * CTL_SEC)            /* how often a receiver that reads back kept chunks shows that it goes on */
 #define CTL_BULK_IDLE (20 * CTL_SEC)             /* so long the object may say AGAIN without a byte: less than the 30 s of 11.2, so that the other side is told and need not guess */
 
@@ -56,6 +55,7 @@ typedef struct {
     uint32_t stream;
     bool sender, started;                        /* started: BULK_HEADER was sent or has come */
     bool fin_pending;
+    uint64_t half_base, half_at;                 /* receiver: where half of the window had been used the last time, and when */
     ctl_bulk_io_t io;
     ctl_bulk_desc_t d;
     uint64_t chunks;
@@ -91,6 +91,17 @@ typedef struct {
 int ctl_bulk_chunk_hash(ctl_crypto_t *c, uint64_t index, const uint8_t *p, size_t n, uint8_t out[CTL_HASH_LEN]);
 /* fills object_hash and chunk_root of d from its total_len and chunk_size.  All of the object has to be there: CTL_ERR_AGAIN is an error here */
 int ctl_bulk_describe(ctl_crypto_t *c, const ctl_bulk_io_t *io, ctl_bulk_desc_t *d);
+/* The same for an object that is being made: its octets in their order, in pieces of any size */
+typedef struct {
+    ctl_crypto_t *c;
+    ctl_hasher_t *whole, *root, *part;           /* part: of the chunk that is not full yet */
+    uint32_t chunk;
+    uint64_t len;
+} ctl_bulk_sum_t;
+int ctl_bulk_sum_start(ctl_bulk_sum_t *s, ctl_crypto_t *c, uint32_t chunk);
+int ctl_bulk_sum_add(ctl_bulk_sum_t *s, const uint8_t *p, size_t n);
+/* Fills hash_alg, chunk_size, total_len, object_hash and chunk_root of d (NULL: only the memory is given back).  After every start, also one that failed */
+int ctl_bulk_sum_end(ctl_bulk_sum_t *s, ctl_bulk_desc_t *d);
 
 /* the first message of a stream that the other side opened: 1 a GET or PUT in *type and *d, 0 not yet, CTL_ERR: reset the stream */
 int ctl_bulk_first(ctl_conn_t *c, ctl_stream_t *s, uint8_t *type, ctl_bulk_desc_t *d);

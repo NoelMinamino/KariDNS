@@ -30,10 +30,13 @@ static const ctl_op_t OPS[] = {
     { CTL_OP_KEY_ROTATE, 0, CTL_OPF_CHANGES, SMALL, "key-rotate" },
     { CTL_OP_KEY_NEXT_ACK, 0, CTL_OPF_CHANGES, SMALL, "key-next-ack" },
     { CTL_OP_ENROLL_CONFIRM, 0, 0, SMALL, "enroll-confirm" },            /* asking again gives the state of the window, not a stored answer */
+    { CTL_OP_REPL_HEAD, CTL_R_BULK_GET, CTL_OPF_FEED, SMALL, "repl-head" },
+    { CTL_OP_REPL_CHANGES, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-changes" },
+    { CTL_OP_REPL_PLAN, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-plan" },
 };
 #define NOPS (sizeof(OPS) / sizeof(OPS[0]))
 
-static const char *const RIGHTS[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback" };
+static const char *const RIGHTS[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback", "bulk-get" };
 #define NRIGHTS (sizeof(RIGHTS) / sizeof(RIGHTS[0]))
 
 uint32_t ctl_right_from_name(const char *name) {

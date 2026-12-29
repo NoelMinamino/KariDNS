@@ -265,6 +265,9 @@ typedef struct {
   size_t nprof, cprof, prof_bytes;
   /* batch */
   bool in_batch;
+  bool b_one_view;             /* 0.8 B3: it looks at one view only */
+  unsigned b_losses;           /* g_list.losses when it began */
+  uint64_t b_gen;              /* the CONFIG it was made with (0: not said) */
   /* review db_ingest [1]: CONFIG renumbers the views, and the loader adopts a CONFIG only between two batches, so a batch
    * that started before it had read the newest one carries the numbers of an older one.  BATCH_BEGIN says which (tag 5);
    * the batch reads its view numbers in a copy of that CONFIG's table: the current one or one of the last ING_VIEW_HIST. */
@@ -777,6 +780,7 @@ static void sane_copy(char *dst, size_t cap, const char *s, size_t n) {
  * numbered by their position in the configuration; the names are remembered so that ZONE_BEGIN's index can be
  * turned into a view name.  false: no database block, or too many views. */
 static void k6_gate_eval(const ing_t *g, bool starting);
+static void list_source(const char *view, uint64_t gen);
 static bool build_config(ing_t *g, ing_cfg_t *snap) {
   bool ok = false;
   const server_config_t *cfg;
@@ -827,6 +831,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
                                : (v->database_schema ? v->database_schema : db->schema);
       listed++;
       kdb_enc_nest_begin(&g->enc, 4);
+      list_source(v->name, cfg->generation);
       kdb_enc_u16(&g->enc, 1, (uint16_t)idx);
       enc_sane_str(&g->enc, 2, v->name);
       if (src) kdb_enc_str(&g->enc, 3, src);
@@ -869,6 +874,106 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
 /* BATCH_BEGIN: the view numbers of the batch are those of the CONFIG the loader made it with (gen; 0 = not said: the
  * newest).  A copy, so that CONFIGs sent during the batch do not change it.  The state machine checks the view numbers
  * of the batch against that table. */
+/* could the loader not read the view i of the batch (KDB_BEF_VIEW_ERR; none named: all)? */
+static bool view_was_bad(const kdb_batch_end_t *b, uint32_t i) {
+  const uint8_t *const mask = (const uint8_t *)b->view_err.p;
+  return (b->flags & KDB_BEF_VIEW_ERR) && (!mask || b->view_err.len == 0 || ((size_t)(i >> 3) < b->view_err.len && ((mask[i >> 3] >> (i & 7)) & 1u)));
+}
+
+/* ---- 0.8 B3: is the list of the zones of a view whole? (db_ingest_list_state(); the thread of the feeds asks) ----
+ * With the store: the store knows (db_store_list_state()).  Without it the registry has the zones, and every one of a source is there once a batch that looked at the whole of it has ended
+ * without an error.  From then on the later batches keep it so, also over a time in which the database cannot be read, until the view gets another source, or a batch ends in the middle.
+ * A transaction over several zones is seen whole or not at all. */
+typedef struct {
+  char view[KARIDNS_VIEW_NAME_MAX];
+  uint64_t id, since;                                      /* the source that the loader was told, and the first CONFIG that said it */
+  bool whole;                                              /* all of its zones are here */
+} list_view_t;
+static struct {
+  pthread_mutex_t mu;
+  list_view_t v[KARIDNS_DB_MAX_VIEWS];
+  uint32_t n;
+  uint64_t batches;                                        /* that have ended */
+  bool open;                                               /* one is under way */
+  bool lost;                                               /* a zone that was refused, or could not be read, could not be noted either (no memory) ... */
+  unsigned losses;                                         /* ... so many times */
+} g_list = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static list_view_t *list_find_locked(const char *view) {
+  for (uint32_t i = 0; i < g_list.n; i++) if (strcasecmp(g_list.v[i].view, view) == 0) return &g_list.v[i];
+  return NULL;
+}
+/* the loader is told of this view with the CONFIG gen */
+static void list_source(const char *view, uint64_t gen) {
+  uint64_t id;
+  if (!db_store_view_ident(view, &id)) return;
+  pthread_mutex_lock(&g_list.mu);
+  list_view_t *v = list_find_locked(view);
+  if (!v && g_list.n < KARIDNS_DB_MAX_VIEWS) {
+    v = &g_list.v[g_list.n++];
+    snprintf(v->view, sizeof(v->view), "%s", view);
+    v->id = ~id;
+  }
+  if (v && v->id != id) {
+    v->id = id;
+    v->since = gen;
+    v->whole = false;
+  }
+  pthread_mutex_unlock(&g_list.mu);
+}
+static void list_batch_begin(ing_t *g) {
+  pthread_mutex_lock(&g_list.mu);
+  g_list.open = true;
+  g->b_losses = g_list.losses;
+  pthread_mutex_unlock(&g_list.mu);
+}
+/* The stream has ended in the middle of a batch: what was done of it can be half of a transaction, so no view is whole before a batch has looked at all of it again.  (With the store: on_changes()) */
+static void list_batch_cut(void) {
+  pthread_mutex_lock(&g_list.mu);
+  for (uint32_t i = 0; i < g_list.n; i++) g_list.v[i].whole = false;
+  g_list.open = false;
+  g_list.batches++;
+  pthread_mutex_unlock(&g_list.mu);
+}
+/* dbreg_reject_ex() for every zone of a batch that does not come in: when the registry does not know the zone afterwards, the list lacks it until a later batch has looked at all zones again.  (A
+ * name whose text is longer than the registry takes was never in the list) */
+static void reject_note(const char *view, const char *zone, int64_t source_id, const char *reason, bool mark_record) {
+  if (dbreg_reject_ex(view, zone, source_id, reason, mark_record) || strlen(zone) > 255) return;
+  pthread_mutex_lock(&g_list.mu);
+  g_list.lost = true;
+  g_list.losses++;
+  pthread_mutex_unlock(&g_list.mu);
+}
+/* whole: it looked at every zone of the views of its table; bad: those that it could not read */
+static void list_batch_end(ing_t *g) {
+  const bool whole = !g->b_one_view && !g->b_store_err && (g->batch_kind == KDB_BATCH_STARTUP || g->batch_kind == KDB_BATCH_FULL || g->batch_kind == KDB_BATCH_DIFF);
+  const uint64_t gen = g->b_gen ? g->b_gen : g->view_gen;
+  pthread_mutex_lock(&g_list.mu);
+  for (uint32_t i = 0; whole && i < g->b_n; i++) {
+    list_view_t *const v = g->b_names[i][0] && !view_was_bad(&g->bc_end, i) ? list_find_locked(g->b_names[i]) : NULL;
+    if (v && gen >= v->since) v->whole = true;
+  }
+  if (whole && !(g->bc_end.flags & KDB_BEF_VIEW_ERR) && g->b_losses == g_list.losses) g_list.lost = false;
+  g_list.open = false;
+  g_list.batches++;
+  pthread_mutex_unlock(&g_list.mu);
+}
+
+const char *db_ingest_list_state(const char *view, uint64_t *token) {
+  uint64_t id = 0;
+  const bool store = db_store_enabled(), db = db_store_view_ident(view, &id);
+  const char *const why = store ? db_store_list_state(view) : NULL;
+  pthread_mutex_lock(&g_list.mu);
+  const list_view_t *const v = list_find_locked(view);
+  *token = g_list.batches;
+  const char *const r = g_list.open ? "the changes of the database are being read"
+                        : g_list.lost ? "a zone of the database could not be noted (no memory)"
+                        : why ? why
+                        : !db || store || (v && v->whole && v->id == id) ? NULL : "the list of the database's zones is not complete yet";
+  pthread_mutex_unlock(&g_list.mu);
+  return r;
+}
+
 static void batch_table_begin(ing_t *g, uint64_t gen) {
   free(g->b_names);
   g->b_names = NULL;
@@ -1559,7 +1664,7 @@ again:
 rejected:
   if (prim) xfr_entry_release(prim);
   if (j->oom) j->sec_again = want != NULL;
-  (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
+  reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
 /* (the entry the zone has is held: the reconcile thread may delete the zone meanwhile, and its settings are changed here) */
@@ -1580,7 +1685,7 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
-    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
+    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
     return;
   }
   if (j->summary) {                                      /* D1a: serial and SOA timers for the directory; nothing to install */
@@ -1618,7 +1723,7 @@ static void job_execute(ing_job_t *j) {
       /* 0.7 store S2: a summary that comes after the first batch means the loader found the zone changed (a change log entry, a reload): what the store holds of it is not trusted any more */
     } else {
       job_oom(j, "out of memory registering the zone");
-      (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
+      reject_note(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
     }
     return;
   }
@@ -1864,7 +1969,7 @@ rejected:
     /* A fetched body that was refused marks the store's record (STORE_F_REJECTED_NEW: this version is not asked for again) only when the record still has the stamp the body was asked for: the database may have
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
     const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
-    (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
+    reject_note(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
   job_drop_image(j);
@@ -2363,12 +2468,8 @@ static int64_t k6_wait_ms(const ing_t *g, int64_t now) {
 static void k6_batch_end(ing_t *g, const kdb_batch_end_t *b) {
   if (g->b_store_err) return;                                  /* (the loader reads it again) */
   const bool err = (b->flags & KDB_BEF_VIEW_ERR) != 0;
-  const uint8_t *mask = (const uint8_t *)b->view_err.p;
-  for (uint32_t i = 0; i < g->b_n; i++) {
-    if (!g->b_names[i][0]) continue;
-    const bool bad = err && (!mask || b->view_err.len == 0 || ((size_t)(i >> 3) < b->view_err.len && ((mask[i >> 3] >> (i & 7)) & 1u)));
-    if (!bad) db_start_gate_clear(g->b_names[i]);
-  }
+  for (uint32_t i = 0; i < g->b_n; i++)
+    if (g->b_names[i][0] && !view_was_bad(b, i)) db_start_gate_clear(g->b_names[i]);
   if (!err) atomic_store_explicit(&g_k6_batch, true, memory_order_relaxed);
 }
 bool db_ingest_starting(void) { return atomic_load_explicit(&g_k6_state, memory_order_acquire) == KARIDNS_DB_STATE_STARTING; }
@@ -2797,11 +2898,13 @@ static void cleanup_stream_state(ing_t *g) {
   g->need_cleanup = false;
   job_free(g->cur);
   g->cur = NULL;
+  const bool cut = g->in_batch;
   g->in_batch = false;
   batch_table_end(g);
   clear_profiles(g);
   drain_all(g);
   apply_delta(g);
+  if (cut) list_batch_cut();
   retire_if_due(g, true);
 }
 
@@ -3078,6 +3181,9 @@ static void loader_config_taken(ing_t *g, uint64_t gen) {
 static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   drain_all(g);
   g->in_batch = true;
+  list_batch_begin(g);
+  g->b_one_view = m->u.batch_begin.one_view;
+  g->b_gen = m->u.batch_begin.cfg_generation;
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
   loader_config_taken(g, m->u.batch_begin.cfg_generation);
@@ -3350,7 +3456,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
-    (void)dbreg_reject_ex(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
+    reject_note(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
   }
   if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;
@@ -3387,6 +3493,7 @@ static void batch_finish(ing_t *g, uint64_t batch_id) {
   g->defer_end = false;
   answer_request(g);
   g->in_batch = false;
+  list_batch_end(g);
   batch_table_end(g);
   kdb_enc_reset(&g->enc);
   if (kdb_enc_begin(&g->enc, KDB_T_BATCH_RESULT) != 0 || kdb_enc_u64(&g->enc, 1, batch_id) != 0 ||
@@ -4337,7 +4444,7 @@ static void on_manifest_begin(ing_t *g, const kdb_msg_t *m) {
 }
 
 static void on_manifest_end(ing_t *g, const kdb_msg_t *m) {
-  (void)g;
+  db_store_list_noname(view_name_at(g, m->u.manifest_end.view), m->u.manifest_end.n_noname);
   db_recon_post_end(&m->u.manifest_end);
 }
 
@@ -4396,10 +4503,12 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
   burst_yield_t by = BURST_YIELD_INIT;
   bool wanted = false, unst = false;
   uint32_t n = 0;
+  const bool drain = g->batch_kind != KDB_BATCH_ZONE;      /* (what the operator has read again is one zone: nothing ends it) */
   kdb_changes_entries(m, &it);
   for (;;) {
     kdb_changes_entry_t *e = &ents[nq];
     if (!kdb_changes_entries_next(&it, e)) break;
+    if (n == 0 && drain) db_store_list_half(vname, true);
     if (e->op == KDB_CH_DELETE) {
       changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);          /* (the upserts before it are recorded first: the order of the entries is the order of the effects) */
       nq = 0;
@@ -4443,11 +4552,15 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     if ((++n & 1023) == 0) burst_yield_check(&by);
   }
   changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
+  if (drain) db_store_list_noname(vname, c->n_noname);
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
     static _Atomic int64_t said;
     if (g->ch_failed) {
       if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] (store.write) view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
-    } else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
+    } else {
+      db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
+      if (drain) db_store_list_half(vname, false);
+    }
     g->ch_failed = false;
   }
   if (wanted) bulk_kick(g);
@@ -5792,9 +5905,11 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     if (db_store_wanted_again(done.view_name, done.zone, done.st_valid ? &done.st : NULL, done.dropped ? NULL : &got)) bulk_kick(g);
   }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
+    const zone_seen_t was = zone_seen(done.view_name, done.zone);
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
     if (gd == DBC_OK) db_store_mark_refused(done.view_name, done.zone, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     db_store_commit_end();
+    zone_published_new(done.view_name, done.zone, &was);       /* (0.8 B3: the feeds wait for its data no longer) */
   }
   req_fetch_done(g, &done, ok, why);
   g->delta_wake = true;                                  /* a zone that was new to the index becomes visible before its queries are woken: the delta is published once, by wake_flush(), before the triggers go out (0.7 M3: at 10k zones a second a publish per zone was most of the work) */
@@ -7860,7 +7975,7 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view) {
 
 /* 0.7 store S3: the same for a zone of the store that is not in memory (it has no element): the thread has a store thread's job done on its own thread (the attach of a stored zone), or
  * asks the ingest thread for the zone (a zone the store knows without an image), until the zone is in memory or the time is up.  The entry is held as db_ingest_xfr_await() holds it. */
-zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
+static zone_db_entry_t *await_zone(const char *zone, const char *view, uint8_t prio) {
   const int64_t end = dns_mono_ms() + (int64_t)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed);
   int64_t next_ask = 0;
   bool waited = false;
@@ -7885,7 +8000,9 @@ zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
         db_store_attach_zone(view, zone);                /* (the zone is attached on this thread; a failure falls back to a fetch, which the next round waits for) */
         next_ask = now + XFR_REREQUEST_MS;
       } else {
-        next_ask = now + (park_fetch_request_any(view, zone, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL) ? XFR_REREQUEST_MS : XFR_REREQUEST_MS / 5);
+        next_ask = now + (park_fetch_request_any(view, zone, prio, KDB_FETCH_FULL) ? XFR_REREQUEST_MS : XFR_REREQUEST_MS / 5);
+        prio = KDB_FETCH_PRIO_QUERY;                   /* (a background request is not made while queries wait or the zones in memory are over the limit, which can go on for ever: the next one takes its turn among them.  The
+                                                        * thread of the feeds asks for one zone at a time, so that is a few in a second) */
       }
       continue;                                          /* (look again at once: an attach that worked has made the entry) */
     }
@@ -7895,6 +8012,8 @@ zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
   dbreg_xfr_note(DBREG_XFR_FAILED);
   return NULL;
 }
+zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) { return await_zone(zone, view, KDB_FETCH_PRIO_QUERY); }
+zone_db_entry_t *db_ingest_feed_await_zone(const char *zone, const char *view) { return await_zone(zone, view, KDB_FETCH_PRIO_BACKGROUND); }
 
 uint32_t db_ingest_signer_waiting(void) {
   uint32_t n = 0;

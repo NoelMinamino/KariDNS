@@ -13,10 +13,10 @@
 
 #include "ctl_budget.h"
 
-#define CTL_LINK_VERSION 2                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
+#define CTL_LINK_VERSION 3                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
 
 /* the descriptors that the manager gives them (14.3), beside 0 and 1 (/dev/null) and 2 (the log) */
-enum { CTL_FD_SET = 3, CTL_FD_ADMIN, CTL_FD_RECORDS, CTL_FD_FLUSHED, CTL_FD_KCW_IN, CTL_FD_KCW_OUT, CTL_FD_UDP };      /* karidns-ctrl serve */
+enum { CTL_FD_SET = 3, CTL_FD_ADMIN, CTL_FD_RECORDS, CTL_FD_FLUSHED, CTL_FD_KCW_IN, CTL_FD_KCW_OUT, CTL_FD_KCR_IN, CTL_FD_KCR_OUT, CTL_FD_UDP };      /* karidns-ctrl serve */
 enum { CTL_TXFD_SET = 3, CTL_TXFD_RECORDS, CTL_TXFD_FLUSHED, CTL_TXFD_UDP };                                          /* karidns-ctrl-tx */
 
 /* how they end; 0: they were asked to */

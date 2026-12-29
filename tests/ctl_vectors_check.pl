@@ -1,7 +1,7 @@
 #!/usr/bin/env perl
-# ctl_vectors_check.pl - computes tests/vectors/kdctl1.txt again from docs/kdctl1-spec.md, without any code of src/ctl/.
+# ctl_vectors_check.pl - computes tests/vectors/kdctl1.txt and kdctl1_objects.txt (13.5) again from docs/kdctl1-spec.md, without any code of src/ctl/ and src/ctrld/.
 #
-#   perl tests/ctl_vectors_check.pl [vector file]
+#   perl tests/ctl_vectors_check.pl [vector file [vector file of the objects]]
 #
 # Transcripts, HKDF, datagram tags, AES-256-GCM, P-384 (with the leading zero of K_ec, 3.4), the enrollment code and the bulk hashes are computed
 # here (Digest::SHA and Math::BigInt from the Perl distribution).  When the openssl command knows ML-KEM-1024 and ML-DSA-87 (3.5 or later) it checks the
@@ -9,11 +9,13 @@
 # The answers inside src/ctl/ctl_selftest_vec.h are compared as well.
 use strict;
 use warnings;
+use Compress::Zlib ();
 use Digest::SHA qw(sha384 hmac_sha384);
 use File::Temp qw(tempdir);
 use Math::BigInt try => 'GMP';
 
 my $file = shift // 'tests/vectors/kdctl1.txt';
+my $objects = shift // 'tests/vectors/kdctl1_objects.txt';
 my ($checks, $failed) = (0, 0);
 sub is_hex {
     my ($what, $got, $want) = @_;
@@ -292,6 +294,40 @@ for my $s (@sections) {
     } else { die "unknown section $w\n" }
 }
 ok('every section is there', $n{handshake} && $n{enrollment} && $n{p384} && $n{zero} && $n{bulk});
+
+# the objects of a feed (13.5)
+{
+    open my $o, '<', $objects or die "$objects: $!\n";
+    my ($in, $made, %v, %seen) = ('', '');
+    my $zone_end = '';
+    while (<$o>) {
+        s/\r?\n$//;
+        next if /^#/ || $_ eq '';
+        if (/^\[(\w+)\]$/) { $in = $1; %v = (); $made = $zone_end = ''; next; }
+        my ($k, @f) = split / (?:= )?/;
+        if ($k eq 'zone') {
+            $made .= $zone_end . pack('H*', $f[0]) . "\0" x 4;
+            $v{size} = 0;
+            $v{of} = $f[1];
+        } elsif ($k eq 'piece') {
+            my $p = pack 'H*', $f[0];
+            $made .= pack('N', length $p) . $p;
+            $v{size} += length $p;
+            $zone_end = pack('N', 0) . ($v{of} eq 'broken' ? "\1\0\0\0" . "\0" x 56 : "\0" x 4 . pack('Q>', $v{size}) . pack('H*', $v{of}));
+        } elsif ($k eq 'content') {
+            $v{content} = pack 'H*', $f[0];
+            is_hex("objects: the content of the $in", $made . $zone_end, $v{content}) if $in eq 'batch';
+        } elsif ($k eq 'id') {
+            is_hex("objects: the id of the $in", sha384(($in eq 'bucket' ? 'KRM1 bucket' : '') . $v{content}), pack 'H*', $f[0]);
+        } elsif ($k eq 'object') {
+            my $x = pack 'H*', $f[0];
+            is_hex("objects: the head of the $in", substr($x, 0, 8), 'KRO1' . ($in eq 'batch' ? "\0\3\1\0" : "\0\2\0\0"));
+            is_hex("objects: what is in the $in", ($in eq 'batch' ? Compress::Zlib::uncompress(substr $x, 8) : substr $x, 8) // '', $v{content});
+            $seen{$in} = 1;
+        } else { die "$objects:$.: not understood\n" }
+    }
+    ok('objects: a batch and a bucket', $seen{batch} && $seen{bucket});
+}
 
 # the self-test of the program (14.8) uses the same two handshakes
 (my $vec = $0) =~ s{[^/\\]*$}{../src/ctl/ctl_selftest_vec.h};

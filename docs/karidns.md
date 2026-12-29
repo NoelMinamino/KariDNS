@@ -600,7 +600,7 @@ options {
 |---|---|---|
 | `listen-on [ port <n> ] { <address>; ... };` | required; port `954` | The addresses of this host, 8 at most, each written out: no `any`, no wildcard, because an answer has to leave from the address that was asked. May be written several times. An address and port that DNS uses is refused. |
 | `allow-from { <address or prefix>; ... };` | everywhere (with a note of `karicheck`) | Datagrams from elsewhere are dropped. 128 at most; no ACL names, no `!`, no `key`. An empty list is nobody. |
-| `permissions-ceiling { <right>; ... };` | `read` | What any peer can have at most: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`. It applies to peers that are enrolled already, too. |
+| `permissions-ceiling { <right>; ... };` | `read` | What any peer can have at most: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`, `bulk-get`. It applies to peers that are enrolled already, too. |
 | `bulk-rate-limit <n>;` | `100M` | bit/s, `1M` to `10G`: how much the channel may send, so that DNS on the same interface has room. |
 | `user "<name>";`, `tx-user "<name>";` | required | Two users that nothing else runs as: not root, not each other, not the user of `options`, the database loader or a program zone. |
 | `state-dir "<path>";` | `/var/db/karidns/ctrl` | The key of this server and the peers. Belongs to `user`, mode 0700. |
@@ -611,6 +611,36 @@ options {
 - **What stops the start**, with the reason: users that do not exist or are not of their own, a program that is missing or can be written by others, a port that cannot be bound, a directory of `admin-socket` where others than root can write. What is wrong for the channel only (its state directory, an OpenSSL without ML-KEM) is logged, the start of the two processes is tried again after 1 s, 2 s, 4 s ... 60 s, and DNS is not affected. The same goes for all of it when `restart-on-crash` starts the server again: DNS comes up, `(ctrl.unusable)` says what is wrong, and the two processes start as soon as it is corrected (a wrong `user` or `tx-user` also in the file).
 - **`permissions-ceiling` and rights.** A peer can do what both allow: the rights that `karictl remote enroll --allow` gave it, and this list.
 - `named` and `named-checkconf` do not know the block.
+
+### Giving zones to other servers: `publish-feed`
+
+KariDNS only, 0.8. A **feed** is a set of primary zones that other hosts can fetch over the remote control channel, with their settings.
+
+**The feed alone decides who gets a zone.** Every peer it names gets every zone of the feed, also one with `allow-transfer { none; }`: `allow-transfer` is for zone transfers (AXFR, IXFR) and is not asked here. It travels with the zone as one of its settings.
+
+```
+options { remote-control { ... permissions-ceiling { read; bulk-get; }; ... }; };
+
+publish-feed "customers" {                   # or inside a view
+    peers { "replica1"; "replica2"; };
+    zones { "example.com"; "example.org"; };
+};
+```
+
+**`allow-query` does not travel.** With a zone go the settings that an Extended AXFR brings to a secondary as well ("The settings of the primary" under [Secondary zones](#secondary-zones-extended-axfr-version-3-and-the-settings-of-the-primary)): `allow-transfer` and a few more. A zone with `allow-query { 192.0.2.0/24; };` is answered **to everybody** by a server that takes the feed, unless `allow-query` in the view or in `options` of that server says otherwise. Nor does `allow-query-on`, nor what `options` or the view say with either of the two here. So give zones that only some clients may ask in a feed of their own, and have the other server take it into a view with the same `allow-query`. The line of the log that says that a feed has a whole list also says how many of its zones have an `allow-query` of their own; it does not count what a view or `options` say.
+
+| Statement | Default | |
+|---|---|---|
+| `peers { "<name>"; ... };` | required | The names that the hosts got with `karictl remote enroll`, 64 at most. A peer also needs the right `bulk-get`, from `enroll --allow` and in `permissions-ceiling`. |
+| `zones { "<name>"; ... };` | every primary zone of the view, also those of the database | Only these. A name that is not a primary zone of the view is an error; in a view that takes zones from the database, a name that the file does not have may come from there. |
+
+- **Where.** In a view, or outside every view when there are none. 16 feeds at most, and the names of all feeds of the server are different. A zone can be in several feeds. Secondary zones, members of a catalog zone, forward and program zones and `in-view` zones are in no feed.
+- It needs a `remote-control` block. A reload changes feeds: a peer that is taken out gets nothing more, also not the rest of what it is fetching, and a new one gets nothing before the next whole list. A feed that is in another view, has other `zones` or takes them from another database is another feed: nothing of the old list is given to anybody, and until the new one is whole its peers are told that there is none yet, and keep the zones that they have.
+- **Peers never see half of a change.** They get a new list of zones only when the server knows that it is whole: not while it starts or reloads. Until then they keep the one that they have. A zone whose file is missing or broken stays in the list, marked as unavailable; only a zone that is not in the configuration any more leaves it. With a database the list is whole when the zones of the view's source have been read once; a database that is away afterwards changes nothing, and the zones of one transaction arrive together. If the loader or the server ends in the middle of the changes of a database, there is no whole list before the database has been read again, also after a restart. The same holds after every restart while a view has a zone from a database whose name has more than 255 characters when it is written out (an octet that is no letter, digit or hyphen can take four, as in `\001`), which the zone store cannot keep. The root zone is not read from a database, so it is in no such list. A domain in the database whose name cannot be read stops the list too, because nobody can tell which zone it is: repair or delete the row; the warning says how many there are. Meanwhile time goes on for the peers: when they hear of no whole list for longer than the EXPIRE of a zone, they do not answer for it any more, as a secondary that does not reach its primary. The log has a line when a feed has its first whole list (`[CTRL] feed 'customers' has its first complete set`), and a warning when there was none for a minute, with the reason (`ctrl.feed.incomplete`, [error codes](errors.md)).
+- **Space:** `karidns-ctrl` packs the zones that are asked for in the directory `spool` in `state-dir`: 1 GiB at most, and it leaves a tenth of the file system free, 64 MiB at least. With 1,000,000 zones the list of the feed needs about 100 MB of it. A zone that has more than 512 MiB when it is packed cannot be fetched; it is marked as unavailable, and the log says so.
+- **The queries come first.** Both programs rest after every 2 ms of work for the feeds, with one CPU eight times as long, with two four times, so a peer that fetches everything does not slow the answers down. On such a server a full fetch takes longer for it: 10,000 zones took 22 s instead of 5 s on a slow CPU.
+- **Zones of a database** come from the zone store and stay out of memory. With `store none` each one that is not in memory is read from the database, in turn with the queries: with many zones have a store. One that has no `allow-transfer` of its own travels with `allow-transfer { none; }`, which is what holds for it here.
+- `named` and `named-checkconf` do not know the statement.
 
 ### ANY and RRSIG queries
 ### ANY and RRSIG queries
@@ -1076,6 +1106,7 @@ The name `_karidns-xfr` is reserved (the zone store keeps the copies of the seco
 | `minimal-responses yes\|no\|no-auth\|no-auth-recursive;` | Replaces the `options` value for the clients of this view. BIND makes the answer with the options of the view the client came through (`lib/ns/query.c`: `client->view->minimalresponses`), also for a zone that the view shares with another one. |
 | `in-view-settings owner\|view;` | See [Zones shared between views](#zones-shared-between-views-in-view). |
 | `server <prefix> { ... };` | Server statements of this view. When a view has any, they replace the top-level `server` statements as a whole (BIND uses the first list that exists, it does not merge); `karicheck conf` notes it. |
+| `publish-feed "<name>" { ... };` | KariDNS: the zones of this view that other servers can fetch. See [Giving zones to other servers](#giving-zones-to-other-servers-publish-feed). |
 | `zone "<name>" { ... };` | Zones of this view. The same zone name may appear in several views. `zone "<name>" { in-view "<view>"; };` is the zone of an earlier view: see [Zones shared between views](#zones-shared-between-views-in-view). |
 
 **Choosing a view by TSIG key.** `match-clients { key <name>; };` selects the view by the TSIG key of the request, as BIND 9.20 does (`bin/named/server.c` `get_matching_view_sync()`: for each view in the order defined, the message signature is checked with that view's key ring, `dns_message_checksig(message, view)`, and then `dns_acl_allowed(srcaddr, tsig identity, view->matchclients)` decides). The list is an ordinary address match list: the first element that matches decides, a `!` element that matches denies the view, a list in which nothing matches does not select the view; a `key` element matches a request that is signed with a key of that name **and whose signature verifies in this view's key ring** (the global keys and the view's own `key` statements: two views may have a key of one name with different secrets, each is checked against its own). Consequences:
@@ -1990,6 +2021,7 @@ Every process of the server and every thread has a short name that says its role
 | `kd-dnstap` | Backend | dnstap sender |
 | `kd-gc`, `kd-glue` | Backend | RCU snapshot reclaim, glue rebuild |
 | `kd-alias` | Backend | PowerDNS ALIAS expansion refresh |
+| `kd-repl` | Backend (from the first configuration with a `publish-feed` on) | says which zones the feeds have, and gives them to `karidns-ctrl` |
 | `kd-axfr`, `kd-axfrbg` | Backend | one zone transfer to a client, background transfer from a primary |
 | `kd-notify` | Backend | NOTIFY over TCP (one thread per job) |
 | `kd-xfrrestore` | Backend | restore of the transfer store after a start |

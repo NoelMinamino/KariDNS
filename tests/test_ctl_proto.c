@@ -951,7 +951,7 @@ static void enroll_approved(void) {
     CHECK(w_handshake(k));
     CHECK(ctl_resp_enroll(W.r, W.now, "webadmin1", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_ERR);          /* the name is taken */
     CHECK(ctl_resp_enroll(W.r, W.now, "a b", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_ERR && ctl_resp_enroll(W.r, W.now, "b", CTL_R_READ, 0, NULL, NULL, g_code) == CTL_ERR
-          && ctl_resp_enroll(W.r, W.now, "b", CTL_R_READ, 11, NULL, NULL, g_code) == CTL_ERR && ctl_resp_enroll(W.r, W.now, "b", 0x80, 1, NULL, NULL, g_code) == CTL_ERR);
+          && ctl_resp_enroll(W.r, W.now, "b", CTL_R_READ, 11, NULL, NULL, g_code) == CTL_ERR && ctl_resp_enroll(W.r, W.now, "b", 0x100, 1, NULL, NULL, g_code) == CTL_ERR);
     w_end();
 }
 

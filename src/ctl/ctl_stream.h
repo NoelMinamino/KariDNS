@@ -19,6 +19,9 @@
 #define CTL_POOL_SMALL_PEER 16
 #define CTL_POOL_LARGE (3072u * 1024)
 #define CTL_POOL_LARGE_PEER (1024u * 1024)
+#define CTL_POOL_LARGE_GROW (2048u * 1024)       /* so much of it can be taken by streams that grow; the rest is for answers and for transfers that begin */
+#define CTL_BULK_SEND_MEM (128u * 1024)          /* for outgoing bulk data: at the start, */
+#define CTL_BULK_SEND_MAX (768u * 1024)          /* and at most, for one peer: 100 Mbit/s at a round trip of 50 ms */
 #define CTL_BULK_WINDOW_MIN (128u * 1024)
 #define CTL_BULK_WINDOW_MAX (1024u * 1024)
 
@@ -138,6 +141,8 @@ ctl_stream_t *ctl_stream_open(ctl_conn_t *c, uint64_t mono, bool bulk);     /* N
 /* memory for `bytes` of data to be sent; CTL_ERR_BUSY: the pool or the peer's part of it is used up */
 int ctl_stream_reserve(ctl_conn_t *c, ctl_stream_t *s, uint32_t bytes);
 void ctl_stream_unreserve(ctl_conn_t *c, ctl_stream_t *s);                  /* before anything was written */
+/* The memory of a bulk stream is full.  If all of it is on its way, so that only the memory holds the stream up, it gets twice as much, as far as the limits allow */
+void ctl_stream_more(ctl_conn_t *c, ctl_stream_t *s);
 uint32_t ctl_stream_room(const ctl_stream_t *s);
 int ctl_stream_write(ctl_conn_t *c, ctl_stream_t *s, uint64_t mono, const void *p, size_t n, bool fin);
 static inline const uint8_t *ctl_stream_data(const ctl_stream_t *s) { return s->rx ? s->rx + s->rx_head : NULL; }        /* s->rx_ready bytes */

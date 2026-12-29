@@ -54,7 +54,7 @@ struct kdb_tdef { const char *name; uint8_t n; const kdb_tspec_t *spec; };
     static const kdb_tdef_t var = { nm, (uint8_t)(sizeof(arr) / sizeof((arr)[0])), arr }
 
 static const kdb_tspec_t sp_hello[] = { S(KT_U16, KS_REQ, 0), S(KT_STR, KS_REQ, 64), S(KT_STR, KS_REQ, 32), S(KT_U32, KS_REQ, 0), S(KT_U32, 0, 0), S(KT_U32, 0, 0) };
-static const kdb_tspec_t sp_batch_begin[] = { S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 4), S(KT_U64, KS_REQ, 0), S(KT_U64, 0, 0), S(KT_U64, 0, 0) };
+static const kdb_tspec_t sp_batch_begin[] = { S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 4), S(KT_U64, KS_REQ, 0), S(KT_U64, 0, 0), S(KT_U64, 0, 0), S(KT_U8, KS_MAXV, 1) };
 static const kdb_tspec_t sp_zone_begin[] = {
     S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 2),
     S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ | KS_MAXV, KDB_ZF_PRESIGNED | KDB_ZF_EXTENDED | KDB_ZF_TINYDNS | KDB_ZF_SUMMARY | KDB_ZF_IMAGE | KDB_ZF_SIGNER_WAIT | KDB_ZF_CATALOG_PRODUCED), S(KT_U64, KS_REQ, 0),
@@ -161,7 +161,7 @@ static const kdb_tspec_t sp_manifest[] = {
 TDEF(td_manifest, "MANIFEST", sp_manifest);
 static const kdb_tspec_t sp_manifest_end[] = {
     S(KT_U64, KS_REQ, 0), S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_U64, KS_REQ, 0), S(KT_U64, KS_REQ, 0), S(KT_U64, KS_REQ, 0),
-    S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_BYTES, 0, KDB_IDENT_MAX), S(KT_U8, KS_REQ | KS_MAXV, 1) };
+    S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_BYTES, 0, KDB_IDENT_MAX), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U32, 0, 0) };
 TDEF(td_manifest_end, "MANIFEST_END", sp_manifest_end);
 static const kdb_tspec_t sp_ch_entry[] = {
     S(KT_I64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, KDB_CH_DELETE), S(KT_NAME, 0, 0), S(KT_U8, KS_MAXV, KDB_ZK_CATALOG), S(KT_U64, 0, 0), S(KT_U64, 0, 0),
@@ -169,7 +169,7 @@ static const kdb_tspec_t sp_ch_entry[] = {
 TDEF(td_ch_entry, "CHANGES.ENTRY", sp_ch_entry);
 static const kdb_tspec_t sp_changes[] = {
     S(KT_U64, KS_REQ, 0), S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_BYTES, 0, KDB_IDENT_MAX),
-    { KT_NEST, 0, KDB_MANIFEST_PAGE_MAX, &td_ch_entry } };
+    { KT_NEST, 0, KDB_MANIFEST_PAGE_MAX, &td_ch_entry }, S(KT_U32, 0, 0) };
 TDEF(td_changes, "CHANGES", sp_changes);
 /* 0.7: the answer to a lookup (FETCH_REQ mode 2); the tags 4..10 are the entry of a MANIFEST, flat */
 static const kdb_tspec_t sp_lookup_result[] = {
@@ -443,6 +443,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.batch_begin.change_seq = V(3).u;
         m->u.batch_begin.request_id = V(4).present ? V(4).u : 0;
         m->u.batch_begin.cfg_generation = V(5).present ? V(5).u : 0;   /* review db_ingest [1] */
+        m->u.batch_begin.one_view = V(6).present && V(6).u == 1;
         break;
     case KDB_T_ZONE_BEGIN: {
         kdb_zone_begin_t *z = &m->u.zone_begin;
@@ -731,6 +732,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         e->cursor_valid = V(6).u != 0;
         if (V(7).present) { memcpy(e->ident, V(7).p, V(7).len); e->ident_len = (uint8_t)V(7).len; }
         e->complete = V(8).u != 0;
+        e->n_noname = (uint32_t)V(9).u;
         break;
     }
     case KDB_T_CHANGES: {
@@ -741,6 +743,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         c->last = V(4).u != 0;
         if (V(5).present) { memcpy(c->ident, V(5).p, V(5).len); c->ident_len = (uint8_t)V(5).len; }
         c->n_entries = nrep;
+        c->n_noname = (uint32_t)V(7).u;
         c->body = fr->body;
         c->body_len = fr->len;
         /* the rules the tag table cannot say: an upsert has a name and a kind (the iterator ends at an entry that does not) */
