@@ -1,0 +1,227 @@
+#!/usr/bin/perl
+# ==============================================================================
+# tests/t3/model_test.pl - the model of the distribution test sees every fault that it is there for, and none where there is none (0.8 B3, T3)
+# ==============================================================================
+# Usage: model_test.pl [ROUNDS [SEED]]      (60 and 1: the same histories each time)
+# 1. Written cases: for each rule of T3Model.pm answers that may be and the first one that may not.
+# 2. ROUNDS histories at random, for each set-up: a small simulation of servers that work as the plan says answers, and the model has to be content with all of it.  Then the same with one fault
+#    in the simulation, for each kind of fault; the model has to find it, under the right name, in nearly all histories in which the fault could be seen.
+use strict;
+use warnings;
+use File::Basename;
+use lib dirname(__FILE__);
+use T3Model;
+
+my ($rounds, $seed) = @ARGV;
+$rounds ||= 60;
+$seed //= 1;
+srand($seed);
+print "seed $seed\n";
+my ($checks, $fails) = (0, 0);
+sub ok { my ($ok, $what) = @_; $checks++; $fails++ unless $ok; print $ok ? "PASS" : "FAIL", ": $what\n" }
+sub is_kind { my ($is, $kind, $what) = @_; my $k = defined $is ? (split /:/, $is)[0] : 'right'; ok($k eq $kind, "$what: $k" . ($k eq $kind ? "" : ", not $kind (" . ($is // '') . ")")) }
+
+# ---- 1. written cases.  O gives, L takes
+sub two { my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ] ]); $m->alive('O', 0); $m->alive('L', 0); return $m }
+sub put { my ($m, $z, $what, $t, $e, @o) = @_; my $n = $m->edit($z, $what, $e // 86400); $m->begun($_, $z, $n, $t) for @o ? @o : 'O'; return $n }
+sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5) { $m->tick($t) } }
+
+{
+    my $m = two();
+    my $a = put($m, 'z', 'data', 10);
+    run_to($m, 0, 20);
+    is_kind($m->see('L', 'z', 9, 9.1, 'data', $a), 'future', "a version before it was made");
+    is_kind($m->see('L', 'z', 9, 9.1, 'gone'), 'right', "not there before it was made");
+    is_kind($m->see('L', 'z', 11, 11.1, 'gone'), 'right', "not there yet");
+    is_kind($m->see('L', 'z', 12, 12.1, 'data', $a), 'right', "there");
+    is_kind($m->see('L', 'z', 13, 13.1, 'gone'), 'missing', "not there any more, and nobody took it out");
+    is_kind($m->see('L', 'q', 13, 13.1, 'data', $a), 'future', "a zone that was never made");
+    is_kind($m->see('L', 'q', 13, 13.1, 'gone'), 'right', "... is not there");
+    is_kind($m->see('L', 'z', 13, 13.1, 'data', 99), 'bad', "a number that nobody gave");
+    is_kind($m->see('L', 'z', 13, 13.1, 'bad', 'NXDOMAIN'), 'bad', "a name of the zone that is not there");
+    ok(!$m->coming('L', 'z', 13, 17), "no answer for a zone that is there: that is a fault");
+    put($m, 'y', 'data', 15);
+    ok($m->coming('L', 'y', 14, 18), "no answer for one that is on its way: that is none");
+    ok(!$m->coming('L', 'y', 10, 14), "... but it is before it was made");
+    my $b = put($m, 'z', 'data', 20);
+    is_kind($m->see('L', 'z', 21, 21.1, 'data', $a), 'right', "the old one, a second after the new one was made");
+    is_kind($m->see('L', 'z', 21, 22, 'data', $b), 'right', "the new one");
+    is_kind($m->see('L', 'z', 21.5, 22.2, 'data', $a), 'right', "the old one, asked before the answer with the new one had come");
+    is_kind($m->see('L', 'z', 22.5, 22.6, 'data', $a), 'back', "the old one after the new one");
+    my $c = put($m, 'z', 'gone', 30);
+    is_kind($m->see('L', 'z', 31, 31.1, 'gone'), 'right', "taken out");
+    is_kind($m->see('L', 'z', 32, 32.1, 'data', $b), 'back', "taken out, and there again");
+    my $d = put($m, 'z', 'data', 33);
+    is_kind($m->see('L', 'z', 34, 34.1, 'gone'), 'right', "it comes back, and is not there yet");
+    is_kind($m->see('L', 'z', 35, 35.1, 'data', $d), 'right', "it is back");
+    is_kind($m->see('L', 'z', 36, 36.1, 'gone'), 'missing', "... and gone again: nobody did that");
+    ok(scalar($m->explain('L', 'z', 36)) =~ /edit  O: n$d data.*saw   L: gone/s, "the history says what was made and what was seen");
+    ok((grep { "@$_[0, 1, 2]" eq 'L z gone' } $m->behind(36)) == 1, "behind() names the zone");
+}
+{
+    my $m = two();
+    my $a = put($m, 'x', 'data', 1, 45);
+    my $s = put($m, 's', 'data', 1);
+    run_to($m, 0, 200);
+    $m->see('L', $_, 2, 2.1, 'data', $_ eq 'x' ? $a : $s) for qw(x s);
+    $m->ended('O', 200, 'kill -9');
+    run_to($m, 200, 300);
+    is_kind($m->see('L', 'x', 200, 200.1, 'expired'), 'early', "expired while the origin runs (EXPIRE 45)");
+    is_kind($m->see('L', 'x', 240, 240.1, 'data', $a), 'right', "there after 40 s");
+    is_kind($m->see('L', 'x', 240, 240.1, 'expired'), 'right', "expired after 40 s, when it may have been heard of 35 s before the end");
+    is_kind($m->see('L', 'x', 250, 250.1, 'data', $a), 'right', "there after 50 s");
+    is_kind($m->see('L', 'x', 260, 260.1, 'data', $a), 'late', "there after 60 s");
+    is_kind($m->see('L', 's', 260, 260.1, 'data', $s), 'right', "one with an EXPIRE of a day is there");
+    is_kind($m->see('L', 's', 260, 260.1, 'expired'), 'early', "... and must not have expired");
+    is_kind($m->see('O', 'x', 260, 260.1, 'expired'), 'early', "an origin never expires");
+    $m->alive('O', 300); run_to($m, 300, 302);
+    is_kind($m->see('L', 'x', 301, 301.1, 'data', $a), 'right', "the origin is back, and so is the zone");
+}
+{
+    # a restart: the copies are those of a minute before, until an upstream was heard
+    my $m = two();
+    my $a = put($m, 'z', 'data', 1);
+    run_to($m, 0, 200); $m->see('L', 'z', 2, 2.1, 'data', $a);
+    my $b = put($m, 'z', 'data', 100); $m->see('L', 'z', 101, 101.1, 'data', $b);
+    my $c = put($m, 'z', 'data', 190); $m->see('L', 'z', 191, 191.1, 'data', $c);
+    $m->ended('L', 200, 'kill -9'); $m->alive('L', 201);
+    is_kind($m->see('L', 'z', 202, 202.1, 'data', $b), 'right', "after kill -9 the version that the disk had");
+    is_kind($m->see('L', 'z', 203, 203.1, 'data', $a), 'back', "... but not one of 100 s before");
+    is_kind($m->see('L', 'z', 203, 203.1, 'gone'), 'missing', "... nor none at all");
+    is_kind($m->see('L', 'z', 204, 204.1, 'data', $c), 'right', "the present one");
+    run_to($m, 201, 310);
+    is_kind($m->see('L', 'z', 311, 311.1, 'data', $b), 'back', "the one of the disk when the upstream was heard long ago");
+    $m->full('L', 320);
+    my $d = put($m, 'z', 'data', 330); $m->see('L', 'z', 331, 331.1, 'data', $d);
+    run_to($m, 320, 500);
+    $m->ended('L', 500, 'kill -9'); $m->alive('L', 501);
+    is_kind($m->see('L', 'z', 502, 502.1, 'data', $c), 'right', "the disk was full for 180 s: the version of before");
+    is_kind($m->see('L', 'z', 502, 502.1, 'data', $a), 'back', "... and no older one");
+}
+{
+    # ... also when all were equal meanwhile
+    my $m = two();
+    my $a = put($m, 'z', 'data', 1);
+    run_to($m, 0, 200); $m->see('L', 'z', 2, 2.1, 'data', $a);
+    my $b = put($m, 'z', 'data', 190); $m->see('L', 'z', 191, 191.1, 'data', $b);
+    $m->all_equal(195);
+    is_kind($m->see('L', 'z', 196, 196.1, 'data', $a), 'back', "all were equal: nothing older any more");
+    $m->ended('L', 200, 'kill -9'); $m->alive('L', 201);
+    is_kind($m->see('L', 'z', 202, 202.1, 'gone'), 'missing', "a zone that was there for 200 s is there after kill -9");
+    is_kind($m->see('L', 'z', 202, 202.1, 'data', $a), 'right', "... in the version of the disk");
+}
+{
+    # two origins, the second one behind
+    my $m = T3Model->new(servers => [ ['O1'], ['O2'], [ 'L', 'O1', 'O2' ] ]);
+    $m->alive($_, 0) for qw(O1 O2 L);
+    my $a = put($m, 'z', 'data', 1, undef, 'O1', 'O2');
+    run_to($m, 0, 100); $m->see($_, 'z', 2, 2.1, 'data', $a) for qw(O1 O2 L);
+    my $b = $m->edit('z', 'data', 86400); $m->begun('O1', 'z', $b, 100);
+    $m->see($_, 'z', 101, 101.1, 'data', $b) for qw(O1 L);
+    is_kind($m->see('L', 'z', 103, 103.1, 'data', $a), 'right', "the other origin is behind, and is taken");
+    $m->begun('O2', 'z', $b, 104); $m->see($_, 'z', 104, 104.1, 'data', $b) for qw(O2 L);
+    my $c = $m->edit('z', 'data', 86400); $m->begun($_, 'z', $c, 130) for qw(O1 O2);
+    $m->see($_, 'z', 131, 131.1, 'data', $c) for qw(O1 L);
+    is_kind($m->see('L', 'z', 132, 132.1, 'data', $a), 'back', "one that no origin has had for 25 s");
+}
+
+# ---- 2. a simulation.  Servers with a state { zone => number }, and a time of confirmation; replicas ask every second, and take whole states
+my @set = ([ 'O - L', [ ['O'], [ 'L', 'O' ] ] ], [ 'two origins', [ ['O1'], ['O2'], [ 'L', 'O1', 'O2' ] ] ],
+           [ 'O - R1 - R2 - L', [ ['O'], [ 'R1', 'O' ], [ 'R2', 'R1' ], [ 'L', 'R2' ] ] ], [ 'a ring', [ ['O'], [ 'R1', 'O', 'R2' ], [ 'R2', 'O', 'R1' ], [ 'L', 'R1', 'R2' ] ] ]);
+# what is wrong in the simulation, and the names that the model may give it
+my %fault = (
+    'a zone is lost when a server starts' => qr/^missing/,
+    'a server starts with copies of long ago' => qr/^(back|missing|early)/,
+    'an older state is taken' => qr/^(back|missing)/,
+    'a zone that is in the list without data is deleted' => qr/^missing/,
+    'every level says "now"' => qr/^late/,
+    'nothing expires' => qr/^late/,
+    'the time stands still' => qr/^(early|back)/,
+    'one zone is given to another name' => qr/^(bad|future)/,
+);
+sub simulate {
+    my ($servers, $fault, $steps) = @_;
+    my $quiet = $fault eq 'the time stands still' ? $steps - 300 : $steps - 150;
+    my $m = T3Model->new(servers => $servers);
+    my (%s, %way, @bad, $could);
+    my @zones = ((map { "s$_" } 1 .. 3), (map { "b$_" } 1 .. 4), (map { "g$_" } 1 .. 3), (map { "x$_" } 1 .. 2));
+    my @o = map { $_->[0] } grep { @$_ == 1 } @$servers;
+    my (%src, %was);                                       # what the operator has written: origin => zone => number
+    my $write = sub { my ($t, $z, $gone) = @_; my $n = $m->edit($z, $gone ? 'gone' : 'data', $z =~ /^x/ ? 45 : 86400); for (@o) { $src{$_}{$z} = $gone ? undef : $n; $m->begun($_, $z, $n, $t) } };
+    $write->(0, $_, 0) for @zones;
+    for (@$servers) { my ($n, @up) = @$_; $s{$n} = { up => \@up, alive => 1, st => @up ? {} : { %{ $src{$n} } }, conf => @up ? -1e9 : 0, id => 0, disk => {}, disk_t => -1e9 }; $m->alive($n, 0); $way{"$n $_"} = 1 for @up }
+    my @later;
+    for (my $t = 1; $t < $steps; $t++) {
+        for (grep { $_->[0] <= $t } @later) { $_->[1]->($t) }
+        @later = grep { $_->[0] > $t } @later;
+        if ($t > 10 && $t < $quiet) {
+            if (rand() < 0.15) { my $z = $zones[ 3 + int rand(@zones - 3) ]; my $has = defined $src{ $o[0] }{$z}; $write->($t, $z, $has && $z =~ /^g/ && rand() < 0.6) }
+            if (rand() < 0.02) {
+                my $n = $servers->[ int rand @$servers ][0];
+                if ($s{$n}{alive}) {
+                    $s{$n}{alive} = 0; $m->ended($n, $t, 'kill -9');
+                    push @later, [ $t + 1 + int rand(rand() < 0.3 ? 100 : 8), sub {
+                        my $x = $s{$n}; $x->{alive} = 1; $m->alive($n, $_[0]);
+                        if (@{ $x->{up} }) {
+                            $x->{st} = { %{ $x->{disk} } }; $x->{conf} = $x->{disk_conf} // -1e9; $x->{after} = $_[0] + 5;
+                            if ($fault eq 'a zone is lost when a server starts' && defined $x->{st}{s2}) { delete $x->{st}{s2}; $x->{after} = $_[0] + 15; $could = 1 if $_[0] > 200 }
+                            if ($fault eq 'a server starts with copies of long ago' && $x->{first}) { $could = 1 if $_[0] > 250; $x->{st} = { %{ $x->{first} } }; $x->{after} = $_[0] + 15 }
+                        }
+                    } ];
+                }
+            }
+            if (rand() < 0.02) { my $w = (sort keys %way)[ int rand keys %way ]; my ($a, $b) = split / /, $w; if ($way{$w}) { $way{$w} = 0; $m->way($a, $b, 0, $t); push @later, [ $t + 1 + int rand(rand() < 0.3 ? 100 : 30), sub { $way{$w} = 1; $m->way($a, $b, 1, $_[0]) } ] } }
+        }
+        for (@o) { next unless $s{$_}{alive}; $s{$_}{st} = { %{ $src{$_} } } if $_ ne 'O2' || $t % 5 == 0; $s{$_}{conf} = $t }
+        for my $n (map { $_->[0] } grep { @$_ > 1 } @$servers) {
+            my $x = $s{$n};
+            next unless $x->{alive} && $t >= ($x->{after} // 0);
+            my ($best) = grep { $s{$_}{alive} && $way{"$n $_"} && ($s{$_}{conf} >= $x->{conf} || ($fault eq 'an older state is taken' && @{ $x->{up} } > 1)) && keys %{ $s{$_}{st} } && $t >= ($s{$_}{after} // 0) } @{ $x->{up} };
+            if (defined $best) {
+                my $u = $s{$best};
+                my %new = map { $_ => $fault eq 'nothing expires' || !defined $u->{st}{$_} || $_ !~ /^x/ || $t - $u->{conf} <= 45 || !@{ $u->{up} } ? $u->{st}{$_} : $x->{st}{$_} } keys %{ $u->{st} };
+                if ($fault eq 'an older state is taken' && $u->{conf} < $x->{conf}) { $could = 1 if !$m->{S}{$n}{reset} && grep { defined $new{$_} && ($x->{st}{$_} // 0) > $new{$_} } keys %new }
+                if ($fault eq 'a zone that is in the list without data is deleted' && $t > 100 && $t % 97 < 5) { $new{s1} = undef; $could = 1 }
+                if ($fault eq 'one zone is given to another name' && $t > 100 && $t % 90 < 5) { $new{b1} = $new{b2}; $could = 1 }
+                $x->{st} = \%new;
+                $x->{first} = { %new } if $t < 60;
+                $x->{conf} = $fault eq 'every level says "now"' ? $t : $u->{conf};
+                $x->{conf} = -1000 if $fault eq 'the time stands still' && $t > $quiet;
+            }
+            if ($t % 60 == 0) { $x->{disk} = { %{ $x->{st} } }; $x->{disk_conf} = $x->{conf} }
+        }
+        $m->tick($t);
+        for my $n (sort keys %s) {
+            my $x = $s{$n};
+            next unless $x->{alive};
+            for my $z (@zones) {
+                my $v = $x->{st}{$z};
+                my $exp = @{ $x->{up} } && $z =~ /^x/ && $t - $x->{conf} > 45 && $fault ne 'nothing expires';
+                $could = 1 if $exp && $fault eq 'the time stands still' && $t > $steps - 20;
+                my $e = $m->see($n, $z, $t + 0.1, $t + 0.2, !defined $v ? 'gone' : $exp ? 'expired' : 'data', $v);
+                push @bad, "$n $z at $t: $e" if $e;
+            }
+        }
+    }
+    return (\@bad, $could, $m);
+}
+for (@set) {
+    my ($name, $servers) = @$_;
+    my @wrong;
+    for (1 .. $rounds) { my ($bad, undef, $m) = simulate($servers, '', 700); if (@$bad) { my ($n, $z, $t) = $bad->[0] =~ /^(\S+) (\S+) at (\d+)/; push @wrong, "$bad->[0]\n" . $m->explain($n, $z, $t) } }
+    ok(!@wrong, "$name: $rounds histories without a fault" . (@wrong ? ": " . @wrong . " are not accepted, as $wrong[0]" : ""));
+}
+for my $f (sort keys %fault) {
+    my ($could, $found, $other) = (0, 0, '');
+    for my $i (1 .. $rounds * ($f =~ /older state/ ? 4 : 1)) {
+        my ($name, $servers) = @{ $set[ $f =~ /older state/ ? 3 : $f =~ /level/ ? 2 : $i % @set ] };
+        my ($bad, $c) = simulate($servers, $f, 700);
+        my @right = grep { (split /: /, $_, 2)[1] =~ $fault{$f} } @$bad;
+        $could++ if $c || @right;
+        $found++ if @right;
+        $other = "$name: $bad->[0]" if @$bad && !@right;
+    }
+    ok($found > 0 && $found >= $could * 0.6, "$f: found in $found of $could histories in which it was there" . ($other ? "; another name for it: $other" : ""));
+}
+print $checks - $fails, " of $checks checks passed\n";
+exit($fails ? 1 : 0);

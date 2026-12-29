@@ -3,6 +3,10 @@
 # Format: <test, as the suite names it><TAB><extended regular expression matched against the SKIP line>.  Every entry says where it is checked instead.
 # Keep it short: remove an entry when the check runs (install the tool, set the variable), never widen one to hide a new SKIP.
 
+# The set-ups of the distribution test that need what is still to come of 0.8 B3 (T3_PARTS in tests/lib_t3.sh): both entries go when T3_PARTS has all three parts
+tests/run_t3_relay_test.sh	^SKIP: (chain|cross): this server does not have it yet
+tests/run_t3_axfr_test.sh	^SKIP: (axfr|named): this server does not have it yet
+
 # dnsqps --io=xdp is Linux only: the job "Build & Smoke Test dag on Linux" runs it with DNSQPS_TEST_REQUIRE=1
 tests/run_dnsqps_xdp_test.sh	^SKIP: not Linux
 # test_dnsswarm: a controller that is stopped while its connect() waits.  FreeBSD completes a loopback connect although the queue of the listener is full, so there is nothing to

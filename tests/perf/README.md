@@ -6,6 +6,7 @@ Measurement scripts. They are not part of the test suite: they take time, print 
 |---|---|
 | [`auth_rls_bench.sh`](auth_rls_bench.sh) | what PostgreSQL row level security and the audit log cost |
 | [`t3_xfr_convergence.sh`](t3_xfr_convergence.sh) | how AXFR / IXFR bring secondaries up to date, and where they do not |
+| [`t3_long_run.sh`](t3_long_run.sh) | whether `publish-feed` / `replicate` keep every server right for hours of edits, kills, cut ways, full disks and clocks that jump; how long 10,000 changed zones take |
 | [`t4_long_run.sh`](t4_long_run.sh) | a server under a steady load for a long time: loss, latency, RSS, counters |
 
 ## auth_rls_bench.sh
@@ -57,6 +58,19 @@ Output in `--out`:
 - `t3_results.tsv`: `pattern`, `zones`, `secondaries`, `converged_pairs`, `pairs` (secondary x zone), `p50_ms`, `p95_ms`, `max_ms`, `agreed_zones`, `diverged_zones` (in `mass-delete`, a removed zone that a secondary still serves counts as diverged), `xfr_bytes`, `full_xfrs`, `incremental_xfrs` (from the primary's `xfer-out` log), `primary_rss_kb`, `primary_cpu_s`, `secondary_rss_kb` (the largest), `secondary_cpu_s` (the sum), `note`.
 - `t3_convergence.tsv`: `pattern`, `secondary`, `zone`, `ms`. A time is taken when a poll of at most 100 SOA queries came back, so it is an upper bound.
 - `t3_digests.tsv`: `pattern`, `server`, `sha256` of its canonical records, `records`.
+
+## t3_long_run.sh
+
+The long form of the distribution test of the suite (`tests/run_t3_*_test.sh`, `tests/t3/t3_run.pl`): real servers on 127.0.0.1, with a proxy of the test between each two of them. Edits and faults come at random from a seed: `kill -9` of every process, ways that are cut, slow or lose datagrams, full disks (a tmpfs for each), a database that is away, clocks that jump (`tests/t3/t3_clock.c`, for the server alone; the clock of the host is never touched). Every server is asked for every zone all the time, and a model (`tests/t3/T3Model.pm`) knows from the history of the edits which answers may be: no zone that is missing, no older version than before, nobody who answers longer than the EXPIRE of the origin allows. After every `--round` everything rests, and all servers have to have the same records.
+
+Prerequisites: root, FreeBSD, `make karidns karictl dag karidns-ctrl karidns-ctrl-tx karidns-ctrl-test karidns-dbloader`; `sqlite3` for the set-ups with a database, `named` for the one with BIND, `cc` for the clocks. It mounts and unmounts its tmpfs itself.
+
+```sh
+sh tests/perf/t3_long_run.sh --hours 24 --out /var/tmp/t3_long
+sh tests/perf/t3_long_run.sh --hours 0 --zones 100,1000,10000
+```
+
+Output: a line for each run, and in `--out` a log of each with every edit and fault. After a failure the log has the short history of the zone, the seed to do it once more, and where the directories of the servers are, which stay.
 
 ## t4_long_run.sh
 
