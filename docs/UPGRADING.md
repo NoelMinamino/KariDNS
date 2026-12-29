@@ -1,66 +1,293 @@
-# Upgrading from 0.6.2 to 0.7
+# Upgrading from 0.7.2 to 0.8
 
 ## NAME
 
-**UPGRADING** — the order of work for an operator who moves a KariDNS server from 0.6.2 (the last 0.6 release, tag `v0.6.2`) to 0.7.
+**UPGRADING** — the order of work for an operator who moves a KariDNS server from 0.7.2 (tag `v0.7.2`) to 0.8. A server of 0.7.0 or 0.7.1 takes the same steps.
 
-What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull request); the detail of each setting is in the manuals
-([karidns(8)](karidns.md), [karicheck(8)](karicheck.md), [karictl(8)](karictl.md), [karidns-dbloader(8)](karidns-dbloader.md),
-[karidns-signer(8)](karidns-signer.md), [karidns-webadmin(8)](karidns-webadmin.md)). A move from another DNS server is in
-[MIGRATING.md](MIGRATING.md).
+First the short way: the three risks and the steps (a) to (e). Behind it the lists: what 0.8 refuses, what to do before, what is different afterwards, and the
+way back. Every change is in [CHANGES.md](../CHANGES.md). The settings are in the manuals ([karidns(8)](karidns.md), [karicheck(8)](karicheck.md),
+[karictl(8)](karictl.md), [karidns-dbloader(8)](karidns-dbloader.md), [karidns-signer(8)](karidns-signer.md), [karidns-webadmin(8)](karidns-webadmin.md)).
+From 0.6.2: first the part "Upgrading from 0.6.2 to 0.7" at the end of this page.
 
-**The order**: back up; run the `karicheck` of 0.7 over the configuration, the zone files and the database (1); apply the SQL files
-of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
-check (6). Section 6 also has the roll back.
+## Three things that can cost you data or an outage
 
-## From 0.7 to 0.8 (DNS over TLS)
+1. **0.8 refuses some data that 0.7.2 took.** What happens to such a zone:
+   - a zone file of a primary: SERVFAIL after the restart (at a reload the old data stays);
+   - a zone of the database, with the zone store (the default): the version in the store goes on being served, **no later change of the zone is served**, and
+     the start logs nothing about it. With `store none;` the zone is not served (REFUSED);
+   - a secondary: its stored copy is not served (it stays on disk), the same data from the primary is rejected, and the zone is not answered.
+2. **Some configurations that 0.7.2 started with do not start** (see "What 0.8 refuses"), **and a zone of the database takes no `allow-transfer` or
+   `allow-update` from `options` and `view` any more** (see "Do this before").
+3. **Dynamic updates are in memory only.** Every restart loses them, this one too. The secondaries keep the newer serial and the newer records, and nothing
+   reports that primary and secondaries now differ. See (a).
 
-- **Nothing changes without a `listen-on ... tls` statement**: no port is opened and `karidns-tls`, a program that the server packages now install in `/usr/local/libexec`, is not started.
-- To serve DNS over TLS: a certificate and its key, a `tls` statement, `listen-on ... tls` beside the statements for plain DNS (**not in their place**), TCP port 853 open in the packet filter, `karicheck conf`, and a **restart**.
-  Then let the program that renews the certificate run `karictl reload` ([karidns(8)](karidns.md) "DNS over TLS").
-- **The transfers that `allow-transfer` admits are possible over TLS too** as soon as there is a TLS listener. A list without `transport` holds for every transport, as in BIND.
-- **Zones from primaries, and NOTIFY, over TLS**: nothing changes for `primaries` and `also-notify` without `tls`. To use it, write a `tls` statement with `ca-file` and `remote-hostname`, add `tls <name>` to the
-  address (the port is then 853 unless one is written), keep the TSIG key, run `karicheck conf`, and **restart** for the first one; later a reload is enough. The zone stays served meanwhile and is refreshed over TLS at
-  once. Without `ca-file` and `remote-hostname` nothing is verified, as in BIND 9.20 ([karidns(8)](karidns.md) "Primaries and NOTIFY targets over TLS").
-- After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
-- A `named.conf` with `response-padding` gets a warning now.
-- A request for a zone transfer over `transfers-out` is answered SERVFAIL, as by BIND, and so is one for which the server has no thread or memory (0.7.x: REFUSED). A secondary treats both alike: it goes to its next primary or tries again later. A monitoring rule that counts REFUSED for this has to follow.
-- **`transfers-out 0;` is no limit now, as in BIND** (0.7.x: every transfer was refused). To forbid transfers write `allow-transfer { none; };`, which is also what a server without any `allow-transfer` does.
-- **A `zone` with two `allow-transfer` or two `allow-update` statements is a configuration error now**, as in BIND, and the server does not start with it (0.7.x: the later one counted). `karicheck conf` of 0.8 names the zone.
-- **The members of a catalog zone can be transferred from this server** when the `allow-transfer` of their view, else that of `options`, admits the client, as in BIND. Look at these lists on a secondary with `catalog-zones`: whoever they admit gets the members too. An `allow-transfer` that a KariDNS primary has sent with the member decides first, as before; in 0.7.x a member could be transferred only then.
-- `allow-transfer` takes BIND's `port` and `transport` (0.7.x: configuration errors). **Upgrade the KariDNS secondaries of a zone before its primary gets such a statement**: a 0.7.x secondary drops all the settings the primary sends for that zone, not only this one (with a line in its log), and goes on with those of its own configuration. An `allow-transfer` in its `options` then decides about the zone, whatever the primary says. This is also so when the statement stands in the `options` or the `view` of the primary and the zone has a `tsig-key`. Until the secondary is upgraded, write an `allow-transfer` in its own `zone { }`.
+## The order
 
-## From 0.7 to 0.8 (remote control)
+Steps (a) to (c) are done while 0.7.2 runs. In the commands, `example.com` stands for your zone, and the paths are those of the FreeBSD packages.
 
-- **Nothing changes without a `remote-control` block** in `options`: no port is opened, and nothing is started.
-- To let another host control this server: install the package `karidns-ctrl` on both, write the block, open UDP port 954 for that host in the packet filter, run `ntpd` on both, `karicheck conf`, and a **restart**. Then `karictl remote enroll` ([karidns-ctrl(8)](karidns-ctrl.md)).
-- **Update the packages `karidns` and `karidns-ctrl` together**, and restart. With versions that do not fit, remote control stays down and the log says why; DNS is not affected.
-- `make` now also builds `karidns-ctrl` and `karidns-ctrl-tx`.
+### (a) Back up, and save what is only in memory
 
-## From 0.7 to 0.8 (access lists)
+```sh
+cp -Rp /usr/local/etc/karidns /var/backups/karidns-etc     # and your zone files
+pg_dump -Fc -f /var/backups/pdns.dump pdns                 # PostgreSQL
+sqlite3 /var/db/karidns/zones.sqlite3 ".backup /var/backups/zones.sqlite3"     # SQLite3 (and auth.sqlite3 of the WebAdmin)
+pkg create -o /var/backups karidns-db                      # the installed package as a file, to go back: karidns, -sqlite3, -postgresql or -db
+```
 
-- **An empty address match list matches nobody**, as in BIND: look for `{ }` and for an `acl` without an element in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone, where 0.7 took it as if the statement were not there.
-- **A database zone takes no `allow-transfer` and `allow-update` from `options` or `view`**: secondaries that relied on them need the metadata of the zone (`ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR`) or a profile, and `acl-ceiling`.
-- **`none` in a list is `!any`**, as in BIND: nothing behind it counts. Write it only where nobody is meant, or take it out. `!none` is `any`: a list with it lets everybody in at that place (0.7.x: it matched nobody).
-- **Beside the `allow-transfer` of an in-view zone (`in-view-settings view`) the `tsig-key` of the zone behind it is no way in any more**: when a secondary uses that key and the list has no addresses, name the key in the list.
-  Over a zone of the database such a list decides alone, as the manual says; 0.7 asked for the key of its metadata (`AXFR-MASTER-TSIG`) beside addresses.
+Which zones take dynamic updates:
 
-## From 0.7 to 0.8 (`additional-from-auth`)
+```sh
+grep -rnE 'allow-update|update-policy' /usr/local/etc/karidns
+sqlite3 /var/db/karidns/zones.sqlite3 "SELECT DISTINCT d.name FROM domains d JOIN domainmetadata m ON m.domain_id = d.id WHERE m.kind IN ('ALLOW-DNSUPDATE-FROM', 'TSIG-ALLOW-DNSUPDATE')"
+sqlite3 /var/db/karidns/zones.sqlite3 "SELECT d.name FROM domains d JOIN domainmetadata m ON m.domain_id = d.id JOIN karidns_profiles p ON p.name = m.content WHERE m.kind = 'X-KARIDNS-PROFILE' AND (p.settings LIKE '%allow-update%' OR p.settings LIKE '%update-policy%')"
+```
 
-- **`additional-from-auth no` and `in-domain` also end the CNAME and DNAME chains** where they leave the zone of the question, as BIND does with `recursion no;`: the client gets the CNAME alone and asks for
-  the target itself. Nothing changes without the statement (`yes`). To keep the chains of 0.7 write `yes`; the addresses of other zones then come back into the Additional section too.
-- A secondary uses the value that its primary sends. One of 0.7.x or 0.6.2 takes it for the addresses only and goes on following the chains into its other zones until it is upgraded; the zone data and the transfers are not concerned.
+(The same `SELECT`s work with `psql`. An `allow-update` in `options` or in a `view` holds for every primary zone below it.)
 
-## From 0.7 to 0.8 (zones that hold the same record twice)
+For each such zone: **stop the programs that send updates** (what they send after the save is lost), then save the zone with a transfer and check the file.
+If they cannot stand for long, do this part last, just before the restart of (e), and check the saved file with the new `karicheck` of (b) too.
 
-- 0.8 keeps a record that a zone file, a database or a transfer brings twice once (RFC 2181 section 5); 0.7 keeps, answers and transfers both. To find such zones:
-  `check-dup-records warn;` in `options`, then `karicheck zones` (zone files); `karicheck db` for the database.
-- **Where a zone holds the same record twice, upgrade its secondaries before its primary.** A primary of 0.8 deletes such a record with one deletion in an IXFR, and a
-  secondary of 0.7 that holds it twice then removes one of the two: it goes on answering the deleted record, with the serial of the primary. A secondary of 0.8 removes
-  both, also from a copy that 0.7 wrote into its zone store.
-- If the primary was upgraded first: `karictl retransfer <zone>` at each secondary of 0.7, once, for every such zone.
+```sh
+dag @127.0.0.1 example.com AXFR +noall +answer | sed '$d' > /var/backups/example.com.zone    # sed drops the closing SOA
+karicheck zone example.com /var/backups/example.com.zone                                      # an error: do not use the file
+```
 
-## From 0.7 to 0.8 (the signer)
+**Until the save, do not run `karictl reload` or `service karidns reload`**: a reload reads the zone again and drops the updates.
+
+A refused transfer gives an empty file. What to do then:
+
+- **A zone of `karidns.conf`:** add `allow-transfer { 127.0.0.1; };` to its `zone` statement and run `karictl reconfig`.
+- **A zone of the database: change nothing of it in the database.** A change of its records, of its `domainmetadata` or of its profile makes the server load it
+  again, and the updates are gone. Take the transfer from a place that is allowed already: run `dag` with a TSIG key that may transfer
+  (`-y hmac-sha256:name:secret`), from an address that may, or against a secondary that shows the serial of the primary.
+- A zone of the database **without** any `ALLOW-...` metadata and without a profile takes the list of `options`: add `allow-transfer` there and run
+  `karictl reconfig`.
+
+Put the records back before the restart, and leave the updaters stopped until after it:
+
+- **A zone file:** copy the saved file over it. Comments, `$INCLUDE` and `$GENERATE` are not in the saved file. Do not replace a file with `$ECS-SUBNET` or
+  `$LOCATION` tags (the transfer does not hold the tags): add the changed records by hand.
+- **A zone of the database:** `karidns-zone import -c /usr/local/etc/karidns/karidns.conf example.com /var/backups/example.com.zone`, first with
+  `--dry-run`, which lists what it would change. The import takes disabled rows out, and they are not in a transfer; neither are tags. If the `karidns-zone` of
+  0.7.2 fails on a `CHECK` constraint (a disabled row), run the same command with the one of 0.8, unpacked as in (b). With PostgreSQL add `--conninfo-file` with
+  the role that writes (the server's own role only reads), and then also `--schema` if the schema is not `public` ([karidns-zone(8)](karidns-zone.md)).
+
+If you restarted without the save: the secondaries still have the records. Run the same two commands against a secondary (it has to allow the transfer),
+**before** any `karictl retransfer` there.
+
+### (b) Check everything with the new `karicheck`, before the restart
+
+Unpack the new server package beside the installed one and make a copy of the configuration for the check. Nothing of the running server changes.
+
+```sh
+mkdir /usr/local/karidns-0.8
+tar -xf karidns-db-0.8.0-FreeBSD-15-amd64.pkg -C /usr/local/karidns-0.8     # the package you are going to install
+cp -p /usr/local/etc/karidns/karidns.conf /usr/local/etc/karidns/check-0.8.conf
+# in the copy: add to options { }:       check-dup-records warn;
+# with a database, add to database { }:  loader-path "/usr/local/karidns-0.8/usr/local/libexec/karidns-dbloader";
+/usr/local/karidns-0.8/usr/local/bin/karicheck conf  /usr/local/etc/karidns/check-0.8.conf
+/usr/local/karidns-0.8/usr/local/bin/karicheck zones /usr/local/etc/karidns/check-0.8.conf      # the zone files
+/usr/local/karidns-0.8/usr/local/bin/karicheck db    /usr/local/etc/karidns/check-0.8.conf      # with a database
+```
+
+**The new `karicheck` must use the new loader.** With the installed loader it checks by the rules of 0.7.2 and reports nothing new.
+
+- An error: see "What 0.8 refuses". `karicheck` stops at the first syntax error of a file: repair it and run it again, until there is none.
+- Repair under 0.7.2, raise the serial, `karictl reload example.com` (a zone that takes updates: save it first, (a)), and **see that every secondary has the
+  new serial before you upgrade that secondary**. Sign a signed zone again.
+- `'www.example.com.' A has duplicate rdata`: the zone holds a record twice. Note these zones for (d) and (e).
+- Then go through "Do this before".
+
+### (c) The database: SQL files
+
+**A server alone needs none**: 0.8 reads the tables of 0.7.2. The signer and the WebAdmin need the new files. 0.7.2 works with the new tables, so apply them
+now, as the owner of the PowerDNS tables. Stop `karidns-signer` and the WebAdmin first, and leave them stopped until their new packages are installed.
+
+```sh
+cd /usr/local/karidns-0.8/usr/local/share/karidns/db
+
+# PostgreSQL
+psql -v ON_ERROR_STOP=1 -f karidns_ext.pgsql.sql pdns
+psql -v ON_ERROR_STOP=1 -v role=karidns_api -v schema=public -f karidns_api_role.pgsql.sql pdns      # WebAdmin
+
+# SQLite3
+sqlite3 /var/db/karidns/zones.sqlite3 < karidns_ext.sqlite3.sql
+sqlite3 /var/db/karidns/zones.sqlite3 < karidns_ext_key_algorithms.sqlite3.sql
+sqlite3 /var/db/karidns/zones.sqlite3 < karidns_audit.sqlite3.sql
+sqlite3 /var/db/karidns/zones.sqlite3 < karidns_ext_last_warning.sqlite3.sql      # once; a second time: "duplicate column name", nothing changes
+sqlite3 /var/db/karidns/auth.sqlite3  < karidns_auth.sqlite3.sql                  # WebAdmin
+```
+
+### (d) Which server first
+
+1. **The primaries**, and every secondary that other secondaries take zones from. **Then the other secondaries.** A secondary of 0.8 rejects the data that 0.8
+   refuses, also from a primary of 0.7.2. With the primary first, a record that you missed shows at the primary, while the secondaries of 0.7 go on answering
+   from their copies (until the zone expires). Also, what goes with a zone to a KariDNS secondary (its settings, its tags) is written by the sender.
+2. **The signer after its server** (the same host: the server package first).
+3. **The WebAdmin last**, after (c).
+
+Two cases:
+
+- **A zone holds a record twice** (see (b)). A primary of 0.8 deletes such a record with one deletion in an IXFR. A secondary of 0.7 that holds it twice removes
+  one of the two and goes on answering it, with the primary's serial. So run `karictl retransfer example.com` **once at each secondary of 0.7, right after the
+  primary is upgraded**. (Or upgrade these secondaries first, when `karicheck` of (b) is clean.)
+- **Before you write `port` or `transport` into an `allow-transfer`** (new in 0.8): upgrade the secondaries of that zone. See "Transfers" below.
+
+### (e) Install, restart, look
+
+```sh
+pkg add -f karidns-db-0.8.0-FreeBSD-15-amd64.pkg      # or: pkg upgrade, from your repository
+service karidns restart
+karictl status
+karictl zonestatus example.com
+karictl dbstatus                                      # with a database
+grep -E '\((zone\.load\.[a-z]+|db\.zone\.rejected|start\.config|store\.damaged|xfr\.failed)\)' /var/log/messages     # or the file of your logging statement
+```
+
+- `status` says `server is up and running`, and `secondaries expired: 0` stays.
+- `zonestatus`: the same serial at the primary and the secondaries. `serial=0` means that the zone is **not** loaded.
+- `zone.load.parse`, `zone.load.failed`, `db.zone.rejected`: data that 0.8 refuses. A zone of the database that is served from the store logs nothing at the
+  start: `karicheck db` of (b) is what finds it.
+- `store.damaged` at a secondary: its stored copy cannot be used and is kept. The zone is answered again when the primary sends data that 0.8 takes: repair it
+  there.
+- **The zones with a record twice** that are served from a zone store keep both copies. At the primary, for each zone of the database:
+  `karictl reload example.com force` (`karictl reload -force` reads only the zones that changed, not these). At each secondary of 0.8:
+  `karictl retransfer example.com`.
+- **A zone whose updates you lost**: get the records from a secondary as in (a), then run `karictl retransfer example.com` at every secondary.
+- Then install the signer and the WebAdmin, run `karidns-signer --check` and `karidns-webadmin --check`, start them, and start the updaters.
+- Remove `check-0.8.conf` and `/usr/local/karidns-0.8`.
+
+`karictl`, the server, the signer, the WebAdmin, `karidns-zone` and `karicheck` are of one release: update them together.
+
+## What 0.8 refuses
+
+### Data
+
+Text that 0.7.2 took, in a zone file and in a database row. The data on the wire is the same, so a secondary is not concerned:
+
+| In the file or row | Write instead |
+|---|---|
+| base64 text after the `=` padding | nothing after the padding |
+| EUI48 / EUI64 with `:` | with `-`: `00-11-22-33-44-55` |
+| a URI target without quotes | `"https://example.com/"` |
+| SVCB / HTTPS keys named `ohttp`, `tls-supported-groups` | `key8`, `key9` (a PowerDNS database keeps the names) |
+| an odd number of hex digits, or another character, in an NSEC3 or NSEC3PARAM salt or a HIP HIT | the whole octets |
+| an NXT record with type 0, an unknown type, or a type above 127 | take it out |
+
+Data that 0.7.2 took and 0.8 refuses from **every** source (zone file, database, transfer, UPDATE), so a secondary rejects it from a primary of 0.7.2:
+
+- NSEC3 with an owner that is not a base32hex hash, or with a SHA-1 next hash that is not 20 octets; an apex NSEC3PARAM set without hash algorithm 1.
+  Sign the zone again.
+- An NSEC, NSEC3 or CSYNC type bit map with a window that ends in a zero octet; an empty NSEC type bit map.
+- KEY, DNSKEY, CDNSKEY, RKEY, RRSIG or SIG of algorithm 253 whose key or signature does not start with a domain name, or of 254 without an OID; an empty key
+  or signature; a KEY that says "no key" and has one; an RKEY with flags.
+- A CERT of 5 octets, a URI of 4, an IPSECKEY without a key or with a gateway type above 3, short ATMA, SINK or DOA data, an ATMA of format 1 that is not
+  digits, empty NSAP, EID, NIMLOC, DHCID, OPENPGPKEY, HHIT or BRID data, WKS, LOC or NXT values out of range, a NAPTR regexp that BIND refuses.
+
+The same for data that 0.7.2 refused as text already and took only in another form (`\#`, tinydns `:`, a transfer, an UPDATE): an RRSIG signer with more labels
+than its Labels field, an X25 that is not 4 digits or more, a SHA-384 or SHA-512 ZONEMD digest of another size (in text: only of a scheme other than 1).
+A6 address bits inside the prefix are refused in these forms; written as text they are cut off, as before.
+
+A primary zone only: apex CDS or CDNSKEY with an algorithm that no apex DNSKEY has, or a delete signal (RFC 8078) beside other records.
+
+`karicheck` also checks an NS or MX target written in the `\#` form now (an apex NS without an address is an error).
+
+### Configuration
+
+- **`program-user is not set: program-zone-mode guarded needs a user of its own for every plugin`** (or a similar line about that user, or about a start that
+  is not by root). Either give every `type program` zone its own `program-user` and start as root ([karidns(8)](karidns.md) "PROGRAM ZONE PLUGINS"), or write
+  `program-zone-mode free;` in `options`, which is what 0.7.2 did. 0.7.2 does not know that statement: **add it after the new package is installed**, just
+  before the restart.
+- **`allow-transfer: is written twice in the same block`** (or `allow-update`): keep the last one. That is the one 0.7.2 used.
+
+## Do this before the upgrade
+
+`karicheck` does not report these. Read every hit of:
+
+```sh
+grep -rnE 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /usr/local/etc/karidns
+```
+
+- `none`, `!none`, `{ }`, `!key`, `transfers-out 0`, `additional-from-auth no` mean something else now: see below.
+- **Zones of the database that relied on the `allow-transfer` or `allow-update` of `options` or a `view`** (nothing in the configuration points at them): give
+  them their own (`ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR`, `ALLOW-DNSUPDATE-FROM`, `TSIG-ALLOW-DNSUPDATE`, or a profile) and set `acl-ceiling`, or their
+  secondaries and updaters are refused. A zone that takes updates: save it first, (a).
+- **`update-quota`** (from a BIND configuration) is obeyed now, and it is 100 when it is not written.
+- **`version.bind`, `hostname.bind`, `id.server`** follow `allow-query` and `allow-query-on` of `options` alone. If a `view` decides who gets them, write it in
+  `options`.
+- **A database shared with PowerDNS:** zones of type `PRODUCER` are served as catalog zones now (`SELECT name FROM domains WHERE type = 'PRODUCER'`).
+
+## What is different afterwards
+
+### Answers
+
+- **`additional-from-auth no` and `in-domain` also end CNAME and DNAME chains** where they leave the zone of the question, as BIND with `recursion no;`: the
+  client gets the CNAME alone. With `yes` (the default) nothing changes. A secondary uses the value that its primary sends; one of 0.7 takes it for the
+  addresses only and goes on following the chains.
+- A record that a zone has twice is answered and transferred once, as by BIND (RFC 2181 section 5). For a zone store of 0.7 see (e).
+- A CNAME or DNAME loop is answered SERVFAIL with its records (0.7: NOERROR).
+- A CNAME or DNAME chain that ends in a delegation has the AA bit.
+- Records with a `$LOCATION` or `$ECS-SUBNET` tag, a tinydns location or a time stamp: a name that has only records below it that the client does not see is
+  NXDOMAIN for that client, or the wildcard (0.7: NOERROR without data).
+- Whether the ECS option counts is decided by the zone that answers, also behind a CNAME or DNAME (0.7: by the first zone).
+- An RRSIG written as `TYPE46 \# ...` takes the TTL of the records it covers.
+- A dynamic update that `update-policy` denies is REFUSED, whatever its prerequisites say.
+- With `store none;`, a name that no zone covers is not answered while the database is starting (0.7: REFUSED).
+- `blackhole` also closes TCP connections that are open already.
+- Program zones: at most `program-max-waiting` (default 4) queries wait for one plugin; more are dropped, also in `free` mode.
+
+### Access lists
+
+- **An empty address match list matches nobody**, as in BIND: `{ }`, or an `acl` without an element, in `match-clients`, in `allow-transfer` (also beside a
+  `tsig-key`) and in the `ecs-trusted-resolvers` of a zone. 0.7 took it as if the statement were not there.
+- **`none` is `!any`**, as in BIND: nothing behind it counts (`{ none; 192.0.2.1; };` lets nobody in; 0.7 let that address in). **`!none` is `any`: it lets
+  everybody in** (0.7: nobody).
+- A key that a list refuses (`!key "k"` in front of it) is not one of its keys any more, also beside a `tsig-key` or with `transfer-acl-match`.
+- **A zone of the database takes no `allow-transfer` and `allow-update` from `options` or `view`** (see "Do this before").
+- **Beside the `allow-transfer` of an in-view zone (`in-view-settings view`) the `tsig-key` of the zone behind it is no way in any more**: when a secondary uses
+  that key and the list has no addresses, name the key in the list. Over a zone of the database such a list decides alone; 0.7 asked for the key of its
+  metadata (`AXFR-MASTER-TSIG`) beside addresses.
+- `rate-limit` follows BIND 9.20: it works in a `view`, counts cookies, and no longer limits NOTIFY and UPDATE (details in [CHANGES.md](../CHANGES.md)).
+
+### Transfers
+
+- **`transfers-out 0;` is no limit now, as in BIND** (0.7: every transfer was refused). To forbid transfers write `allow-transfer { none; };`, which is also
+  what a server without any `allow-transfer` does.
+- A request over `transfers-out`, or one for which the server has no thread or memory, is answered SERVFAIL, as by BIND. A secondary treats it like REFUSED:
+  next primary, or later.
+- **The members of a catalog zone can be transferred from this server** when the `allow-transfer` of their view, else that of `options`, admits the client, as
+  in BIND. Look at these lists on a secondary with `catalog-zones`: whoever they admit gets the members too. An `allow-transfer` that a KariDNS primary has
+  sent with the member decides first.
+- **A secondary that uses the `allow-transfer` received from its KariDNS primary now decides as the primary does.** For a primary's
+  `allow-transfer { 192.0.2.1; key "k"; };` (without `transfer-acl-match` and `tsig-key`) the address **or** the key is enough. 0.7 secondaries asked for both.
+  **This lets more clients in, also at a secondary that still runs 0.7, as soon as its primary is 0.8.** To ask for both, write `transfer-acl-match all;` in
+  the zone at the primary, or an `allow-transfer` in the secondary's own `zone { }`, which wins over the received one.
+- A secondary whose zone has a `tsig-key` and uses the received list: until it has the zone from a sender of 0.8, the key stays a condition as before. Then the
+  key it fetches the zone with is no longer part of that list. To keep it as a condition write the list at the secondary: `allow-transfer { 192.0.2.1; };`
+  beside the `tsig-key` asks for both.
+- A secondary gets a new setting with the next transfer of the zone: raise the serial, or `karictl retransfer`.
+- `allow-transfer` takes BIND's `port` and `transport`. **Upgrade the KariDNS secondaries of a zone before its primary gets such a statement**: a 0.7 secondary
+  drops all the settings the primary sends for that zone (with a line in its log) and goes on with its own configuration. This is also so when the statement
+  stands in the `options` or the `view` of the primary and the zone has a `tsig-key`.
+
+### Log lines, monitoring and scripts
+
+- **Messages that need an action carry an error code** after the prefix: `[Zone] (zone.load.parse) ...`. A rule that matches `[Prefix] text` has to allow for it.
+  Example: `[Zone] secondary-expired:` does not match `[Zone] (zone.expired) secondary-expired:`; match `secondary-expired:` alone. The codes are in
+  [errors.md](errors.md); which of them should wake somebody, with ready rules, is in [monitoring.md](monitoring.md).
+- A failed authentication on the control channel is logged as an error now. A killed or crashed Backend is `proc.died`.
+- A new zone store that secondaries or a named store directory rely on is a WARNING (`store.new`), and so are more BIND options that do nothing here
+  (`managed-keys`, `trusted-keys`, `auth-nxdomain yes`, ...).
+- A transfer over `transfers-out` is answered SERVFAIL (0.7: REFUSED). A rule that counts REFUSED for this has to follow.
+- The flags of a query log line are those of BIND 9.20 (`K` now means a cookie), and the response log says `BADCOOKIE` and `BADVERS`. A script that reads these
+  logs has to follow.
+- `karictl zonestatus`, `notify`, `retransfer` and `reload` know the members of a catalog zone: a name that is a member in one view and a zone in another now
+  needs the view. `karictl dbstatus <zone>` says `shadowed` for a hidden zone that is not in memory (0.7: `applied`).
+- `karicheck zone` and `zones` warn about more, as `named-checkzone`: a script that takes a warning for a failure has to follow.
+- `dag` reads its command line, answers and exit status as `dig` 9.20 does, and `+http` is HTTPS now: read the entries about `dag` in
+  [CHANGES.md](../CHANGES.md) before a script or a probe runs with the new one.
+
+### The signer and the WebAdmin
 
 - **With SQLite3 update `karidns-signer` together with the server**: the signer of 0.7 makes a server with a zone store (the default) keep the old version of a zone after each signing.
   Until then run `karictl reload <zone>` once more after a signing.
@@ -93,19 +320,54 @@ check (6). Section 6 also has the roll back.
   `IF NOT EXISTS` would skip; drop it with `DROP INDEX IF EXISTS karidns_auth.audit_log_xid_idx` and run the statement again.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
 
-## From 0.7 to 0.8 (zone transfers between KariDNS servers)
+### New, and off until you configure it
 
-- **Update the servers that send zones first**: the primaries, and the secondaries that other secondaries take zones from. What a secondary receives with a zone
-  (the tag definitions, the settings of the primary) is written by the sender; a secondary of 0.6 or 0.7 understands the new text. Update the secondaries whose zones
-  have a `tsig-key` as well (next point). A zone that is already there
-  gets it with the next transfer: raise the serial, or run `karictl retransfer <zone>` at the secondary.
-- **A secondary whose zone has a `tsig-key` and uses the received `allow-transfer` now decides as its primary does**, as soon as it has the zone from a sender of 0.8. Until then, also with the copy
-  in its zone store, the key stays a condition as in 0.7: that sender did not say whether its list has one. After that the key it fetches the zone with is no longer
-  mixed into the list: it lets nobody in whom the primary refuses, and a client that the primary lets in by its address alone needs no key. To keep the key as a condition write the
-  list at the secondary: `allow-transfer { 192.0.2.1; };` beside the `tsig-key` asks for both, as before.
-- **One case lets more clients in than before.** For a primary's `allow-transfer { 192.0.2.1; key "k"; };` (without `transfer-acl-match` and `tsig-key`) an address of the list
-  **or** the key is enough at the primary; a secondary that uses the settings of its primary asked for both, and now decides as the primary does. To ask for both, write
-  `transfer-acl-match all;` in the zone at the primary, or an `allow-transfer` in the secondary's own `zone { }`, which wins over the received one.
+- **DNS over TLS** ([karidns(8)](karidns.md) "DNS over TLS"): a certificate, a `tls` statement, `listen-on ... tls` beside the statements for plain DNS (**not in
+  their place**), TCP port 853 in the packet filter, `karicheck conf`, a restart. The program that renews the certificate then runs `karictl reload`. The
+  transfers that `allow-transfer` admits are possible over TLS too (a list without `transport` holds for every transport). Restart the server after every later
+  update of the package: a `karidns-tls` of another version than the running server ends at once. With such a listener the port of a `notify-source` answers no
+  queries.
+- **Zones from primaries, and NOTIFY, over TLS**: `tls <name>` in `primaries` and `also-notify` ([karidns(8)](karidns.md) "Primaries and NOTIFY targets over
+  TLS"). Nothing changes for lists without `tls`.
+- **Remote control** ([karidns-ctrl(8)](karidns-ctrl.md)): the package `karidns-ctrl` on both hosts, a `remote-control` block, UDP port 954 for that host, `ntpd`
+  on both, a restart, `karictl remote enroll`. Update `karidns` and `karidns-ctrl` together. `make` also builds `karidns-ctrl` and `karidns-ctrl-tx`.
+- A `named.conf` with `response-padding` gets a warning now.
+
+## Going back to 0.7.2
+
+**What works as it is:** the zone files; the zone store (its format is unchanged; a stored copy that 0.8 could not use is still there); the database with the
+new tables; the accounts and tokens of the WebAdmin.
+
+1. **Save the dynamic updates again, as in (a).** This restart loses them too.
+2. **Check with the `karicheck` of 0.7.2 before you install it**, unpacked beside as in (b):
+
+```sh
+mkdir /usr/local/karidns-0.7.2
+tar -xf /var/backups/karidns-db-0.7.2.pkg -C /usr/local/karidns-0.7.2
+# /usr/local/karidns-0.7.2/usr/local/bin/karicheck conf | zones | db, as in (b), with loader-path to the loader of 0.7.2
+```
+
+3. **Take out what 0.7.2 does not know**, or it does not start: `tls` after `listen-on` and `listen-on-v6`, and in `primaries` and `also-notify`;
+   `tls-clients`, `tls-handshake-share`, `tls-idle-timeout`, `tls-proxy-path`, `port` and `transport` in `allow-transfer`, `remote-control`,
+   `program-zone-mode`, `program-max-waiting`, `restart-on-crash`, and BIND options that only 0.8 takes (`karicheck` names them). In `karidns-signer.conf`:
+   `zonemd`, `karidns-signzone`. In `karidns-webadmin.conf`: `mode`, `webhook-allow`, `webhook-allow-http`, `webhook-queue`, `seal-key-file`, `karidns-ctrl`,
+   `ctrl-state-dir`.
+4. **If a primary had `port` or `transport` in an `allow-transfer`:** after you took it out, raise the serial, so that its secondaries get the new settings.
+5. **Data that only 0.8 takes.** 0.7.2 does not load a zone with: NSEC3 or NSEC3PARAM of more than 150 iterations; a TLSA or SMIMEA hash of another size; an
+   `ohttp` (`key8`) or `tls-supported-groups` (`key9`) value against the rules of its name; an SVCB or HTTPS `key65535`; a DSYNC type written as a number; a
+   GPOS value that is not a number; nor a catalog zone made from type `PRODUCER`. A secondary of 0.7.2 also rejects the first three of these from a primary of
+   0.8.
+6. **Look again at what changes its meaning back:** `transfers-out 0;` refuses every transfer; `none`, `!none` and `{ }` mean what they did; database zones take
+   the lists of `options` again.
+7. `pkg add -f /var/backups/karidns-db-0.7.2.pkg` (and the 0.7.2 packages of the signer and the WebAdmin), `karicheck conf`, `service karidns restart`.
+
+**What does not come back by itself:**
+
+- ZONEMD in the policies of the WebAdmin and the signer roles: the SQL files of 0.8 took it out. Restore from the backup of (a) if you need it.
+- Keys of algorithm 18 (MLDSA44) and a ZONEMD are not known to the signer of 0.7.2. That signer needs `bind-tools` again, and with SQLite3 a
+  `karictl reload <zone>` after each signing.
+
+# Releases 0.7.1 and 0.7.2
 
 ## From 0.7.1 to 0.7.2
 
@@ -139,6 +401,19 @@ Install the packages and restart; the configuration, the zone store and the data
 - **Names.** The manuals use BIND's names. The earlier ones of KariDNS (`bind-address`, `tsig-key`, ...) work as before, without a warning; before you
   replace them, read the two differences in [karidns(8)](karidns.md), "Earlier spellings".
 
+# Upgrading from 0.6.2 to 0.7
+
+The order of work for an operator who moves a KariDNS server from 0.6.2 (the last 0.6 release, tag `v0.6.2`) to 0.7. A move to 0.8 starts here and goes on
+with the steps at the top of this page.
+
+What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull request); the detail of each setting is in the manuals
+([karidns(8)](karidns.md), [karicheck(8)](karicheck.md), [karictl(8)](karictl.md), [karidns-dbloader(8)](karidns-dbloader.md),
+[karidns-signer(8)](karidns-signer.md), [karidns-webadmin(8)](karidns-webadmin.md)). A move from another DNS server is in
+[MIGRATING.md](MIGRATING.md).
+
+**The order**: back up; run the `karicheck` of 0.7 over the configuration, the zone files and the database (1); apply the SQL files
+of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
+check (6). Section 6 also has the roll back.
 
 ## 1. Before the upgrade
 
