@@ -483,6 +483,8 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
             setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &req.tcp_opts.rcvbuf, sizeof(int));
           if (req.tcp_opts.sndbuf > 0)
             setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &req.tcp_opts.sndbuf, sizeof(int));
+          const int one = 1;
+          if (req.tcp_opts.for_tls) setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         }
         /* O-04: 接続の完了はここでは待たない。非ブロッキングで connect() を始めた fd を
          * すぐ返し、完了待ち (と TCP_MAXSEG) は要求側が自分の期限で行う。待っている間に
@@ -586,7 +588,7 @@ static bool broker_finish_connect(int fd, int type, const tcp_sockopts_t *tcp_op
 #else
   (void)type;
 #endif
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+  if (!tcp_opts || !tcp_opts->for_tls) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
   return true;
 }
 
@@ -2339,7 +2341,7 @@ static int workers_behind(int *all) {
 STATIC_TEST bool queries_need_cpu(long_work_t *w) {
   if (backend_is_to_stop()) return false;    /* (the control thread stops the server when its work is done) */
   const uint64_t count = queries_counted();
-  if (g_be_udp_count == 0 || (g_tls_shm && atomic_load_explicit(&g_tls_shm->active, memory_order_relaxed) > 0)) return count > 0;      /* (0: the server is starting, nobody has asked yet) */
+  if (g_be_udp_count == 0 || (g_tls_srv.shm && atomic_load_explicit(&g_tls_srv.shm->active, memory_order_relaxed) > 0)) return count > 0;      /* (0: the server is starting, nobody has asked yet) */
   if (w->looks++ == 0) return true;          /* (the worker that brought the work ends its turn and counts that query) */
   const int64_t now = dns_mono_ms();
   if (count != w->seen && w->looks > 2 && now - w->seen_ms < 1000) w->until_ms = now + QUERIES_HOLD_MS;      /* (longer ago: a thread that has had nothing to do meanwhile, nothing is known) */
@@ -3883,25 +3885,50 @@ static void xfr_primary_setup(const server_config_t *active, const zone_config_t
   xfr_primary_set_source(&peff, t, p, ctx->domain);
 }
 
+/* The settings that list the primaries of the zone.  NULL: a catalog member whose catalog zone has none, the copy in its entry holds (catalog_master) */
+static const zone_config_t *xfr_primaries_config(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg) {
+  if (!entry->is_catalog_member) return zcfg;
+  if (zone_xr(entry)->owning_catalog_domain && snap) {
+    view_snapshot_t *vs = snapshot_find_view(snap, zone_vname(entry));
+    zone_db_entry_t *cat = vs ? find_zone_in_view(vs, zone_xr(entry)->owning_catalog_domain) : NULL;
+    const zone_config_t *cc = cat ? zone_entry_config(active, cat) : NULL;
+    if (cc && zext(cc)->masters_count > 0) return cc;
+  }
+  return NULL;
+}
+
+bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg, uint32_t only, int *tls) {
+  const zone_config_t *const mcfg = xfr_primaries_config(active, snap, entry, zcfg);
+  const catalog_master_t *const cm = mcfg ? NULL : zone_xr(entry)->catalog_master;
+  const uint32_t per_ns = xfr_cfg_limit(active, XL_TRANSFERS_PER_NS);
+  const int n = mcfg ? zext(mcfg)->masters_count : cm != NULL;
+  bool any = false;
+  for (int i = 0; i < n && i < XFR_PRIMARIES_MAX; i++) {
+    const char *const ip = mcfg ? zext(mcfg)->masters[i].ip : cm->ip;
+    if (!ip) continue;
+    any = true;
+    if (only && !(only >> i & 1)) continue;
+    if ((mcfg ? zext(mcfg)->masters[i].via.way : cm->via.way) == PEER_TLS) {
+      if (*tls != 0) *tls = !peer_tls_waits(true);
+      if (*tls == 0) continue;
+    }
+    const server_stmt_t *const srv = config_server_find_ip(active, zone_vname(entry), ip);
+    if (!xfr_ns_full(ip, srv && (srv->set & SV_TRANSFERS) ? srv->transfers : per_ns)) return true;
+  }
+  return !any;                             /* (without a primary: whoever starts it says so) */
+}
+
 /* The primaries a secondary zone is refreshed from, in order, and the options that govern the refresh (batch 4).  A configured secondary
  * and a database secondary list them in their zone settings; a catalog member takes the primaries of its catalog zone (all of them; the
  * single copy kept in the entry when the member was created is the fallback).  The options (timers, multi-master, request-ixfr, sources)
  * are those of the zone, else of the catalog zone for a member, then the view's and options'. */
 STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry,
                                      const zone_config_t *zcfg, axfr_bg_ctx_t *ctx) {
-  const zone_config_t *mcfg = zcfg;
-  if (entry->is_catalog_member) {
-    mcfg = NULL;
-    if (zone_xr(entry)->owning_catalog_domain && snap) {
-      view_snapshot_t *vs = snapshot_find_view(snap, zone_vname(entry));
-      zone_db_entry_t *cat = vs ? find_zone_in_view(vs, zone_xr(entry)->owning_catalog_domain) : NULL;
-      const zone_config_t *cc = cat ? zone_entry_config(active, cat) : NULL;
-      if (cc && zext(cc)->masters_count > 0) mcfg = cc;
-    }
-  }
+  const zone_config_t *const mcfg = xfr_primaries_config(active, snap, entry, zcfg);
   xfr_opts_effective(active, mcfg, zone_vname(entry), &ctx->eff);
   ctx->has_eff = true;
   ctx->per_ns_limit = xfr_cfg_limit(active, XL_TRANSFERS_PER_NS);
+  ctx->gen = active ? active->generation : 0;
   int n = 0;
   if (mcfg) {
     const zone_ext_t *x = zext(mcfg);
@@ -3909,7 +3936,8 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
       if (!x->masters[i].ip) continue;
       xfr_primary_t *p = &ctx->prim[n++];
       strlcpy(p->ip, x->masters[i].ip, sizeof(p->ip));
-      p->port = config_target_port(active, x->masters[i].port);   /* a database zone leaves 0 for an element without a port: options { port } */
+      p->via = x->masters[i].via;
+      p->port = config_target_port(active, x->masters[i].port, p->via.way);   /* a database zone leaves 0 for an element without a port: options { port } */
       xfr_primary_setup(active, mcfg, zone_vname(entry), x->masters[i].key, x->tsig_key, &x->masters[i], p, ctx);
     }
     if (x->masters_count > XFR_PRIMARIES_MAX)
@@ -3918,11 +3946,39 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
     const catalog_master_t *cm = zone_xr(entry)->catalog_master;
     xfr_primary_t *p = &ctx->prim[n++];
     strlcpy(p->ip, cm->ip, sizeof(p->ip));
-    p->port = config_target_port(active, cm->port);
+    p->via = cm->via;
+    p->port = config_target_port(active, cm->port, p->via.way);
     /* the same ranking as for a listed primary (peer_key_name()): the key of the primaries element, the key of the server statement, the catalog zone's tsig-key */
     xfr_primary_setup(active, NULL, zone_vname(entry), cm->key, cm->zone_key, NULL, p, ctx);
   }
   ctx->nprim = n;
+}
+
+/* 0.8 A3, for `zonestatus`: the primaries of a secondary zone, how the one that answered last was verified, and what TLS has against one.  0: none of them has a `tls` */
+size_t xfr_tls_zonestatus(server_config_t *active, zone_db_snapshot_t *snap, zone_db_entry_t *entry, char *out, size_t cap) {
+  axfr_bg_ctx_t *const c = calloc(1, sizeof(*c));
+  size_t o = 0;
+  bool any = false;
+  if (!c || cap == 0) {
+    free(c);
+    return 0;
+  }
+#define APP(...) do { const int n_ = snprintf(out + o, cap - o, __VA_ARGS__); if (n_ > 0) o = (size_t)n_ >= cap - o ? cap - 1 : o + (size_t)n_; } while (0)
+  xfr_build_primaries(active, snap, entry, entry->is_catalog_member ? NULL : zone_entry_config(active, entry), c);
+  for (int i = 0; i < c->nprim; i++) any = any || c->prim[i].via.way == PEER_TLS;
+  for (int i = 0; any && i < c->nprim; i++)
+    APP("%s%s port %d%s%s", i ? ", " : "Primaries: ", c->prim[i].ip, c->prim[i].port > 0 ? c->prim[i].port : 53, c->prim[i].via.way == PEER_TLS ? " tls " : "", c->prim[i].via.tls);
+  if (any) {
+    const uint8_t check = atomic_load_explicit(&zone_xr(entry)->tls_checked, memory_order_relaxed);
+    const char *const why = atomic_load_explicit(&zone_xr(entry)->tls_why, memory_order_relaxed);
+    APP("\n");
+    if (check) APP("Last answer of a primary: over TLS, %s\n", peer_check_text(check));
+    if (why) APP("TLS keeps a primary from being used: %s\n", why);
+  }
+#undef APP
+  for (int i = 0; i < c->nprim; i++) OPENSSL_cleanse(c->prim[i].tsig_secret_decoded, sizeof(c->prim[i].tsig_secret_decoded));
+  free(c);
+  return o;
 }
 
 /* The name of a buffer size in a message: the earlier spelling where the configuration wrote that one, else BIND's. */
@@ -8288,10 +8344,16 @@ int main(int argc, char **argv) {
   }
 
   // 0.8 A3: the helper programs (dns_child_sup.h): what they need is checked here, for the same reason
-  static tls_sup_t tls_sup;
+  static tls_sup_t tls_sup, tls_peer_sup;
+  bool tls_peers = false;                  /* a primary or a NOTIFY target has a `tls` */
+  (void)tls_peer_profiles(&g_config_db.config_a, &tls_peers);
   if (g_config_db.config_a.tls_profile_count > 0) {      /* (without a listener it only looks at the ciphers of the statements) */
-    tls_sup_setup(&tls_sup);
+    tls_sup_setup(&tls_sup, &g_tls_srv);
     (void)child_sup_register(&tls_sup.g);
+  }
+  if (tls_peers) {
+    tls_sup_setup(&tls_peer_sup, &g_tls_cli);
+    (void)child_sup_register(&tls_peer_sup.g);
   }
   static ctrl_sup_t ctrl_sup;              /* 0.8 B1: the remote control channel */
   if (g_config_db.config_a.remote.present) {
@@ -8516,10 +8578,10 @@ int main(int argc, char **argv) {
   const int usable_cpus = g_usable_cpus = usable_cpu_count();
   int num_workers = 1;
   plan_threads(usable_cpus, g_config_db.config_a.router_threads, g_config_db.config_a.worker_threads, &g_num_frontend_routers, &num_workers);
-  const int tls_threads = g_config_db.config_a.tls_listen_count > 0 ? 1 : 0;      // 0.8 A3: kd-tls has the place behind the workers in every array of them (dns_park.c, the rings, the RCU slots)
+  const int tls_threads = g_config_db.config_a.tls_listen_count > 0 || tls_peers ? 1 : 0;      // 0.8 A3: kd-tls has the place behind the workers in every array of them (dns_park.c, the rings, the RCU slots)
   if (num_workers + tls_threads > MAX_WORKERS) {
     num_workers = MAX_WORKERS - tls_threads;
-    syslog(LOG_NOTICE, "[Startup] %d workers: with a listener for DNS over TLS there is one fewer than the most there can be", num_workers);
+    syslog(LOG_NOTICE, "[Startup] %d workers: with DNS over TLS there is one fewer than the most there can be", num_workers);
   }
   {
     const bool ro = g_config_db.config_a.router_threads != 0, wo = g_config_db.config_a.worker_threads != 0;
@@ -8533,11 +8595,21 @@ int main(int argc, char **argv) {
     struct rlimit nofile;
     const long long lim = getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY ? (long long)nofile.rlim_cur : -1;
     long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
-    g_tls_channels = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0);
-    own += TLS_BACKEND_FDS(g_tls_channels);
-    if (g_tls_channels < TLS_XFER_CHANNELS)
+    if (g_config_db.config_a.tls_listen_count > 0) {
+      g_tls_srv.n = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0, TLS_XFER_CHANNELS);
+      own += TLS_BACKEND_FDS(g_tls_srv.n);
+    }
+    if (tls_peers) {
+      g_tls_cli.n = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0, TLS_PEER_PLACES);
+      if (g_tls_cli.n < 2) g_tls_cli.n = 2;       /* (one for a transfer and one for a NOTIFY: with less it cannot do its work.  Whether there are descriptors for them is seen when they are made) */
+      own += TLS_BACKEND_FDS(g_tls_cli.n);
+      if (g_tls_cli.n < TLS_PEER_PLACES)
+        syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u connections at a time to primaries and NOTIFY targets over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for "
+               "more; the others wait.  Raise it (limits(1), login.conf openfiles)", (unsigned)g_tls_cli.n, TLS_PEER_PLACES, lim);
+    }
+    if (g_tls_srv.n < TLS_XFER_CHANNELS)
       syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u zone transfers at a time over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for more; everything else works.  "
-             "Raise it (limits(1), login.conf openfiles) if secondaries transfer over TLS", (unsigned)g_tls_channels, TLS_XFER_CHANNELS, lim);
+             "Raise it (limits(1), login.conf openfiles) if secondaries transfer over TLS", (unsigned)g_tls_srv.n, TLS_XFER_CHANNELS, lim);
     if (lim >= 0 && lim < own + MAX_TCP_CLIENTS)
       syslog(LOG_WARNING, "[Startup] the limit on open files (RLIMIT_NOFILE, %lld) is too low for %d TCP connections beside the server's own descriptors (about %lld): while so many are open, DNS over TLS "
              "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", lim, MAX_TCP_CLIENTS, own);
@@ -9315,11 +9387,10 @@ int main(int argc, char **argv) {
       backend_exit(EXIT_FAILURE);
   }
 
-  if (tls_threads && atomic_load(&g_tls_off)) {                                   /* (after a crash, dns_tls_sup.c: the place of kd-tls stays empty) */
+  if (tls_threads && !g_tls_srv.wanted && !g_tls_cli.wanted) {                    /* (after a crash, dns_tls_sup.c: the place of kd-tls stays empty) */
     atomic_fetch_add(&g_bound_workers, 1);
   } else if (tls_threads && pthread_create(&threads[num_workers], NULL, tls_thread_func, &ctxs[num_workers]) != 0) {
-    if (!g_tls_may_miss) backend_exit(EXIT_FAILURE);
-    tls_off("its thread cannot be made");
+    if (!tls_off_all("its thread cannot be made")) backend_exit(EXIT_FAILURE);
     atomic_fetch_add(&g_bound_workers, 1);
   }
 

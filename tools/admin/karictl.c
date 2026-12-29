@@ -714,7 +714,7 @@ static int ctl_fetch_struct(const char *conf_path, const char *cli_sock, const c
 
 /* 0.7: the queries and replies lost between the routers and the workers (`ipcstats`: "ipc.<name>=<n>" lines of text, so that a server of another version
  * only has more or fewer of them).  Best effort for `stats` and `status`: a server that does not know the command answers ERROR, and nothing is shown. */
-#define IPC_CTR_MAX 32
+#define IPC_CTR_MAX 64
 typedef struct { char name[48]; unsigned long long v; } ipc_ctr_t;
 
 /* Parses the reply text (lines "ipc.<name>=<n>", or "tls." ...: prefix, 4 octets) into c[]; returns how many counters (0 for an ERROR reply or no reply). */
@@ -754,7 +754,7 @@ static int ctr_fetch(const char *conf_path, const char *cli_sock, const char *cm
 
 static int ipc_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, int cap) { return ctr_fetch(conf_path, cli_sock, "ipcstats\n", "ipc.", c, cap); }
 
-/* 0.8 A3: karidns-tls (`tlsstats`, "tls.<name>=<n>" lines); 0 also when the server has no DNS-over-TLS listener */
+/* 0.8 A3: karidns-tls (`tlsstats`, "tls.<name>=<n>" lines); 0 also when the server has neither a DNS-over-TLS listener nor a peer that it reaches over TLS */
 static unsigned long long ctr_get(const ipc_ctr_t *c, int n, const char *name) {
     for (int i = 0; i < n; i++)
         if (strcmp(c[i].name, name) == 0) return c[i].v;
@@ -763,7 +763,7 @@ static unsigned long long ctr_get(const ipc_ctr_t *c, int n, const char *name) {
 
 static int tls_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, int cap) {
     const int n = ctr_fetch(conf_path, cli_sock, "tlsstats\n", "tls.", c, cap);
-    return ctr_get(c, n, "enabled") ? n : 0;
+    return ctr_get(c, n, "enabled") || ctr_get(c, n, "peers.enabled") ? n : 0;
 }
 
 /* Queries over TLS: part of the zones' TCP counters.  c was fetched before t, so there are never more of them; a zone that left memory without the zone store took its counters along */
@@ -915,6 +915,20 @@ static void prom_plugins(const plugin_row_t *pl, int npl) {
 
 static void prom_tls(const ipc_ctr_t *c, int n) {
     if (n <= 0) return;
+    static const struct { const char *key, *name, *type, *help; } peers[] = {
+        { "peers.running", "karidns_tls_peers_up", "gauge", "1 when karidns-tls for primaries and NOTIFY targets is running, 0 while it waits to be started again." },
+        { "peers.active", "karidns_tls_peers_connections", "gauge", "Connections over TLS to primaries and NOTIFY targets that are open now." },
+        { "peers.handshakes", "karidns_tls_peers_handshakes_total", "counter", "TLS handshakes with primaries and NOTIFY targets completed." },
+        { "peers.handshake_errors", "karidns_tls_peers_handshake_errors_total", "counter", "TLS handshakes with primaries and NOTIFY targets that failed." },
+        { "peers.unusable", "karidns_tls_peers_statements_unusable", "gauge", "tls statements of primaries and NOTIFY targets whose files cannot be used." },
+        { "peers.starts", "karidns_tls_peers_starts_total", "counter", "Starts of karidns-tls for primaries and NOTIFY targets." },
+    };
+    if (ctr_get(c, n, "peers.enabled"))
+        for (size_t f = 0; f < sizeof(peers) / sizeof(peers[0]); f++) {
+            prom_family(peers[f].name, peers[f].type, peers[f].help);
+            printf("%s %llu\n", peers[f].name, ctr_get(c, n, peers[f].key));
+        }
+    if (!ctr_get(c, n, "enabled")) return;
     static const struct { const char *key, *name, *type, *help; } fam[] = {
         { "running", "karidns_tls_up", "gauge", "1 when karidns-tls (DNS over TLS) is running, 0 while it waits to be started again." },
         { "active", "karidns_tls_clients", "gauge", "DNS-over-TLS connections open now, those in their handshake included." },
@@ -1036,7 +1050,7 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     prom_family("karidns_queries_total", "counter", "Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).");
     printf("karidns_queries_total{proto=\"udp\"} %llu\n", ULL(t->queries_total - t->tcp_queries));
     printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries) - dot);
-    if (ntls > 0) printf("karidns_queries_total{proto=\"dot\"} %llu\n", dot);
+    if (ctr_get(tls, ntls, "enabled")) printf("karidns_queries_total{proto=\"dot\"} %llu\n", dot);
     prom_family("karidns_responses_total", "counter", "Responses, by RCODE: the zones' (NOERROR includes NODATA) and those of queries no zone answered.");
     printf("karidns_responses_total{rcode=\"NOERROR\"} %llu\n", ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]));
     printf("karidns_responses_total{rcode=\"FORMERR\"} %llu\n", ULL(t->unzoned_responses[1]));
@@ -1085,7 +1099,7 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     prom_family("karidns_transfer_failures_total", "counter", "Refreshes of secondary zones that failed at every primary asked.");
     printf("karidns_transfer_failures_total %llu\n", ULL(t->xfer_failed));
     prom_family("karidns_transfers_out_total", "counter", "Requests for a zone transfer, by transport and by what became of them (rejected: an error answer; aborted: cut short).");
-    for (int p = 0; p < (ntls > 0 ? 2 : 1); p++)
+    for (int p = 0; p < (ctr_get(tls, ntls, "enabled") ? 2 : 1); p++)
         for (int r = 0; r < 3; r++) printf("karidns_transfers_out_total{proto=\"%s\",result=\"%s\"} %llu\n", p ? "tls" : "tcp", k_xfr_out_result[r], ULL(t->transfers_out[p][r]));
     prom_family("karidns_wirecache_total", "counter", "Response cache lookups.");
     printf("karidns_wirecache_total{result=\"hit\"} %llu\n", ULL(t->wirecache_hits));
@@ -1130,7 +1144,7 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
            ULL(st->updates_expired));
     const unsigned long long dot = tls_queries(tls, ntls, t);
     printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries) - dot);
-    if (ntls > 0) printf(",\"dot\":%llu", dot);
+    if (ctr_get(tls, ntls, "enabled")) printf(",\"dot\":%llu", dot);
     printf("}");
     printf(",\"responses\":{\"NOERROR\":%llu,\"FORMERR\":%llu,\"SERVFAIL\":%llu,\"NXDOMAIN\":%llu,\"NOTIMP\":%llu,\"REFUSED\":%llu",
            ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]), ULL(t->unzoned_responses[1]),
@@ -1161,7 +1175,7 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf(",\"notify\":{\"sent\":%llu,\"acknowledged\":%llu}", ULL(t->notify_sent), ULL(t->notify_ack));
     printf(",\"transfers_in\":{\"axfr\":%llu,\"ixfr\":%llu,\"failures\":%llu}", ULL(t->axfr_success), ULL(t->ixfr_success), ULL(t->xfer_failed));
     printf(",\"transfers_out\":{");
-    for (int p = 0; p < (ntls > 0 ? 2 : 1); p++) {
+    for (int p = 0; p < (ctr_get(tls, ntls, "enabled") ? 2 : 1); p++) {
         printf("%s\"%s\":{", p ? "," : "", p ? "tls" : "tcp");
         for (int r = 0; r < 3; r++) printf("%s\"%s\":%llu", r ? "," : "", k_xfr_out_result[r], ULL(t->transfers_out[p][r]));
         printf("}");
@@ -2195,6 +2209,13 @@ int main(int argc, char **argv) {
                     printf("\n");
                     if (ctr_get(tls, n, "listeners_down") > 0) printf("DNS over TLS: %llu listener(s) WITHOUT A CERTIFICATE close every connection (see the log)\n", ctr_get(tls, n, "listeners_down"));
                     if (ctr_get(tls, n, "listeners_closed") > 0) printf("DNS over TLS: %llu listener(s) NOT OPEN since the server came back after a crash; tried again every 10 s (see the log)\n", ctr_get(tls, n, "listeners_closed"));
+                }
+                if (ctr_get(tls, n, "peers.off")) printf("TLS to primaries and NOTIFY targets: OFF since the server came back after a crash (tls.off in the log); restart the server when that is repaired\n");
+                if (ctr_get(tls, n, "peers.enabled")) {
+                    printf("TLS to primaries and NOTIFY targets: %s, %llu connection(s) open, %llu handshakes (%llu failed); starts of karidns-tls: %llu\n",
+                           ctr_get(tls, n, "peers.running") ? "running" : "DOWN, karidns-tls does not run (see the log); it is started again soon", ctr_get(tls, n, "peers.active"),
+                           ctr_get(tls, n, "peers.handshakes"), ctr_get(tls, n, "peers.handshake_errors"), ctr_get(tls, n, "peers.starts"));
+                    if (ctr_get(tls, n, "peers.unusable") > 0) printf("TLS to primaries and NOTIFY targets: %llu tls statement(s) CANNOT BE USED (see the log)\n", ctr_get(tls, n, "peers.unusable"));
                 }
             }
             printf("-----------------------------------\n");

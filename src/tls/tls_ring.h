@@ -9,6 +9,18 @@
  *   32 channels, one for each zone transfer that runs: a ring that a thread of its own fills (kd-axfr), so that neither a slow client nor a page of the store that has to come from the
  *            disk holds up the answers.  XFER names the channel and the number of its use; at the end the thread says whether the transfer is complete, and karidns-tls gives the channel back
  *
+ * --role client (connections to primaries and NOTIFY targets) has a memory of its own, tls_peer_mem_t: no ring for all, but 48 places.  A place is one connection with one request:
+ *
+ *   Backend (the thread of a transfer or a NOTIFY)                karidns-tls
+ *   takes a place, all words 0, then use                          (dns_tls_peer.h, tls_peer.h)
+ *   tls_dial_msg_t with the socket  ------ channel ---------->    use is the one of the message
+ *                                   <----- p: UP ------------     after the handshake, with what was checked
+ *   the request  ------------------------- r: DATA ---------->
+ *                                   <----- p: DATA ... -------    whole DNS messages; moved: something came from the peer
+ *                                   <----- end ---------------    behind the last octet: why it ended.  Without an UP before it: there was no connection
+ *   bye: it looks at nothing any more ----------------------->    closes the socket
+ *                                   <----- rel ---------------    the place is given back
+ *
  * Neither side trusts the other: each may be run by an attacker, and may change every octet of the memory at any moment.  So
  *   - a side keeps its own position in private memory and only publishes it; what it reads of the other's is checked each time;
  *   - a header is read once, with atomic loads, into private memory, and only that copy is checked and used; a payload is copied into private memory before anybody looks at it;
@@ -41,7 +53,8 @@ enum {
   TLS_F_NONE,                              /* no answer will come: ends the query qid */
   TLS_F_XFER,                              /* a zone transfer: ends the query qid.  aux: channel << 24 | use; its messages come through the channel */
   TLS_F_CLOSE,                             /* what is queued is sent, then the connection is closed: ends all queries of the generation, and is the Backend's last frame for it */
-  TLS_F_DATA                               /* only in a channel: one DNS message of the transfer.  slot: the channel, gen: its use */
+  TLS_F_DATA,                              /* only in a channel or a place: one DNS message.  slot: the channel or place, gen: its use */
+  TLS_F_UP                                 /* only in a place, the first frame there: the handshake is done.  The payload is a tls_up_msg_t */
 };
 typedef enum {                           /* why karidns-tls closed a connection (TLS_F_CLOSED) */
   TLS_WHY_CLIENT = 1,                      /* the client has closed it in order, and has all its answers */
@@ -99,16 +112,75 @@ typedef struct {
   tls_xmem_t x[TLS_XFER_CHANNELS];
 } tls_link_mem_t;
 enum { TLS_WANT_DATA = 1, TLS_WANT_ROOM = 2 };
+
+/* ---- --role client ---- */
+#define TLS_P_CAP (256u * 1024)
+#define TLS_R_CAP (8u * 1024)
+#define TLS_R_MAX 4096u                    /* the longest request: a question, a SOA record, EDNS and a signature need less than 2 KB */
+/* What was checked, read from the connection and not from the profile: check TLS_CHECK_NONE when OpenSSL was not told to verify, and the name or address that it really compared */
+typedef struct {
+  uint16_t version, group;                 /* TLS 1.3: 0x0304; the group of the key exchange */
+  uint8_t check, v6, dot, zero;            /* TLS_CHECK_*; addr has 16 octets; ALPN chose "dot" */
+  uint32_t set;                            /* the number of the certificate set */
+  uint8_t addr[16];
+  char host[TLS_HOST_MAX + 1];
+} tls_up_msg_t;
+/* Why a connection to a peer ended, or why there was none.  A number: no text of the peer, nor of karidns-tls, reaches the log of the server */
+typedef enum {
+  TLS_E_RUNS = 0,
+  TLS_E_CLOSED,                            /* the peer has closed it (with or without a close_notify: the DNS message says whether anything is missing) */
+  TLS_E_LOST,                              /* reset, or an error of TLS */
+  TLS_E_MESSAGE,                           /* a DNS message shorter than its header */
+  TLS_E_TIME,                              /* no handshake in time */
+  TLS_E_NO_TLS,                            /* the peer does not speak TLS */
+  TLS_E_VERSION,                           /* no TLS 1.3 (RFC 9103 7.2) */
+  TLS_E_ALPN,                              /* it did not choose "dot" (RFC 9103 7.1) */
+  TLS_E_CHAIN,                             /* its certificate is not from the CA that was wanted */
+  TLS_E_NAME,                              /* the name or the address is not in the subjectAltName */
+  TLS_E_EXPIRED, TLS_E_NOT_YET,            /* note: notAfter or notBefore, seconds since 1970 */
+  TLS_E_CERT,                              /* something else is wrong with its certificate.  note: X509_V_ERR_* */
+  TLS_E_REFUSED,                           /* the peer refuses our certificate, or wants one.  With TLS 1.3 that comes behind the UP.  note: the alert */
+  TLS_E_ALERT,                             /* another alert of the peer.  note: the alert */
+  TLS_E_PROFILE,                           /* karidns-tls does not know the tls statement */
+  TLS_E_FILES,                             /* the files of the tls statement cannot be used */
+  TLS_E_SETTINGS,                          /* its settings are not those that the Backend wants: a reload has reached only one of the two */
+  TLS_E_OWN,                               /* no memory */
+  TLS_E_N
+} tls_end_why_t;
+
+/* A place.  All words are 0 when a use begins, but for `use`, which is written last.  Its number has 24 bits, is never 0 and counts up */
+typedef struct {
+  tls_word_t use;                          /* Backend */
+  tls_word_t p_tail, p_head;               /* what comes from the peer: karidns-tls, Backend */
+  tls_word_t r_tail, r_head;               /* the request: Backend, karidns-tls */
+  tls_word_t wait;                         /* what the sleeping thread of the Backend waits for: TLS_WANT_DATA */
+  tls_rings_t rings;                       /* of that thread as a waker (for a diagnosis: a thread that leaves and the next one may both count here) */
+  tls_word_t moved;                        /* karidns-tls: goes up with whatever comes from the peer in application data */
+  tls_word64_t note;                       /* karidns-tls, before `end`: a number that belongs to the reason */
+  tls_word64_t end;                        /* karidns-tls, behind its last octet: use << 40 | tls_end_why_t << 32 | the last position */
+  tls_word_t bye;                          /* Backend: this use is over for it */
+  tls_word_t rel;                          /* karidns-tls, only after bye: it has closed the socket, and touches nothing of the place any more */
+  _Alignas(4096) uint8_t p[TLS_P_CAP];
+  _Alignas(4096) uint8_t r[TLS_R_CAP];
+} tls_pmem_t;
+typedef struct {
+  tls_word_t t_wait;                       /* what the sleeping karidns-tls waits for */
+  tls_rings_t t_rings;                     /* of karidns-tls as a waker */
+  _Alignas(4096) tls_pmem_t place[TLS_PEER_PLACES];
+} tls_peer_mem_t;
 /* layout: end */
 
 _Static_assert(sizeof(tls_frame_t) == TLS_FRAME_HDR && offsetof(tls_frame_t, gen) == 16, "the header has no gaps");
 _Static_assert(offsetof(tls_link_mem_t, q) == 4096 && offsetof(tls_link_mem_t, a) == 4096 + TLS_Q_CAP && offsetof(tls_link_mem_t, x) == 4096 + TLS_Q_CAP + TLS_A_CAP &&
                sizeof(tls_link_mem_t) == offsetof(tls_link_mem_t, x) + TLS_XFER_CHANNELS * sizeof(tls_xmem_t), "the page of positions, the two rings, the channels");
 _Static_assert(offsetof(tls_xmem_t, data) == 4096 && sizeof(tls_xmem_t) == 4096 + TLS_X_CAP, "a page of words, and the ring");
+_Static_assert(offsetof(tls_pmem_t, p) == 4096 && sizeof(tls_pmem_t) == 4096 + TLS_P_CAP + TLS_R_CAP && sizeof(tls_peer_mem_t) == 4096 + TLS_PEER_PLACES * sizeof(tls_pmem_t), "a page of words, and the two rings");
+_Static_assert((TLS_P_CAP & (TLS_P_CAP - 1)) == 0 && (TLS_R_CAP & (TLS_R_CAP - 1)) == 0 && TLS_FRAME_HDR + TLS_R_MAX <= TLS_R_CAP && TLS_PEER_PLACES <= 64, "powers of two; every request fits; a mask of 64 bits");
 _Static_assert((TLS_Q_CAP & (TLS_Q_CAP - 1)) == 0 && (TLS_A_CAP & (TLS_A_CAP - 1)) == 0 && (TLS_X_CAP & (TLS_X_CAP - 1)) == 0, "powers of two");
 _Static_assert(TLS_XFER_CHANNELS <= 32, "a mask of 32 bits");
 
 #define TLS_X_USE_MAX 0xffffffu
+/* (a place: tls_end_why_t as the kind) */
 static inline uint64_t tls_x_end(uint32_t use, uint32_t kind, uint32_t pos) { return (uint64_t)use << 40 | (uint64_t)kind << 32 | pos; }
 
 /* An atomic that is a lock in the C library would be one lock in each process */
@@ -126,7 +198,7 @@ typedef enum {
   TLS_BAD_STUCK,                           /* the Backend: karidns-tls does not take the answers */
   TLS_LINK_LOST,                           /* the Backend could not take its end of the link: nobody broke a rule */
   TLS_BAD_STILL,                           /* the Backend: karidns-tls gives no sign of life */
-  TLS_BAD_CHANNEL,                         /* a transfer channel is used against its rules */
+  TLS_BAD_CHANNEL,                         /* a transfer channel, or a place for a peer, is used against its rules */
   TLS_BAD_N
 } tls_broken_t;
 const char *tls_broken_text(tls_broken_t why);
@@ -138,6 +210,7 @@ typedef struct {
   _Atomic uint32_t *ours;                  /* where pos is published */
   uint8_t *data;
   uint32_t cap;
+  uint32_t max;                            /* a reader: the longest payload that it takes, TLS_FRAME_MAX when nobody says less */
   uint32_t pos;                            /* ours, the only copy that counts */
   uint32_t seen;                           /* the peer's when we looked last: it never goes back, so the room of a writer shrinks by its own frames only */
 } tls_ring_t;
@@ -152,12 +225,17 @@ void tls_ring_a_reader(tls_ring_t *r, tls_link_mem_t *m);
 /* The two ends of a channel; its words are 0 */
 void tls_ring_x_writer(tls_ring_t *r, tls_xmem_t *m, uint32_t cap);
 void tls_ring_x_reader(tls_ring_t *r, tls_xmem_t *m, uint32_t cap);
+/* The four ends of a place; its words are 0.  p: from the peer, r: the request */
+void tls_ring_p_writer(tls_ring_t *r, tls_pmem_t *m);
+void tls_ring_p_reader(tls_ring_t *r, tls_pmem_t *m);
+void tls_ring_r_writer(tls_ring_t *r, tls_pmem_t *m);
+void tls_ring_r_reader(tls_ring_t *r, tls_pmem_t *m);
 
 /* Free octets for the writer; -1: the peer's position cannot be */
 int64_t tls_ring_room(tls_ring_t *r);
 /* One frame, published as a whole.  The payload is iov[0 .. n); f->len is its length, f->magic is filled in.  1: written, 0: no room, -1: the peer's position cannot be */
 int tls_ring_put(tls_ring_t *r, tls_frame_t *f, const struct iovec *iov, int n);
-/* The next frame: the header in *f, the payload in buf (TLS_FRAME_MAX octets).  1: there is one, 0: none, -1: *why */
+/* The next frame: the header in *f, the payload in buf (r->max octets).  1: there is one, 0: none, -1: *why */
 int tls_ring_get(tls_ring_t *r, tls_frame_t *f, uint8_t *buf, tls_broken_t *why);
 /* Is there anything to read (or a position that cannot be: tls_ring_get() says so)? */
 bool tls_ring_any(const tls_ring_t *r);

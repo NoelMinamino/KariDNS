@@ -481,7 +481,11 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `conf.tls.expired` | warning | the certificate of a tls statement has expired or is not valid yet |
 | `conf.tls.tickets` | note | session-tickets yes in a tls statement with a ca-file: a listener gives no tickets then |
 | `conf.tls.clients` | warning | tls-clients needs more open files than this process may have: under the same limit karidns takes fewer clients over TLS |
-| `conf.tls.program` | error | karidns-tls, the program of the DNS-over-TLS listeners, is missing or fails the ownership, mode or execute checks |
+| `conf.tls.program` | error | karidns-tls, the program for DNS over TLS, is missing or fails the ownership, mode or execute checks |
+| `conf.tls.peers-mixed` | warning | a secondary zone has primaries with tls and others without: it is transferred in clear text when one of those answers |
+| `conf.tls.peers-unsigned` | note | a primary or NOTIFY target has a tls and no TSIG key: only TSIG protects the content of a zone from end to end |
+| `conf.tls.notify-clear` | note | also-notify has a tls, and the NS hosts of the zone get their NOTIFY in clear text all the same: notify explicit leaves them out |
+| `conf.transfers-in-tls` | note | transfers-in is above 32, and at most 32 transfers from primaries with tls run at the same time |
 | `conf.remote-control.user` | error | user or tx-user of remote-control does not exist, is root, or is the user of something else |
 | `conf.remote-control.program` | error | karidns-ctrl or karidns-ctrl-tx is missing or fails the ownership, mode or execute checks |
 | `conf.remote-control.self-test` | error | karidns-ctrl does not pass its self-test: its OpenSSL has no ML-KEM and ML-DSA |
@@ -764,6 +768,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `db.settings.zone` | error | the settings of a zone do not parse |
 | `db.settings.combined` | error | the settings of a profile and of its zone together do not parse |
 | `db.settings.key-undefined` | error | the settings name a TSIG key that is not defined |
+| `db.settings.tls-undefined` | error | the settings name a tls statement that is not defined, or that allows TLSv1.2 only |
 | `db.settings.transfer-tls-open` | warning | an allow-transfer transport tls without a key and no listener with a ca-file: every transfer of the zone is refused |
 | `db.import.open` | error | the database could not be opened for writing |
 | `db.import.schema` | error | the database lacks a table or a column the import needs |

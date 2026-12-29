@@ -199,12 +199,17 @@ static void test_identity(void) {
   CHECK_EQ(xfr_identity(XFR_K_CONFIG, "m.test.", "v", "x", 0), xfr_identity(XFR_K_CONFIG, "m.test.", "v", "y", 0));   /* (the unique-id is a member's only) */
   CHECK(xfr_identity(XFR_K_DB_SLAVE, "m.test.", "v", NULL, 7) != xfr_identity(XFR_K_DB_SLAVE, "m.test.", "v", NULL, 8));
   /* the owner is not in the identity: a change of ownership with the same unique-id keeps the copy (§5.5); the primaries are not either: a change refreshes, never deletes */
-  const uint32_t p1 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, "k1"), "", 0, NULL);
-  const uint32_t p2 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.2", 53, "k1"), "", 0, NULL);
-  const uint32_t p3 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 5353, "k1"), "", 0, NULL);
-  const uint32_t p4 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, "K1"), "", 0, NULL);
-  const uint32_t p5 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, "k1"), "", 0, "tk");
+  const uint32_t p1 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, "k1", NULL, 0), "", 0, NULL, NULL, 0);
+  const uint32_t p2 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.2", 53, "k1", NULL, 0), "", 0, NULL, NULL, 0);
+  const uint32_t p3 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 5353, "k1", NULL, 0), "", 0, NULL, NULL, 0);
+  const uint32_t p4 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, "K1", NULL, 0), "", 0, NULL, NULL, 0);
+  const uint32_t p5 = xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, "k1", NULL, 0), "", 0, "tk", NULL, 0);
   CHECK(p1 != p2 && p1 != p3 && p1 == p4 && p1 != p5);
+  /* without `tls` the numbers of 0.7.2, whose copies are taken over; with one, its name and what it verifies count */
+  CHECK_EQ(p1, 2793077854u);
+  CHECK_EQ(xfr_primaries_add(xfr_primaries_add(0, "2001:db8::1", 5353, NULL, NULL, 0), "", 0, "tk", NULL, 0), 434980604u);
+  const uint32_t t1 = xfr_primaries_add(0, "192.0.2.1", 53, "k1", "x", 1), t0 = xfr_primaries_add(0, "192.0.2.1", 53, "k1", NULL, 0);
+  CHECK(t1 != t0 && t1 == xfr_primaries_add(0, "192.0.2.1", 53, "k1", "X", 1) && t1 != xfr_primaries_add(0, "192.0.2.1", 53, "k1", "y", 1) && t1 != xfr_primaries_add(0, "192.0.2.1", 53, "k1", "x", 2));
 }
 
 static void test_times(void) {
@@ -582,7 +587,7 @@ static int life1(void) {
   CHECK(z.state == STORE_STATE_STORED && (z.flags & STORE_F_XFR) && z.serial == 10 && z.source_id == 0 && z.settings == 0 && z.stamp_time >= (uint64_t)now - 1);
   CHECK(s.kind == XFR_K_CONFIG && s.last_ok == (uint32_t)(now - 10) && s.expire_delta == 0 && !(s.flags & (XFR_SF_EXPIRE_OPT | XFR_SF_FAILED)) && s.last_attempt == (uint32_t)(now - 11));
   CHECK_EQ(s.identity, xfr_identity(XFR_K_CONFIG, "a.test.", "v1", NULL, 0));
-  CHECK_EQ(s.primaries, xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, NULL), "", 0, NULL));
+  CHECK_EQ(s.primaries, xfr_primaries_add(xfr_primaries_add(0, "192.0.2.1", 53, NULL, NULL, 0), "", 0, NULL, NULL, 0));
   xfr_store_counters_t c0 = ctr();
   CHECK_EQ(c0.puts, 1);
   /* up to date, the record holds this serial: the state alone */

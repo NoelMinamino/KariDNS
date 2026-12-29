@@ -30,6 +30,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_epoch_rcu.h"
 #include "dns_axfr_ixfr.h"
+#include "dns_tls_peer.h"
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_utils.h"
@@ -98,8 +99,10 @@ static int g_mock_broker_queue[8];
 static int g_mock_broker_qn = 0, g_mock_broker_qi = 0;
 static struct { char ip[64]; int port; int has_src; uint8_t src[16]; } g_conn_log[8];
 static int g_conn_n = 0;
+static server_config_t *g_conn_reload;     /* a reload during this connection */
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) {
     (void)type; (void)addr_len;
+    if (g_conn_reload) atomic_store_explicit(&g_config_db.active, g_conn_reload, memory_order_release);
     if (g_conn_n < 8) {
         if (family == AF_INET) {
             inet_ntop(AF_INET, &((struct sockaddr_in *)addr)->sin_addr, g_conn_log[g_conn_n].ip, sizeof(g_conn_log[g_conn_n].ip));
@@ -1169,7 +1172,7 @@ static void test_handle_axfr_event_multi_message_and_tsig(void) {
     push_mock_tcp_msg(p2, (uint16_t)off);
 
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
-    int r_res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+    int r_res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
     assert(r_res == 1); // Success, zone swapped
     assert(entry.serial == 200);
     {   /* S5 B-1: the transferred version is published with the image the engine reads */
@@ -1194,7 +1197,7 @@ static void test_handle_axfr_event_multi_message_and_tsig(void) {
 
     memset(&session, 0, sizeof(session));
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
-    int r_tsig_err = handle_axfr_event(-1, &entry, &stream_ctx, &session, &key, NULL, 0);
+    int r_tsig_err = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, &key, NULL, 0);
     assert(r_tsig_err == -1);
 
     zone_arena_destroy(test_zone_slot(&entry, 0));
@@ -1258,7 +1261,7 @@ static void axfr_refuses_rr(const char *what, uint16_t type, const uint8_t *bad_
     session.query_id = 0x1123; session.query_type = 252;
     /* 0.7: a TXT with no <character-string> is not TXT RDATA (RFC 1035 3.3.14: one or more): the transfer is refused and the zone
      * stays (it used to be dropped as unencodable and the rest applied; dns_rdata_structure_check()) */
-    assert(handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0) != 1);
+    assert(handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0) != 1);
     assert(entry.serial == 100);
     zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
     assert(cur == &test_zone_slot(&entry, 0)->ver);
@@ -1334,7 +1337,7 @@ static void test_xfr_in_refuses_fixed_size_lengths(void) {
             reset_mock_tcp_stream();
             push_mock_tcp_msg(p1, (uint16_t)off);
             session.query_id = 0x1124; session.query_type = 252;
-            int rc = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+            int rc = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
             zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
             if (good) {
                 assert(rc == 1);
@@ -2428,6 +2431,7 @@ static void test_axfr_bg_thread_and_free_ixfr_txn(void) {
     ctx_bad_ip->nprim = 1;
     strlcpy(ctx_bad_ip->prim[0].ip, "999.999.999.999", sizeof(ctx_bad_ip->prim[0].ip));
     ctx_bad_ip->prim[0].port = 53;
+    ctx_bad_ip->prim[0].via.way = PEER_PLAIN;
     strlcpy(ctx_bad_ip->domain, "test.example.", sizeof(ctx_bad_ip->domain));
 
     pthread_t th1;
@@ -2438,6 +2442,7 @@ static void test_axfr_bg_thread_and_free_ixfr_txn(void) {
     ctx_tsig->nprim = 1;
     strlcpy(ctx_tsig->prim[0].ip, "127.0.0.1", sizeof(ctx_tsig->prim[0].ip));
     ctx_tsig->prim[0].port = 5353;
+    ctx_tsig->prim[0].via.way = PEER_PLAIN;
     strlcpy(ctx_tsig->domain, "tsig.example.", sizeof(ctx_tsig->domain));
     ctx_tsig->prim[0].has_tsig = true;
     strlcpy(ctx_tsig->prim[0].tsig_name, "test-key", sizeof(ctx_tsig->prim[0].tsig_name));
@@ -2453,6 +2458,7 @@ static void test_axfr_bg_thread_and_free_ixfr_txn(void) {
     ctx_v6->nprim = 1;
     strlcpy(ctx_v6->prim[0].ip, "::1", sizeof(ctx_v6->prim[0].ip));
     ctx_v6->prim[0].port = 5353;
+    ctx_v6->prim[0].via.way = PEER_PLAIN;
     strlcpy(ctx_v6->domain, "ipv6.example.", sizeof(ctx_v6->domain));
 
     pthread_t th3;
@@ -3169,7 +3175,7 @@ static void test_handle_axfr_event_intermediate_unsigned_flow(void) {
     memset(&session, 0, sizeof(session));
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
 
-    int res = handle_axfr_event(-1, &entry, &stream_ctx, &session, &key, NULL, 0);
+    int res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, &key, NULL, 0);
     assert(res == 1);
     assert(entry.serial == 200);
 
@@ -3376,7 +3382,7 @@ static void test_handle_axfr_event_socket_closed(void) {
     memset(&session, 0, sizeof(session));
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
 
-    int res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+    int res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
     assert(res == -1);
 
     printf("  -> handle_axfr_event EOF passed.\n");
@@ -3409,7 +3415,7 @@ static void test_handle_axfr_event_non_soa_first_packet(void) {
     memset(&session, 0, sizeof(session));
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
 
-    int res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+    int res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
     assert(res == -1);
 
     printf("  -> handle_axfr_event non-SOA first packet rejected.\n");
@@ -3448,7 +3454,7 @@ static void test_handle_axfr_event_serial_not_newer(void) {
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
     session.client_serial = 300;
 
-    int res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+    int res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
     assert(res == -1);
     assert(session.serial_behind);
 
@@ -3465,7 +3471,7 @@ static void test_handle_axfr_event_serial_not_newer(void) {
         session.client_serial = 300;
         session.client_has_version = true;
         session.take_any_serial = true;
-        res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+        res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
         printf("  P1-B take_any_serial, serial %u vs ours 300: result %d, behind %d, finished %d\n", session.initial_soa_serial, res, session.serial_behind, session.is_finished);
         assert(session.initial_soa_serial == (same ? 300u : 200u));
         assert(!session.serial_behind && !session.is_finished && res != 2);
@@ -3481,7 +3487,7 @@ static void test_handle_axfr_event_serial_not_newer(void) {
         session.query_id = 0x1122; session.query_type = 252;
         session.client_serial = 300;
         session.client_has_version = true;
-        res = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+        res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
         assert(same ? (res == 2 && session.is_finished) : (res == -1 && session.serial_behind));
     }
 
@@ -3532,7 +3538,7 @@ static void test_handle_axfr_event_tsig_badsig_abort(void) {
     memset(&session, 0, sizeof(session));
     session.query_id = 0x1122; session.query_type = 252; /* R-19: the request this answers */
 
-    int res = handle_axfr_event(-1, &entry, &stream_ctx, &session, &key, NULL, 0);
+    int res = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, &key, NULL, 0);
     assert(res == -1);
 
     printf("  -> handle_axfr_event TSIG BADSIG abort passed.\n");
@@ -3698,11 +3704,42 @@ static void test_axfr_background_thread_error_cleanup(void) {
     ctx->nprim = 1;
     strlcpy(ctx->prim[0].ip, "192.0.2.254", sizeof(ctx->prim[0].ip));
     ctx->prim[0].port = 5353;
+    ctx->prim[0].via.way = PEER_PLAIN;
     strlcpy(ctx->domain, "bgerr.example.", sizeof(ctx->domain));
 
     pthread_t th;
     assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
     pthread_join(th, NULL);
+
+    /* 0.8 A3: a reload since the primaries were read: this one may have a `tls` or another key now.  It is not asked, and the zone looks again at the next tick, with the new configuration */
+    static zone_db_entry_t entry;
+    static server_config_t next_cfg;
+    server_config_t *const cfg0 = atomic_load(&g_config_db.active);
+    for (int old = 0; old < 3; old++) {                    /* 0: none, 1: before the first primary, 2: while the first one is asked, which fails */
+        memset(&entry, 0, sizeof(entry));
+        entry.domain = "bgerr.example.";
+        entry.serial = 5;
+        atomic_init(&entry.is_transferring, true);
+        atomic_init(&entry.next_check, time(NULL) + 3600);
+        ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+        ctx->nprim = 2;
+        for (int i = 0; i < 2; i++) {
+            snprintf(ctx->prim[i].ip, sizeof(ctx->prim[i].ip), "192.0.2.%d", 1 + i);
+            ctx->prim[i].port = 5353;
+            ctx->prim[i].via.way = PEER_PLAIN;
+        }
+        strlcpy(ctx->domain, "bgerr.example.", sizeof(ctx->domain));
+        ctx->entry = &entry;
+        ctx->gen = peer_conf_gen() + (old == 1);
+        next_cfg.generation = ctx->gen + 1;
+        g_conn_reload = old == 2 ? &next_cfg : NULL;
+        g_conn_n = 0;
+        assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+        pthread_join(th, NULL);
+        g_conn_reload = NULL;
+        atomic_store(&g_config_db.active, cfg0);
+        assert(g_conn_n == (old == 0 ? 2 : old == 1 ? 0 : 1) && (atomic_load(&entry.next_check) <= time(NULL) + 1) == (old > 0));
+    }
     printf("  -> axfr bg thread error cleanup passed.\n");
 }
 
@@ -6691,6 +6728,7 @@ static void test_axfr_ixfr_feature_case_151(void) {
     ctx->nprim = 1;
     strlcpy(ctx->prim[0].ip, "127.0.0.1", sizeof(ctx->prim[0].ip));
     ctx->prim[0].port = 5353;
+    ctx->prim[0].via.way = PEER_PLAIN;
     ctx->entry = &entry;
 
 
@@ -6739,6 +6777,7 @@ static void test_axfr_ixfr_feature_case_152(void) {
     ctx->nprim = 1;
     strlcpy(ctx->prim[0].ip, "127.0.0.1", sizeof(ctx->prim[0].ip));
     ctx->prim[0].port = 5354;
+    ctx->prim[0].via.way = PEER_PLAIN;
     ctx->entry = &entry;
     ctx->prim[0].has_tsig = true;
     strlcpy(ctx->prim[0].tsig_name, "xfrkey.example.", sizeof(ctx->prim[0].tsig_name));
@@ -6774,6 +6813,7 @@ static void test_axfr_ixfr_feature_case_152(void) {
     ctx_bad->nprim = 1;
     strlcpy(ctx_bad->prim[0].ip, "127.0.0.1", sizeof(ctx_bad->prim[0].ip));
     ctx_bad->entry = &entry;
+    ctx_bad->prim[0].via.way = PEER_PLAIN;
     ctx_bad->prim[0].has_tsig = true;
     strlcpy(ctx_bad->prim[0].tsig_name, "badkey.example.", sizeof(ctx_bad->prim[0].tsig_name));
     strlcpy(ctx_bad->prim[0].tsig_algorithm, "invalid-algo", sizeof(ctx_bad->prim[0].tsig_algorithm));
@@ -6915,7 +6955,7 @@ static void test_axfr_ixfr_feature_case_154(void) {
     tcp_stream_ctx_t sctx;
     memset(&sctx, 0, sizeof(sctx));
 
-    int rc = handle_axfr_event(-1, &entry, &sctx, &session, &key, NULL, 0);
+    int rc = handle_axfr_event(peer_test_fd(-1), &entry, &sctx, &session, &key, NULL, 0);
     assert(rc == -1);
 
     // 2. Multi-message stream with intermediate unsigned message buffer
@@ -6979,7 +7019,7 @@ static void test_axfr_ixfr_feature_case_154(void) {
     push_mock_tcp_msg(pkt3, (uint16_t)sign_len3);
 
     session.query_id = 0x1234; session.query_type = 252; /* R-19: the request this answers */
-    rc = handle_axfr_event(-1, &entry, &sctx, &session, &key, NULL, 0);
+    rc = handle_axfr_event(peer_test_fd(-1), &entry, &sctx, &session, &key, NULL, 0);
     assert(rc == 1);
     assert(session.is_finished == true);
     assert(entry.serial == 100);
@@ -8084,7 +8124,7 @@ static void test_p10_xfr_check_response_header(void) {
     memset(&sc, 0, sizeof(sc));
     memset(&s, 0, sizeof(s));
     s.query_id = 0x4242; s.query_type = 251; s.is_ixfr = true; s.client_serial = 1;
-    assert(handle_axfr_event(-1, &entry, &sc, &s, NULL, NULL, 0) == -1);
+    assert(handle_axfr_event(peer_test_fd(-1), &entry, &sc, &s, NULL, NULL, 0) == -1);
     assert(s.rcode == 5);
     zone_arena_destroy(test_zone_slot(&entry, 0));
     pthread_mutex_destroy(&entry.writer_lock);
@@ -9193,7 +9233,7 @@ static void test_sr_i1_ixfr_sequence_chain(void) {
     session.query_id = 0x3131; session.query_type = 251; session.is_ixfr = true; session.client_serial = 100;
     reset_mock_tcp_stream();
     push_mock_tcp_msg(p1, (uint16_t)off);
-    assert(handle_axfr_event(-1, &entry, &sc, &session, NULL, NULL, 0) == -1);
+    assert(handle_axfr_event(peer_test_fd(-1), &entry, &sc, &session, NULL, NULL, 0) == -1);
     assert(session.ixfr_bad_sequence && entry.serial == 100);
     sr_entry_free(&entry);
     printf("  -> I1 passed.\n");
@@ -9799,7 +9839,7 @@ static void test_sr_i2_size_limits(void) {
         if (pass == 4) session.max_bytes = len;
         reset_mock_tcp_stream();
         push_mock_tcp_msg(p1, (uint16_t)len);
-        int rc = handle_axfr_event(-1, &entry, &sc, &session, NULL, NULL, 0);
+        int rc = handle_axfr_event(peer_test_fd(-1), &entry, &sc, &session, NULL, NULL, 0);
         if (pass == 1 || pass == 3) {
             assert(rc == -1);
             assert(entry.serial == 100);             /* nothing was installed */
@@ -9854,7 +9894,7 @@ static int sr_tsig_run(int unsigned_n) {
     axfr_session_t session;
     memset(&session, 0, sizeof(session));
     session.query_id = 0x5151; session.query_type = 252;
-    int rc = handle_axfr_event(-1, &entry, &sc, &session, &key, NULL, 0);
+    int rc = handle_axfr_event(peer_test_fd(-1), &entry, &sc, &session, &key, NULL, 0);
     assert(rc == 1 ? entry.serial == 200 : entry.serial == 100);
     sr_entry_free(&entry);
     return rc;
@@ -10117,7 +10157,7 @@ static void test_sr_i5_txt_many_strings(void) {
     session.query_id = 0x6161; session.query_type = 252;
     reset_mock_tcp_stream();
     push_mock_tcp_msg(pkt, (uint16_t)off);
-    assert(handle_axfr_event(-1, &entry, &sc, &session, NULL, NULL, 0) == 1);
+    assert(handle_axfr_event(peer_test_fd(-1), &entry, &sc, &session, NULL, NULL, 0) == 1);
     zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
     assert(cur->image && cur->image->n_rrs == 2);
     bool seen = false;
@@ -10155,6 +10195,9 @@ static void test_batch4_policy(void) {
     g_order_n = 0;
     xfr_run_primaries(3, order_fn, b, &r);
     assert(g_order_n == 3 && r.transferred_idx == -1 && r.uptodate == 2 && r.failed == 1 && r.tried == 3);
+    int late[] = {XFR_R_FAILED, XFR_R_DEFERRED, XFR_R_BEHIND, XFR_R_DEFERRED};
+    xfr_run_primaries(4, order_fn, late, &r);
+    assert(r.deferred == 2 && r.later == (1u << 1 | 1u << 3) && r.tried == 2);
     /* behind -> next, then the transfer from the one that is ahead */
     int c[] = {XFR_R_BEHIND, XFR_R_UPTODATE, XFR_R_TRANSFERRED};
     g_order_n = 0;
@@ -10244,12 +10287,15 @@ static void test_batch4_failover_and_sources(void) {
     ctx->nprim = 3;
     strlcpy(ctx->prim[0].ip, "192.0.2.1", sizeof(ctx->prim[0].ip));
     ctx->prim[0].port = 5301;
+    ctx->prim[0].via.way = PEER_PLAIN;
     strlcpy(ctx->prim[1].ip, "2001:db8::2", sizeof(ctx->prim[1].ip));
     ctx->prim[1].port = 5302;
+    ctx->prim[1].via.way = PEER_PLAIN;
     ctx->prim[1].has_src = true;
     inet_pton(AF_INET6, "2001:db8::77", ctx->prim[1].src);
     strlcpy(ctx->prim[2].ip, "192.0.2.3", sizeof(ctx->prim[2].ip));
     ctx->prim[2].port = 5303;
+    ctx->prim[2].via.way = PEER_PLAIN;
     ctx->prim[2].has_src = true;
     inet_pton(AF_INET, "192.0.2.78", ctx->prim[2].src);
     pthread_t th;
@@ -10294,12 +10340,70 @@ static void test_batch4_failover_and_sources(void) {
     ctx->nprim = 1;
     strlcpy(ctx->prim[0].ip, "192.0.2.9", sizeof(ctx->prim[0].ip));
     ctx->prim[0].port = 53;
+    ctx->prim[0].via.way = PEER_PLAIN;
     time_t before = time(NULL);
     assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
     pthread_join(th, NULL);
     assert(g_conn_n == 0);
     assert(atomic_load(&entry.next_check) >= before + 1 && atomic_load(&entry.next_check) <= time(NULL) + 2);
+    /* 0.8 A3: one has failed and the other is at its limit: the next refresh waits for the retry time, or (the tick) until the second can be asked, 10 s at least.  Nothing is kept when none was put off */
+    for (int round = 0; round < 2; round++) {
+        const time_t retry_at = time(NULL) + 600;
+        atomic_store(&entry.is_transferring, true);
+        atomic_store(&entry.next_check, retry_at);
+        ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+        strlcpy(ctx->domain, "fo.example.", sizeof(ctx->domain));
+        ctx->entry = &entry;
+        ctx->has_eff = true;
+        ctx->per_ns_limit = 1;
+        ctx->nprim = round ? 1 : 2;
+        strlcpy(ctx->prim[0].ip, "192.0.2.8", sizeof(ctx->prim[0].ip));
+        strlcpy(ctx->prim[1].ip, "192.0.2.9", sizeof(ctx->prim[1].ip));
+        ctx->prim[0].port = ctx->prim[1].port = 53;
+        ctx->prim[0].via.way = ctx->prim[1].via.way = PEER_PLAIN;
+        g_mock_broker_qn = g_mock_broker_qi = 0;           /* (no connection) */
+        before = time(NULL);
+        assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+        pthread_join(th, NULL);
+        assert(atomic_load(&entry.next_check) == retry_at);
+        assert(atomic_load(&zone_xr(&entry)->xfr_later) == (round ? 0u : 2u));
+        assert(round || (atomic_load(&zone_xr(&entry)->xfr_later_at) >= before + 10 && atomic_load(&zone_xr(&entry)->xfr_later_at) <= time(NULL) + 10));
+    }
     xfr_ns_release(&busy);
+
+    /* 0.8 A3: a primary whose copy lost how it is reached, and one with tls, are not connected to; the next one is asked */
+    int sv3[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv3) == 0);
+    g_mock_broker_queue[0] = sv3[0];
+    g_mock_broker_qn = 1;
+    g_mock_broker_qi = 0;
+    g_conn_n = 0;
+    atomic_store(&entry.is_transferring, true);
+    ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+    strlcpy(ctx->domain, "fo.example.", sizeof(ctx->domain));
+    ctx->entry = &entry;
+    ctx->nprim = 3;
+    for (int i = 0; i < 3; i++) {
+        snprintf(ctx->prim[i].ip, sizeof(ctx->prim[i].ip), "192.0.2.%d", 11 + i);
+        ctx->prim[i].port = 53;
+    }
+    ctx->prim[1].via = (peer_via_t){ .way = PEER_TLS, .tls = "x" };
+    ctx->prim[2].via.way = PEER_PLAIN;
+    assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+    assert(read(sv3[1], len_buf, 2) == 2);
+    close(sv3[1]);
+    pthread_join(th, NULL);
+    assert(g_conn_n == 1 && strcmp(g_conn_log[0].ip, "192.0.2.13") == 0);
+    /* ... and what TLS had against the second one is kept for zonestatus, until the next refresh finds nothing */
+    const char *const why = atomic_load(&zone_xr(&entry)->tls_why);
+    assert(why && strstr(why, "is not in the configuration"));
+    atomic_store(&entry.is_transferring, true);
+    ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+    strlcpy(ctx->domain, "fo.example.", sizeof(ctx->domain));
+    ctx->entry = &entry;
+    assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+    pthread_join(th, NULL);
+    assert(!atomic_load(&zone_xr(&entry)->tls_why));
     printf("  -> batch 4 failover and sources passed.\n");
 }
 
@@ -10359,12 +10463,16 @@ static void run_soa_probe_case(uint32_t ours, uint32_t theirs, bool good, int ex
     atomic_init(&entry.expire, 3600);
     atomic_init(&entry.is_transferring, true);
     atomic_init(&entry.next_check, 0);
+    zone_x_t *const zx = zone_x_need(&entry);
+    assert(zx);
+    atomic_store(&zx->tls_checked, TLS_CHECK_CA_NAME);     /* 0.8 A3: the last answer came over TLS; this primary has none */
     axfr_bg_ctx_t *ctx = calloc(1, sizeof(axfr_bg_ctx_t));
     strlcpy(ctx->domain, "pr.example.", sizeof(ctx->domain));
     ctx->entry = &entry;
     ctx->nprim = 1;
     strlcpy(ctx->prim[0].ip, "192.0.2.1", sizeof(ctx->prim[0].ip));
     ctx->prim[0].port = 53;
+    ctx->prim[0].via.way = PEER_PLAIN;
     ctx->has_eff = true;
     ctx->per_ns_limit = 2;
     ctx->eff.request_ixfr = false;           /* request-ixfr no: the SOA first */
@@ -10392,6 +10500,9 @@ static void run_soa_probe_case(uint32_t ours, uint32_t theirs, bool good, int ex
         /* up to date: the refresh timer starts again, held to min-refresh-time (2 -> 10) */
         assert(atomic_load(&entry.refresh) == 10 && atomic_load(&entry.retry) == 10);
         assert(atomic_load(&entry.next_check) >= time(NULL) + 8);
+        assert(atomic_load(&zx->tls_checked) == TLS_CHECK_UNSET);
+    } else if (expect_connections == 1) {
+        assert(atomic_load(&zx->tls_checked) == TLS_CHECK_CA_NAME);      /* no answer that counts */
     }
     assert(!atomic_load(&entry.is_transferring));
 }
@@ -10611,7 +10722,7 @@ static void test_low_l2_no_apex_soa(void) {
     reset_mock_tcp_stream();
     push_mock_tcp_msg(p1, (uint16_t)off);
     session.query_id = 0x1123; session.query_type = 252;
-    assert(handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0) == -1);
+    assert(handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0) == -1);
     assert(entry.serial == 100);
     zone_version_t *cur = atomic_load_explicit(&entry.rcu.active, memory_order_acquire);
     assert(cur == &test_zone_slot(&entry, 0)->ver);           /* nothing was published */
@@ -10626,7 +10737,7 @@ static void test_low_l2_no_apex_soa(void) {
     reset_mock_tcp_stream();
     push_mock_tcp_msg(p1, (uint16_t)off);
     session.query_id = 0x1123; session.query_type = 252;
-    assert(handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0) == 1);
+    assert(handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0) == 1);
     assert(entry.serial == 200);
 
     zone_arena_destroy(test_zone_slot(&entry, 0));

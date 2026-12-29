@@ -219,6 +219,7 @@ Commands that take a zone name accept an optional view name as the next argument
   | `tls.link_broken` | links to `karidns-tls` that were given up because it broke a rule or stood still: it was killed and started again |
   | `tls.late_wakes` | wake-ups between the two processes that came by a time limit: a busy host; no harm |
   | `tls.late_answers` | answers dropped because their connection was gone |
+  | `tls.peers.*` | only when a primary or a NOTIFY target has a `tls`: `running`, `active` (connections open now), `handshakes`, `handshake_errors`, `reloads`, `reload_errors`, `starts`, `link_broken`, `down_why` as above, for the connections that this server opens; `unusable`: `tls` statements whose files cannot be used; `off`: 1 when the server came back after a crash without it |
   | `tls.unanswered` | queries that got no end, whose connection was closed: a defect of the server, always 0 (report it) |
   | `tls.down_why`, `tls.down_detail` | why `karidns-tls` ended last, as numbers; `status` says it in words. 0: never |
   | `tls.starts` | starts of `karidns-tls`: more than 1 means it ended and was started again (the log says why) |

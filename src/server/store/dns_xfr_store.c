@@ -291,6 +291,12 @@ static void note_unstorable(const zone_db_entry_t *e, const char *why) {
     syslog(LOG_NOTICE, "[Store] secondary zone '%s' (view '%s') is not kept in the zone store: %s (it is kept in memory only, as before; xfr.unstorable)", e->domain, zone_vname(e), why);
 }
 
+static uint32_t primary_add(uint32_t pd, const server_config_t *cfg, const char *ip, int port, const char *key, const peer_via_t *via) {
+  if (!ip) return pd;
+  const bool tls = via && via->way == PEER_TLS;
+  return xfr_primaries_add(pd, ip, port, key, tls ? via->tls : NULL, tls ? (int)tls_verify_of(cfg, via->tls) : 0);
+}
+
 /* The key, the identity and the primaries digest of the entry, from the configuration in force.  Inside an RCU read section (the configuration and the snapshot are
  * read).  false: not a zone this module stores (no name the store can hold; a database secondary whose domains.id is not known yet). */
 static bool entry_info(zone_db_entry_t *e, const server_config_t *cfg, zone_db_snapshot_t *snap, xinfo_t *xi) {
@@ -317,8 +323,8 @@ static bool entry_info(zone_db_entry_t *e, const server_config_t *cfg, zone_db_s
     if (tcfg) {
       const zone_ext_t *x = zext(tcfg);
       for (int i = 0; i < x->masters_count; i++)
-        if (x->masters[i].ip) pd = xfr_primaries_add(pd, x->masters[i].ip, x->masters[i].port, x->masters[i].key);
-      pd = xfr_primaries_add(pd, "", 0, x->tsig_key);
+        pd = primary_add(pd, cfg, x->masters[i].ip, x->masters[i].port, x->masters[i].key, &x->masters[i].via);
+      pd = primary_add(pd, cfg, "", 0, x->tsig_key, NULL);
     }
     xi->primaries = pd;
     xfr_opts_effective(cfg, tcfg, view, &xi->eff);
@@ -347,12 +353,12 @@ static bool entry_info(zone_db_entry_t *e, const server_config_t *cfg, zone_db_s
   if (mcfg) {
     const zone_ext_t *x = zext(mcfg);
     for (int i = 0; i < x->masters_count; i++)
-      if (x->masters[i].ip) pd = xfr_primaries_add(pd, x->masters[i].ip, x->masters[i].port, x->masters[i].key);
-    pd = xfr_primaries_add(pd, "", 0, x->tsig_key);
+      pd = primary_add(pd, cfg, x->masters[i].ip, x->masters[i].port, x->masters[i].key, &x->masters[i].via);
+    pd = primary_add(pd, cfg, "", 0, x->tsig_key, NULL);
   } else if (zone_xr(e)->catalog_master) {
     const catalog_master_t *cm = zone_xr(e)->catalog_master;
-    pd = xfr_primaries_add(pd, cm->ip, cm->port, cm->key);
-    pd = xfr_primaries_add(pd, "", 0, cm->zone_key);
+    pd = primary_add(pd, cfg, cm->ip, cm->port, cm->key, &cm->via);
+    pd = primary_add(pd, cfg, "", 0, cm->zone_key, NULL);
   }
   xi->primaries = pd;
   xfr_opts_effective(cfg, mcfg, view, &xi->eff);

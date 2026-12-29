@@ -2337,8 +2337,9 @@ void config_set_port_override(int port) {
   g_port_override = (port > 0 && port <= 65535) ? port : 0;
 }
 
-int config_target_port(const server_config_t *cfg, int port) {
+int config_target_port(const server_config_t *cfg, int port, peer_way_t way) {
   if (port > 0) return port;
+  if (way == PEER_TLS) return cfg && cfg->tls_port ? cfg->tls_port : KARIDNS_TLS_DEFAULT_PORT;
   return cfg && cfg->dst_port > 0 ? cfg->dst_port : 53;
 }
 
@@ -2676,6 +2677,8 @@ static int tls_take_bool(token_ctx_t *ctx, const char *what, const char *key, bo
 static int parse_tls_option(token_ctx_t *ctx, tls_profile_t *t, const char *what, const char *key) {
   if (strcmp(key, "cert-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->cert_file);
   if (strcmp(key, "key-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->key_file);
+  if (strcmp(key, "ca-file") == 0) t->words |= TLS_W_CA;
+  if (strcmp(key, "remote-hostname") == 0) t->words |= TLS_W_NAME;
   if (strcmp(key, "ca-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->ca_file);
   if (strcmp(key, "ciphers") == 0) return tls_take_string(ctx, what, key, KARIDNS_TLS_CIPHERS_MAX, &t->ciphers);
   if (strcmp(key, "cipher-suites") == 0) return tls_take_string(ctx, what, key, KARIDNS_TLS_CIPHERS_MAX, &t->cipher_suites);
@@ -2695,6 +2698,43 @@ static int tls_profile_find(const server_config_t *cfg, const char *name) {
   for (int i = 0; i < cfg->tls_profile_count; i++)
     if (strcasecmp(cfg->tls_profiles[i].name, name) == 0) return i;
   return -1;
+}
+
+tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name) {
+  if (strcasecmp(name, "ephemeral") == 0) return TLS_V_NONE;
+  const int i = cfg ? tls_profile_find(cfg, name) : -1;
+  if (i < 0) return TLS_V_UNSET;
+  const uint8_t w = cfg->tls_profiles[i].words;
+  return (w & TLS_W_CA) ? ((w & TLS_W_NAME) ? TLS_V_CA_NAME : TLS_V_CA_ADDR) : (w & TLS_W_NAME) ? TLS_V_SYSTEM_NAME : TLS_V_NONE;
+}
+
+static uint32_t targets_profiles(const server_config_t *cfg, const notify_target_t *t, int n, bool *any) {
+  uint32_t bits = 0;
+  for (int i = 0; i < n; i++) {
+    if (t[i].via.way != PEER_TLS) continue;
+    *any = true;
+    const int p = tls_profile_find(cfg, t[i].via.tls);
+    if (p >= 0) bits |= 1u << p;
+  }
+  return bits;
+}
+
+uint32_t tls_peer_profiles(const server_config_t *cfg, bool *any) {
+  const view_config_t *v;
+  const zone_config_t *z;
+  *any = false;
+  uint32_t bits = targets_profiles(cfg, cfg->also_notify, cfg->also_notify_count, any);
+  for (v = cfg->views; v; v = v->next) bits |= targets_profiles(cfg, v->also_notify, v->also_notify_count, any);
+  CONFIG_FOR_EACH_ZONE(cfg, v, z) {
+    const zone_ext_t *const x = zext(z);
+    bits |= targets_profiles(cfg, x->masters, x->masters_count, any) | targets_profiles(cfg, x->also_notify, x->also_notify_count, any);
+  }
+  if (!cfg->database.enabled || cfg->tls_profile_count == 0) return bits;
+  /* (all that a database zone may name: one with TLSv1.2 only is refused there too, targets_missing_tls()) */
+  for (int i = 0; i < cfg->tls_profile_count; i++)
+    if (cfg->tls_profiles[i].protocols == 0 || (cfg->tls_profiles[i].protocols & TLS_PROTO_1_3)) bits |= 1u << i;
+  *any = true;                             /* (and "ephemeral") */
+  return bits;
 }
 
 /* tls <name> { ... };  The keyword has been read. */
@@ -3482,18 +3522,32 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
         e->key = tok.value;
         tok.value = NULL;
         free_token(&tok);
-      } else if (strcmp(tok.value, "tls") == 0) {
-        conf_error(ctx, what, "'tls' is not supported (NOTIFY is sent over UDP, RFC 1996; remove 'tls')");
+      } else if (strcmp(tok.value, "tls") == 0) {      /* (a list name and an address alike, as with `key`) */
+        free_token(&tok);
+        tok = get_next_token(ctx);
+        const size_t n = tok.type == TOKEN_STRING && tok.value ? strlen(tok.value) : 0;
+        if (e->via.way != PEER_UNSET) {
+          conf_error(ctx, what, "'%.64s' has two 'tls'", e->ip ? e->ip : e->list);
+        } else if (n == 0 || n > KARIDNS_TLS_NAME_MAX) {
+          conf_error(ctx, what, "expected the name of a tls statement after 'tls' but found %s", tok_desc(&tok, db, sizeof(db)));
+        } else if (strcasecmp(tok.value, "none") == 0) {
+          conf_error(ctx, what, "'tls none' is not possible here (leave out 'tls' for plain DNS)");      /* (as named-checkconf 9.20: an error) */
+        } else {
+          e->via.way = PEER_TLS;
+          snprintf(e->via.tls, sizeof(e->via.tls), "%s", tok.value);
+          free_token(&tok);
+          continue;
+        }
         free_token(&tok);
         return -1;
       } else {
-        conf_error(ctx, what, "unexpected '%.64s' after '%.64s' (expected 'port', 'key' or ';')", tok.value,
+        conf_error(ctx, what, "unexpected '%.64s' after '%.64s' (expected 'port', 'key', 'tls' or ';')", tok.value,
                    e->ip ? e->ip : e->list);
         free_token(&tok);
         return -1;
       }
     }
-    if (!ctx->restricted && (e->list || e->key)) e->where = strdup(loc);
+    if (!ctx->restricted && (e->list || e->key || e->via.way == PEER_TLS)) e->where = strdup(loc);
   }
   if (cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
   for (int i = first; i < *count; i++) {
@@ -3505,6 +3559,7 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
      * element call config_target_port(). */
     if (e->ip && e->port == 0) e->port = defport;
     else if (e->list) e->port = defport;
+    if (ctx->restricted && e->via.way == PEER_UNSET) e->via.way = PEER_PLAIN;      /* (no lists: nothing can give it a `tls` any more) */
     /* a list name keeps the sources of the list it names (expand_targets()); only the addresses written here get this statement's */
     if (e->ip) {
       for (int v = 0; v < 2; v++) {
@@ -6051,6 +6106,20 @@ static const char *const k_db_zone_statements[] = {
 
 /* The statement `key` is about to be read in restricted mode: refuse it unless it is on the list, and forget what an
  * earlier statement of the same name set (the later statement replaces it: profile text first, zone text after it). */
+/* The settings of a database zone are read twice, those of its profile first: a list of the zone itself replaces that of the profile.  A `tls` in the one that goes would be gone with it, and the primaries of
+ * the zone itself come from domains.master, which has no word for it: never clear text by that */
+static bool replaces_tls(token_ctx_t *ctx, const notify_target_t *t, int n, const char *key) {
+  for (int i = 0; i < n; i++) {
+    if (t[i].via.way != PEER_TLS) continue;
+    if (!ctx->restricted_err[0])
+      snprintf(ctx->restricted_err, sizeof(ctx->restricted_err), "%s: the list of the profile has a 'tls' and would be replaced by that of the zone itself%s", key,
+               strcmp(key, "also-notify") == 0 ? "" : ", which comes from domains.master and cannot say 'tls'");
+    ctx->error_occurred = true;
+    return true;
+  }
+  return false;
+}
+
 static bool restricted_statement(token_ctx_t *ctx, zone_ext_t *x, const char *key) {
   if (!name_in_list(k_db_zone_statements, key)) {
     bool plain = key[0] != '\0' && strlen(key) <= 40;
@@ -6062,6 +6131,7 @@ static bool restricted_statement(token_ctx_t *ctx, zone_ext_t *x, const char *ke
     return false;
   }
   if (strcmp(key, "also-notify") == 0) {
+    if (replaces_tls(ctx, x->also_notify, x->also_notify_count, key)) return false;
     notify_targets_free(x->also_notify, x->also_notify_count);
     x->also_notify = NULL;
     x->also_notify_count = 0;
@@ -6101,6 +6171,7 @@ static bool restricted_statement(token_ctx_t *ctx, zone_ext_t *x, const char *ke
     x->alias_resolvers = NULL;
     x->alias_resolvers_count = 0;
   } else if (strcmp(key, "masters") == 0 || strcmp(key, "primaries") == 0) {
+    if (replaces_tls(ctx, x->masters, x->masters_count, key)) return false;
     notify_targets_free(x->masters, x->masters_count);
     x->masters = NULL;
     x->masters_count = 0;
@@ -6981,6 +7052,22 @@ const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *
     if (!cfg || !key_name_is_defined(cfg->keys, e)) return e;
   }
   return NULL;
+}
+
+static const char *targets_missing_tls(const notify_target_t *t, int n, const server_config_t *cfg) {
+  for (int i = 0; i < n; i++) {
+    if (t[i].via.way != PEER_TLS) continue;
+    const bool own = strcasecmp(t[i].via.tls, "ephemeral") == 0;
+    const int p = cfg && !own ? tls_profile_find(cfg, t[i].via.tls) : -1;
+    if (own ? !cfg || cfg->tls_profile_count == 0 : p < 0 || (cfg->tls_profiles[p].protocols && !(cfg->tls_profiles[p].protocols & TLS_PROTO_1_3))) return t[i].via.tls;
+  }
+  return NULL;
+}
+
+const char *db_settings_missing_tls(const zone_ext_t *x, const server_config_t *cfg) {
+  if (!x) return NULL;
+  const char *const m = targets_missing_tls(x->masters, x->masters_count, cfg);
+  return m ? m : targets_missing_tls(x->also_notify, x->also_notify_count, cfg);
 }
 
 /* (the tsig-key of a database zone is the key of its primaries and lets nobody transfer it from here: transfer_flat_decide()) */
@@ -8047,19 +8134,35 @@ static void notify_cfg_error(token_ctx_t *ctx, const char *where, const char *wh
 
 /* Expand the list names of src[0..n) into addresses appended to *out (BIND 9.20 ARM "remote-servers": a list may include other lists).
  * A `key` written on a list name is the key of those of its addresses that have none of their own; the `port` of a list that is named inside
- * another is the default of its addresses that have none (inherit_port: the port of the enclosing statement).  Every key must be defined in a
+ * another is the default of its addresses that have none (inherit_port: the port of the enclosing statement), and so is its `tls` (inherit_via).  Every key must be defined in a
  * key { } block (RFC 8945 needs the secret to sign).  -1 with a message on an unknown name, an undefined key, a list that includes
  * itself (nesting deeper than KARIDNS_REMOTE_LIST_DEPTH) or more than KARIDNS_ALSO_NOTIFY_MAX addresses. */
+/* A `tls` of an element: its statement is there and can be used for zone transfers.  (A database zone has only its name: that is looked up when a connection is made, dns_peer.c) */
+static bool peer_tls_usable(token_ctx_t *ctx, const server_config_t *cfg, const notify_target_t *s, const char *what) {
+  if (s->via.way != PEER_TLS || strcasecmp(s->via.tls, "ephemeral") == 0) return true;
+  const int p = tls_profile_find(cfg, s->via.tls);
+  if (p < 0) {
+    notify_cfg_error(ctx, s->where, what, "tls '%.64s' is not defined", s->via.tls);
+    return false;
+  }
+  const tls_profile_t *const t = &cfg->tls_profiles[p];
+  if (t->protocols == 0 || (t->protocols & TLS_PROTO_1_3)) return true;
+  notify_cfg_error(ctx, s->where, what, "tls '%.64s' (%s) allows TLSv1.2 only: zone transfers over TLS need TLSv1.3 (RFC 9103 section 7.2)", s->via.tls, t->loc);
+  return false;
+}
+
 static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const char *what, const notify_target_t *src, int n,
-                          const char *inherit_key, int inherit_port, int depth, notify_target_t **out, int *outn) {
+                          const char *inherit_key, int inherit_port, const peer_via_t *inherit_via, int depth, notify_target_t **out, int *outn) {
   for (int i = 0; i < n; i++) {
     const notify_target_t *s = &src[i];
     const char *key = s->key ? s->key : inherit_key;
+    const peer_via_t *const via = s->via.way != PEER_UNSET ? &s->via : inherit_via;
     if (s->key && !key_is_defined(ctx, cfg, s->key)) {
       notify_cfg_error(ctx, s->where, what, "key '%.64s' is not defined in any key {} block", s->key);
       return -1;
     }
     if (s->key && key_placeholder_used(ctx, cfg, what, s->key)) return -1;
+    if (!peer_tls_usable(ctx, cfg, s, what)) return -1;
     if (s->list) {
       const remote_list_t *l = cfg->remote_lists;
       while (l && strcasecmp(l->name, s->list) != 0) l = l->next;
@@ -8076,7 +8179,7 @@ static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const ch
                          KARIDNS_REMOTE_LIST_DEPTH, s->list);
         return -1;
       }
-      if (expand_targets(ctx, cfg, what, l->items, l->count, key, s->port ? s->port : inherit_port, depth + 1, out, outn) != 0) return -1;
+      if (expand_targets(ctx, cfg, what, l->items, l->count, key, s->port ? s->port : inherit_port, via, depth + 1, out, outn) != 0) return -1;
       continue;
     }
     if (*outn >= KARIDNS_ALSO_NOTIFY_MAX) {
@@ -8093,7 +8196,9 @@ static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const ch
     memset(t, 0, sizeof(*t));
     (*outn)++;
     t->ip = strdup(s->ip);
-    t->port = s->port ? s->port : (inherit_port ? inherit_port : config_target_port(cfg, 0));   /* the list's port, else the enclosing list's (BIND getipandkeylist()), else options { port } */
+    if (via) t->via = *via;
+    else t->via.way = PEER_PLAIN;                           /* nothing on its way here has said `tls` */
+    t->port = s->port ? s->port : (inherit_port ? inherit_port : config_target_port(cfg, 0, t->via.way));   /* the list's port, else the enclosing list's (BIND getipandkeylist()), else options { port } */
     if (key) t->key = strdup(key);
     memcpy(t->src_set, s->src_set, sizeof(t->src_set));
     memcpy(t->src, s->src, sizeof(t->src));
@@ -8111,7 +8216,7 @@ static int resolve_notify_field(token_ctx_t *ctx, const server_config_t *cfg, co
   if (*count == 0) return 0;
   notify_target_t *out = NULL;
   int outn = 0;
-  if (expand_targets(ctx, cfg, what, *list, *count, NULL, 0, 0, &out, &outn) != 0) {
+  if (expand_targets(ctx, cfg, what, *list, *count, NULL, 0, NULL, 0, &out, &outn) != 0) {
     notify_targets_free(out, outn);
     return -1;
   }
@@ -8130,7 +8235,7 @@ static int resolve_all_notify_targets(token_ctx_t *ctx, server_config_t *config)
     snprintf(what, sizeof(what), "remote-servers '%.64s'", l->name);
     notify_target_t *tmp = NULL;
     int tn = 0;
-    int rc = expand_targets(ctx, config, what, l->items, l->count, NULL, 0, 0, &tmp, &tn);
+    int rc = expand_targets(ctx, config, what, l->items, l->count, NULL, 0, NULL, 0, &tmp, &tn);
     notify_targets_free(tmp, tn);
     if (rc != 0) return -1;
   }
@@ -8149,7 +8254,7 @@ static int resolve_all_notify_targets(token_ctx_t *ctx, server_config_t *config)
        * is 0).  The statement may be written before options, so the port is filled in here; the Backend (dispatch_forward_zone())
        * only connects to what the configuration holds. */
       for (int fi = 0; fi < zx->forwarders_count; fi++)
-        if (zx->forwarders[fi].port == 0) zx->forwarders[fi].port = config_target_port(config, 0);
+        if (zx->forwarders[fi].port == 0) zx->forwarders[fi].port = config_target_port(config, 0, PEER_UNSET);      /* (clear text always: a forwarder has no `tls`) */
       if (zx->masters_count > 0) {
         /* primaries / masters of the zone: the same lists, the same checks; masters_parsed is built from the expanded addresses */
         snprintf(what, sizeof(what), "zone '%.255s' primaries", z->domain);
@@ -11650,6 +11755,7 @@ static bool zx_notify_targets(notify_target_t **dst, int *dn, const notify_targe
     memcpy(a[i].src_set, src[i].src_set, sizeof(a[i].src_set));
     memcpy(a[i].src, src[i].src, sizeof(a[i].src));
     a[i].src_loc = zx_strdup(src[i].src_loc);
+    a[i].via = src[i].via;
     if ((src[i].ip && !a[i].ip) || (src[i].key && !a[i].key) || (src[i].list && !a[i].list) || (src[i].where && !a[i].where) ||
         (src[i].src_loc && !a[i].src_loc))
       return false;
@@ -11787,6 +11893,14 @@ static bool zx_take_acl(zone_ext_t *d, const zone_ext_t *rx, char *note, size_t 
   return true;
 }
 
+uint32_t zone_ext_number(void) {
+  static _Atomic uint32_t last;
+  uint32_t n;
+  do n = atomic_fetch_add_explicit(&last, 1, memory_order_relaxed) + 1;
+  while (n == 0);
+  return n;
+}
+
 zone_config_t *zone_config_with_received(const char *domain, const zone_config_t *base, const zone_ext_t *rx,
                                          const server_config_t *cfg, char *note, size_t notelen) {
   return zone_config_with_received_in_view(domain, NULL, base, rx, cfg, note, notelen);
@@ -11809,6 +11923,7 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
     return NULL;
   }
   c->ext = x;
+  x->num = zone_ext_number();
   const zone_ext_t *b = zext(base);
   /* precedence: a statement written in the secondary's own zone {} > the received one > options (the lookups fall back to options
    * where the zone has no value) */
