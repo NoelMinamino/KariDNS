@@ -52,9 +52,9 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 |---|---|---|---|---|
 | `zone.load.failed` | E | now | some zones did not load: one that was never loaded answers SERVFAIL. See the `zone.load.*` lines | `Configuration and zones reloaded successfully.` or `[Control] Targeted reload successful for ...` |
 | `zone.load.read` | E | today | zone file cannot be read. Permissions, path, reload | the same |
-| `zone.load.parse` | E | today | error in a zone file. `karicheck zone`, reload | the same |
+| `zone.load.parse` | E | today | error in a zone file or in the data of a transfer. `karicheck zone`, reload; `karictl retransfer` | the same |
 | `zone.load.limit` | E | today | a zone is over a `max-*` limit | the same |
-| `zone.load.memory` | E | today | a zone could not be built. Memory, limits | the same |
+| `zone.load.memory` | E | today | no memory to build a zone. Memory, limits | the same |
 | `zone.expired` | E W | now | a secondary zone is past SOA EXPIRE. Look for `xfr.*`, then `karictl retransfer` | `[Zone] secondary-expired: refreshed zone ...` |
 | `catalog.broken` | E | today | a catalog zone is not processed. Correct it at its primary | - |
 | `db.source.failed` | E W | today | the database cannot be read. `karidns-dbloader --check` | `[DB] the database of view '...' can be read again` |
@@ -62,7 +62,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `db.queries.dropped` | W | now | queries got no answer. Database, memory | `[DB] the database is read again (...)` |
 | `db.zone.rejected` | E W | today | a zone of the database is refused. Correct its rows | - |
 | `db.memory` | C E W | today | zones do not fit in `memory-limit` or RAM | - |
-| `db.signer.stuck` | W | now | `karidns-signer` does not sign: signatures will run out | - |
+| `db.signer.stuck` | W | now | `karidns-signer` does not sign, or zones change faster than the server can read them: signatures will run out | - |
 | `db.loader.stopped` | E | repeat | the loader ended and is started again | `[Manager] Database loader ... started (pid N, restart)` |
 | `db.loader.unusable` | E | today | the loader cannot be started. `loader-path`, `loader-user`, packages | `[Manager] Database loader ... started` |
 | `store.open` | C E W | today | the zone store was made again or is not used | - |
@@ -92,7 +92,12 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `tls.proxy.stopped` | E | repeat | `karidns-tls` ended, is started again | the same |
 | `tls.proxy.unusable` | E | today | `karidns-tls` cannot be started. Read the line | the same |
 | `ctrl.alert` | C | now | an enrollment code used by another key, or a revocation not stored | - |
+| `ctrl.feed.down` | W | today | nothing comes from an upstream of a `replicate`. Its zones are answered until they expire: `karictl zonestatus` says when. Look at the upstream and the way to it | `[CTRL] feeds of other servers have an upstream in use: ...` |
 | `ctrl.feed.incomplete` | W | today | a feed has had no complete set of zones for a minute; the line has the reason. DNS is not affected | - |
+| `ctrl.feed.refused` | W | today | a zone of a feed is over a limit here, or something else has its name. Raise the limit, or take one of the two out | - |
+| `ctrl.feed.room` | E | today | the zones of a feed stay as they are: no memory, or more than 1,000,000 zones. Memory, a smaller feed | - |
+| `ctrl.feed.serial` | W | today | a zone changed at the upstream without a greater serial: the secondaries of this server do not see it. Raise the serial there | - |
+| `ctrl.feed.wrong` | W | today | what came for a feed was not what its id says, and was not used. If it repeats, take the upstream out and look at it | - |
 | `ctrl.flood` | W | repeat | the remote control port is flooded. Packet filter | - |
 | `ctrl.selftest` | C | today | OpenSSL too old or damaged: no remote control | - |
 | `ctrl.socket` | C | now | a control socket was tampered with. Look for the way in | - |

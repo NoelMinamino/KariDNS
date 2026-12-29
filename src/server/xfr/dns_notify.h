@@ -12,6 +12,7 @@
 /* 送信する NOTIFY (RFC 1996)。send_notify_to_all() / notify_retransmit_due() / notify_handle_response() は
  * 応答待ちの表を持つ制御スレッドだけが呼ぶ。他のスレッドは notify_request_send() で制御スレッドに頼む。 */
 void send_notify_to_all(zone_db_entry_t *entry);
+void notify_wake(void);      /* the control thread looks at what waits, soon */
 void notify_request_send(zone_db_entry_t *entry);
 /* the same within a second, for thousands of zones that change at a time: the control thread looks for the marks once a second, and not after each */
 void notify_request_soon(zone_db_entry_t *entry);

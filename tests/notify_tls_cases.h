@@ -655,6 +655,12 @@ static void test_notify_put_off(void) {
         g_notify_test_ahead_ms += 1100;
         nl_up();
     }
+    /* the target cannot be reached: the log says how it was tried */
+    g_log_tls_failed = 0;
+    atomic_store(&g_broker_on, 0);
+    nt_conf(z, 31);
+    assert(nt_flight(0) && g_log_tls_failed == 1);
+    atomic_store(&g_broker_on, 1);
     nl_down();
     nt_teardown();
     g_notify_test_ahead_ms += 120000;
@@ -872,7 +878,7 @@ static void test_notify_tls(void) {
     static const char *const V = "192.0.2.67";
     nt_notify_zones(z, V, 0, 1);
     assert((at[0] = nl_dial(3000)) >= 0);
-    usleep(5000);
+    g_notify_test_ahead_ms += 5;                           /* (the clock of the lists stands: the second one begins later) */
     nt_notify_zones(z, V, 1, 1);
     assert((at[1] = nl_dial(3000)) >= 0);
     nl_end(at[0], TLS_E_TIME);

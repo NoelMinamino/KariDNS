@@ -200,6 +200,8 @@ static const char k_types[] =
     /* the order of names that differ in letter case, two NSEC3 chains */
     "mx IN MX 10 B\nmx IN MX 10 a\nmx IN SRV 0 0 1 D\nmx IN SRV 0 0 1 c\n@ IN NSEC3PARAM 1 0 0 AB\n@ IN NSEC3PARAM 1 0 0 -\n"
     "x IN CNAMEX\n";
+/* RDATA that a record in text form cannot hold: a zero octet in a string (record_keep_rdata()) */
+static const char k_octets[] = "$TTL 300\n" SOA "@ IN NS ns1\nns1 IN A 192.0.2.1\nx IN TXT \"a\\000b\" \"c\"\nx IN TXT \"\\000\"\n";
 /* "MX IN MX 10 b": the first record of mx.example.test. again in other letters, for the vectors only (the server drops it when it makes the image) */
 static const char k_types_again[] = "rr = 024d58076578616d706c65047465737400 15 300 000a0162076578616d706c65047465737400\n";
 static const char k_tags[] =
@@ -504,8 +506,8 @@ static krs_rc_t build(const buf_t *in, size_t chunk, uint64_t max_records, uint6
 
 static void test_round_trip(void) {
     printf("round trip\n");
-    static const struct { const char *text; bool tinydns; } z[] = { { k_plain, false }, { k_plain2, false }, { k_tags, false }, { k_tinydns, true } };
-    for (size_t i = 0; i < 4; i++) {
+    static const struct { const char *text; bool tinydns; } z[] = { { k_plain, false }, { k_plain2, false }, { k_tags, false }, { k_tinydns, true }, { k_octets, false } };
+    for (size_t i = 0; i < 5; i++) {
         buf_t in = { 0 };
         uint8_t id[KRS_ID_LEN], id2[KRS_ID_LEN];
         const krs_image_opts_t o = { .apex = "example.test.", .settings = k_settings, .settings_len = strlen(k_settings) };

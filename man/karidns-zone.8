@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -124,7 +124,8 @@ The records of the zone are replaced by the file's. The metadata the importer
 owns (\fBPRESIGNED\fR, \fBNSEC3PARAM\fR, \fBX\-KARIDNS\-FORMAT\fR) and the
 zone's tag definitions (\fBkaridns_zone_tagdefs\fR) are replaced too; every
 other \fBdomainmetadata\fR row of the zone (\fBALLOW\-AXFR\-FROM\fR, profile
-names, ...) is kept.
+names, ...) is kept. A disabled row (not served) goes like any other; an RRset
+of disabled rows only is listed as deleted.
 .TP 8
 \fB\-\-mode merge\fR
 \fBRRset merge.\fR Every (owner, type) in the file replaces that RRset in the
@@ -483,10 +484,12 @@ committed change set of a zone: its number (per zone, from 1), the kind
 generation before and after, the version a rollback restores
 (\fB\-\-rollback\-of\fR), and for each RRset the change made, the RRset before
 and after as canonical lines \fB<ttl> <TYPE> <rdata>\fR (names absolute, in the
-order of the exporter), NULL for absent. The rows are written in the transaction
-of the change itself, from the RRsets it replaced and wrote; the audit log stays
-the complete record. The newest 100 versions of a zone are kept (the number in
-the trigger; \fBtests/run_karidns_zone_apply_test.sh\fR replaces it by 3). The
+order of the exporter), NULL for absent. A disabled record is not there in this
+sense: an RRset of disabled records only that a change takes out has no row (the
+version is written all the same). The rows are written in the transaction of the
+change itself, from the RRsets it replaced and wrote; the audit log stays the
+complete record. The newest 100 versions of a zone are kept (the number in the
+trigger; \fBtests/run_karidns_zone_apply_test.sh\fR replaces it by 3). The
 DNSSEC types, tags and tinydns attributes, and a change of the SOA serial alone,
 are not versioned. A change of more than 10000 RRsets is listed without its
 RRsets (\fBdelta_complete\fR false). \fBimport\fR writes a version too (kind
@@ -527,8 +530,9 @@ and the tool checks that every row written is read back.
 \fBdiff\fR has one entry per RRset changed, in owner, type order (the SOA RRset
 too, when the file wrote it); \fBchange\fR is \fBadd\fR, \fBreplace\fR or
 \fBdelete\fR; \fBbefore\fR / \fBafter\fR are arrays of the canonical lines, null
-when the RRset was not / is not there. \fBversion\fR is the number the version
-row has (a dry run writes it and rolls it back); \fBrecords_before\fR /
+when the RRset was not / is not there (both for an RRset of disabled records
+only that the change takes out). \fBversion\fR is the number the version row has
+(a dry run writes it and rolls it back); \fBrecords_before\fR /
 \fBrecords_after\fR count the records the session could see. When the zone
 changed (exit status 3) or is busy (4) the document has \fBchanged\fR or
 \fBbusy\fR true and no other key but \fBzone\fR, \fBdry_run\fR, \fBcommitted\fR

@@ -2,7 +2,7 @@
 
 Release notes of KariDNS, newest first. Every entry names the pull request that made the change (`#N`, in
 [NoelMinamino/KariDNS](https://github.com/NoelMinamino/KariDNS)); the detailed behaviour is in the manuals under
-`docs/`. Operators upgrading from 0.6 should follow the checklist in [docs/UPGRADING.md](docs/UPGRADING.md).
+`docs/`. Operators who upgrade from 0.7 or 0.6 follow the steps in [docs/UPGRADING.md](docs/UPGRADING.md).
 
 A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
@@ -41,9 +41,12 @@ Differences from 0.7.2.
   ZSK rollover: the old key's signatures that no longer verify or are due are taken out (0.7.x: they stayed until the key was deleted, and BIND 9.20 resolvers answered SERVFAIL for NXDOMAIN and NODATA in a changed NSEC3 zone; 0.7.x users: delete the old ZSK when the wait of step 4 of the manual is over, not later, and change the zone as little as possible until then).
   A CSK that gets a ZSK of its algorithm goes on signing new names until the DNSKEY TTL has passed (0.7.x: SERVFAIL for them in every validating resolver that had the old DNSKEY RRset in its cache).
   Two keys with the same algorithm and key tag are taken (0.7.x: refused); a run over a zone with NSEC3 and empty non-terminals no longer writes their signatures again.
+- The stored copy of a secondary zone that is over a limit (`max-records`), or that another version of KariDNS wrote and this one cannot read, stays on the disk until the zone is stored again: after the limit is raised, the next start (not a reload) uses it. `karictl zonestatus` names it (0.7.x: destroyed at the start).
+- A zone that a query loaded from the zone store while a new version of it was stored could lose that version (`store.damaged` for an intact disk), and had no answer while the database was away.
 - With SQLite3 and the zone store (the default), a zone that was changed or signed again by `karidns-signer` was not served until a further `karictl reload` or a restart, and its old signatures could expire (0.7.0 to 0.7.2; PostgreSQL was not affected); update the signer with the server.
   A reload that fails is repeated without a new signature (0.7.x: not before the next signing), and shown as the zone's warning.
 - `karictl reload` and `karictl reload <zone>` hold a version that `karidns-signer` has not signed yet and say so; `reload -force` and `reload <zone> force` serve it as it is (0.7.x: served with the old signatures, except `reload <zone>` with SQLite3 and the zone store). `karidns_server_status` names such zones as `held: <zone>`.
+- The WARNING `db.signer.stuck` also comes for a zone that is signed but changes again each time before the server has read it, so that an old version is served for an hour.
 - A row of one zone in `karidns_reload_requests` is done at once (0.7.x: after `coalesce`), and `karidns_server_status` says `ok` when the server has the zones that were asked for, `pending: <zone>` until then
   (0.7.x: `ok` when it had taken note of them, so also for a zone that it refused a moment later).
 - A PostgreSQL database that is restored from a dump while the server runs is noticed, and every zone is compared (0.7.x: the reload requests made after the restore were passed over until their number was above the old one).
@@ -71,6 +74,7 @@ Differences from 0.7.2.
 - After a view was changed to `database none;`, `karictl reload <zone>` and the other commands for a zone of the database (also those of `karidns-signer`) no longer ask for a view when only one view still serves it (0.7.x, with a zone store: `zone exists in multiple views`).
 - `karictl observatory <zone>` and `dbstatus <zone>` look the zone up (0.7.x: they walked every zone, 0.1 s with a million, while the control thread did nothing else).
 - `karictl dbstatus <zone>` lists every view that knows the zone, or says how many more there are (0.7.x, with a zone store: the views that had it in memory, or else the first 8), and calls a hidden zone `shadowed` when it is not in memory too (0.7.x: `applied`).
+- `karidns-zone import` and `apply` (also for the WebAdmin) take out an RRset of disabled records only (0.7.x: the whole change failed with `CHECK constraint failed`).
 - `karicheck db` and `karidns-zone` no longer warn that no interface has the addresses of a right `listen-on`, or that the server would listen nowhere (0.7.x: for every list but `any`).
 - A second `allow-transfer` or `allow-update` in one `zone` is a configuration error, as in BIND (0.7.x: the later one silently replaced the first).
 - `transfers-out 0;` means no limit, as in BIND (0.7.x: refused every transfer; to forbid transfers write `allow-transfer { none; };`).
@@ -111,7 +115,7 @@ Differences from 0.7.2.
 - An NSEC3 whose owner is not a base32hex hash is refused, as BIND does (`zone.nsec3.owner`; a transfer is rejected, an UPDATE gets SERVFAIL as from named; 0.7.x: loaded).
 - A record that a zone has twice (zone file, transfer, UPDATE, database) is answered and transferred once, as by BIND 9.20 (RFC 2181 §5; 0.7.x: every copy); the lowest TTL counts (of an RRSIG that covers no RRset at its name, the first).
   A catalog zone in which a member's `PTR` comes twice works (0.7.x: `catalog.broken`), and `karicheck` takes the same SOA twice, as `named-checkzone`; `max-records` counts such a record once.
-  With such zones upgrade the secondaries first (docs/UPGRADING.md).
+  A secondary of 0.7 that holds such a record twice needs `karictl retransfer` after its primary is upgraded, or is upgraded first (docs/UPGRADING.md).
 - Zone files: base64 after the `=` padding, an EUI48 / EUI64 written with `:`, an odd number of hex digits in an NSEC3 salt or a HIP HIT, an unquoted URI target, an unknown NXT type or one above 127, and the SvcParamKey names `ohttp` / `tls-supported-groups` (written `key8` / `key9`; PowerDNS data keeps the names) are errors, a DSYNC RRtype may be a number or `TYPEnnn`, as in BIND (0.7.x: the other way round).
 - `karicheck` warns instead of failing for what BIND loads: a GPOS value that is not a number, NAPTR flags that are not alphanumeric, a NAPTR with a regexp and a replacement, an unknown CAA tag with the critical flag, a CAA tag over 15 characters (`zone.caa.tag-length`), a GOST DS digest that is not 32 octets.
 - NSEC3 / NSEC3PARAM RRs of more than 150 iterations load, as in BIND 9.20 (0.7.x: the zone was refused); the server does not use such an NSEC3PARAM for its denial proofs (RFC 9276 §3.2). A zone whose apex NSEC3PARAM RRs have no hash algorithm 1 is not loaded from any source, as BIND 9.20 refuses it (`no supported nsec3 hash algorithm`).

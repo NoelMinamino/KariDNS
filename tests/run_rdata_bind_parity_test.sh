@@ -278,6 +278,10 @@ EOF
             else fail "AXFR $c.xr.test: named says \"$st\", the case says $v"; fi
         done < "$T/cases"
     fi
+    # a zone that is refused for its data is not reported as a lack of memory, from a file or from a transfer
+    grep -q 'zone\.load\.memory' "$T/k.log" && { fail "a refused zone is logged as zone.load.memory"; grep 'zone\.load\.memory' "$T/k.log" | head -4; } || pass
+    grep -q "(zone\.load\.parse) zone 'n3p-alg2\.zf\.test\.' not loaded from .*supported hash algorithm" "$T/k.log" && pass || fail "zone file n3p-alg2: no zone.load.parse line with the reason"
+    grep -q "(zone\.load\.parse) zone 'n3p-alg2\.xr\.test\.' not installed after .*supported hash algorithm" "$T/k.log" && pass || fail "AXFR n3p-alg2: no zone.load.parse line with the reason"
     echo "  parts 1-4: $PASS checks passed"
 fi
 

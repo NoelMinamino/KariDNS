@@ -1340,7 +1340,7 @@ static void rotations(void) {
 static void beside_rotate(void) {
     bsub_t *const x = simple(1, 3, 100);
     CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
-    char path[100];
+    char path[260];
     snprintf(path, sizeof(path), "%s/me/servers", g_top);
     const int d = open(path, O_RDONLY | O_DIRECTORY);
     CHECK(d >= 0 && flock(d, LOCK_EX) == 0);

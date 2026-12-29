@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -501,22 +501,24 @@ defined here). A secondary (of karidns.conf, a catalog member, or a database
 secondary) adds lines: \fBStore: copy serial <n>, <bytes> bytes, saved <UTC>\fR
 (its copy in the zone store; when the primary sent settings with the zone,
 followed by \fB, the settings of the primary kept\fR or \fB, the settings of the
-primary not kept (a restart asks for the whole zone)\fR; or \fBStore: no
-copy\fR, \fBStore: off\fR without a store, \fBStore: restore pending\fR while
-the start has not looked at the copy yet, \fBStore: not kept (...)\fR for a zone
-whose copy cannot be named), \fBLast\-refresh: <UTC>  Last\-attempt: <UTC>
-[(failed)]  Expires: <UTC>\fR, and when the zone is expired \fBExpired: since
-<UTC> (<duration>), serving stale data (serve\-stale)\fR or \fBExpired: since
-<UTC> (<duration>), answering SERVFAIL (serve\-stale no | secondary\-stale\-max
-<d> reached)\fR (karidns(8) "Secondary zones: the copies in the zone store"). A
-zone that comes from a feed of another server (\fBreplicate\fR) has no
-\fBLast\-attempt\fR, and adds \fBFeed: '<name>', from upstream '<name>'\fR or
-\fB..., upstream '<name>' does not answer: <reason>\fR; \fBHeld\-over: since
-<UTC>, ...\fR when no feed has it any more or yet; \fBDatabase: ...\fR when the
-database has a zone of this name that it cannot serve yet; and after \fBStore:
-copy ...\fR, \fBnot the version that the feed has now\fR when that is
-so. \fBkarictl store\fR lists the copies as the \fBxfr.*\fR and
-\fBsecondary.*\fR keys.
+primary not kept (a restart asks for the whole zone)\fR; or \fBStore: a copy
+that could not be used (the log says why), serial <n>, ...; kept until the zone
+is stored again\fR (0.8), \fBStore: no copy\fR, \fBStore: off\fR without a
+store, \fBStore: restore pending\fR while the start has not looked at the copy
+yet, \fBStore: not kept (...)\fR for a zone whose copy cannot be named),
+\fBLast\-refresh: <UTC>  Last\-attempt: <UTC> [(failed)]  Expires: <UTC>\fR, and
+when the zone is expired \fBExpired: since <UTC> (<duration>), serving stale
+data (serve\-stale)\fR or \fBExpired: since <UTC> (<duration>), answering
+SERVFAIL (serve\-stale no | secondary\-stale\-max <d> reached)\fR (karidns(8)
+"Secondary zones: the copies in the zone store"). A zone that comes from a feed
+of another server (\fBreplicate\fR) has no \fBLast\-attempt\fR, and adds
+\fBFeed: '<name>', from upstream '<name>'\fR or \fB..., upstream '<name>' does
+not answer: <reason>\fR; \fBHeld\-over: since <UTC>, ...\fR when no feed has it
+any more or yet; \fBDatabase: ...\fR when the database has a zone of this name
+that it cannot serve yet; and after \fBStore: copy ...\fR, \fBnot the version
+that the feed has now\fR when that is so, or, after a start and before the feed
+has given its list of zones, that this is not known yet. \fBkarictl store\fR
+lists the copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
 .TP 8
 \fBobservatory [zone [view]]\fR
 Display per-zone statistics for all zones, or only for the given zone (and
