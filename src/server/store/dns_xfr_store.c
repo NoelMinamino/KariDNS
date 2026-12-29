@@ -602,6 +602,8 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
   pin_release(&p);
   if (replaced) return r;
   if (r == 0) {
+    zone_x_t *const x = zone_x(e);
+    if (x) atomic_store_explicit(&x->xfr_copy_unread, false, memory_order_relaxed);
     atomic_fetch_add_explicit(&X.puts, 1, memory_order_relaxed);
   } else if (r == -ENOSPC || r == -EDQUOT) {
     atomic_fetch_add_explicit(&X.put_nospc, 1, memory_order_relaxed);
@@ -683,8 +685,10 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
   store_zone_t z;
   const bool have = rec_get(st, (uint16_t)vid, &xi, &z) == 0;
   bool wrote = false;
+  zone_x_t *const ux = zone_x(e);
+  const bool unread = ux && atomic_load_explicit(&ux->xfr_copy_unread, memory_order_relaxed);      /* (the image of the record could not be used by the restore: as if there were none) */
   if (hs == HOS_KEPT && outcome == XFR_OUT_FAILED &&
-      (!have || z.state != STORE_STATE_STORED || z.serial != atomic_load_explicit(&e->serial, memory_order_acquire))) {
+      (!have || unread || z.state != STORE_STATE_STORED || z.serial != atomic_load_explicit(&e->serial, memory_order_acquire))) {
     wrote = put_image(st, (uint16_t)vid, e, &xi, attempt_at) == 0;      /* (the write of the primary's data failed, what is there is of an earlier life: made again with the masters down too) */
   } else if (outcome == XFR_OUT_TRANSFERRED) {
     wrote = put_image(st, (uint16_t)vid, e, &xi, attempt_at) == 0;
@@ -693,7 +697,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
     /* (a record of this key that is of another zone or kind, or whose state cannot be read, is not written over with this zone's state: it is put whole, 2.3 identity) */
     xfr_state_t old;
     const bool mine = have && xfr_state_decode(z.digest, sizeof(z.digest), &old) == 0 && old.kind == xi.kind && old.identity == xi.identity;
-    if (mine && copy_writer(e) && xfr_uptodate_action(have, z.state, z.flags, z.serial, serial) == XFR_UP_STATE) {
+    if (mine && !unread && copy_writer(e) && xfr_uptodate_action(have, z.state, z.flags, z.serial, serial) == XFR_UP_STATE) {
       pin_t p;
       memset(&p, 0, sizeof(p));
       pthread_mutex_lock(&e->writer_lock);
@@ -838,6 +842,9 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   }
 #endif
   bool ok = r == 0;
+  /* 0.8: a copy whose checksum is right was written so: another version of KariDNS made it, or a rule or a limit is another one now.  It is not served, and it stays on the disk until the zone is stored again: with the
+   * version of before, or with the limit raised, it is what the zone starts from.  (Not when it is the image of something else.) */
+  bool keep = r == 0;
   /* 0.7: a failure that says nothing about the copy (no memory to read or check it, a read error other than a wrong checksum) does not mark
    * the copy KNOWN: it stays STORED, the zone starts without it this time (RS_MEMORY, as when no memory is left to install it below), and a
    * later restore can still use it.  Only a copy that is wrong (checksum, structure, policy, serial, a limit) is given up. */
@@ -848,6 +855,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   if (ok) {
     const zone_image_t *zi = img.data;
     ok = img.len >= sizeof(zone_image_t) && ((uintptr_t)img.data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img.len;
+    if (!ok) snprintf(why, sizeof(why), "not an image that this version of KariDNS reads");
     if (ok) {
       const int vr = zone_image_validate(img.data, img.len, why, sizeof(why));
       ok = vr == 0;
@@ -857,6 +865,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
       const uint32_t apex = zone_image_find_name(zi, e->domain), soa = zone_image_apex_soa(zi);
       ok = apex != ZONE_IMAGE_NONE && apex == zi->apex_name && soa != ZONE_IMAGE_NONE && zone_image_soa(zi, soa, NULL, 0, NULL, 0, &nums) == 0 && nums.serial == z.serial;
       if (!ok) snprintf(why, sizeof(why), "not the image of the zone, or another serial");
+      keep = ok;
     }
     /* review 2026-11-23 D-L5 / D-L6: as the attach of a stored database zone does (dns_db_store.c attach_build()), the copy is looked at as an image that
      * arrives now: the rules of the zone and of every source (zone_image_check_policy(); an image an older build wrote, or one stored before a rule was
@@ -892,10 +901,13 @@ static int restore_do(zone_db_entry_t *e, bool own) {
     return RS_MEMORY;
   }
   if (!ok) {
-    make_known_cas(e, st, vid, &xi, &z);             /* (the next refresh stores the zone again: the up-to-date rule puts the image) */
+    zone_x_t *const kx = keep ? zone_x_need(e) : NULL;
+    if (kx) atomic_store_explicit(&kx->xfr_copy_unread, true, memory_order_relaxed);      /* (no memory for the mark: an up-to-date refresh would take the copy for good, so it is given up as a damaged one) */
+    else make_known_cas(e, st, vid, &xi, &z);        /* (the next refresh stores the zone again: the up-to-date rule puts the image) */
     atomic_fetch_add_explicit(&X.restore_bad, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
-    syslog(LOG_WARNING, "[Store] (store.damaged) the secondary's stored copy of '%s' (view '%s') cannot be used (%s); it is stored again by the next refresh", e->domain, zone_vname(e), why);
+    syslog(LOG_WARNING, "[Store] (store.damaged) the secondary's stored copy of '%s' (view '%s') cannot be used (%s); it is stored again by the next refresh%s", e->domain, zone_vname(e), why,
+           kx ? ", and kept until then" : "");
     return RS_BAD;
   }
   if (!copy) return RS_MEMORY;
@@ -1933,7 +1945,10 @@ size_t xfr_store_zonestatus(zone_db_entry_t *e, const server_config_t *cfg, char
       xfr_state_t rs;
       const bool sok = xfr_state_decode(z.digest, sizeof(z.digest), &rs) == 0;
       const char *rx = !sok ? "" : rs.rx_settings ? ", the settings of the primary kept" : (rs.flags & XFR_SF_RX_LOST) ? ", the settings of the primary not kept (a restart asks for the whole zone)" : "";
-      APP("Store: copy serial %u, %u bytes, saved %s%s\n", z.serial, z.img_len, ts, rx);
+      const zone_x_t *const ux = zone_x(e);
+      if (ux && atomic_load_explicit(&ux->xfr_copy_unread, memory_order_relaxed))      /* (restore_do(): never a copy that was stored since) */
+        APP("Store: a copy that could not be used (the log says why), serial %u, %u bytes, saved %s; kept until the zone is stored again\n", z.serial, z.img_len, ts);
+      else APP("Store: copy serial %u, %u bytes, saved %s%s\n", z.serial, z.img_len, ts, rx);
     }
   }
   char a[40], b[40], c[40];

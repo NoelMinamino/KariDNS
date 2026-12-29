@@ -62,7 +62,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `db.queries.dropped` | W | now | queries got no answer. Database, memory | `[DB] the database is read again (...)` |
 | `db.zone.rejected` | E W | today | a zone of the database is refused. Correct its rows | - |
 | `db.memory` | C E W | today | zones do not fit in `memory-limit` or RAM | - |
-| `db.signer.stuck` | W | now | `karidns-signer` does not sign: signatures will run out | - |
+| `db.signer.stuck` | W | now | `karidns-signer` does not sign, or zones change faster than the server can read them: signatures will run out | - |
 | `db.loader.stopped` | E | repeat | the loader ended and is started again | `[Manager] Database loader ... started (pid N, restart)` |
 | `db.loader.unusable` | E | today | the loader cannot be started. `loader-path`, `loader-user`, packages | `[Manager] Database loader ... started` |
 | `store.open` | C E W | today | the zone store was made again or is not used | - |

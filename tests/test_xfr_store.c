@@ -384,6 +384,16 @@ static void zfile(const char *zone, uint32_t serial, time_t mtime) {
 }
 
 static const char *g_extra_zones = "";
+static bool g_lim_raised;                                                  /* life 2d: lim.test may have 9 records */
+static char g_zs[1024];
+static bool zs_of(zone_db_entry_t *e) {                                     /* the lines of zonestatus, in g_zs */
+  rcu_aux_read_lock();
+  server_config_t *c = acquire_config_snapshot();
+  const size_t n = xfr_store_zonestatus(e, c, g_zs, sizeof(g_zs));
+  release_config_snapshot(c);
+  rcu_aux_read_unlock();
+  return n > 0;
+}
 static void conf_text(char *out, size_t cap, const char *store_stmt) {
   snprintf(out, cap,
            "options { %s };\n"
@@ -408,6 +418,8 @@ static void conf_text(char *out, size_t cap, const char *store_stmt) {
            "  zone \"cat.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; catalog-zone yes; };\n"
            "%s"
            "};\n", store_stmt, g_dir, g_dir, g_extra_zones);
+  char *const lim = strstr(out, "max-records 4;");
+  if (g_lim_raised && lim) memcpy(lim, "max-records 9;", 14);
 }
 
 static zone_db_entry_t *ent(const char *zone) {
@@ -863,14 +875,29 @@ static int life2(void) {
   zone_db_entry_t *j = ent("j.test.");
   CHECK(j && atomic_load(&j->serial) == 0);                                /* (no record) */
   CHECK(c.restored >= 6 && c.restored_expired >= 1 && c.restore_bad == 4 && c.restore_identity == 1 && c.file_won == 1);
-  /* review 2026-11-23 D-L5 / D-L6: pol (an owner outside the zone) and lim (over max-records) are not restored, their records are KNOWN; ecs (an ECS trusted resolver in
+  /* review 2026-11-23 D-L5 / D-L6: pol (an owner outside the zone) and lim (over max-records) are not restored, their copies stay on the disk (0.8; they were given up); ecs (an ECS trusted resolver in
    * the image, as an Extended AXFR copy has) is restored */
-  CHECK(rec("pol.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_KNOWN && atomic_load(&ent("pol.test.")->serial) == 0);
+  CHECK(rec("pol.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && atomic_load(&ent("pol.test.")->serial) == 0);
   /* 0.7: a copy that could not be read for want of memory is not given up: the zone starts without it, its record stays STORED (it was made KNOWN, and not
    * counted in restore_bad above) */
   atomic_store(&xfr_store_test_read_enomem, NULL);
   CHECK(rec("oom.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && atomic_load(&ent("oom.test.")->serial) == 0);
-  CHECK(rec("lim.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_KNOWN && atomic_load(&ent("lim.test.")->serial) == 0);
+  CHECK(rec("lim.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && atomic_load(&ent("lim.test.")->serial) == 0);
+  /* ... until the zone is stored again, also by a refresh that finds the version in memory (of the `file`) up to date, with the serial of the copy.  A refresh that fails leaves the copy (life 2d) */
+  {
+    zone_db_entry_t *const pe = ent("pol.test."), *const le = ent("lim.test.");
+    const uint64_t up0 = ctr().puts_uptodate;
+    CHECK(zs_of(pe) && strstr(g_zs, "Store: a copy that could not be used (the log says why), serial 3, ") && !strstr(g_zs, "Store: copy serial"));
+    CHECK(zs_of(le) && strstr(g_zs, "Store: a copy that could not be used ") && strstr(g_zs, "; kept until the zone is stored again\n"));
+    install(pe, 3, XFR_ORIGIN_FILE, now, 0);
+    refresh_end(pe, XFR_OUT_UPTODATE, now);
+    CHECK_EQ(ctr().puts_uptodate, up0 + 1);
+    CHECK(zs_of(pe) && strstr(g_zs, "Store: copy serial 3, "));      /* (stored again: a good one) */
+    refresh_end(pe, XFR_OUT_UPTODATE, now);
+    CHECK_EQ(ctr().puts_uptodate, up0 + 1);                                 /* (the copy is a good one now: its state alone) */
+    refresh_end(le, XFR_OUT_FAILED, now);
+    CHECK(rec("lim.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 3);
+  }
   CHECK(ent("ecs.test.") && atomic_load(&ent("ecs.test.")->serial) == 3);
   /* p: the copy is served and the zone refreshed at once (another primaries digest) -- the configuration of life 2 is the same, so the digest is too: no refresh_now */
   zone_db_entry_t *p = ent("p.test.");
@@ -935,6 +962,21 @@ static int life2c(void) {
   store_zone_t z;
   CHECK(rec("a.test.", XFR_K_CONFIG, &z) && z.serial == 10);              /* (the record is the copy of before: the next refresh outcome replaces it) */
   atomic_store(&xfr_store_test_restore_hook, NULL);
+  db_store_stop();
+  return g_failed;
+}
+
+/* life 2d (0.8): the limit that kept the copy of lim.test from being used is raised: the copy is there still, and the zone starts from it; so does pol.test, from the version that was stored since */
+static int life2d(void) {
+  printf("[life 2d: a copy that could not be used is there when it can be]\n");
+  rcu_aux_thread_pin();
+  g_lim_raised = true;
+  if (life_start(g_store, true) != 0) return 1;
+  xfr_store_wait_start(5000);
+  wait_pass();
+  CHECK(ent("lim.test.") && atomic_load(&ent("lim.test.")->serial) == 3);
+  CHECK(ent("pol.test.") && atomic_load(&ent("pol.test.")->serial) == 3);
+  CHECK_EQ(ctr().restore_bad, 0);
   db_store_stop();
   return g_failed;
 }
@@ -2608,6 +2650,7 @@ int main(void) {
   run_child(life2);
   run_child(life2b);
   run_child(life2c);
+  run_child(life2d);
   run_child(life3);
   run_child(life4);
   run_child(life5);

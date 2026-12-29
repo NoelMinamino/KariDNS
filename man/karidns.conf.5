@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -5796,71 +5796,71 @@ it takes until the next change, each version it reads is out of date when it
 arrives, and the version before goes on being served, rightly signed, for as
 long as the changes come that fast (until its signatures expire). \fBkarictl
 dbstatus\fR names the zone as waiting for the signer most of the time, and with
-PostgreSQL the row of the server has \fBheld:\fR or \fBpending:\fR for it. Then
-change the zone less often, in fewer and bigger steps. Without
-\fBauto\-reload\fR nothing looks, so a reload reads a zone as it is there (with
-SQLite3 and the zone store a reload of one zone still holds it). When
-\fBauto\-reload\fR is switched off while a zone is held, it stays held until the
-next reload of that zone. The loader remembers, for each zone of the signer that
-a request read, the position of the change log up to which it read it (the
-highest seq with SQLite3; with PostgreSQL the xmin of the snapshot and the
-transactions above it whose rows of the zone the snapshot saw, up to eight: a
-transaction that committed while an older one, such as the other worker of the
-signer, was still running is above the xmin): the rows of that zone up to that
-position are in what the request read, so the poll of the auto reload that
-reaches them later does not put the zone on the list again; a change made after
-the request does. What is \fBnot\fR held back: a zone the Backend does not have
-yet (a new zone is loaded whole, also with the metadata), a zone without a row
-in \fBkaridns_signer_state\fR (the signer has never signed it) in a reload that
-comes before an auto batch has seen the change, a \fBforce\fR request and a zone
-the Backend refused. A comparison of every zone that the loader makes on its own
-holds the zones that wait: a start of the server or of the loader (see "Across a
-restart" below), a loader that finds its place in the change log gone or sees
-the database file replaced, a source without a change log (every change is such
-a comparison, by SOA serial; it holds the zones the signer's state says wait),
-and more one-zone reload requests at once than it queues (more than 64). It
-holds the zones the signer's state (\fBkaridns_signer_state\fR) says still wait,
-a zone written while the comparison runs when the signer's state, read again,
-says it waits, and the zones on the loader's list of waiting zones that still
-have the metadata: all of them in a comparison of an auto batch (a gap, a
-replaced file), only those without a state row of the signer at a start and
-after overflowed requests (a zone the signer has signed meanwhile is
-read). These rules after the first are those of a comparison of stamps: the
-comparison of a source without a change log holds only the zones the signer's
-state says wait, read in the snapshot its zone list is read in (nothing is
-written while it runs, and the list of waiting zones keeps only what that
-comparison held). A zone whose body the Backend fetches is read as the database
-has it then; when that version waits for the signer it does not replace the
-signed version the Backend has. In those moments an unsigned change can be
-served; the signer catches up within seconds. \fBkarictl dbstatus\fR shows the
-zones that wait, under the view: \fBwaiting for the signer: 2 zone(s):
-example.test, example.net\fR (the first six names, then \fBand N more\fR); the
-line is absent when no zone waits, and a signer that stopped shows as a count
-that does not go down. PowerDNS on the same database reads the database live and
-serves a change at once: documented in \fBkaridns\-dbloader(8)\fR. The setting
-is not used by a database without the metadata. The waiting set is per view (a
-zone that waits in one view does not hold the same name back in another), and a
-waiting zone that loses the metadata is read as it is at the next batch. With
-the zone store (\fBstore\fR, the default of a production server) the loader
-sends the change with a hold flag and the Backend keeps a signed version
-serving, whatever state the zone's record is in: the image in the store, or,
-when the record has none (the scrub or the cleaner found the image damaged while
-the zone is in memory in \fBstore\-mode copy\fR, a degraded store kept only the
-record), the version in memory, which is then held there (\fBmemory\-limit\fR
-does not take it out, and a body of the held version does not replace it). A
-newer version that was asked for and has not come yet, and a version the Backend
-refused, are held the same way. The record remembers the newer version
-(\fBkarictl dbstatus <zone>\fR: "the database has another version, which waits
-for the signer"; with the version in memory: "the version in memory (held there)
-keeps serving"). When nothing signed is here to keep (a zone that is new to the
-Backend; a held version in memory that had to leave it because its image was
-damaged in MAP mode, which the next query then reads) the version is served as
-it is, availability first, and that is said: a WARNING in the log once for the
-zone (at most 8 lines a minute; the next line says how many zones it did not
-name), \fBkarictl dbstatus <zone>\fR: "serving a version the signer has not
-signed yet" until the signer's version comes, and the counters
-\fBstore.recon.signer.unsigned\fR, \fB.held\fR, \fB.held_in_memory\fR of
-\fBkarictl store\fR. \fBAcross a restart\fR (before, the start of a loader
+PostgreSQL the row of the server has \fBheld:\fR or \fBpending:\fR for it. After
+an hour a WARNING says so (\fBdb.signer.stuck\fR). Then change the zone less
+often, in fewer and bigger steps. Without \fBauto\-reload\fR nothing looks, so a
+reload reads a zone as it is there (with SQLite3 and the zone store a reload of
+one zone still holds it). When \fBauto\-reload\fR is switched off while a zone
+is held, it stays held until the next reload of that zone. The loader remembers,
+for each zone of the signer that a request read, the position of the change log
+up to which it read it (the highest seq with SQLite3; with PostgreSQL the xmin
+of the snapshot and the transactions above it whose rows of the zone the
+snapshot saw, up to eight: a transaction that committed while an older one, such
+as the other worker of the signer, was still running is above the xmin): the
+rows of that zone up to that position are in what the request read, so the poll
+of the auto reload that reaches them later does not put the zone on the list
+again; a change made after the request does. What is \fBnot\fR held back: a zone
+the Backend does not have yet (a new zone is loaded whole, also with the
+metadata), a zone without a row in \fBkaridns_signer_state\fR (the signer has
+never signed it) in a reload that comes before an auto batch has seen the
+change, a \fBforce\fR request and a zone the Backend refused. A comparison of
+every zone that the loader makes on its own holds the zones that wait: a start
+of the server or of the loader (see "Across a restart" below), a loader that
+finds its place in the change log gone or sees the database file replaced, a
+source without a change log (every change is such a comparison, by SOA serial;
+it holds the zones the signer's state says wait), and more one-zone reload
+requests at once than it queues (more than 64). It holds the zones the signer's
+state (\fBkaridns_signer_state\fR) says still wait, a zone written while the
+comparison runs when the signer's state, read again, says it waits, and the
+zones on the loader's list of waiting zones that still have the metadata: all of
+them in a comparison of an auto batch (a gap, a replaced file), only those
+without a state row of the signer at a start and after overflowed requests (a
+zone the signer has signed meanwhile is read). These rules after the first are
+those of a comparison of stamps: the comparison of a source without a change log
+holds only the zones the signer's state says wait, read in the snapshot its zone
+list is read in (nothing is written while it runs, and the list of waiting zones
+keeps only what that comparison held). A zone whose body the Backend fetches is
+read as the database has it then; when that version waits for the signer it does
+not replace the signed version the Backend has. In those moments an unsigned
+change can be served; the signer catches up within seconds. \fBkarictl
+dbstatus\fR shows the zones that wait, under the view: \fBwaiting for the
+signer: 2 zone(s): example.test, example.net\fR (the first six names, then
+\fBand N more\fR); the line is absent when no zone waits, and a signer that
+stopped shows as a count that does not go down. PowerDNS on the same database
+reads the database live and serves a change at once: documented in
+\fBkaridns\-dbloader(8)\fR. The setting is not used by a database without the
+metadata. The waiting set is per view (a zone that waits in one view does not
+hold the same name back in another), and a waiting zone that loses the metadata
+is read as it is at the next batch. With the zone store (\fBstore\fR, the
+default of a production server) the loader sends the change with a hold flag and
+the Backend keeps a signed version serving, whatever state the zone's record is
+in: the image in the store, or, when the record has none (the scrub or the
+cleaner found the image damaged while the zone is in memory in \fBstore\-mode
+copy\fR, a degraded store kept only the record), the version in memory, which is
+then held there (\fBmemory\-limit\fR does not take it out, and a body of the
+held version does not replace it). A newer version that was asked for and has
+not come yet, and a version the Backend refused, are held the same way. The
+record remembers the newer version (\fBkarictl dbstatus <zone>\fR: "the database
+has another version, which waits for the signer"; with the version in memory:
+"the version in memory (held there) keeps serving"). When nothing signed is here
+to keep (a zone that is new to the Backend; a held version in memory that had to
+leave it because its image was damaged in MAP mode, which the next query then
+reads) the version is served as it is, availability first, and that is said: a
+WARNING in the log once for the zone (at most 8 lines a minute; the next line
+says how many zones it did not name), \fBkarictl dbstatus <zone>\fR: "serving a
+version the signer has not signed yet" until the signer's version comes, and the
+counters \fBstore.recon.signer.unsigned\fR, \fB.held\fR, \fB.held_in_memory\fR
+of \fBkarictl store\fR. \fBAcross a restart\fR (before, the start of a loader
 released every hold and the version was read as it is): the start of the server
 or of the loader does not let go of what waits. The loader reads which zones of
 the signer wait from the signer's state in the database: a zone with the
@@ -5888,26 +5888,30 @@ above (the WARNING, the counter, the \fBsigner\-wait:\fR line of \fBkarictl
 dbstatus\fR). A zone that waits longer than an hour (a stopped or failing
 signer: nothing is served unsigned, also across restarts) gets a WARNING every
 hour, \fBN zone(s) have waited for karidns\-signer for more than 3600 s (the
-longest: ...)\fR; \fBsigner\-wait no;\fR serves the changes unsigned. \fBWith
-\fBmemory\-limit\fB and without the store\fR the loader tells the Backend which
-zones wait (the stream message \fBZONE_HOLD\fR): the version in memory is kept
-there (as a pinned zone; the other zones are taken out first, and \fBkarictl
-dbstatus\fR says \fBheld in memory now: N zone(s), B bytes\fR on the
-\fBsigner\-wait:\fR line and "the version in memory (held there) keeps serving"
-for the zone). The held bytes count against the limit but do not keep a query
-from fetching another zone: availability first, so the zones in memory may
-exceed \fBmemory\-limit\fR by what is held, and a WARNING says so once a minute
-(\fBsigner\-wait: the database zones (...) are above memory\-limit (...) and N
-zone(s) of karidns\-signer (...) are held in memory\fR). A zone whose data was
-out of memory when its change came has no signed version here: the next query
-reads it as it is, and that is said (the WARNING, the counter). A plain
-\fBkaridns\-zone import\fR into such a zone replaces the data and keeps its
-DNSSEC records and the signer's metadata (\fBkaridns\-zone(8)\fR); the loader
-then holds the new data back until the signer has signed it. When a view gets
-another database by a \fBreconfig\fR and that database says that a zone waits
-for the signer, the zone is served from the database before until the signer has
-signed it there. Without a signer on the new database that does not end by
-itself: \fBkarictl reload\fR reads the zones as they are.
+longest: ...)\fR; a zone that is signed but changes again each time before the
+server has read it gets, with the zone store, \fBN zone(s) have been served from
+an old version for more than 3600 s (the longest: ...)\fR (0.8; the time counts
+from the first change after the version that is served); \fBsigner\-wait no;\fR
+serves the changes unsigned. \fBWith \fBmemory\-limit\fB and without the
+store\fR the loader tells the Backend which zones wait (the stream message
+\fBZONE_HOLD\fR): the version in memory is kept there (as a pinned zone; the
+other zones are taken out first, and \fBkarictl dbstatus\fR says \fBheld in
+memory now: N zone(s), B bytes\fR on the \fBsigner\-wait:\fR line and "the
+version in memory (held there) keeps serving" for the zone). The held bytes
+count against the limit but do not keep a query from fetching another zone:
+availability first, so the zones in memory may exceed \fBmemory\-limit\fR by
+what is held, and a WARNING says so once a minute (\fBsigner\-wait: the database
+zones (...) are above memory\-limit (...) and N zone(s) of karidns\-signer
+(...) are held in memory\fR). A zone whose data was out of memory when its
+change came has no signed version here: the next query reads it as it is, and
+that is said (the WARNING, the counter). A plain \fBkaridns\-zone import\fR into
+such a zone replaces the data and keeps its DNSSEC records and the signer's
+metadata (\fBkaridns\-zone(8)\fR); the loader then holds the new data back until
+the signer has signed it. When a view gets another database by a \fBreconfig\fR
+and that database says that a zone waits for the signer, the zone is served from
+the database before until the signer has signed it there. Without a signer on
+the new database that does not end by itself: \fBkarictl reload\fR reads the
+zones as they are.
 .IP \(bu 2
 PostgreSQL does not poll: see "PostgreSQL" below (\fBLISTEN\fR);
 \fBpoll\-interval\fR is then only the interval of a liveness check and of the
@@ -9664,10 +9668,16 @@ failed attempt (then at the retry time). Primaries that changed since the copy
 was stored: the copy is served and the zone refreshed at once. A copy of another
 zone (another view of the same name tag, another kind, a member with a new
 unique-id, RFC 9432 \[u00A7]5.4) is deleted; a copy that is damaged is not used
-(it is stored again by the next refresh). The server lets the queries in after
-the restore, or after 5 s at the most (the rest goes on in the background); if
-the restore makes no progress for 30 s (plus the time to read and check a large
-copy at 10 MB/s) the zones that still wait refresh without their copy (ERROR,
+(it is stored again by the next refresh). A copy that this version of KariDNS
+cannot read, or that is over a limit of the configuration now
+(\fBmax\-records\fR), is not served either, but stays on the disk until the zone
+is stored again: with the version of before, or the limit raised, the zone
+starts from it at the next start of the server (not at a reload, which does not
+look at the copies); \fBkarictl zonestatus\fR names such a copy (0.8; before, it
+was destroyed). The server lets the queries in after the restore, or after 5 s
+at the most (the rest goes on in the background); if the restore makes no
+progress for 30 s (plus the time to read and check a large copy at 10 MB/s) the
+zones that still wait refresh without their copy (ERROR,
 \fBxfr.restore_timeouts\fR).
 .IP \(bu 2
 \fBThe settings of the primary\fR (Extended AXFR version 3, "The settings of the

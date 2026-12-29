@@ -707,7 +707,8 @@ run_hold() {   # run_hold on|none
     OUT=$($KCTL reload 2>&1)
     printf '%s\n' "$OUT" | grep -q "^OK.*; 1 zone(s) held for the signer" && pass "karictl reload (every zone): $OUT" || fail "karictl reload: '$OUT'"
     stays_ans www.sg.test 192.0.2.20 3 && pass "...and it is held" || fail "a reload of every zone served the version the signer has not signed"
-    kari_wait_log "$LOG" "(db.signer.stuck) .*1 zone(s) have waited for karidns-signer" 20 && pass "the WARNING of a signer that does not sign comes for it too" || fail "no db.signer.stuck"
+    kari_wait_log "$LOG" "(db.signer.stuck) .*1 zone(s) have waited for karidns-signer .*has not signed their latest version" 20 && pass "the WARNING of a signer that does not sign comes for it too" || fail "no db.signer.stuck"
+    grep -q "(db.signer.stuck) .*served from an old version" "$LOG" && fail "...and one says that the signer signs it" || pass "...and only that one"
 
     echo "== store $1: H2 the signer writes its state, and no reload comes after it"
     signed sg.test 2
@@ -777,6 +778,61 @@ run_hold() {   # run_hold on|none
     bad=""; n=0; while [ $n -lt 70 ] && [ ${#bad} -lt 9 ]; do wait_ans "www.m$n.test" 192.0.2.41 10 || bad="$bad m$n"; n=$((n + 1)); done
     [ -z "$bad" ] && pass "all 70 are served" || fail "not served:$bad (and maybe more)"
     stop_server
+
+    if [ "$1" = on ]; then
+        echo "== store $1: H8 a zone that is signed and changed again each time before the server has read it: the old version is served, and a WARNING says so"
+        if [ $PAUSE_OK = 1 ]; then
+            cp "$T/karidns-dbloader" "$T/wrap.2s"
+            perl -pi -e 's/STUCK_MS=\d+/STUCK_MS=6000/' "$T/karidns-dbloader"
+            conf ""; start_server
+            none_waits 10 || fail "something waits before H8"
+            S=$(cur_serial sg.test); A=$(qa www.sg.test); c=0; bad=0
+            change sg.test "$S" $((S + 1)) 192.0.2.100; S=$((S + 1))
+            while [ $c -lt 60 ] && ! grep -q "(db.signer.stuck)" "$LOG"; do      # (the zone never waits for 6 s in one go: the signer signs it at once)
+                c=$((c + 1))
+                rm -f "$FPAUSE.on"; : > "$FPAUSE"; chmod 666 "$FPAUSE"
+                signed sg.test "$S"
+                ( ask sg.test ) > /dev/null 2>&1 &
+                i=0; while [ $i -lt 100 ] && [ ! -e "$FPAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
+                [ -e "$FPAUSE.on" ] || bad=$((bad + 1))
+                change sg.test "$S" $((S + 1)) "192.0.2.$((100 + c))"; S=$((S + 1))
+                rm -f "$FHOLD.on"; : > "$FHOLD"; chmod 666 "$FHOLD"         # (the next signature comes after the body was read: only then it is the changed one)
+                rm -f "$FPAUSE"
+                i=0; while [ $i -lt 100 ] && [ ! -e "$FHOLD.on" ]; do sleep 0.1; i=$((i + 1)); done
+                [ -e "$FHOLD.on" ] || bad=$((bad + 1))
+                rm -f "$FHOLD"
+                wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 || bad=$((bad + 1))
+            done
+            [ $bad = 0 ] && pass "$c times signed, and changed again before the signed version was read" || fail "$bad of $c rounds were not as wanted"
+            grep -q "(db.signer.stuck) .*: 1 zone(s) have been served from an old version for more than 6 s (the longest: sg.test, .*karidns-signer signs them" "$LOG" && pass "the WARNING says that the server cannot follow" ||
+                { fail "no WARNING about the zone the server cannot follow"; grep "signer" "$LOG" | tail -5 | sed 's/^/         /'; }
+            grep -q "(db.signer.stuck) .* have waited for karidns-signer" "$LOG" && fail "a WARNING says that the signer does not sign" || pass "...and none says that the signer does not sign"
+            [ "$(qa www.sg.test)" = "$A" ] && pass "the version from before is served" || fail "served: '$(qa www.sg.test)', not $A"
+            signed sg.test "$S"; ask sg.test
+            wait_ans www.sg.test "192.0.2.$((100 + c))" 10 && none_waits 10 && pass "signed and not changed: the newest version is served" || fail "after the last signature: '$(qa www.sg.test)'"
+            # as many changes, each of them read before the next, for more than twice that time, then a change after a long rest: no WARNING
+            n0=$(lcount "(db.signer.stuck)"); t0=$(date +%s); c=0; bad=0
+            while [ $(($(date +%s) - t0)) -lt 16 ] && [ $c -lt 100 ]; do
+                c=$((c + 1))
+                change sg.test "$S" $((S + 1)) "192.0.2.$((c % 90 + 1))"; S=$((S + 1))
+                wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 || bad=$((bad + 1))
+                signed sg.test "$S"; ask sg.test
+                wait_ans www.sg.test "192.0.2.$((c % 90 + 1))" 10 || bad=$((bad + 1))
+            done
+            sleep 7
+            change sg.test "$S" $((S + 1)) 192.0.2.99; S=$((S + 1))
+            wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 || bad=$((bad + 1))
+            sleep 2
+            [ $bad = 0 ] && [ "$(lcount "(db.signer.stuck)")" = "$n0" ] && pass "$c changes that were read one by one, and one after a rest of 7 s: no WARNING" ||
+                { fail "$bad failures in $c changes, $(($(lcount "(db.signer.stuck)") - n0)) WARNING(s) for a zone whose changes are served"; grep "db.signer.stuck" "$LOG" | tail -3 | sed 's/^/         /'; }
+            signed sg.test "$S"; ask sg.test
+            wait_ans www.sg.test 192.0.2.99 10 || fail "after H8: '$(qa www.sg.test)'"
+            stop_server
+            cp "$T/wrap.2s" "$T/karidns-dbloader"
+        else
+            skip "H8: the loader has no test pauses (make karidns-dbloader-evict)"
+        fi
+    fi
 
     if [ "$1" = on ] && [ "$SIGNER_DB" = pg ]; then
         echo "== store $1: H7 somebody changes the zone after the request was applied and before its body is read"

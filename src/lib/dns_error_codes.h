@@ -52,7 +52,7 @@ X (DB_STARTING, "db.starting", "W", 1, "DB", "the first load of the database has
 X (DB_QUERIES_DROPPED, "db.queries.dropped", "W", 3, "DB", "queries got no answer because their zones could not be read from the database in time")
 X (DB_ZONE_REJECTED, "db.zone.rejected", "EW", 4, "DB", "a zone of the database is refused")
 X (DB_MEMORY, "db.memory", "CEW", 6, "DB", "the database zones do not fit in memory-limit or in the RAM")
-X (DB_SIGNER_STUCK, "db.signer.stuck", "W", 1, "DB", "zones have waited for karidns-signer too long; the version it signed last is served")
+X (DB_SIGNER_STUCK, "db.signer.stuck", "W", 2, "DB", "an old signed version of zones of karidns-signer has been served too long: it does not sign them, or they change too fast")
 X (DB_LOADER_STOPPED, "db.loader.stopped", "E", 2, "Manager", "the database loader ended with an error or was killed; it is started again")
 X (DB_LOADER_UNUSABLE, "db.loader.unusable", "E", 8, "Manager DB", "the database loader cannot be started, or cannot be used by this server")
 
