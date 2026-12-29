@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2405,8 +2405,8 @@ and at a CNAME owner its own RRSIGs (RFC 4035 section 2.5).
 FORMERR with EDE 30 Invalid Query Type ("NXNAME queries are not allowed"), with
 the question echoed (RFC 9824 section 3.5, a MUST). It is checked at the same
 point as the RRSIG question. An MQTYPE-Query option that lists NXNAME is FORMERR
-(RFC 10029 section 3.3). Forward and program zones relay an NXNAME question as
-they relay every other one, and return the answer they get.
+(RFC 10029 section 3.3). A name in a forward or program zone is no exception:
+the question is not relayed.
 .IP \(bu 2
 \fBA question for another meta-type\fR, as BIND 9.20 (\fBlib/ns/query.c\fR
 \fBns_query_start()\fR): OPT (41), TKEY, TSIG and the unassigned types 129 to
@@ -2414,16 +2414,18 @@ they relay every other one, and return the answer they get.
 answered, with the question echoed, before the zone, \fBallow\-query\fR and
 BADCOOKIE. (IXFR, AXFR and ANY are answered as described for them; KariDNS has
 no TKEY.) Types 0 and 65535 are answered as any type a name does not have, as
-named does. Forward and program zones get these questions too.
+named does. A name in a forward or program zone is no exception: as named, the
+question is refused and not relayed (nor is an NXNAME question).
 .IP \(bu 2
 \fB\fBnocookie\-udp\-size\fB\fR (BIND 9.20): a UDP answer to a query without a
 valid server cookie is no larger than this value (RFC 7873 section 5.2); a
 larger one is truncated (TC=1). See the options table.
 .IP \(bu 2
 \fBForward and program zones\fR relay or answer every query as before: ANY over
-UDP is relayed, RRSIG and NXNAME questions are relayed, and
-\fBnocookie\-udp\-size\fR does not limit their answers. BIND's refusal of
-recursive ANY queries (REFUSED with EDE 21) is not followed.
+UDP is relayed, RRSIG questions are relayed, and \fBnocookie\-udp\-size\fR does
+not limit their answers. Meta-type questions (NXNAME, OPT, TKEY, TSIG, 129 to
+248, MAILB, MAILA) are not relayed (above). BIND's refusal of recursive ANY
+queries (REFUSED with EDE 21) is not followed.
 .SS rate-limit { ... } (in options, view or zone)
 A \fBrate\-limit\fR block in a view replaces the one of \fBoptions\fR for the
 clients of that view, and a block in a zone replaces both for that zone; a block
@@ -3909,7 +3911,9 @@ NONE and ANY are a FORMERR; no view has class HS: REFUSED with EDE 18
 Prohibited; any other class than IN and CH is NOTIMP. These answers carry the
 question and, to a request with an OPT, an OPT. (named does not look at the TSIG
 for class 0, NONE or an unknown class and answers unsigned.) NOTIFY and UPDATE
-follow the same rule (below).
+follow the same rule (below). A request with any other opcode is refused for its
+class too when that is HS (REFUSED, EDE 18), NONE or ANY (FORMERR), without the
+question; with every other class, 0 included, it is the NOTIMP of its opcode.
 .PP
 \fBThe class and type of a NOTIFY or an UPDATE.\fR A NOTIFY or an UPDATE of a
 class other than IN is answered as named 9.20 answers it, before the zone, the
@@ -3972,9 +3976,10 @@ transfer request with such a section is a FORMERR for every client). In
 particular an UPDATE whose zone class is ANY or NONE, or a NOTIFY of class ANY
 or NONE, is a FORMERR without the zone section (RFC 2136 \[u00A7]2.3 and RFC
 1996 \[u00A7]4 ask for the class of the zone; it used to be NOTAUTH /
-REFUSED). \fBNOTIMP\fR (an opcode other than QUERY, NOTIFY and UPDATE) carries
-no question (BIND echoes the question section only for QUERY and NOTIFY) and
-keeps the OPT, with EDE 21 (KariDNS; BIND has none). \fBBADVERS\fR echoes the
+REFUSED). \fBNOTIMP\fR (an opcode other than QUERY, NOTIFY and UPDATE; class HS,
+NONE and ANY get the answers of "The class of a query" instead) carries no
+question (BIND echoes the question section only for QUERY and NOTIFY) and keeps
+the OPT, with EDE 21 (KariDNS; BIND has none). \fBBADVERS\fR echoes the
 questions a FORMERR would: those of a good section of a QUERY, NOTIFY or UPDATE,
 none for any other opcode.
 .PP

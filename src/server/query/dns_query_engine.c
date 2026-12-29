@@ -4636,19 +4636,21 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
-  /* The class of a QUERY, NOTIFY or UPDATE, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the
-   * cookie answers, the question count and every zone.  0, NONE and ANY are a FORMERR (a NOTIFY / UPDATE of class NONE or ANY was one above); HS is a class
-   * with no view here: REFUSED, EDE 18 Prohibited; any other than IN and CH is NOTIMP.  (CH: a NOTIFY or UPDATE has its rule below.) */
+  /* The class of a request, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the
+   * cookie answers, the opcode, the question count and every zone.  0, NONE and ANY are a FORMERR (a NOTIFY / UPDATE of class NONE or ANY was one above); HS
+   * is a class with no view here: REFUSED, EDE 18 Prohibited; any other than IN and CH is NOTIMP.  (CH: a NOTIFY or UPDATE has its rule below.)  An opcode
+   * other than QUERY, NOTIFY and UPDATE: HS, NONE and ANY alike, without the question; every other class, 0 too, is the NOTIMP of the opcode below. */
   const uint8_t cls_opcode = (req[2] >> 3) & 0x0F;
-  if ((cls_opcode == 0 || cls_opcode == 4 || cls_opcode == 5) && qdcount > 0) {
+  if (qdcount > 0) {
+    const bool cls_known_op = cls_opcode == 0 || cls_opcode == 4 || cls_opcode == 5;
     const size_t c_end = qs.n_read == 1 ? qs.read_end : get_question_end_offset(req, req_len, 1);
     const uint16_t cls = c_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[c_end - 2] << 8) | req[c_end - 1]) : 1;
-    if (__builtin_expect(cls != 1 && cls != 3, 0)) {
+    if (__builtin_expect(cls != 1 && cls != 3, 0) && (cls_known_op || cls == 4 || cls == 254 || cls == 255)) {
       t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (no view is chosen: as for BADVERS above) */
       qe_why("the query class is not supported");
       if (cls == 4) add_ede(&edns, send_ede, 18, "Query refused due to access control (no view matched)");
       const uint8_t rc = cls == 4 ? 5 : cls == 0 || cls == 254 || cls == 255 ? 1 : 4;
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, &edns, is_tcp, cfg);
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, cls_known_op ? qs.echo : 0, &edns, is_tcp, cfg);
     }
   }
 
@@ -4743,19 +4745,18 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   /* RFC 9824 3.5: an explicit query for the NXNAME meta-type MUST get FORMERR; EDE 30 Invalid Query Type is the MAY of the same section.
-   * Before the zone, as the RRSIG question below.  A forward or program zone is not this server's data: it relays the question and returns
-   * the forwarder's or the plugin's answer as it comes, as for ANY and RRSIG (qe_relayed_zone()); the "MUST NOT forward" of 3.5 is a
-   * resolver's rule. */
-  if (opcode == 0 && qdcount == 1 && qtype == 128 && !qe_relayed_zone(zone_cfg_any)) {
+   * Before the zone, as the RRSIG question below; a name in a forward or program zone too: the question is not relayed ("MUST NOT forward" in 3.5, and named
+   * refuses a meta-type before it recurses or forwards). */
+  if (opcode == 0 && qdcount == 1 && qtype == 128) {
     qe_why("a question for the meta-type NXNAME (RFC 9824 3.5)");
     add_ede(&edns, send_ede, 30, "NXNAME queries are not allowed");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
   }
 
   /* The other meta-types in a question, as BIND 9.20 (lib/ns/query.c ns_query_start()): MAILB and MAILA are NOTIMP; OPT, TKEY, TSIG and the unassigned types
-   * of 129-248 are FORMERR (NXNAME above; IXFR, AXFR and ANY have answers of their own).  Before the zone, as NXNAME, and as there a forward or program zone
-   * gets the question. */
-  if (opcode == 0 && qdcount == 1 && __builtin_expect(qtype == 41 || (qtype > 128 && qtype < 255 && qtype != 251 && qtype != 252), 0) && !qe_relayed_zone(zone_cfg_any)) {
+   * of 129-248 are FORMERR (NXNAME above; IXFR, AXFR and ANY have answers of their own).  Before the zone, as NXNAME: nor does a forward or program zone get
+   * the question. */
+  if (opcode == 0 && qdcount == 1 && __builtin_expect(qtype == 41 || (qtype > 128 && qtype < 255 && qtype != 251 && qtype != 252), 0)) {
     qe_why("a question for a meta-type");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, qtype == 253 || qtype == 254 ? 4 : 1, 0, qs.echo, &edns, is_tcp, cfg);
   }

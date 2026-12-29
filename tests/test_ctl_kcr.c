@@ -54,7 +54,7 @@ static void header(void) {
 
 static void feeds(void) {
     char *peers[CTL_KCR_PEERS + 1], name[CTL_NAME_LEN];
-    static char many[CTL_KCR_PEERS + 1][8];
+    static char many[CTL_KCR_PEERS + 1][16];      /* ("p" and any int: gcc -Wformat-truncation) */
     for (int i = 0; i <= CTL_KCR_PEERS; i++) {
         snprintf(many[i], sizeof(many[i]), "p%d", i);
         peers[i] = many[i];

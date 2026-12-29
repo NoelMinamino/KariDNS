@@ -18,9 +18,11 @@
 #   - a FORMERR repeated to one address, port and ID is answered every time (UDP and TCP), as named 9.20 does (its ns_client_error() formerrcache is
 #     reset with each request by ns__client_setup()); KariDNS has no loop guard
 #   - the class of a query (compared with named 9.20.32): 0, NONE and ANY are a FORMERR with the question, HS (no view has it) REFUSED + EDE 18, any other
-#     than IN and CH NOTIMP; decided before the views, so before allow-query, allow-transfer and BADCOOKIE
+#     than IN and CH NOTIMP; decided before the views, so before allow-query, allow-transfer and BADCOOKIE.  Any other opcode than QUERY, NOTIFY and UPDATE: HS,
+#     NONE and ANY alike but without the question, every other class (0 too) the NOTIMP of the opcode
 #   - a meta-type in a question (compared with named 9.20.32): OPT, TKEY, TSIG and the unassigned types of 129-248 are FORMERR, MAILB and MAILA NOTIMP,
-#     in class IN and CH, before the zone, allow-query and BADCOOKIE; 0, 256 and 65535 are answered as any type a name does not have
+#     in class IN and CH, before the zone, allow-query and BADCOOKIE; 0, 256 and 65535 are answered as any type a name does not have.  A name in a forward zone
+#     too: the question is not relayed (NXNAME as well; tests/run_any_rrsig_query_test.sh looks at what the forwarder got)
 # Uses tests/tsig_query.pl (core Perl only).
 # ==============================================================================
 . "$(dirname "$0")/lib_proc.sh"
@@ -118,6 +120,21 @@ t "opcode 3 without OPT"                             '^rcode=4 tc=0 aa=0 qd=0 an
 t "tcp: opcode 6"                                    '^rcode=4 tc=0 aa=0 qd=0 an=0 ns=0 ar=1 opt=0' --tcp --name ax.test --type A --opcode 6 --edns-version 0
 t "opcode 3, two types of one name (a good section)" '^rcode=4 tc=0 aa=0 qd=0 an=0 ns=0 ar=1 opt=0' --name ax.test --type A --opcode 3 --q2-type AAAA --edns-version 0
 
+echo "== the class and another opcode: HS REFUSED + EDE 18, NONE and ANY FORMERR, every other class NOTIMP; no question"
+for tr in "" --tcp; do
+    w=${tr:-udp}; w=${w#--}
+    for op in 1 2 3 6 15; do
+        t "$w: opcode $op, class HS"                 '^rcode=5 tc=0 aa=0 qd=0 an=0 ns=0 ar=1 opt=0 tsig=none ede=18' $tr --name ax.test --type A --opcode $op --class 4 --edns-version 0
+        for c in 254 255; do
+            t "$w: opcode $op, class $c"             '^rcode=1 tc=0 aa=0 qd=0 an=0 ns=0 ar=1 opt=0 tsig=none ede=-' $tr --name ax.test --type A --opcode $op --class $c --edns-version 0
+        done
+        for c in 0 2 3 65000; do
+            t "$w: opcode $op, class $c"             '^rcode=4 tc=0 aa=0 qd=0 an=0 ns=0 ar=1 opt=0 ' $tr --name ax.test --type A --opcode $op --class $c --edns-version 0
+        done
+    done
+done
+t "opcode 3, class HS without OPT"                   '^rcode=5 tc=0 aa=0 qd=0 an=0 ns=0 ar=0 opt=none' --name ax.test --type A --opcode 3 --class 4
+
 echo "== BADVERS: the questions a FORMERR would echo"
 t "QUERY"                                            '^rcode=16 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0' --name ax.test --type A --edns-version 1
 t "QUERY, two types of one name"                     '^rcode=16 tc=0 aa=0 qd=2 an=0 ns=0 ar=1 opt=0' --name ax.test --type A --q2-type AAAA --edns-version 1
@@ -200,6 +217,15 @@ t "type 253, a name that is not here"                "^rcode=4 $CQ" --name nx.te
 t "type 41 in class CH"                              "^rcode=1 $CQ" --name version.bind --type 41 --class 3 --edns-version 0
 t "type 41, allow-query refuses: FORMERR first"      "^rcode=1 $CQ" --name www.nq.test --type 41 --edns-version 0
 t "type 41, a bad server cookie: FORMERR first"      '^rcode=1 ' --name www.ax.test --type 41 --edns-version 0 --opt-data $BADCK
+for tr in "" --tcp; do
+    w=${tr:-udp}; w=${w#--}
+    for q in 41 128 129 249 250; do
+        t "$w: type $q in a forward zone"            "^rcode=1 $CQ" $tr --name www.fw.test --type $q --edns-version 0
+    done
+    for q in 253 254; do
+        t "$w: type $q in a forward zone"            "^rcode=4 $CQ" $tr --name www.fw.test --type $q --edns-version 0
+    done
+done
 
 echo "== AXFR over UDP: the zone and allow-transfer first, then FORMERR"
 t "a zone the client may transfer: FORMERR"          '^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0 tsig=none ede=-' --name ax.test --type AXFR --edns-version 0
