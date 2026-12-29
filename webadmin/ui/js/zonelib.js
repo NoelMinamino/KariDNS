@@ -76,7 +76,8 @@ export const rdataOf = (rec) => (typeof rec.rdata === 'string' ? rec.rdata : rec
 export const expectOf = (rr) => rr.records.map((r) => ({ ttl: r.ttl ?? rr.ttl ?? 0, content: rdataOf(r) }));
 
 // ---------------------------------------------------------------------------------------------------------------------------------- what may be edited
-// the WILDCARD rule of lib/perm.js
+// the WILDCARD rule and isDelegationType() of lib/perm.js
+const isDelegationType = (t) => t === 'NS' || t === 'DELEG' || /^TYPE0*61(4[4-9][0-9]|[5-8][0-9]{2}|9[0-4][0-9]|95[01])$/.test(t);
 const WILDCARD = /(^|[.])[*]([.]|$)/;
 
 // May a holder of grant g write this RRset?  The rules of perm.js grantAllows for the grants of GET .../zones/{zone} (names absolute).  A hint, never a decision.
@@ -88,7 +89,7 @@ function grantAllows(g, z, n, t, ttl) {
   if (WILDCARD.test(n) && !p.allow_wildcard) return false;
   if (!p.allowed_types.includes(t) || DNSSEC_TYPES.has(t) || isZonemd(t)) return false;
   if (ttl < p.ttl_min || ttl > p.ttl_max) return false;
-  if (t === 'NS' && n !== z && !p.allow_delegation) return false;
+  if (isDelegationType(t) && n !== z && !p.allow_delegation) return false;
   if (t === 'DNAME' && !p.allow_dname) return false;
   if (n === z && !(p.apex_editable && g.role !== 'subdomain_master')) return false;
   if (t === 'SOA' && !(n === z && g.role === 'global_master' && p.apex_editable)) return false;

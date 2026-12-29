@@ -26,6 +26,9 @@ export function canonType(t) {
 
 export const isDnssecType = (t) => DNSSEC.has(canonType(t) ?? '');
 
+// the types that delegate a name: NS, and DELEG with the whole range of Delegation Types (TYPE61440 to TYPE61951, draft-ietf-dnsop-delext section 3)
+const isDelegationType = (t) => t === 'NS' || t === 'DELEG' || /^TYPE0*61(4[4-9][0-9]|[5-8][0-9]{2}|9[0-4][0-9]|95[01])$/.test(t);
+
 const underName = (n, base) => n === base || n.endsWith(`.${base}`);
 
 // May the principal WRITE this record?  Returns the grant that allows it (the first of `grants` that does), or null.  An empty non-terminal (type null or '')
@@ -52,7 +55,7 @@ export function grantAllows(g, schema, z, n, t, ttl) {
   if (!p.allowed_types.includes(t) || DNSSEC.has(t) || t === 'ZONEMD') return false;
   const ttlv = ttl ?? 0;
   if (ttlv < p.ttl_min || ttlv > p.ttl_max) return false;
-  if (t === 'NS' && n !== z && !p.allow_delegation) return false;
+  if (isDelegationType(t) && n !== z && !p.allow_delegation) return false;
   if (t === 'DNAME' && !p.allow_dname) return false;
   if (n === z && !(p.apex_editable && g.role !== 'subdomain_master')) return false;
   if (t === 'SOA' && !(n === z && g.role === 'global_master' && p.apex_editable)) return false;

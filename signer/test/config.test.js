@@ -49,6 +49,7 @@ test('the configuration defaults', () => {
   assert.equal(d.jitter, 86400);
   assert.equal(d.verify, true);
   assert.equal(d['nsec3-opt-out'], false);
+  assert.equal(d.adt, false);
   assert.equal(d.zonemd, 'off');                                  // G1-D3: opt-in per zone
   assert.equal(d['karidns-signzone'], '/usr/local/bin/karidns-signzone');
   assert.ok(!('bind-tools' in d));

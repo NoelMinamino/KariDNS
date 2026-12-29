@@ -146,6 +146,7 @@ void print_response_yaml(const uint8_t *pkt, size_t pkt_len, const char *server,
         printf("          flags:");
         if (opt_ext_flags & 0x8000) printf(" do");
         if (opt_ext_flags & 0x4000) printf(" co");
+        if (opt_ext_flags & DNS_EDNS_FLAG_DE) printf(" de");
         printf("\n");
         printf("          udp: %u\n", opt_udp);
         size_t p = opt_rdata, end = opt_rdata + opt_rdlen;

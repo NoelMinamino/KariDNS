@@ -690,6 +690,7 @@ static int it_exchange(it_ctx_t *ctx, const char *addr, const char *nsname, cons
 
     query_opts_t q = *ctx->qo;
     q.rd_flag = false;
+    q.delegation_ext = false;       /* (+trace2 follows NS only) */
     q.want_tsig = use_tsig && ctx->qo->want_tsig;
     if (it_bad_find(ctx, addr, NULL, IT_BAD_NOEDNS)) q.want_opt = false;
 

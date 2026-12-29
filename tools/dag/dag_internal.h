@@ -265,6 +265,7 @@ typedef struct {
     uint16_t udp_payload_size;
     bool dnssec_ok;
     bool compact_answers_ok;
+    bool delegation_ext;      /* +deflag: DE (draft-ietf-dnsop-delext-14 2.3) */
     uint16_t ednsflags_z;
 
     bool want_nsid;
@@ -508,6 +509,8 @@ const char *rcode_name(uint16_t rcode);
 const char *tsig_rcode_name(uint16_t error);
 void print_tsig_verify_error(int err, const uint8_t *resp, size_t n);
 int dag_expand_name(const uint8_t *pkt, size_t pkt_len, size_t off, size_t *next, zone_arena_t *arena, char **out);
+/* the first name server of the system's list with an address of the family (AF_UNSPEC: any); localhost when it has none */
+const char *dag_system_resolver(int family);
 const char *find_sig_pseudo_rr(const uint8_t *pkt, size_t pkt_len, size_t offset, uint16_t arcount, size_t *rr_off);
 const char *format_duration_text(uint32_t secs, char *buf, size_t buf_size);
 /* "; <<>> dag <<>> ..." banner, "; (N servers found)", ";; global options: +cmd" (dig: printed when +cmd) */
