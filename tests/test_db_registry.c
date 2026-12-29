@@ -1346,6 +1346,46 @@ static zone_ext_shared_t *mk_shared(const char *profile, const char *text) {
     return db_settings_intern(s);                 /* a new reference for the caller */
 }
 
+/* 0.8: the settings of a zone come into force before the data that they came with is installed.  A difference has the records of before: with other rules for the transfers none is kept */
+static void settings_are(zone_db_entry_t *e, const char *text) {
+    zone_ext_shared_t *const s = mk_shared("", text);
+    db_entry_set_config(e, db_zone_config_new(e->domain, s));
+    zone_ext_shared_unref(s);
+}
+static void test_transfer_rules_with_data(void) {
+    printf("[TEST] DB settings: other rules for the transfers of a zone together with its data: no difference for IXFR...\n");
+    db_settings_reset();
+    dbreg_reset();
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    zone_db_entry_t *const e = add_zone("default", "rules.test.", 1, 1, 501);
+    CHECK(snapshot_apply_db_delta() == 1);
+    /* the first change ever of a zone that nobody has transferred: the version from the start on is compared */
+    settings_are(e, "allow-transfer { 192.0.2.1; };");
+    CHECK(add_zone("default", "rules.test.", 2, 2, 501) == e && e->ixfr_history.count == 0);
+    CHECK(atomic_load(&atomic_load(&e->rcu.active)->rules_before) == 0);
+    /* no other settings; another one, which has nothing to do with transfers */
+    CHECK(add_zone("default", "rules.test.", 3, 1, 501) == e && e->ixfr_history.count == 1);
+    settings_are(e, "allow-transfer { 192.0.2.1; }; zone-udp-bufsize 1400;");
+    CHECK(add_zone("default", "rules.test.", 4, 2, 501) == e && e->ixfr_history.count == 2);
+    /* the data was refused, and the settings of before are back */
+    uint64_t ep, ep2;
+    zone_ext_shared_t *const s = mk_shared("", "allow-transfer { any; };");
+    zone_config_t *const other = db_zone_config_new("rules.test.", s);
+    const zone_config_t *const was = db_entry_swap_config(e, other, &ep);
+    CHECK(db_entry_swap_config(e, was, &ep2) == other);
+    db_entry_retire_config(e, other, ep2);
+    zone_ext_shared_unref(s);
+    CHECK(add_zone("default", "rules.test.", 5, 1, 501) == e && e->ixfr_history.count == 3);
+    /* two changes of the settings for one version: nobody was served under the first one */
+    settings_are(e, "allow-transfer { any; };");
+    settings_are(e, "allow-transfer { any; }; zone-udp-bufsize 1400;");
+    CHECK(add_zone("default", "rules.test.", 6, 2, 501) == e && e->ixfr_history.count == 0);
+    CHECK(add_zone("default", "rules.test.", 7, 1, 501) == e && e->ixfr_history.count == 1);
+    zone_retire_process(true);
+    dbreg_reset();
+    db_settings_reset();
+}
+
 static void test_settings_interning(void) {
     printf("[TEST] DB settings: interning, reference counts, replacement and take-back of an entry's block...\n");
     db_settings_reset();
@@ -4269,6 +4309,7 @@ int main(void) {
     test_zcfg_cache();
     test_zcfg_cache_reload();
     test_settings_interning();
+    test_transfer_rules_with_data();
     test_secondary_entries();
     test_reuse_fast_path();
     test_glue_dirty_on_delete();

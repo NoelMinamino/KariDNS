@@ -649,6 +649,7 @@ struct zone_x_s {
    * before `gated` of the entry is set; gate_old lives as long as those configurations do */
   _Atomic(zone_version_t *) gate_old;
   _Atomic uint64_t gate_gen;                    /* (written after gate_old) */
+  _Atomic bool data_follows;                    /* 0.8: settings are in force that came with a version which is still being installed: with other rules the one before is given to nobody (zone_version_t.rules_before) */
   _Atomic bool read_hold;                       /* a reload holds the writer_lock of the zone for as long as it reads files: an update goes aside (dns_update_queue.c) */
   uint64_t read_gen;                            /* (the control thread) server_config_t.generation of the reload that has read the file before it put the configuration in force */
   uint64_t ixfr_rules;                          /* (ixfr_history.lock) 0.8: the rules for the transfers of the zone when the kept differences were made (zone_transfer_rules()); 0: none yet.  See ixfr_rules_now() */
@@ -1492,6 +1493,9 @@ void zone_arena_clear_data_pools(zone_arena_t *arena);
 void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, const zone_version_t *new_ver);
 /* 0.8: zone_transfer_rules() of the zone in cfg (read section) */
 uint64_t ixfr_rules_of(server_config_t *cfg, const zone_db_entry_t *entry);
+/* Before other settings of one zone come into force (those of a zone of the database, or that its primary sent): what the version that is served now was given out under.  The next version has no difference
+ * from it for IXFR when the rules are others then: who may transfer the zone now need not have been allowed to see the records that are deleted in it */
+void zone_rules_note(zone_db_entry_t *entry);
 void free_ixfr_txn(ixfr_txn_t *txn);
 /* B-3: set the IXFR history depth of a zone (0..MAX_IXFR_HISTORY); a lower depth drops the oldest diffs now */
 void ixfr_history_set_depth(zone_db_entry_t *entry, int depth);

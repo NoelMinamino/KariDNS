@@ -581,6 +581,14 @@ uint64_t ixfr_rules_of(server_config_t *cfg, const zone_db_entry_t *entry) {
   zone_config_t member;
   return zone_transfer_rules(cfg, zone_transfer_config(cfg, entry, &member), entry->domain, zone_vname(entry));
 }
+void zone_rules_note(zone_db_entry_t *entry) {
+  rcu_aux_read_lock();
+  zone_version_t *const v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
+  /* (the first ones: two changes in a row can belong to one installation, and nobody was served under what was between them) */
+  if (v && v->image && v->image->n_rrs > 0 && atomic_load_explicit(&v->rules_before, memory_order_relaxed) == 0)
+    atomic_store_explicit(&v->rules_before, ixfr_rules_of(acquire_config_snapshot(), entry), memory_order_release);
+  rcu_aux_read_unlock();
+}
 /* With the lock of the history.  false: no memory to note them, nothing is kept */
 static bool ixfr_rules_publish(zone_db_entry_t *entry, uint64_t rules) {
   ixfr_history_t *const h = &entry->ixfr_history;
@@ -648,6 +656,11 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   depth = ixfr_history_depth(h); /* may have changed while the diff was computed */
   if (!ixfr_tags_publish(entry, tags)) depth = 0;
   if (!ixfr_rules_publish(entry, rules)) depth = 0;
+  const uint64_t was = atomic_load_explicit(&old_ver->rules_before, memory_order_acquire);
+  if (was && was != rules) {                /* other settings came with the new version, or since the old one was published: the old one can have records that are not for who is let in now (zone_rules_note()) */
+    if (h->entries) (void)ixfr_ring_resize(h, 0);
+    depth = 0;
+  }
   /* the ring is made on the first diff, with the configured size; a raised depth grows it here */
   if (depth > 0 && (!h->entries || h->cap < depth) && ixfr_ring_resize(h, depth) != 0) depth = 0;
   if (depth == 0) {
@@ -1822,9 +1835,11 @@ int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
         /* the settings are in force while the data is installed (the glue and the response cache of the new version read them); when the
          * data is refused the previous settings are put back */
         zone_ext_shared_t *rx_prev = NULL;
+        if (rx_apply && zone_x(entry)) atomic_store_explicit(&zone_x(entry)->data_follows, true, memory_order_seq_cst);
         if (rx_apply) rx_prev = zone_rx_settings_apply_locked(entry, zone_rx_settings_parse(entry->domain, rx_text, rx_len));
         if (zone_install_builder(entry, &tmp_arena, "XFR", false) != 0) {
           if (rx_apply) zone_ext_shared_unref(zone_rx_settings_apply_locked(entry, rx_prev));
+          if (zone_x(entry)) atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
           entry->serial = old_serial;
           entry->refresh = old_refresh;
           entry->retry = old_retry;
@@ -1838,6 +1853,7 @@ int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
           free(rx_text);
           return -1;
         }
+        if (zone_x(entry)) atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
         entry->xfr_origin = XFR_ORIGIN_XFR;            /* 0.7: a transferred version; a restore never replaces it */
         pthread_mutex_unlock(&entry->writer_lock);
         zone_ext_shared_unref(rx_prev);
@@ -3059,6 +3075,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     err_rcode = 2;
     goto start_done;
   }
+  const bool ahead = atomic_load_explicit(&zone_xr(entry)->data_follows, memory_order_acquire);      /* (before the version: when it is over, the new one is there) */
   ver = zone_version_for(entry, cfg);
   current_zone = ver->image;
   if (!current_zone || current_zone->n_rrs == 0) {
@@ -3070,6 +3087,15 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
     err_rcode = 2;
     err_ede = 14;
     err_text = "Zone not loaded";
+    goto start_done;
+  }
+  const uint64_t was = ahead ? atomic_load_explicit(&ver->rules_before, memory_order_acquire) : 0;
+  if (was && was != ixfr_rules_of(cfg, entry)) {
+    /* 0.8: the settings that came with the next version are in force already, and that is still being installed: who may transfer the zone now need not have been allowed to see this one */
+    xfr_log(LOG_LVL_INFO, cip, cport, entry->domain, "request denied: another version with other settings is being installed (SERVFAIL)");
+    ver = NULL;
+    outcome = XS_ERROR;
+    err_rcode = 2;
     goto start_done;
   }
   /* Review of 2026-12-11, R2-1: a secondary whose expire timer has run out (RFC 1034 §4.3.5: its copy is obsolete) is transferred exactly when it is still

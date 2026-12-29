@@ -931,6 +931,23 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
     uint16_t an_std = (g_tcp_out[2 + 6] << 8) | g_tcp_out[2 + 7];
     assert(an_std == 2);
 
+    /* 0.8: the settings of the next version are in force, and that is still being installed (zone_rules_note(), data_follows): with other rules the zone is given to nobody.  With the same ones it is, and
+     * when nothing is being installed the settings that came later count for the version that is served */
+    zone_version_t *const served = atomic_load(&entry.rcu.active);
+    assert(zone_x_need(&entry));
+    for (int k = 0; k < 4; k++) {
+        rcu_aux_read_lock();
+        const uint64_t now = ixfr_rules_of(acquire_config_snapshot(), &entry);
+        rcu_aux_read_unlock();
+        atomic_store(&zone_x(&entry)->data_follows, k > 0);
+        atomic_store(&served->rules_before, k == 3 ? 0 : k == 2 ? now : now + 1);
+        g_tcp_out_len = 0;
+        g_tcp_send_count = 0;
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_std, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        assert((g_tcp_out[2 + 3] & 15) == (k == 1 ? 2 : 0) && (g_tcp_out[2 + 7] > 0) == (k != 1));
+    }
+    atomic_store(&zone_x(&entry)->data_follows, false);
+
     // 4. Null entry error response
     g_tcp_out_len = 0;
     send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_std, s_off, NULL, NULL, NULL, 0, NULL, 0, NULL, false);

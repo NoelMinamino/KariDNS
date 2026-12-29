@@ -1885,7 +1885,14 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       job_oom(j, "out of memory");
       goto rejected;
     }
+    zone_x_t *const zx = zone_x_need(entry);
+    if (!zx) {
+      free_zone_config(nc);
+      job_oom(j, "out of memory");
+      goto rejected;
+    }
     new_cfg = nc;
+    atomic_store_explicit(&zx->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get the version before) */
     old_cfg = db_entry_swap_config(entry, nc, &cfg_epoch);
     apply_ixfr_depth(entry, nc);
   }
@@ -1899,11 +1906,15 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       (void)db_entry_swap_config(entry, old_cfg, &e2);   /* take the previous settings back ... */
       db_entry_retire_config(entry, new_cfg, e2);        /* ... and retire the ones that were refused */
       if (old_cfg) apply_ixfr_depth(entry, old_cfg);
+      atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
     }
     j->status = KDB_ST_REJECTED;
     goto rejected;
   }
-  if (new_cfg) db_entry_retire_config(entry, old_cfg, cfg_epoch);
+  if (new_cfg) {
+    atomic_store_explicit(&zone_x(entry)->data_follows, false, memory_order_release);
+    db_entry_retire_config(entry, old_cfg, cfg_epoch);
+  }
   if (j->zflags & KDB_ZF_CATALOG_PRODUCED) {             /* 0.8 A10: dbstatus says what the zone is */
     zone_x_t *zx = zone_x_need(entry);
     if (zx) atomic_store_explicit(&zx->catalog_produced, j->cat_members + 1u, memory_order_release);

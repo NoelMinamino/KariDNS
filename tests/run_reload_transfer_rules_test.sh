@@ -7,6 +7,8 @@
 #      the view) the next IXFR is answered with the whole zone, without them; also when the rules and the data change in one reload.  A change that has nothing to do with it keeps the differences.
 #   2. S takes out what its own zone { } allowed: from the "OK" of the reload on nobody gets the zone, although its settings are a mixture of its own and those of P (they were made anew within a second).
 #      And a client that was let in before is let in all the time.
+#      The settings can come with other data in one transfer: who may transfer the zone at S by the new ones gets the whole zone from S too, and not what was deleted; also when S has just started, from
+#      its stored copy, and has no differences yet.  Another setting keeps the differences.
 #   3. (karidns-evict: 1.5 s between the check of a transfer and its beginning) a reload comes in between that takes the zone out, or shuts it: SERVFAIL, nothing of the zone.
 # SKIP without dag, karictl or perl; part 3 needs `make evict`.
 # ==============================================================================
@@ -155,6 +157,86 @@ sconf any
 reload S
 set -- $(perl "$T/xfr.pl" "$S" 1.5)
 [ "$2" = 0 ] && [ "$1" -gt 0 ] && pass "and when it is opened again everybody does ($1)" || fail "$2 of $(($1 + $2)) transfers after the zone was opened were refused"
+
+echo "== 2b. rules and data come to a secondary in one transfer"
+# one configuration of P: RULE EXTRA of the zones that S takes; S signs with the key k
+pair() {
+    rules none none "$SECRET" "key v" none "    zone \"sec.test\" { type master; file \"$T/sec.zone\"; allow-transfer { $1; }; $2 };
+    zone \"fst.test\" { type master; file \"$T/fst.zone\"; allow-transfer { $1; }; $2 };
+    zone \"big.test\" { type master; file \"$T/big.zone\"; allow-transfer { $1; }; $2 };"
+}
+s_ixfr() { ./dag @127.0.0.1 -p "$S" "$1.test" "IXFR=$2" +tcp +nohexdump +time=5 +tries=1 ${3:+-y "$3"} 2>&1; }
+# ... with a REFRESH of 2 s: S asks P for the difference
+szone() { zone "$@"; sed 's/ 3600 600 / 2 1 /' "$T/$1.zone" > "$T/$1.new" && chmod 644 "$T/$1.new" && mv "$T/$1.new" "$T/$1.zone"; }
+s_has() { # ZONE SERIAL: until S has it
+    i=0
+    until ./dag @127.0.0.1 -p "$S" "$1.test" SOA +short +time=1 +tries=1 2>/dev/null | grep -q " $2 2 1 "; do
+        sleep 0.3; i=$((i + 1))
+        [ $i -lt 100 ] || { fail "S does not get $1.test with serial $2: $(tail -3 "$T/S.log")"; return 1; }
+    done
+}
+# old.pl PORT SECONDS SERIAL: transfers of big.test without a key, one after the other: how many had the version with this serial, how many another one
+cat > "$T/old.pl" <<'E'
+use strict; use IO::Socket::INET; use Time::HiRes qw(time);
+my ($port, $secs, $serial) = @ARGV; my ($old, $new, $end) = (0, 0, time + $secs);
+while (time < $end) {
+    my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 2) or next;
+    $s->syswrite(pack('n/a', pack('n6', 7, 0, 1, 0, 0, 0) . "\3big\4test\0" . pack('n2', 252, 1)));
+    my ($b, $r) = ('', ''); vec($r, fileno($s), 1) = 1;
+    while (length($b) < 200 && select(my $x = $r, undef, undef, 2) > 0) { $s->sysread($b, 65535, length $b) or last }
+    next if length($b) < 200 || (unpack('n', substr $b, 4, 2) & 15) != 0;
+    index(substr($b, 0, 200), pack('N2', $serial, 2)) >= 0 ? $old++ : $new++;
+}
+print "$old $new\n";
+E
+KEY="hmac-sha256:k:$SECRET"
+for p in $SRV; do kari_kill_tree "$p"; done
+SRV=""; rm -f "$T/P.sock" "$T/S.sock"
+mkdir "$T/store"; [ "$(id -u)" = "0" ] && chown nobody "$T/store"
+for z in sec fst; do szone $z 1 with; done
+bzone() { szone big "$@"; awk 'BEGIN { for (i = 0; i < 150000; i++) printf "n%d TXT \"%d\"\n", i, i }' >> "$T/big.zone"; }
+bzone 1 with
+pair "key k" ""
+cat > "$T/S.conf" <<E
+options { port $S; directory "$T"; pid-file "none"; $USER_OPT worker-threads 1; min-refresh-time 1; min-retry-time 1; zone-store "$T/store"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; notify no; };
+control-channel { socket "$T/S.sock"; secret "$SECRET"; };
+key "k" { algorithm hmac-sha256; secret "$SECRET"; };
+zone "sec.test" { type slave; masters { 127.0.0.1 port $P key k; }; };
+zone "fst.test" { type slave; masters { 127.0.0.1 port $P key k; }; };
+zone "big.test" { type slave; masters { 127.0.0.1 port $P key k; }; };
+E
+start P ./karidns
+start S ./karidns
+s_has sec 1 && s_has fst 1 && s_has big 1
+s_ixfr sec 1 | grep -q "deleted" && fail "sec.test: S gives the zone to everybody at the start"
+# another setting and other data: a difference, for who may have it
+szone sec 2
+pair "key k" "ecs-trusted-resolvers { 192.0.2.77; };"
+reload P; s_has sec 2
+s_ixfr sec 1 "$KEY" | grep -q "deleted" && pass "another setting came with the data: S gives the difference" || fail "sec.test: no difference: $(s_ixfr sec 1 "$KEY" | tail -4)"
+# the rules and the data.  S has just started: fst.test is as it was in the store
+sleep 2
+kari_kill_tree "$pid"; rm -f "$T/S.sock"
+start S ./karidns
+s_has sec 2; s_has fst 1; s_has big 1
+szone sec 3; szone fst 2; bzone 2
+perl "$T/old.pl" "$S" 12 1 > "$T/old.out" & OLD=$!
+pair any "ecs-trusted-resolvers { 192.0.2.77; };"
+reload P; s_has sec 3; s_has fst 2; s_has big 2
+wait $OLD
+set -- $(cat "$T/old.out")
+[ "$1" = 0 ] && [ "$2" -gt 0 ] && pass "big.test, asked all the time: nobody who is let in now gets the version before ($2 transfers of the new one)" || fail "big.test: $1 transfers of the version before for who is let in only now ($2 of the new one)"
+i=0; until s_ixfr fst 2 | grep -q "SOA" || [ $i -ge 50 ]; do sleep 0.2; i=$((i + 1)); done      # (the transfers of big.test that were broken off end: transfers-out)
+for q in "sec 1" "sec 2" "fst 1"; do
+    out=$(s_ixfr $q); z=${q% *}
+    if echo "$out" | grep -q "deleted\|^r1\.\|^r2\.sec"; then fail "$z.test from serial ${q#* }: S gives a record that was deleted before to who is let in now"
+    elif echo "$out" | grep -q "^ns1\.$z\.test"; then pass "$z.test from serial ${q#* }: the whole zone, nothing of before"
+    else fail "$z.test from serial ${q#* }: no transfer: $(echo "$out" | tail -4)"; fi
+done
+szone sec 4
+reload P; s_has sec 4
+out=$(s_ixfr sec 3)
+echo "$out" | grep -q "^r3\.sec\.test" && echo "$out" | grep -q "^r4\.sec\.test" && ! echo "$out" | grep -q "^ns1\." && pass "sec.test: a change after that is a difference again" || fail "sec.test: no difference under the new rules: $(echo "$out" | tail -4)"
 
 echo "== 3. a reload between the check of a transfer and its beginning"
 if [ -x ./karidns-evict ] && grep -q KARIDNS_TEST_XFR_START_MS ./karidns-evict 2>/dev/null; then

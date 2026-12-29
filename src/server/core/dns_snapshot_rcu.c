@@ -9024,6 +9024,7 @@ static void free_zone_config_cb(void *p) {
 const zone_config_t *db_entry_swap_config(zone_db_entry_t *entry, const zone_config_t *cfg, uint64_t *epoch) {
     /* one writer per entry (the ingest thread working on the zone) */
     const zone_config_t *old = atomic_load_explicit(&entry->dbcfg, memory_order_relaxed);
+    zone_rules_note(entry);
     *epoch = rcu_writer_publish(&entry->dbcfg, cfg);
     return old;
 }
@@ -9113,6 +9114,7 @@ zone_ext_shared_t *zone_rx_settings_apply_locked(zone_db_entry_t *entry, zone_ex
     zone_x_t *x = zone_x_need(entry);
     if (!x) return sh;                        /* (no memory: the settings are not kept; the caller gives them back) */
     zone_ext_shared_t *old = x->rx_sh;
+    zone_rules_note(entry);
     x->rx_sh = sh;
     atomic_store_explicit(&entry->rx_present, sh != NULL, memory_order_relaxed);
     rcu_aux_read_lock();

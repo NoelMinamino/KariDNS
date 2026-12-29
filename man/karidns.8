@@ -850,7 +850,10 @@ IXFR is answered with the whole zone, once for each secondary. The rules are its
 \fBallow\-transfer\fR (its own, the view's or that of \fBoptions\fR) with
 everything it names, also the secret of a key, \fBtransfer\-acl\-match\fR,
 \fBtsig\-key\fR, and \fBmatch\-clients\fR / \fBmatch\-destinations\fR of its
-view and of the views before it.
+view and of the views before it. It is the same when these rules come with the
+data of a zone, from its primary (Extended AXFR) or from the database: there is
+no difference from the version before, and while the new one is still being
+installed a transfer is answered with SERVFAIL.
 .PP
 \fBReloads and long readers.\fR A reload (\fBkarictl reload\fR, \fBreconfig\fR,
 \fBSIGHUP\fR), a database batch and a dynamic UPDATE replace zone versions and
