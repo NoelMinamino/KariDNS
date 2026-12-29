@@ -45,6 +45,7 @@ Differences from 0.7.2.
 - With SQLite3 and the zone store (the default), a zone that was changed or signed again by `karidns-signer` was not served until a further `karictl reload` or a restart, and its old signatures could expire (0.7.0 to 0.7.2; PostgreSQL was not affected); update the signer with the server.
   A reload that fails is repeated without a new signature (0.7.x: not before the next signing), and shown as the zone's warning.
 - `karictl reload` and `karictl reload <zone>` hold a version that `karidns-signer` has not signed yet and say so; `reload -force` and `reload <zone> force` serve it as it is (0.7.x: served with the old signatures, except `reload <zone>` with SQLite3 and the zone store). `karidns_server_status` names such zones as `held: <zone>`.
+- The WARNING `db.signer.stuck` also comes for a zone that is signed but changes again each time before the server has read it, so that an old version is served for an hour.
 - A row of one zone in `karidns_reload_requests` is done at once (0.7.x: after `coalesce`), and `karidns_server_status` says `ok` when the server has the zones that were asked for, `pending: <zone>` until then
   (0.7.x: `ok` when it had taken note of them, so also for a zone that it refused a moment later).
 - A PostgreSQL database that is restored from a dump while the server runs is noticed, and every zone is compared (0.7.x: the reload requests made after the restore were passed over until their number was above the old one).
