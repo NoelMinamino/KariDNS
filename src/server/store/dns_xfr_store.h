@@ -78,6 +78,43 @@ bool xfr_store_db_restore(struct zone_db_entry_s *e);
 void xfr_store_db_handover(struct zone_db_entry_s *e);
 void xfr_store_db_handover_claimed(struct zone_db_entry_s *e);      /* ... the caller holds is_transferring of the entry, and keeps it */
 
+/* ---- 0.8 B3: the zones of the feeds of other servers (dns_repl_sub.c; ZONE_SRC_REPLICA) ----
+ * Their copies are records `<tag>r.<zone>`, and each feed has one `<tag>s.<feed>` with the time of the whole feed (dns_xfr_state.h).  Only the thread kd-repl-in writes and deletes them, but for the sweep of the restore
+ * thread at the start: the copies of views that take no feed, and of names that the configuration or the database has.
+ * What has to be true at every moment: a copy without XFR_SF_STILL has the version that its feed, by its identity, called the present one at the time in the record of this feed.
+ * The start: db_store_start() reads the records and makes an entry for each copy before the first query; the restore thread installs them, like those of the secondaries. */
+/* the end of db_store_start(), on each of its ways out */
+void xfr_store_replicas_start(const server_config_t *cfg);
+/* copies can be written now, and every one of the start has been tried once */
+bool xfr_store_replicas_on(void);
+bool xfr_store_replicas_tried(void);
+/* the records of the feeds that the start found: *n of them, valid from xfr_store_replicas_tried() on, for one caller */
+typedef struct { uint32_t tag; time_t last_ok; char feed[64]; } xfr_repl_sub_t;
+xfr_repl_sub_t *xfr_store_replica_subs(size_t *n);
+/* what there is of the zone.  mine: by its identity the copy is of the feed that has the entry (or the entry has none).  useless: the restore could not use the image (a limit, another version of KariDNS): it stays for a
+ * start that can, so what is said of it has to be true all the same.  false: nothing */
+typedef struct { bool image, still, mine, useless; uint32_t serial; time_t last_ok; } xfr_repl_copy_t;
+bool xfr_store_replica_look(struct zone_db_entry_s *e, xfr_repl_copy_t *o);
+/* the version that the entry serves, with its last_successful_transfer; 0 or a negative errno: the copy is as it was (-EFBIG: this version has no room in a store) */
+int  xfr_store_replica_put(struct zone_db_entry_s *e, bool still);
+/* the copy that is there, if it has this serial: the feed of the entry, the time, XFR_SF_STILL */
+int  xfr_store_replica_mark(struct zone_db_entry_s *e, uint32_t serial, time_t last_ok, bool still);
+/* the time of a feed; 0: the record goes */
+int  xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok);
+/* The only place that deletes a copy of such a zone, and not without asking.  goes(): as in replica_change_t, asked with the lock of the registry when a replica of this name is served; none is: nothing has to be asked.
+ * 1: there is none any more; 0: it stays; a negative errno: it could not be deleted.  Not durable before xfr_store_replica_commit() */
+int  xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(void *ud, const char *name, bool local), void *ud);
+int  xfr_store_replica_commit(void);
+/* The copies of views that take no feed any more, and those of names that the configuration or the database has now, go: the restore thread does this at the start, and the thread of the feeds when a reload came before it
+ * knew the zones of the start (the configuration of this generation was that of the start) */
+uint64_t xfr_store_replicas_gen(void);
+void xfr_store_replicas_sweep(void);
+/* the store has room again since this was asked last */
+bool xfr_store_replica_room(void);
+void xfr_store_room_again(void);                    /* (the store's tick) */
+/* once more for a copy that found no memory at the start.  true: the entry has its version */
+bool xfr_store_replica_restore(struct zone_db_entry_s *e);
+
 /* ---- the control channel ---- */
 /* zonestatus of a secondary: the `Store:` and `Last-refresh` lines (and `Expired:` when it is) appended to out (a NUL-terminated text); the length written */
 size_t xfr_store_zonestatus(struct zone_db_entry_s *e, const server_config_t *cfg, char *out, size_t cap);

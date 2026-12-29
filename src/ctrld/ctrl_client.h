@@ -36,13 +36,32 @@ void profile_put(const profile_t *p, cj_out_t *o);
 bool addr_parse(const char *text, ctl_addr_t *a);
 void addr_text(const ctl_addr_t *a, char out[64]);
 
+/* --- what the commands and the connections of `serve` to other servers (ctrl_up.h) have in common.  Nothing here waits, and nothing is said -------------------------------------- */
+
+/* client.key in this directory, and the keys that it makes: own[1] only with k->have_next.  CTL_OK, CTL_ERR_NOT_FOUND, or another error; then there is no key to be freed */
+int cl_own_read(ctl_crypto_t *c, int dir, st_key_t *k, ctl_sigkey_t own[2]);
+/* The ways in to a server, in the order in which they are tried: with the new own key, with what is known, with the next key of the server.  false: there is no such way now.
+ * *self: which of the own keys, -1: CL_WAY_NOW belongs to a key that this host does not have */
+enum { CL_WAY_ROTATE = 0, CL_WAY_NOW, CL_WAY_NEXT, CL_WAYS };
+bool cl_way(const profile_t *p, const st_key_t *k, const ctl_sigkey_t own[2], int way, int *self, const uint8_t **pk, const uint8_t **locator);
+/* A session came about by this way, or (CL_WAY_NEXT) the server has heard that its next key is known.  true: the profile has changed */
+bool cl_way_worked(profile_t *p, int way);
+/* A next key of the server that was checked.  true: the profile has it already */
+bool cl_next_known(profile_t *p, const uint8_t pk[CTL_PK_LEN], const uint8_t locator[CTL_LOCATOR_LEN]);
+/* The file of seq/ for a pair of keys, which has the lock (flock()) and the last timestamp.  -1: errno */
+int cl_seq_open(ctl_crypto_t *c, int seq, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_server[CTL_HASH_LEN]);
+/* after the lock was taken: the one who had it before may have used a later one.  0: it is empty or damaged and says nothing; the server decides what is new (10.4) */
+uint64_t cl_seq_read(ctl_crypto_t *c, int fd);
+int cl_seq_write(ctl_crypto_t *c, int fd, uint64_t ts);                  /* CTL_OK: it is durable */
+
 typedef struct {
     ctl_crypto_t *c;
     int dir, servers, seq;                       /* of the state directory */
     bool have_key;
     st_key_t key;
     ctl_sigkey_t own[2];                         /* the key of this host, and the next one */
-    profile_t p;
+    profile_t p, was;                            /* was: as it was read, or written, the last time */
+    bool read;                                   /* there is one in servers/NAME */
     bool on_disk;                                /* the profile is servers/NAME; else it came over a descriptor */
     int out_fd;                                  /* where a changed profile goes; -1: nowhere */
     uint64_t end;                                /* of the whole run, monotonic */

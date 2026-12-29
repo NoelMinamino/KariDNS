@@ -32,6 +32,7 @@
 #include "dns_update_queue.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
+#include "dns_repl_sub.h"
 #include "dns_xfr_store.h"
 
 #ifdef KARIDNS_TEST_EVICT
@@ -359,10 +360,9 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
   }
   if (strcmp(cmd, "zonestatus") == 0) {
     char m[1100];
-    const char *res = zi->shadowed ? (zi->shadow_by == DBREG_SH_CATALOG ? "shadowed (hidden by a catalog member)"
-                                      : zi->shadow_by == DBREG_SH_VIEW  ? "shadowed (the view says \"database none;\")"
-                                                                        : "shadowed (hidden by a zone in karidns.conf)")
-                                   : (zi->last_result == DBREG_REJECTED ? "rejected" : "applied");
+    char shb[80];
+    snprintf(shb, sizeof(shb), "shadowed (hidden by %s)", dbreg_sh_text(zi->shadow_by));
+    const char *res = !zi->shadowed ? (zi->last_result == DBREG_REJECTED ? "rejected" : "applied") : zi->shadow_by == DBREG_SH_VIEW ? "shadowed (the view says \"database none;\")" : shb;
     /* B8t-2: a database secondary with settings received from its primary */
     bool rx_on = false;
     char rbtxt[160];
@@ -692,6 +692,16 @@ static int ctrl_find_zone(const ctrl_cmd_t *x, zone_db_snapshot_t *snap, server_
   return !x->view_arg && strcmp(x->cmd, "reload") != 0 && db_zone_elsewhere(snap, lr, zone) ? 2 : 1;
 }
 
+/* retransfer, rollback and reload of a zone that comes from another server's feed: this server neither transfers it nor makes its versions.  true: refused, with the name of the feed */
+static bool replica_refused(const ctrl_cmd_t *x, const zone_db_entry_t *e) {
+  if (e->source != ZONE_SRC_REPLICA) return false;
+  char m[300];
+  const char *const feed = atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire);
+  snprintf(m, sizeof(m), "ERROR the zone comes from feed '%s' of another server: its versions are made there, and a new one is here at once\n", feed ? feed : "");
+  ctrl_say(x, CTL_ST_FAILED, m);
+  return true;
+}
+
 /* `reload` of a member of a catalog zone: a new transfer, as for any secondary.  The database may have got a zone of its name that the server does not know yet: where its view (or,
  * without a view in the command, any) takes zones from the database, the loader is asked as well.  A condition on the serial (IF_SERIAL) was one on the member: then only in its view */
 static void reload_member(const ctrl_cmd_t *x, const server_config_t *cfg, const zone_lookup_result_t *lr, const char *zone) {
@@ -740,6 +750,8 @@ static void cmd_reload(const ctrl_cmd_t *x) {
       ctrl_say(x, CTL_ST_PRECONDITION, "ERROR the zone is in several views: name the view for a condition on its serial\n");
     } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
       /* answered */
+    } else if (lr.entry && lr.entry->source == ZONE_SRC_REPLICA) {      /* (the database may have got a zone of its name that the server does not know yet) */
+      if (!db_zone_command(x, canon_arg, view_arg, want_force)) (void)replica_refused(x, lr.entry);
     } else if (lr.entry && !lr.zcfg) {
       reload_member(x, active, &lr, canon_arg);
     } else if (lr.entry && lr.zcfg) {
@@ -1004,6 +1016,7 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
       if ((size_t)slen < sizeof(smsg) - 1) slen += (int)xfr_tls_zonestatus(active_cfg, snap, lr.entry, smsg + slen, sizeof(smsg) - (size_t)slen);
       rcu_aux_read_unlock();
     }
+    if (lr.entry->source == ZONE_SRC_REPLICA && slen > 0 && (size_t)slen < sizeof(smsg) - 1) slen += (int)repl_sub_zonestatus(lr.entry, smsg + slen, sizeof(smsg) - (size_t)slen);
     /* 0.8 A2: a program zone adds its plugin (the line of `karictl plugins`) */
     if (lr.zcfg && lr.zcfg->type && strcasecmp(lr.zcfg->type, "program") == 0 && lr.view_name && slen > 0 && (size_t)slen < sizeof(smsg) - 1) {
       char pl[PLUG_STATUS_LINE_MAX + 24];   /* (one zone in one view: one line) */
@@ -1350,6 +1363,8 @@ static void cmd_retransfer(const ctrl_cmd_t *x) {
      * シリアルを 0 にすると UDP IXFR や karictl zonestatus の値が壊れる。 */
     syslog(LOG_ERR, "[Control] Command 'retransfer' failed: zone '%s' is not a secondary", canon_arg);
     ctrl_say(x, CTL_ST_FAILED, "ERROR zone is not a secondary\n");
+  } else if (lr.entry && replica_refused(x, lr.entry)) {
+    /* answered */
   } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
     /* answered */
   } else if (lr.entry) {
@@ -1381,6 +1396,8 @@ static void cmd_rollback(const ctrl_cmd_t *x) {
     }
   } else if (nmatches > 1) {
     ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'rollback <zone> <view>')\n");
+  } else if (lr.entry && replica_refused(x, lr.entry)) {
+    /* answered */
   } else if (lr.entry) {
     ctrl_rollback_zone(x, lr.entry, lr.zcfg, want_force);
   } else {

@@ -2774,6 +2774,25 @@ static void test_control_socket_thread_and_commands(void) {
     atomic_init(&z_slave.serial, 100);
     atomic_init(&z_slave.refresh, 1800);
 
+    zone_db_entry_t z_feed;                           /* (0.8 B3: a zone of another server's feed) */
+    memset(&z_feed, 0, sizeof(z_feed));
+    z_feed.domain = "feed.example.";
+    z_feed.view_name = "default";
+    z_feed.is_secondary = true;
+    z_feed.source = ZONE_SRC_REPLICA;
+    atomic_store(&zone_x_need(&z_feed)->replica_feed, "r1");
+
+    zone_db_entry_t *feed_entries[1] = {&z_feed};
+    view_snapshot_t feed_view;
+    memset(&feed_view, 0, sizeof(feed_view));
+    feed_view.name = "default";
+    view_set_entries(&feed_view, feed_entries, 1);
+    zone_db_snapshot_t feed_snap;
+    memset(&feed_snap, 0, sizeof(feed_snap));
+    feed_snap.views = &feed_view;
+    feed_snap.view_count = 1;
+    atomic_init(&feed_snap.reader_count, 1);
+
     zone_db_entry_t *entries[2] = {&z_master, &z_slave};
 
     view_snapshot_t view;
@@ -3003,6 +3022,18 @@ static void test_control_socket_thread_and_commands(void) {
     len = run_ctrl_cmd(&sun, secret_key, "reload slave.example.\n", out, sizeof(out));
     assert(len > 0);
     assert(strcmp(out, "OK reloaded (slave)\n") == 0);
+
+    /* a zone of another server's feed: no version of it is made or fetched here at the wish of an operator; its secondaries can be told */
+    static const char *const feed_cmd[] = { "retransfer feed.example.\n", "reload feed.example.\n", "rollback feed.example.\n", "rollback feed.example. default local\n" };
+    atomic_store(&g_zone_db_active, &feed_snap);
+    for (size_t i = 0; i < sizeof(feed_cmd) / sizeof(feed_cmd[0]); i++) {
+        len = run_ctrl_cmd(&sun, secret_key, feed_cmd[i], out, sizeof(out));
+        assert(len > 0 && strncmp(out, "ERROR the zone comes from feed 'r1' of another server", 53) == 0);
+    }
+    assert(!atomic_load(&z_feed.refresh_now) && !atomic_load(&zone_xr(&z_feed)->xfr_retransfer));
+    len = run_ctrl_cmd(&sun, secret_key, "notify feed.example.\n", out, sizeof(out));
+    assert(len > 0 && strcmp(out, "OK\n") == 0);
+    atomic_store(&g_zone_db_active, &snap);
 
     len = run_ctrl_cmd(&sun, secret_key, "invalid_command_foo\n", out, sizeof(out));
     assert(len > 0);

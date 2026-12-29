@@ -107,7 +107,7 @@ static uint16_t op_run(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *
 /* ---- the manager ---- */
 static bool send_fds(const void *m, size_t len, const int *fd, int n) {
     struct iovec v = { (void *)(uintptr_t)m, len };
-    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 5)]; } u;
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 7)]; } u;
     memset(&u, 0, sizeof(u));
     struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1 };
     if (n) {
@@ -123,28 +123,34 @@ static bool send_fds(const void *m, size_t len, const int *fd, int n) {
 
 static int g_ask, g_answer;                      /* the ends of karidns-ctrl: writes requests, reads answers */
 static int g_want = -1, g_zones = -1;            /* ... and those of the feeds */
+static int g_got = -1, g_need = -1;              /* ... and those of the zones of other servers */
 static uint32_t g_start;                         /* the number of the last start */
-enum { GOOD = 0, SWAPPED, FEED_SWAPPED, ONE_FD, TWO_FDS, FIVE_FDS, MAGIC_WRONG, SHORT, NO_WRITE, TOO_MANY, FEED_TOO_MANY, TWICE };
+enum { GOOD = 0, SWAPPED, FEED_SWAPPED, SUB_SWAPPED, ONE_FD, TWO_FDS, FOUR_FDS, SEVEN_FDS, MAGIC_WRONG, SHORT, NO_WRITE, TOO_MANY, FEED_TOO_MANY, SUB_TOO_MANY, TWICE };
 static void hand(int how) {
-    int p[4][2], fd[5];                          /* in the order of ctrl_link_fd_t: the Backend reads, writes, reads, writes */
+    int p[6][2], fd[7];                          /* in the order of ctrl_link_fd_t: the Backend reads, writes, reads, writes, reads, writes */
     ctrl_link_msg_t m = { CTRL_LINK_MAGIC, how == TWICE ? g_start : ++g_start };
     cap_rights_t in, out, more;
     cap_rights_init(&in, CAP_READ, CAP_EVENT);
     cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
     cap_rights_init(&more, CAP_READ, CAP_EVENT, CAP_FSTAT);
     if (how == NO_WRITE) cap_rights_init(&out, CAP_EVENT);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         CHECK(pipe2(p[i], O_CLOEXEC | O_NONBLOCK) == 0);
         fd[i] = p[i][i & 1];
-        const bool too = i == (how == TOO_MANY ? CTRL_LINK_IN : how == FEED_TOO_MANY ? CTRL_LINK_FEED_IN : -1);
+        const bool too = i == (how == TOO_MANY ? CTRL_LINK_IN : how == FEED_TOO_MANY ? CTRL_LINK_FEED_IN : how == SUB_TOO_MANY ? CTRL_LINK_SUB_IN : -1);
         CHECK(cap_rights_limit(fd[i], too ? &more : i & 1 ? &out : &in) == 0);
     }
-    fd[4] = fd[0];
+    fd[6] = fd[0];
     if (how == SWAPPED) fd[0] = p[1][1], fd[1] = p[0][0];
     if (how == FEED_SWAPPED) fd[2] = p[3][1], fd[3] = p[2][0];
+    if (how == SUB_SWAPPED) fd[4] = p[5][1], fd[5] = p[4][0];
     if (how == MAGIC_WRONG) m.magic++;
-    CHECK(send_fds(&m, how == SHORT ? sizeof(m) - 1 : sizeof(m), fd, how == ONE_FD ? 1 : how == TWO_FDS ? 2 : how == FIVE_FDS ? 5 : 4));
-    for (int i = 0; i < 4; i++) close(p[i][i & 1]);
+    CHECK(send_fds(&m, how == SHORT ? sizeof(m) - 1 : sizeof(m), fd, how == ONE_FD ? 1 : how == TWO_FDS ? 2 : how == FOUR_FDS ? 4 : how == SEVEN_FDS ? 7 : 6));
+    for (int i = 0; i < 6; i++) close(p[i][i & 1]);
+    if (g_got >= 0) close(g_got);
+    if (g_need >= 0) close(g_need);
+    g_got = p[4][1];
+    g_need = p[5][0];
     if (g_want >= 0) close(g_want);
     if (g_zones >= 0) close(g_zones);
     g_ask = p[0][1];
@@ -238,8 +244,9 @@ static bool logged(const char *what) { return strstr(g_log, what) != NULL; }
 static void handover(void) {
     static const struct { int how; const char *why; } T[] = {
         { SWAPPED, "the pipes do not have the rights they need" }, { FEED_SWAPPED, "the pipes do not have the rights they need" }, { NO_WRITE, "the pipes do not have the rights they need" },
-        { TOO_MANY, "the pipes do not have the rights they need" }, { FEED_TOO_MANY, "the pipes do not have the rights they need" }, { ONE_FD, "is not known" }, { TWO_FDS, "is not known" },
-        { MAGIC_WRONG, "is not known" }, { FIVE_FDS, "is damaged" }, { SHORT, "is damaged" },
+        { TOO_MANY, "the pipes do not have the rights they need" }, { FEED_TOO_MANY, "the pipes do not have the rights they need" }, { SUB_SWAPPED, "the pipes do not have the rights they need" },
+        { SUB_TOO_MANY, "the pipes do not have the rights they need" }, { ONE_FD, "is not known" }, { TWO_FDS, "is not known" }, { FOUR_FDS, "is not known" },
+        { MAGIC_WRONG, "is not known" }, { SEVEN_FDS, "is damaged" }, { SHORT, "is damaged" },
     };
     char c;
     backend_new(CTL_R_READ);
@@ -252,6 +259,7 @@ static void handover(void) {
         CHECK(backend_turn() && W.in == -1 && W.out == -1 && logged("(ctrl.link.lost)") && logged(T[i].why));
         CHECK(read(g_answer, &c, 1) == 0 && write(g_ask, "x", 1) == -1 && errno == EPIPE);
         CHECK(g_fed == 0 && read(g_zones, &c, 1) == 0 && write(g_want, "x", 1) == -1 && errno == EPIPE);
+        CHECK(read(g_need, &c, 1) == 0 && write(g_got, "x", 1) == -1 && errno == EPIPE);
         hang_up();
     }
     for (int i = 0; i < 3; i++) {                /* no memory for the buffers (there are none yet), a right that cannot be limited */
@@ -270,6 +278,9 @@ static void handover(void) {
     hand(GOOD);
     CHECK(backend_turn() && W.in >= 0 && g_fed == 1);
     CHECK(read(g_zones, &c, 1) == -1 && errno == EAGAIN && write(g_want, "x", 1) == 1 && read(g_feed_in, &c, 1) == 1 && write(g_feed_out, "y", 1) == 1 && read(g_zones, &c, 1) == 1 && c == 'y');
+    CHECK(read(g_need, &c, 1) == 0 && write(g_got, "x", 1) == -1 && errno == EPIPE);      /* (nobody takes these two here, and they are closed) */
+    W.sub = feed_take;                           /* now somebody does, after the other two */
+    W.feed = NULL;
     /* the same message once more: refused, and the connection that stands goes on */
     const int was_ask = g_ask, was_answer = g_answer;
     g_nlog = 0;
@@ -292,6 +303,9 @@ static void handover(void) {
     const int ask2 = g_ask, answer2 = g_answer;
     hand(GOOD);
     CHECK(backend_turn() && W.link == 3 && W.ilen == 0 && g_fed == 3);
+    CHECK(read(g_need, &c, 1) == -1 && errno == EAGAIN && write(g_got, "z", 1) == 1 && read(g_feed_in, &c, 1) == 1 && c == 'z' && read(g_zones, &c, 1) == 0);
+    W.feed = feed_take;
+    W.sub = NULL;
     char b[64];
     CHECK(read(answer, b, 64) == 20 && read(answer, b, 1) == 0 && write(ask, "x", 1) == -1 && read(answer2, b, 64) == 20 && read(answer2, b, 1) == 0 && write(ask2, "x", 1) == -1);
     close(ask); close(answer); close(ask2); close(answer2);

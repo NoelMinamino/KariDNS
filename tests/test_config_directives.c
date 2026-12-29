@@ -1284,6 +1284,67 @@ static void test_publish_feed(void) {
         }
 }
 
+static void test_replicate(void) {
+    printf("[TEST] replicate \"name\" { upstreams { }; allow-transfer { }; }...\n");
+    server_config_t cfg;
+    if (parse_ok(RC(RC_MIN) "key \"k\" { algorithm hmac-sha256; secret \"c2VjcmV0c2VjcmV0c2VjcmV0\"; }; replicate \"all\" { upstreams { \"ns1\" 192.0.2.1; ns2 2001:DB8::2 port 1954; }; };"
+                 "replicate two { allow-transfer { 192.0.2.9; key k; }; upstreams { x 192.0.2.1 port 954; }; };", &cfg)) {
+        const replicate_t *const r = cfg.views->replicates;                /* outside every view: of the implicit one */
+        CHECK(!cfg.top_replicates && r && r->next && !r->next->next && r->nup == 2 && r->next->nup == 1);
+        CHECK_STR(r->name, "all");
+        CHECK_STR(r->up[0].name, "ns1");
+        CHECK_STR(r->up[0].addr.text, "192.0.2.1");
+        CHECK(r->up[0].addr.family == AF_INET && r->up[0].addr.port == 954 && r->up[1].addr.family == AF_INET6 && r->up[1].addr.port == 1954);
+        CHECK_STR(r->up[1].addr.text, "2001:db8::2");
+        CHECK_STR(r->zone->type, "slave");
+        CHECK(!r->zone->ext->acl.transfer && r->zone->ext->allow_transfer_count == 0 && r->next->zone->ext->acl.transfer && r->next->zone->ext->tsig_keys_count == 1);
+        /* what a zone of the feed has here: the received list, or in its place the one that is written */
+        char err[200], note[200];
+        zone_ext_shared_t *const rx = db_settings_parse("allow-transfer { 198.51.100.1; };\nzone-udp-bufsize 1400;", 56, err, sizeof(err));
+        CHECK(rx != NULL);
+        for (const replicate_t *t = r; rx && t; t = t->next) {
+            zone_config_t *const z = zone_config_with_received("a.test.", t->zone, &rx->ext, &cfg, note, sizeof(note));
+            CHECK(z != NULL && z->ext->zone_udp_bufsize == 1400 && z->ext->allow_transfer_count == 1);
+            if (z) CHECK_STR(z->ext->allow_transfer[0], t == r ? "198.51.100.1" : "192.0.2.9");
+            if (z) CHECK_STR(z->domain, "a.test.");
+            if (z) free_zone_config(z);
+        }
+        if (rx) zone_ext_shared_unref(rx);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(RC(RC_MIN) "acl lan { 192.0.2.0/24; }; view \"one\" { replicate a { upstreams { u 192.0.2.1; }; allow-transfer { lan; }; }; publish-feed a { peers { r; }; }; }; view \"two\" { replicate b { upstreams { u 192.0.2.1; }; }; };", &cfg)) {
+        CHECK_STR(cfg.views->replicates->name, "a");
+        CHECK_STR(cfg.views->next->replicates->name, "b");
+        free_server_config_fields(&cfg);
+    }
+#define UP "upstreams { u 192.0.2.1; };"
+    static const char *const bad[][2] = {
+        { "replicate without remote-control", "replicate f { " UP " };" }, { "without a name", RC(RC_MIN) "replicate { " UP " };" }, { "a name that is none", RC(RC_MIN) "replicate \"a b\" { " UP " };" },
+        { "no upstreams", RC(RC_MIN) "replicate f { };" }, { "empty upstreams", RC(RC_MIN) "replicate f { upstreams { }; };" }, { "upstreams twice", RC(RC_MIN) "replicate f { " UP " " UP " };" },
+        { "a server without an address", RC(RC_MIN) "replicate f { upstreams { u; }; };" }, { "a server with a host name", RC(RC_MIN) "replicate f { upstreams { u ns.test; }; };" },
+        { "a wildcard", RC(RC_MIN) "replicate f { upstreams { u 0.0.0.0; }; };" }, { "a multicast address", RC(RC_MIN) "replicate f { upstreams { u ff02::1; }; };" }, { "a server that is no name", RC(RC_MIN) "replicate f { upstreams { \"u/1\" 192.0.2.1; }; };" },
+        { "a list in the upstreams", RC(RC_MIN) "replicate f { upstreams { { }; }; };" },
+        { "a port that is none", RC(RC_MIN) "replicate f { upstreams { u 192.0.2.1 port 0; }; };" }, { "a word behind the address", RC(RC_MIN) "replicate f { upstreams { u 192.0.2.1 key k; }; };" },
+        { "a server twice", RC(RC_MIN) "replicate f { upstreams { u 192.0.2.1; u 192.0.2.2; }; };" }, { "an address twice", RC(RC_MIN) "replicate f { upstreams { u 192.0.2.1; v 192.0.2.1 port 954; }; };" },
+        { "5 upstreams", RC(RC_MIN) "replicate f { upstreams { a 192.0.2.1; b 192.0.2.2; c 192.0.2.3; d 192.0.2.4; e 192.0.2.5; }; };" },
+        { "an unknown word", RC(RC_MIN) "replicate f { " UP " allow-query { any; }; };" }, { "allow-transfer twice", RC(RC_MIN) "replicate f { " UP " allow-transfer { any; }; allow-transfer { none; }; };" },
+        { "an acl that is not there", RC(RC_MIN) "replicate f { " UP " allow-transfer { nolist; }; };" }, { "no ; behind it", RC(RC_MIN) "replicate f { " UP " }" }, { "no ; behind upstreams", RC(RC_MIN) "replicate f { upstreams { u 192.0.2.1; } };" },
+        { "no brace", RC(RC_MIN) "replicate f;" }, { "upstreams without a brace", RC(RC_MIN) "replicate f { upstreams u 192.0.2.1; };" }, { "twice", RC(RC_MIN) "replicate f { " UP " }; replicate f { " UP " };" }, { "twice, in capitals too", RC(RC_MIN) "replicate feed { " UP " }; replicate Feed { " UP " };" },
+        { "twice, in two views", RC(RC_MIN) "view a { replicate f { " UP " }; }; view b { replicate f { " UP " }; };" }, { "outside the views", RC(RC_MIN) "view a { }; replicate f { " UP " };" },
+        { "a bad one in a view", RC(RC_MIN) "view a { replicate f { }; };" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) expect_reject(bad[i][0], bad[i][1]);
+    char big[4000];
+    for (int addrs = 0; addrs < 2; addrs++)
+        for (int over = 0; over < 2; over++) {
+            size_t o = (size_t)snprintf(big, sizeof(big), "%s", RC(RC_MIN));
+            for (int i = 0; i < (addrs ? 8 : 16) + over; i++)
+                o += (size_t)snprintf(big + o, sizeof(big) - o, addrs ? "replicate f%d { upstreams { u 192.0.2.%d; v 198.51.100.%d; }; };" : "replicate f%d { upstreams { u 192.0.2.1; }; };", i, i + 1, i + 1);
+            if (over) expect_reject(addrs ? "18 addresses" : "17 of them", big);
+            else if (parse_ok(big, &cfg)) free_server_config_fields(&cfg);
+        }
+}
+
 static void test_remote_control(void) {
     printf("[TEST] options { remote-control { } }...\n");
     server_config_t cfg;
@@ -7132,6 +7193,7 @@ int main(void) {
     test_zone_program_and_forward();
     test_program_zone_guard();
     test_publish_feed();
+    test_replicate();
     test_remote_control();
     test_zone_rate_limit();
     test_alerts_block();

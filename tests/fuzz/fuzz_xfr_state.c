@@ -59,9 +59,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   memcpy(key, data + XFR_STATE_LEN + 8, kl);
   uint32_t tag = 0;
   char kc = 0, zone[XFR_KEY_MAX + 2];
-  if (xfr_key_parse(key, kl, &tag, &kc, zone, sizeof(zone)) == 0) {
+  if (xfr_key_parse(key, kl, &tag, &kc, zone, sizeof(zone)) == 0 || xfr_repl_key_parse(key, kl, &tag, &kc, zone, sizeof(zone)) == 0) {
     char re[XFR_KEY_MAX + 1];
-    const int n = xfr_key_make("", kc == 'd' ? XFR_K_DB_SLAVE : XFR_K_CONFIG, zone, re, sizeof(re));
+    if (kc == 's' && kl > 9) zone[strlen(zone) - 1] = '\0';              /* (the name of a feed, which has no dot behind it) */
+    const int n = xfr_key_make("", kc == 'd' ? XFR_K_DB_SLAVE : kc == 'r' ? XFR_K_REPLICA : kc == 's' ? XFR_K_REPL_SUB : XFR_K_CONFIG, zone, re, sizeof(re));
     if (n >= 9) {
       /* the parts of the key that do not come from the view: the kind, and the zone of a plain name (lower case, no escape, no trailing dot) */
       if (re[8] != kc) abort();

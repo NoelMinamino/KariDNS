@@ -33,6 +33,7 @@ static const ctl_op_t OPS[] = {
     { CTL_OP_REPL_HEAD, CTL_R_BULK_GET, CTL_OPF_FEED, SMALL, "repl-head" },
     { CTL_OP_REPL_CHANGES, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-changes" },
     { CTL_OP_REPL_PLAN, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-plan" },
+    { CTL_OP_REPL_BUCKETS, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-buckets" },
 };
 #define NOPS (sizeof(OPS) / sizeof(OPS[0]))
 

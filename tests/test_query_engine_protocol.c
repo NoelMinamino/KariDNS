@@ -1073,6 +1073,14 @@ static void test_notify_catalog_member(void) {
     /* allow-notify lets another address in, as for any secondary */
     ask(&q, "member.example.", 6, "198.51.100.7", false, &r);
     CHECK(&r, r.rcode == 0 && r.aa && atomic_load(&g_gr.entry.refresh_now));
+    /* but not to a zone of another server's feed (0.8 B3): there is nothing to refresh */
+    g_gr.entry.is_catalog_member = false;
+    g_gr.entry.source = ZONE_SRC_REPLICA;
+    atomic_store(&g_gr.entry.refresh_now, false);
+    ask(&q, "member.example.", 6, "198.51.100.7", false, &r);
+    CHECK(&r, r.rcode == 5 && !atomic_load(&g_gr.entry.refresh_now));
+    g_gr.entry.is_catalog_member = true;
+    g_gr.entry.source = ZONE_SRC_CATALOG;
     /* the copy carries the catalog zone's tsig-key (zone_key): signed with it, or refused; the element's key (key) is above it */
     strncpy(zone_xr(&g_gr.entry)->catalog_master->zone_key, "k1", sizeof(zone_xr(&g_gr.entry)->catalog_master->zone_key) - 1);
     atomic_store(&g_gr.entry.refresh_now, false);

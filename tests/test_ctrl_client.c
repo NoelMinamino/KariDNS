@@ -26,6 +26,15 @@ static int slow_fsync(int fd) {
     return fsync(fd);
 }
 #define fsync(fd) slow_fsync(fd)
+/* whoever has to wait for a lock says so here */
+static int g_waits = -1;
+static int seen_flock(int fd, int op) {
+    if (g_waits < 0 || op != LOCK_EX) return flock(fd, op);
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    (void)!write(g_waits, "x", 1);
+    return flock(fd, op);
+}
+#define flock(fd, op) seen_flock(fd, op)
 /* a process that is held between its look for a key and the key it makes */
 static unsigned g_rand_ms;
 static int slow_rand(uint8_t *p, size_t n) {
@@ -682,7 +691,8 @@ static void call_losses(void) {
     CHECK(strcmp(z("execs"), "2") == 0);         /* both ran */
 }
 
-/* A turn of the client takes 64 datagrams at most.  What it does not look at stays in the socket (the 65th was read and thrown away: a loss that nobody could explain) */
+/* A turn of the client takes 64 datagrams at most.  What it does not look at stays in the socket (the 65th was read and thrown away: a loss that nobody could explain).
+ * A datagram need not be there when send() returns: FreeBSD hands it over in another thread when the host is busy.  A turn that has found fewer than 64 says nothing, and there is another one */
 static void none_is_thrown_away(void) {
     static client_t cl;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -690,14 +700,22 @@ static void none_is_thrown_away(void) {
     CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && cl_connect(&cl) == CL_OK && cl_session(&cl) == CL_OK);
     const int in = socket(AF_INET, SOCK_DGRAM, 0), out = socket(AF_INET, SOCK_DGRAM, 0), was = cl.sock;
     CHECK(in >= 0 && out >= 0 && bind(in, (struct sockaddr *)&a, sizeof(a)) == 0 && getsockname(in, (struct sockaddr *)&a, &l) == 0 && connect(out, (struct sockaddr *)&a, sizeof(a)) == 0);
-    for (int i = 0; i < 70; i++) CHECK(send(out, "x", 1, 0) == 1);
     CHECK(getsockname(out, (struct sockaddr *)&a, &l) == 0 && connect(in, (struct sockaddr *)&a, sizeof(a)) == 0);      /* (what the client sends goes there) */
     cl.sock = in;
-    CHECK(cl_pump(&cl, cl_now().mono));
-    int left = 0;
-    char b[10];
-    while (recv(in, b, sizeof(b), MSG_DONTWAIT) > 0) left++;
-    CHECK(left == 6);
+    int first = 0;                               /* the number of the first one that was left */
+    for (int round = 0; first != 64; round++) {
+        CHECK(round < 100);
+        for (uint8_t i = 0; i < 70; i++) CHECK(send(out, &(uint8_t){ (uint8_t)(i + 100) }, 1, 0) == 1);
+        usleep((unsigned)round * 1000);
+        CHECK(cl_pump(&cl, cl_now().mono));
+        first = 70;
+        for (uint8_t b[10] = { 0 }; b[0] != 169;) {      /* until the last one */
+            struct pollfd p = { .fd = in, .events = POLLIN };
+            CHECK(poll(&p, 1, 5000) == 1 && recv(in, b, sizeof(b), 0) == 1 && b[0] >= 100);
+            if (b[0] - 100 < first) first = b[0] - 100;
+        }
+        CHECK(first <= 64);
+    }
     cl.sock = was;
     close(in);
     close(out);
@@ -709,7 +727,7 @@ static void lock_and_clock(void) {
     static client_t cl;
     CHECK(cl_open(&cl, g_dir, 5) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK);
     uint8_t h[48], b[SEQ_LEN];
-    CHECK(ctl_hash1(C, cl.p.pk, CTL_PK_LEN, h) == CTL_OK && seq_name(&cl, cl.own[0].h, h, name) == CTL_OK);
+    CHECK(ctl_hash1(C, cl.p.pk, CTL_PK_LEN, h) == CTL_OK && seq_name(cl.c, cl.own[0].h, h, name) == CTL_OK);
     snprintf(path, sizeof(path), "%s/seq/%s", g_dir, name);
     const int fd = open(path, O_RDWR);
     CHECK(fd >= 0 && pread(fd, b, sizeof(b), 0) == SEQ_LEN);
@@ -777,6 +795,58 @@ static void rotation_cut_off(void) {
     cl_free(&cl);
 }
 
+/* `serve` is writing the same profile: this one waits until it has, and neither takes the file of the other */
+static void beside_serve(void) {
+    static client_t cl;
+    int p[2], st;
+    char c;
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && pipe(p) == 0);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        char dir[200];
+        snprintf(dir, sizeof(dir), "%s/servers", g_dir);
+        const int d = open(dir, O_RDONLY | O_DIRECTORY);
+        if (d < 0 || flock(d, LOCK_EX) != 0) _exit(1);
+        const int f = openat(d, ".ns1.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (f < 0 || write(f, "x", 1) != 1 || write(p[1], "x", 1) != 1) _exit(2);
+        usleep(300000);
+        if (renameat(d, ".ns1.tmp", d, "ns1") != 0) _exit(3);
+        _exit(0);                                /* (the lock goes with it) */
+    }
+    CHECK(read(p[0], &c, 1) == 1 && cl_profile_save(&cl) == CL_OK);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(p[0]);
+    close(p[1]);
+    cl_free(&cl);
+    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);                /* what is there now is whole, and the right one */
+}
+
+/* Two `rotate` at once, for two servers: the other one is about to store the next key when this one has read client.key.  Both use the same */
+static void two_rotations(void) {
+    static client_t cl;
+    char args[300];
+    uint8_t next[32];
+    (void)z("quota");
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && flock(cl.dir, LOCK_EX) == 0);
+    snprintf(args, sizeof(args), "rotate --server ns1 --state-dir %s", g_dir);
+    int w[2];
+    char c;
+    CHECK(pipe(w) == 0 && (g_waits = fcntl(w[1], F_DUPFD, 60)) >= 0 && close(w[1]) == 0);
+    proc_t p = begin(args);
+    close(g_waits);
+    g_waits = -1;
+    CHECK(read(w[0], &c, 1) == 1 && close(w[0]) == 0);                   /* it has read client.key, and waits for the lock; 0: it has ended without that */
+    CHECK(ctl_rand(cl.key.next, 32) == CTL_OK);
+    memcpy(next, cl.key.next, 32);
+    cl.key.have_next = true;
+    CHECK(cl_key_save(&cl) == CL_OK && flock(cl.dir, LOCK_UN) == 0);
+    WANT(end(&p) == 0 && strstr(R.out, "Rotated: ns1"));
+    CHECK(cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && memcmp(cl.key.seed, next, 32) == 0);
+    cl_free(&cl);
+    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
+}
+
 static void rotate_own_key(void) {
     static char before[10000], after[10000], key[200];
     read_file("servers/ns1", before, sizeof(before));
@@ -833,6 +903,7 @@ static void rotate_own_key(void) {
     CHECK(strncmp(z("peer web1"), "0 1 ", 4) == 0);
     read_file("client.key", key, sizeof(key));
     CHECK(key[5] == 0);
+    two_rotations();
     /* the server is in the middle of its own rotation */
     (void)z("quota");
     (void)z("rotate");
@@ -897,6 +968,7 @@ int main(void) {
     RUN(none_is_thrown_away);
     RUN(small_mtu);
     RUN(lock_and_clock);
+    RUN(beside_serve);
     RUN(rotate_own_key);
     RUN(rotate_server_key);
     z_stop();

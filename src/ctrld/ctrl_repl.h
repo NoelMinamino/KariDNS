@@ -13,10 +13,9 @@
 
 #include "ctrl_bulk_reg.h"
 #include "ctrl_feed.h"
+#include "ctrl_obj.h"
 #include "ctl_hs.h"
 
-/* the object types of 13.5 */
-enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003 };
 #define REPL_TYPES 3
 #define REPL_JOBS 8                              /* batches that are waited for */
 #define REPL_FDS 16                              /* descriptors that no transfer takes: for the files of the feeds, the batch that is made, `peers` and karictl */
@@ -27,6 +26,7 @@ enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003
 #define REPL_ALONE (1u << 20)                    /* a zone with a longer stream is a batch of its own */
 #define REPL_WAITS 6                             /* REPL_HEAD of a peer that wait */
 #define REPL_WAIT_MAX 60000                      /* milliseconds */
+#define REPL_BUCKETS 128                         /* of a REPL_BUCKETS */
 #define REPL_FETCHES 2                           /* objects that a peer fetches at the same time, over all its sessions */
 #define REPL_UNREAD (1 * CTL_SEC)                /* a root or a bucket that was not read to its end holds its place so long */
 #ifndef REPL_SPOOL_MAX                           /* (a unit test has a smaller one) */

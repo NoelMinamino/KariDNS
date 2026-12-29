@@ -578,6 +578,64 @@ static void test_fi_member_kept_rebuild_fails(void) {
 }
 
 /* ---------------------------------------------------------------------------
+ * 0.8 B3: a zone { } goes from a view that takes feeds, and is held over with its settings.  Whatever finds no memory: the reload is made whole or not at all, and no zone is missing in between.
+ * ------------------------------------------------------------------------- */
+static void test_fi_held_over(void) {
+    static server_config_t *cfg[2];
+    char conf[2048];
+    snprintf(g_cdir, sizeof(g_cdir), "/tmp/karidns_fi_held_XXXXXX");
+    assert(mkdtemp(g_cdir));
+    cwrite("h.zone", "$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+    fi_reset();
+    for (int i = 0; i < 2; i++) {
+        snprintf(conf, sizeof(conf), "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nview \"default\" { match-clients { any; };\n"
+                 "  replicate \"one\" { upstreams { \"ns1\" 192.0.2.7; }; };\n  zone \"stays.test\" { type master; file \"%s/h.zone\"; };\n", g_cdir);
+        if (!i) snprintf(conf + strlen(conf), sizeof(conf) - strlen(conf), "  zone \"goes.test\" { type master; file \"%s/h.zone\"; allow-query { 192.0.2.0/24; }; };\n", g_cdir);
+        snprintf(conf + strlen(conf), sizeof(conf) - strlen(conf), "};\n");
+        cfg[i] = calloc(1, sizeof(*cfg[i]));
+        assert(cfg[i] && parse_named_conf(conf, cfg[i]) == 0);
+    }
+    unsigned runs = 0, failed = 0;
+    uint64_t gen = 1000;
+    FI_SWEEP({
+        fi_pause();
+        cfg[0]->generation = gen++;
+        atomic_store_explicit(&g_config_db.active, cfg[0], memory_order_release);
+        assert(rebuild_zone_db_from_config(cfg[0], false) >= 0);
+        zone_db_entry_t *re = replica_entry_new(cfg[0], "default", "feed.test.", "one");
+        uint8_t held = 0;
+        const replica_change_t come = { .view = "default", .add = &re, .nadd = 1, .held = &held };
+        assert(re && snapshot_apply_replicas(&come) == 0);
+        if (held != REPLICA_NAME_FREE) free_zone_db_entry(re);
+        atomic_store(&cfg[1]->acl_query_active, false);
+        cfg[1]->generation = gen++;
+        atomic_store_explicit(&g_config_db.active, cfg[1], memory_order_release);
+        fi_resume();
+        const int r = rebuild_zone_db_from_config(cfg[1], false);
+        fi_pause();
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        zone_db_entry_t *goes = find_zone_exact_in_view(&s->views[0], "goes.test.");
+        zone_db_entry_t *stays = find_zone_exact_in_view(&s->views[0], "stays.test.");
+        zone_db_entry_t *feed = find_zone_exact_in_view(&s->views[0], "feed.test.");
+        assert(goes && stays && feed && feed->source == ZONE_SRC_REPLICA && stays->source == ZONE_SRC_CONFIG);
+        const zone_version_t *v = atomic_load(&goes->rcu.active);
+        assert(v && v->image && v->image->n_rrs == 3 && goes->source == (r < 0 ? ZONE_SRC_CONFIG : ZONE_SRC_REPLICA));
+        if (r < 0) failed++;
+        else assert(cfg_acl_query_active(cfg[1]) && zext(zone_entry_config(cfg[1], goes))->acl.query && strcmp(zone_entry_config(cfg[1], goes)->type, "slave") == 0);
+        release_zone_snapshot(s);
+        gc_snapshot_wait_idle();
+        zone_retire_process(true);
+        fi_resume();
+        runs++;
+    });
+    fi_reset();
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    tmpdir_remove(g_cdir);
+    printf("  -> a zone { } that is held over: %u runs, the rebuild failed in %u\n", runs, failed);
+    assert(failed > 1 && failed < runs);
+}
+
+/* ---------------------------------------------------------------------------
  * The cleanup thread of a retired snapshot cannot be started (pthread_create fails once).  The snapshot stays queued with its garbage
  * (the garbage of every later snapshot waits behind it, the release is in order), and the next try frees all of it: the next publish
  * (case 1) or the control thread's tick (case 2, gc_start_pending()) starts the threads.
@@ -880,6 +938,7 @@ int main(void) {
     test_gc_reclaim_queue();
     test_fi_delta_hide();
     test_fi_member_kept_rebuild_fails();
+    test_fi_held_over();
     test_fi_catalog_membership();
     test_gc_detach_torn_queue();                 /* last: it leaves the process in the Backend's mode */
     tmpdir_remove(g_cdir);

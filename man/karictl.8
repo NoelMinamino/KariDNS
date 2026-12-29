@@ -55,7 +55,10 @@ otherwise the command fails with \fBERROR zone exists in multiple views; specify
 view\fR. A member of a catalog zone is a zone of its view like any other
 secondary zone, also one that has not been transferred yet: \fBzonestatus\fR,
 \fBnotify\fR, \fBretransfer\fR and \fBreload\fR take its name (0.8; before,
-\fBERROR zone not found\fR).
+\fBERROR zone not found\fR). So is a zone that comes from a feed of another
+server (\fBreplicate\fR), but \fBretransfer\fR, \fBreload\fR and \fBrollback\fR
+answer \fBERROR the zone comes from feed '<name>' of another server ...\fR: its
+versions are made there.
 .TP 8
 \fBstatus\fR
 Query and display runtime statistics from the running \fBkaridns\fR daemon:
@@ -507,8 +510,15 @@ yet, \fBStore: not kept (...)\fR for a zone whose copy cannot be named),
 when the zone is expired \fBExpired: since <UTC> (<duration>), serving stale
 data (serve\-stale)\fR or \fBExpired: since <UTC> (<duration>), answering
 SERVFAIL (serve\-stale no | secondary\-stale\-max <d> reached)\fR (karidns(8)
-"Secondary zones: the copies in the zone store"). \fBkarictl store\fR lists the
-copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
+"Secondary zones: the copies in the zone store"). A zone that comes from a feed
+of another server (\fBreplicate\fR) has no \fBLast\-attempt\fR, and adds
+\fBFeed: '<name>', from upstream '<name>'\fR or \fB..., upstream '<name>' does
+not answer: <reason>\fR; \fBHeld\-over: since <UTC>, ...\fR when no feed has it
+any more or yet; \fBDatabase: ...\fR when the database has a zone of this name
+that it cannot serve yet; and after \fBStore: copy ...\fR, \fBnot the version
+that the feed has now\fR when that is so, or, after a start and before the feed
+has given its list of zones, that this is not known yet. \fBkarictl store\fR
+lists the copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
 .TP 8
 \fBobservatory [zone [view]]\fR
 Display per-zone statistics for all zones, or only for the given zone (and

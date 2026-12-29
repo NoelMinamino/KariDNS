@@ -13,10 +13,11 @@
 
 #include "ctl_budget.h"
 
-#define CTL_LINK_VERSION 3                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
+#define CTL_LINK_VERSION 4                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
 
 /* the descriptors that the manager gives them (14.3), beside 0 and 1 (/dev/null) and 2 (the log) */
-enum { CTL_FD_SET = 3, CTL_FD_ADMIN, CTL_FD_RECORDS, CTL_FD_FLUSHED, CTL_FD_KCW_IN, CTL_FD_KCW_OUT, CTL_FD_KCR_IN, CTL_FD_KCR_OUT, CTL_FD_UDP };      /* karidns-ctrl serve */
+enum { CTL_FD_SET = 3, CTL_FD_ADMIN, CTL_FD_RECORDS, CTL_FD_FLUSHED, CTL_FD_KCW_IN, CTL_FD_KCW_OUT, CTL_FD_KCR_IN, CTL_FD_KCR_OUT, CTL_FD_KCA_IN, CTL_FD_KCA_OUT, CTL_FD_UPS,
+       CTL_FD_UDP };                             /* karidns-ctrl serve */
 enum { CTL_TXFD_SET = 3, CTL_TXFD_RECORDS, CTL_TXFD_FLUSHED, CTL_TXFD_UDP };                                          /* karidns-ctrl-tx */
 
 /* how they end; 0: they were asked to */
@@ -86,6 +87,16 @@ typedef struct {
 uint8_t *ctl_set_room(ctl_set_rd_t *r, size_t *n);
 /* 1: *s is a whole new set; 0: not yet, *s is as it was; CTL_ERR: not a set.  The writer is root, so that is a mistake and not an attack */
 int ctl_set_took(ctl_set_rd_t *r, size_t n, ctl_set_t *s);
+
+/* --- the sockets to the upstreams (14.11): messages on CTL_FD_UPS, a one-way socket pair, each about one address: "KCU1", kind, family, port (2), address (16) -------------- */
+#define CTL_UPMSG_LEN 24
+typedef struct {
+    bool gone;                                   /* no feed is taken from there any more; else one descriptor comes with the message: a UDP socket that is connected to the address, in place of
+                                                  * the one before */
+    ctl_addr_t to;
+} ctl_upmsg_t;
+void ctl_upmsg_put(uint8_t out[CTL_UPMSG_LEN], const ctl_upmsg_t *m);
+int ctl_upmsg_get(const uint8_t *in, size_t len, ctl_upmsg_t *m);
 
 /* --- the guards of the helper (the table of 14.2) ------------------------------------------------------------------------------------------------- */
 enum {

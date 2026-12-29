@@ -660,6 +660,19 @@ zone_config_t *view_find_in_view(const view_config_t *v, const char *domain) {
   return NULL;
 }
 
+bool cfg_has_replicate(const server_config_t *cfg) {
+  for (const view_config_t *v = cfg ? cfg->views : NULL; v; v = v->next) if (v->replicates) return true;
+  return false;
+}
+
+const replicate_t *cfg_find_replicate(const server_config_t *cfg, const char *view, const char *feed) {
+  const view_config_t *v = cfg ? cfg->views : NULL;
+  while (v && strcasecmp(v->name, view) != 0) v = v->next;
+  const replicate_t *r = v ? v->replicates : NULL;
+  while (r && strcasecmp(r->name, feed) != 0) r = r->next;
+  return r;
+}
+
 uint8_t config_in_view_mode(const server_config_t *cfg, const view_config_t *refv, const zone_inview_t *iv) {
   if (iv && iv->settings) return iv->settings;
   if (refv && refv->in_view_settings) return refv->in_view_settings;
@@ -773,9 +786,21 @@ static void feeds_free(publish_feed_t *f) {
   }
 }
 
+static void replicates_free(replicate_t *r) {
+  while (r) {
+    replicate_t *const next = r->next;
+    for (int i = 0; i < r->nup; i++) free(r->up[i].name);
+    if (r->zone) free_zone_config(r->zone);
+    free(r->name);
+    free(r);
+    r = next;
+  }
+}
+
 static void free_partial_view(view_config_t *view) {
   if (!view) return;
   feeds_free(view->feeds);
+  replicates_free(view->replicates);
   zone_cfg_index_free(&view->zone_index);
   free_view_db_fields(view);
   catz_names_free(view->catz_names, view->catz_count);
@@ -1336,6 +1361,11 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
        * database is not known here: the lists of its view are) */
       if (zone_sample_keys_check(ctx, cfg, v, z->ext->iv->target ? z->ext->iv->target : z, v->keys) != 0) return -1;
     }
+    for (replicate_t *r = v->replicates; r; r = r->next) {
+      char label[96];
+      snprintf(label, sizeof(label), "replicate '%s'", r->name);
+      if (acl_set_resolve(ctx, cfg, &r->zone->ext->acl, label) != 0) return -1;
+    }
     ctx->scope_keys = NULL;
   }
   return 0;
@@ -1406,6 +1436,8 @@ void free_server_config_fields(server_config_t *cfg) {
   remote_control_free(&cfg->remote);
   feeds_free(cfg->top_feeds);
   cfg->top_feeds = NULL;
+  replicates_free(cfg->top_replicates);
+  cfg->top_replicates = NULL;
   aml_unref(cfg->blackhole);
   cfg->blackhole = NULL;
 
@@ -1449,6 +1481,7 @@ void free_server_config_fields(server_config_t *cfg) {
   while (v) {
     view_config_t *next_v = v->next;
     feeds_free(v->feeds);
+    replicates_free(v->replicates);
     zone_cfg_index_free(&v->zone_index);
     free_view_db_fields(v);
     catz_names_free(v->catz_names, v->catz_count);
@@ -3262,9 +3295,7 @@ static int parse_aml_slot(token_ctx_t *ctx, const char *what, aml_t **slot, xfr_
 
 /* allow-transfer / allow-update of a zone: the BIND list and the flat lists.  A second statement in the same zone { } is an error, as in BIND and at the other levels; in the settings text of a database
  * zone, where the text of the zone follows that of its profile, the later one replaces the earlier one. */
-static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t *x, bool transfer) {
-  char what[DNS_NAME_TEXT_SIZE + 32];
-  snprintf(what, sizeof(what), "zone '%.255s' %s", zone->domain ? zone->domain : "", transfer ? "allow-transfer" : "allow-update");
+static int parse_zone_acl_stmt(token_ctx_t *ctx, const char *what, zone_ext_t *x, bool transfer) {
   if (!ctx->restricted && (transfer ? x->acl.transfer : x->acl.update)) {
     conf_error(ctx, what, "%s", k_aml_twice);
     return -1;
@@ -6422,7 +6453,9 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
     } else if (strcmp(key, "allow-transfer") == 0 || strcmp(key, "allow-update") == 0) {
-      if (parse_zone_acl_stmt(ctx, zone, x, key[6] == 't') != 0) {
+      char awhat[DNS_NAME_TEXT_SIZE + 32];
+      snprintf(awhat, sizeof(awhat), "zone '%.255s' %s", zone->domain ? zone->domain : "", key);
+      if (parse_zone_acl_stmt(ctx, awhat, x, key[6] == 't') != 0) {
         free(key); free_zone_config(zone); return -1;
       }
     } else if (strcmp(key, "allow-query") == 0 || strcmp(key, "allow-query-on") == 0 || strcmp(key, "allow-notify") == 0) {
@@ -7114,6 +7147,7 @@ const char *db_store_dir_of(const database_config_t *db, bool *is_default) {
 
 /* 0.7 (secondary store D1): does the configuration have a secondary (a zone { type slave; }, a catalog zone that is one)?  Its copies want a store without a database block. */
 static bool cfg_has_secondary(const server_config_t *cfg) {
+  if (cfg_has_replicate(cfg)) return true;             /* (0.8 B3: the zones of other servers' feeds are secondaries too) */
   for (const view_config_t *v = cfg->views; v; v = v->next)
     for (const zone_config_t *z = v->zones; z; z = z->next)
       if (z->type && (strcasecmp(z->type, "slave") == 0 || strcasecmp(z->type, "secondary") == 0)) return true;
@@ -8060,6 +8094,156 @@ static int parse_publish_feed(token_ctx_t *ctx, publish_feed_t **list) {
     return -1;
   }
   return cfg_expect_semi(ctx, what, "'}'");
+}
+
+/* ---- replicate "name" { upstreams { "server" <address> [port <n>]; ... }; allow-transfer { ... }; };  (0.8 B3) ---- */
+
+static bool same_addr(const listen_addr_t *a, const listen_addr_t *b) { return a->family == b->family && a->port == b->port && memcmp(a->addr, b->addr, 16) == 0; }
+
+/* "server" <address> [port <n>];  the name has been read, and is the caller's */
+static int replicate_upstream(token_ctx_t *ctx, const char *what, replicate_t *r, const char *name) {
+  char db[96];
+  int port = KARIDNS_CTRL_DEFAULT_PORT;
+  listen_addr_t a;
+  memset(&a, 0, sizeof(a));
+  conf_token_t tok = get_next_token(ctx);
+  const char *const t = tok.type == TOKEN_STRING ? tok.value : NULL;
+  a.family = t && inet_pton(AF_INET, t, a.addr) == 1 ? AF_INET : t && inet_pton(AF_INET6, t, a.addr) == 1 ? AF_INET6 : 0;
+  const char *const wrong = a.family ? remote_addr_wrong(a.family, a.addr) : NULL;
+  if (!a.family) conf_error(ctx, what, "upstreams: expected the IPv4 or IPv6 address of '%s' (no names) but found %s", name, tok_desc(&tok, db, sizeof(db)));
+  else if (wrong) conf_error(ctx, what, "upstreams: %.64s is %s", t, wrong);
+  free_token(&tok);
+  if (!a.family || wrong) return -1;
+  tok = get_next_token(ctx);
+  if (tok.type == TOKEN_STRING && tok.value && strcmp(tok.value, "port") == 0) {
+    free_token(&tok);
+    if (read_port(ctx, what, &port) != 0) return -1;
+    tok = get_next_token(ctx);
+  }
+  const bool end = tok.type == TOKEN_SEMICOLON;
+  if (!end) conf_error(ctx, what, "upstreams: expected 'port <number>' or ';' but found %s", tok_desc(&tok, db, sizeof(db)));
+  free_token(&tok);
+  if (!end) return -1;
+  a.port = (uint16_t)port;
+  inet_ntop(a.family, a.addr, a.text, sizeof(a.text));
+  for (int i = 0; i < r->nup; i++)
+    if (strcmp(r->up[i].name, name) == 0 || same_addr(&r->up[i].addr, &a)) {
+      conf_error(ctx, what, "upstreams: '%s' or its address is given twice", name);
+      return -1;
+    }
+  if (r->nup == KARIDNS_UPSTREAMS_MAX) {
+    conf_error(ctx, what, "upstreams: more than %d", KARIDNS_UPSTREAMS_MAX);
+    return -1;
+  }
+  char *const n = strdup(name);
+  if (!n) {
+    ctx->error_occurred = true;
+    return -1;
+  }
+  r->up[r->nup++] = (replicate_upstream_t){ .name = n, .addr = a };
+  return 0;
+}
+
+/* { "server" <address> [port <n>]; ... };  behind the word, which has been read */
+static int replicate_upstreams(token_ctx_t *ctx, const char *what, replicate_t *r) {
+  char db[96];
+  if (r->nup) {
+    conf_error(ctx, what, "'upstreams' is given twice");
+    return -1;
+  }
+  if (read_block_open(ctx, what) != 0) return -1;
+  for (;;) {
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      if (r->nup) return cfg_expect_semi(ctx, what, "'}'");
+      conf_error(ctx, what, "'upstreams' is empty");
+      return -1;
+    }
+    int rc = -1;
+    if (tok.type == TOKEN_STRING && tok.value && feed_name_ok(tok.value)) rc = replicate_upstream(ctx, what, r, tok.value);
+    else conf_error(ctx, what, "upstreams: expected the name of a server (1 to 63 characters of A-Z a-z 0-9 . _ -) but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    if (rc != 0) return -1;
+  }
+}
+
+/* The keyword has been read.  As parse_publish_feed(): it is in the list from the start */
+static int parse_replicate(token_ctx_t *ctx, replicate_t **list) {
+  char db[96], what[112] = "replicate";
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type != TOKEN_STRING || !tok.value || !feed_name_ok(tok.value)) {
+    conf_error(ctx, what, "expected the name of a feed (1 to 63 characters of A-Z a-z 0-9 . _ -) but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  }
+  replicate_t *const r = safe_calloc_or_die(1, sizeof(*r));
+  if (r) {
+    while (*list) list = &(*list)->next;
+    *list = r;
+    r->name = tok.value;
+    tok.value = NULL;
+    r->zone = safe_calloc_or_die(1, sizeof(*r->zone));
+  }
+  free_token(&tok);
+  if (!r || !r->zone || !(r->zone->type = strdup("slave")) || !zone_ext_mut(r->zone)) {
+    ctx->error_occurred = true;
+    return -1;
+  }
+  ctx_location(ctx, r->loc, sizeof(r->loc));
+  snprintf(what, sizeof(what), "replicate '%s'", r->name);
+  if (read_block_open(ctx, what) != 0) return -1;
+  for (;;) {
+    tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      break;
+    }
+    const char *const key = tok.type == TOKEN_STRING ? tok.value : NULL;
+    int rc = -1;
+    if (key && strcmp(key, "upstreams") == 0) {
+      rc = replicate_upstreams(ctx, what, r);
+    } else if (key && strcmp(key, "allow-transfer") == 0) {
+      char awhat[128];
+      snprintf(awhat, sizeof(awhat), "%s allow-transfer", what);
+      rc = parse_zone_acl_stmt(ctx, awhat, zone_ext_mut(r->zone), true);
+    } else {
+      conf_error(ctx, what, "expected upstreams, allow-transfer or '}' but found %s", tok_desc(&tok, db, sizeof(db)));
+    }
+    free_token(&tok);
+    if (rc != 0) return -1;
+  }
+  if (!r->nup) {
+    conf_error(ctx, what, "'upstreams' has to be written");
+    return -1;
+  }
+  return cfg_expect_semi(ctx, what, "'}'");
+}
+
+/* When everything has been read */
+static int replicates_check(token_ctx_t *ctx, const server_config_t *cfg) {
+  listen_addr_t seen[KARIDNS_UPSTREAM_ADDRS_MAX];
+  int count = 0, n = 0;
+  for (const view_config_t *v = cfg->views; v; v = v->next)
+    for (const replicate_t *r = v->replicates; r; r = r->next) {
+      char what[96];
+      snprintf(what, sizeof(what), "replicate '%s'", r->name);
+      const char *wrong = !cfg->remote.present ? "it needs a remote-control block in options { }: the zones come over its channel" : ++count > KARIDNS_REPLICATES_MAX ? "more than 16 of them" : NULL;
+      for (const view_config_t *o = cfg->views; o && o != v->next && !wrong; o = o->next)
+        for (const replicate_t *e = o->replicates; e && e != r && !wrong; e = e->next)
+          if (strcasecmp(e->name, r->name) == 0) wrong = "it is written twice (the names of all views are one set, upper and lower case alike)";
+      for (int i = 0; i < r->nup && !wrong; i++) {
+        int k = 0;
+        while (k < n && !same_addr(&seen[k], &r->up[i].addr)) k++;
+        if (k == KARIDNS_UPSTREAM_ADDRS_MAX) wrong = "the upstreams of all of them have more than 16 addresses";
+        else if (k == n) seen[n++] = r->up[i].addr;
+      }
+      if (wrong) {
+        aml_report(ctx, r->loc, what, "%s", wrong);
+        return -1;
+      }
+    }
+  return 0;
 }
 
 /* When everything has been read: the feeds against the zones of their views */
@@ -10812,6 +10996,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         } else if (strcmp(tok.value, "publish-feed") == 0) {
           free_token(&tok);
           if (parse_publish_feed(ctx, &view->feeds) != 0) { free_partial_view(view); return -1; }
+        } else if (strcmp(tok.value, "replicate") == 0) {
+          free_token(&tok);
+          if (parse_replicate(ctx, &view->replicates) != 0) { free_partial_view(view); return -1; }
         } else if (strcmp(tok.value, "max-udp-size") == 0 || strcmp(tok.value, "require-server-cookie") == 0 || strcmp(tok.value, "nocookie-udp-size") == 0) {
           /* batch 7: replaces options' for the clients of this view */
           bool is_udp = tok.value[0] == 'm';
@@ -11168,6 +11355,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     } else if (strcmp(tok.value, "publish-feed") == 0) {
       free_token(&tok);
       if (parse_publish_feed(ctx, &config->top_feeds) != 0) return -1;
+    } else if (strcmp(tok.value, "replicate") == 0) {
+      free_token(&tok);
+      if (parse_replicate(ctx, &config->top_replicates) != 0) return -1;
     } else if (strcmp(tok.value, "remote-control") == 0) {
       /* skipped like another unknown statement it would leave the operator without the channel, and without a word why */
       free_token(&tok);
@@ -11236,6 +11426,8 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     default_view->match_clients_parsed = acl_list_parse(default_view->match_clients, default_view->match_clients_count);
     default_view->feeds = config->top_feeds;
     config->top_feeds = NULL;
+    default_view->replicates = config->top_replicates;
+    config->top_replicates = NULL;
     default_view->zones = config->zones;
     default_view->zone_index = config->top_zone_index;
     memset(&config->top_zone_index, 0, sizeof(config->top_zone_index));
@@ -11250,7 +11442,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     aml_report(ctx, config->top_feeds->loc, "publish-feed", "with views it belongs inside one of them: it gives away the zones of a view");
     return -1;
   }
-  if (feeds_check(ctx, config) != 0) return -1;
+  if (config->top_replicates) {
+    aml_report(ctx, config->top_replicates->loc, "replicate", "with views it belongs inside one of them: the view gets the zones");
+    return -1;
+  }
+  if (feeds_check(ctx, config) != 0 || replicates_check(ctx, config) != 0) return -1;
   if (upd_policy_check(ctx, config) != 0) return -1;
 
   if (validate_database_config(ctx, config) != 0) return -1;

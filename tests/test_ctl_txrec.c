@@ -278,6 +278,23 @@ static void guards(void) {
 #undef G
 }
 
+static void upstream_messages(void) {
+    ctl_upmsg_t m = { .to = { .family = 4, .port = 954, .addr = { 192, 0, 2, 1 } } }, r;
+    uint8_t b[CTL_UPMSG_LEN];
+    ctl_upmsg_put(b, &m);
+    CHECK(memcmp(b, "KCU1\1\4\3\272\300\0\2\1\0\0\0\0\0\0\0\0\0\0\0\0", CTL_UPMSG_LEN) == 0);
+    CHECK(ctl_upmsg_get(b, sizeof(b), &r) == CTL_OK && !r.gone && ctl_addr_eq(&r.to, &m.to));
+    for (size_t n = 0; n < sizeof(b); n++) CHECK(ctl_upmsg_get(b, n, &r) == CTL_ERR);
+#define BAD(i, v) do { const uint8_t was = b[i]; b[i] = (v); CHECK(ctl_upmsg_get(b, sizeof(b), &r) == CTL_ERR); b[i] = was; } while (0)
+    BAD(3, '2'); BAD(4, 2); BAD(5, 0); BAD(5, 5); BAD(12, 1); BAD(23, 1);
+#undef BAD
+    b[6] = b[7] = 0;                             /* no port */
+    CHECK(ctl_upmsg_get(b, sizeof(b), &r) == CTL_ERR);
+    m = (ctl_upmsg_t){ .gone = true, .to = { .family = 6, .port = 1, .addr = { 0x20, 1, [15] = 1 } } };
+    ctl_upmsg_put(b, &m);
+    CHECK(ctl_upmsg_get(b, sizeof(b), &r) == CTL_OK && r.gone && ctl_addr_eq(&r.to, &m.to) && r.to.family == 6);
+}
+
 int main(void) {
     printf("Running tests of the records of the egress helper...\n");
     RUN(records);
@@ -286,6 +303,7 @@ int main(void) {
     RUN(set_errors);
     RUN(allow_from);
     RUN(guards);
+    RUN(upstream_messages);
     printf("[PASS] ctl_txrec\n");
     return 0;
 }

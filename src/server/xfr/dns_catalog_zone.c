@@ -6,6 +6,7 @@
 #define STATIC_TEST static
 #endif
 #include "dns_catalog_zone.h"
+#include "dns_snapshot_rcu.h"
 #include "dns_zone_image.h"
 #include "dns_log.h"
 
@@ -208,14 +209,16 @@ static bool catalog_member_answers(const char *view, const char *name) {
     return has;
 }
 
-/* D17-1: a database zone of this name is in the way of the member (with the WARNING).  One that has no version yet leaves a member that answers where it is, until its body comes. */
+/* D17-1: a database zone of this name is in the way of the member (with the WARNING), or a zone of a feed.  A database zone that has no version yet leaves a member that answers where it is, until its body
+ * comes. */
 bool catalog_member_blocked(const char *catalog, const char *view, const char *name, bool locked) {
     const int own = dbreg_own_zone(view, name, locked);
-    if (own == DBREG_OWN_NONE || (own == DBREG_OWN_KNOWN && !locked && catalog_member_answers(view, name))) return false;
+    const bool feed = own == DBREG_OWN_NONE && replica_of_name(view, name, locked);      /* (0.8 B3: between a feed and a catalog the first one keeps the name) */
+    if ((own == DBREG_OWN_NONE && !feed) || (own == DBREG_OWN_KNOWN && !locked && catalog_member_answers(view, name))) return false;
     /* (the first one: a delete of the zone since the look above found 0 here and asked for nothing, so it is looked at again) */
-    if (atomic_fetch_add(&g_catalog_skipped, 1) == 0 && dbreg_own_zone(view, name, locked) == DBREG_OWN_NONE) return false;
-    syslog(t_recheck ? LOG_DEBUG : LOG_WARNING, "[Catalog] Zone '%s' lists member '%s', which is a zone of the database of this server (view '%s'): the database zone is served, the member is not made",
-           catalog, name, view ? view : "");
+    if (atomic_fetch_add(&g_catalog_skipped, 1) == 0 && dbreg_own_zone(view, name, locked) == DBREG_OWN_NONE && !replica_of_name(view, name, locked)) return false;
+    syslog(t_recheck ? LOG_DEBUG : LOG_WARNING, "[Catalog] Zone '%s' lists member '%s', which is a zone of %s (view '%s'): %s is served, the member is not made",
+           catalog, name, feed ? "another server's feed" : "the database of this server", view ? view : "", feed ? "that one" : "the database zone");
     return true;
 }
 

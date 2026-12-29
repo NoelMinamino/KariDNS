@@ -894,6 +894,7 @@ TLV: `tag (2) || length (4) || value`. If bit 15 of a tag is set, the receiver M
 | 0x8022 | WAIT | u32: milliseconds |
 | 0x8023 | ZONES | entries, one after the other; their form depends on the operation |
 | 0x8024 | BATCH | 48 bytes: the `object_id` of a batch |
+| 0x8025 | BUCKETS | request: ids of buckets, 48 bytes each; answer: buckets, each with its length in front (13.5) |
 | 0x0010 | TEXT | UTF-8 message for people |
 | 0x0011 | DETAIL_CODE | text, a stable code (B4) |
 | 0x0020 | NAMED_U64 | name length (1), name, u64; repeatable |
@@ -933,7 +934,8 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0401 | REPL_HEAD | bulk-get | no | new: has a feed changed? (13.5) |
 | 0x0402 | REPL_CHANGES | bulk-get | no | new: what has changed in it |
 | 0x0403 | REPL_PLAN | bulk-get | no | new: zones of it as one object |
-| 0x0400, 0x0404-0x04ff | reserved for bulk operations | bulk-* | | |
+| 0x0404 | REPL_BUCKETS | bulk-get | no | new: many buckets of a manifest in one answer |
+| 0x0400, 0x0405-0x04ff | reserved for bulk operations | bulk-* | | |
 
 **What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
 
@@ -1069,7 +1071,8 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 |---|---|---|
 | REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. It comes at once when it is another one than in the request, else after WAIT |
 | REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, or this manifest is older than the time of the peer in the feed, and the peer compares root and buckets |
-| REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them nothing of the plan is there any more |
+| REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them no zone of the plan is there any more, or none can be read now |
+| REPL_BUCKETS | BUCKETS: 1 to 128 ids, each once, else BAD_REQUEST | BUCKETS: for each id, in the same order, length (4) and that many octets of KRM1. It ends where the next one has no room in 64 KiB: the peer asks for the others again. Length 0: this one is not in the present manifest of the feed, or is too long for an answer, and BULK_GET says which |
 
 - **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
 - **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
@@ -1077,8 +1080,9 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 - **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows. What the peer says that it wants or has therefore decides nothing yet: two plans with the same names are one.
 - **Only a manifest says that a zone has gone.** A zone that a plan leaves out, or that is broken in a batch, could not be read, did not fit or has gone: the peer keeps what it has and compares with the manifest.
 - **Who can fetch a batch:** a peer that was in the feed when it was made, or whose own plan was answered with it, as long as every zone in it is in this feed. Everybody else gets NOT_FOUND, also with the right id.
-- **While the next manifest is made** a bucket gets BUSY, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
-- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
+- **REPL_BUCKETS is BULK_GET for many buckets:** the same peers may ask for the same buckets, those of the present manifest. A bucket has an object of its own otherwise, which takes two round trips, and a feed of 10,000 zones has 1,024 of them.
+- **While the next manifest is made** a bucket gets BUSY, also with REPL_BUCKETS, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
+- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two REPL_BUCKETS, of which the server answers one in a turn, over all peers; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
 
 | Object type | Name | `object_id` | Content |
 |---|---|---|---|
@@ -1179,8 +1183,14 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | KCW1, answers (read end) | CAP_READ, CAP_EVENT |
 | KCR1, zones of the feeds (read end) | CAP_READ, CAP_EVENT |
 | KCR1, requests for them (write end) | CAP_WRITE, CAP_EVENT |
+| KCA1, what the Backend says (read end) | CAP_READ, CAP_EVENT |
+| KCA1, zones of other servers (write end) | CAP_WRITE, CAP_EVENT |
+| receiving end of the socket pair for the sockets to upstreams (14.11) | CAP_RECV, CAP_EVENT |
+| each of these sockets, connected by the manager | CAP_RECV, CAP_SEND, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
+| state directory once more, to read `client.key` (14.11) | CAP_LOOKUP, CAP_READ, CAP_FSTAT |
+| directories `servers` and `seq` below it: the client's files (7.1, 9, 10) for the servers that zones come from. They are opened, or made, before the sandbox | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_FSTAT, CAP_FLOCK, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | directory `spool` below it, for the batches of 13.5 and the buckets of large feeds: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
 | stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
@@ -1206,6 +1216,7 @@ In `/var/db/karidns/ctrl`, 0700, owned by `karidns-ctrl`:
 | `server.key` | current seed, optional NEXT seed | temporary file, `fsync`, rename, `fsync` of the directory |
 | `peers` | versioned TLV: name, rights, keys with state and locator, revoked hashes, SHA-384 over everything. A peer that is not approved yet is never in this file | the same |
 | `replay` | fixed-size records in two areas | in place, below |
+| `client.key`, `servers/`, `seq/` | what a client has (docs/karidns-ctrl.md), for the servers that zones come from (14.11). `karidns-ctrl serve` reads them for every handshake, so they can be made and changed while it runs; it writes a profile only when that is as it was read | as the client does |
 
 `replay` has 512 records (256 peers with at most 2 locators each, 10.2) of 64 bytes, in area A and again in area B, each area aligned to 4,096 bytes. A record is `locator (16) || last_ts (8) || seq (8) || reserved (16) || T16(H(the first 48 bytes))`.
 
@@ -1340,6 +1351,82 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 - **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next.
 - **The Backend holds a version of a zone while it writes it**, so `karidns-ctrl` has 30 s for a frame, and 30 s and one more for every MiB for a zone, not counting the time in which the Backend itself rests. After that the connection ends, and both processes start again with the usual delays (14.4).
 - **The rights of the four ends are exact.** The Backend refuses a message with an end that is missing, has another right or one too many, and one that it has had before; the connection that stands goes on.
+
+### 14.11 The zones that come from other servers (KCA1)
+
+A server that takes feeds from others (13.5) has two more pipes between its Backend and `karidns-ctrl`. **The Backend decides, `karidns-ctrl` fetches:** the Backend knows what it holds, checks each manifest itself, and names what is missing; nothing is deleted because a frame says so. Frame: `"KCA1" || type (1) || reserved (3) || length of the body (4)`, then the body.
+
+**A server without `replicate`** keeps both pipes open and says nothing on them, so that a later reload can bring the first one. `karidns-ctrl` waits for the HELLO without a limit, and serves its peers meanwhile. If the pipes end before a HELLO it goes on without them; after one the end of a pipe is the end of the connection.
+
+Three numbers name what a frame is about, and **none is used again on a connection**, so what is still under way for something that is gone is never taken for something else. None of them is 0.
+
+- **sub** (4): a feed that this server takes. The Backend counts them up as long as it lives, and a sub keeps its number as long as its view and the name of the feed stay. 16 at a time.
+- **need** (4): one request of the Backend for a bucket or a zone.
+- **token** (8): one object that `karidns-ctrl` sends.
+
+| Type | Direction | Body |
+|---|---|---|
+| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
+| 2 SUB | Backend to `karidns-ctrl` | sub (4), number of upstreams (1, 1 to 4), reserved (3), name of the feed (64); for each upstream, in the order of the configuration: name of its profile (64), family (1) 4 or 6, reserved (1), port (2), address (16) |
+| 3 SUBS | Backend | how many subs there are (4, at most 16). The list is whole now, and a sub that is not in it is gone |
+| 4 STATE | Backend | sub (4), reserved (4), id of the manifest that is in force, zeros: none (48) |
+| 5 NEED | Backend | need (4), sub (4), object (1): 2 bucket, 3 zone; reserved (3), the id wanted (48), the one that is held, or 0 (48), name of the zone |
+| 6 BEGIN | `karidns-ctrl` to Backend | token (8), sub (4), need (4), object (1): 1 root, 2 bucket, 3 zone; kind (1) = 0; reserved (2), id (48), name of the zone. The need is 0 for a root, which nobody asks for |
+| 7 DATA | `karidns-ctrl` | token (8), 1 to 65,536 octets, unpacked |
+| 8 END | `karidns-ctrl` | token (8), status (1): 0 whole, 1 it broke off; reserved (3) |
+| 9 DONE | Backend | token (8), result (1): 0 taken, 1 it is not what its id says, 2 refused by a rule of this server, 3 not now (no memory, a reload); reserved (3) |
+| 10 NOT_THERE | `karidns-ctrl` | need (4), sub (4): the upstream does not give it now |
+| 11 FRESH | `karidns-ctrl` | sub (4), reserved (4), id of a manifest (48): the upstream has just said that this is the present one |
+| 12 LINK | `karidns-ctrl` | sub (4), upstream (1), state (1): 1 it is in use, 0 it does not answer, or does not give what is needed; reserved (2), at most 200 printable ASCII characters, for the log and `zonestatus`: with 1 "in use", or which upstream in front of it is left alone, until when and why |
+
+Names of zones are in wire form and lower case, and stand in a frame only when the object is a zone.
+
+**Needs.** Every need ends exactly once: by NOT_THERE, by an END 1, or by a DONE. Only the Backend tries again:
+
+- **BEGIN** is followed by exactly one END, and **END 0** by exactly one DONE, whatever its result. After END 1 there is none.
+- **DONE before END:** the Backend has seen enough. `karidns-ctrl` stops with END 1, and what is still under way is skipped. An END 0 that crosses the DONE gets no second one.
+- **A need is never taken back.** When the Backend has no use for it any more (a newer root, a zone that is gone), it keeps the need until it has ended, and answers a BEGIN for it with DONE 3 at once, or takes what comes if it can be used. It does not ask for the same zone or bucket again before. So the connection ends only for a BEGIN with a need that never was or that has ended, or with another object, sub or name than the need has.
+- **What is wanted still** the Backend asks for with a new NEED: after 1 s, then after twice as long each time, 60 s at most. After a result 2 only when the rule or the id has changed.
+- **A REPL_PLAN that is answered in part** (13.5) ends none of the needs that are left out: `karidns-ctrl` asks for these again at once. NOT_THERE is for a zone that the upstream does not give: the first zone of a plan whose answer has no batch, and every zone of a plan that fails.
+
+**Roots.** Nobody asks for them:
+
+- `karidns-ctrl` asks REPL_HEAD with the id of the last root that it has brought and that got a DONE 0, or with that of a STATE that came later. So the request waits at the upstream also while the buckets of this root are fetched, and a newer root comes at once. When the id in the answer is another one, it brings that root.
+- After another DONE for a root it asks with the id of this root all the same, and brings the root again after 5 s, then after twice as long each time, 60 s at most.
+- **A manifest that cannot come into force** (a bucket that cannot be had, no memory, too many zones): the Backend says STATE again with the id that is in force, when it is ready to try again, after 1 s to 60 s or when there is room. The root comes again then.
+- FRESH is what an answer with the same id means. It can be about a manifest that is not in force yet; then it confirms no zone.
+
+**Subs.**
+
+- **A sub that is gone** is no error, because the two directions cross: the Backend skips its frames, and answers none of them. `karidns-ctrl` ends an object of such a sub with END 1.
+- **A new connection** begins with HELLO; the Backend then says SUB for each sub, SUBS, STATE for each sub, and its NEEDs. The end of a pipe ends everything that was under way, as in 14.10, and the Backend keeps its zones.
+- **A server that takes no zones** from others closes the two pipes without a HELLO. That is no error and is not logged: `karidns-ctrl` has nothing to do here then, and remote control and the feeds that it gives go on. An end after the HELLO of the Backend, or a frame that breaks the rules, also as the first one, ends `karidns-ctrl`, and the manager starts both processes with new pipes.
+
+**Rules for both:**
+
+- **One object at a time for each sub.** The next BEGIN of the sub comes after the DONE of the last one, or after its END 1. Objects of other subs, FRESH, LINK and NOT_THERE can stand between BEGIN and END. At most 500 needs of a sub have not ended.
+- **No end waits for the other.** The descriptors do not block, and each end reads what there is to read whether or not it can write. The Backend puts a NEED into its queue only while less than 64 KiB wait there, and keeps room beside them for everything else: SUB, SUBS and STATE for 16 subs, and 16 DONEs. `karidns-ctrl` has one DATA of each sub waiting at most and reads no more of it from the upstream until that one has left; a FRESH or LINK takes the place of one of the same sub that still waits. There is no time limit: nobody waits for this connection, so a side that is slow holds up these zones and nothing else.
+- **A zone can come in a newer version** than the one that was wanted (13.5): BEGIN has the id that it has. The Backend takes it when the content has this id and the manifest in force lists the zone.
+- **A newer root** takes the place of the one whose buckets are being fetched.
+- **The upstream in use** is left for the next one in two cases:
+  - **Nothing is heard of it** for 60 s: no FRESH and no DONE 0, whatever the reason. The time stands still while an object is on its way, and goes on from there if it is not taken.
+  - **It gives its manifest, and not what is in it:** something is needed, and for 120 s nothing of it has come, that is, no chunk of an object that can still be right, and no DONE for a need, except for DONE 1. Or the root had DONE 1 or 2, or DONE 3 for the second time. This upstream is then left alone for 10 minutes.
+  - An upstream that is only slow, or has no place for this one now and then, is not left. A root or a bucket has 60 s, and 1 s more for each 64 KiB: after that it no longer counts as on its way, even if an octet of it comes from time to time. Both times stand still while it is the turn of the Backend, and while the sub waits for the two places that other subs have at the same upstream; the second one also while the upstream is not there at all.
+- **When an upstream is left,** the object that is on its way ends with END 1, every other need of the sub with NOT_THERE, and the root of the new upstream follows. The next one is the first one behind it, in the order of SUB and round again, that was not left in the last 10 minutes. If there is none, an upstream of which nothing is heard is left all the same; one that gives its manifest stays in use, and is asked again and again with the usual pauses.
+- **The upstreams in front** of the one in use are asked once a minute, except for the 10 minutes. One of them is used again when it has given a manifest, not when it merely answers: one with the id of the last STATE, or a root that has the right hash. One that gave a manifest and nothing else the last time has to wait until nothing is needed, or until the one in use gives nothing either: a transfer of more than 10 minutes would never end otherwise.
+- **LINK 0** has the reason each time, before the next upstream is used: what the upstream said or did, and what it did not give. When there is no other one, it holds until something of what is needed is here and has its DONE.
+- **Sockets.** The manager makes and connects one UDP socket for every address of an upstream, also when several feeds name it, and hands it to `karidns-ctrl` over a one-way socket pair, with the address. SUB has the same address, and `karidns-ctrl` waits for the one of the two that comes later; an address in the profile does not count. The socket pair is there from every start on, also without a feed, and a new `karidns-ctrl` gets all sockets again. **Only a word of the manager closes a socket** (the address with nothing, or with another socket), never a SUBS, because the two ways have no order between them. While an address cannot be connected the manager tries again. A reload that adds or changes a feed needs no new `karidns-ctrl`, and a session with an address that stays goes on.
+- Neither end trusts the other.
+
+**How `karidns-ctrl` asks** (src/ctrld/ctrl_sub.c, ctrl_up.c):
+
+- **REPL_HEAD** has WAIT 30 s. After an answer that is no news and comes before its time, or no answer, the next one goes out after 1 s, then after twice as long each time, 30 s at most. An upstream lets six wait (13.5): with *n* > 6 feeds from one they take turns, each is asked for about once in 30 s, and WAIT is chosen so that a place becomes free every 30/*n* s.
+- **REPL_PLAN** can take minutes, when a zone is large or others are before this one. After 120 s without an answer the same plan is asked for again, beside the first request, and so on with pauses of 1 s to 60 s. An upstream that still works at the first one says BUSY to the second; it would throw its work away if the first one were given up. One that has lost it answers the second. The first one ends after 600 s.
+- **REPL_BUCKETS** is how every bucket is asked for first, up to 128 at once and two requests at a time at an upstream, over all feeds. Each bucket of the answer is hashed, and only one with the id that is wanted, which is the one that the root has, is given to the Backend. One that is not in the answer, or is not what its id says, is asked for with BULK_GET; so are all of them after an answer that is no answer. BUSY means later (1 s to 60 s). An answer counts as a chunk does for the 120 s above, as long as something of it is on its way to the Backend.
+- **Two transfers at a time** at an upstream, over all feeds: manifests first, then the one that has waited longest. One that breaks off goes on behind its last chunk, also in another session; after three without a chunk the object cannot be had. BUSY, for a plan or an object, means later (1 s to 60 s) and never that something is not there.
+- **What is given to the Backend:** a manifest and a bucket only when they have the id that was asked for. The id of a zone is what the upstream says, and the Backend computes it. A zone that the Backend does not want to its end is skipped, up to 16 MiB; behind that the batch is given up, and the zones that are left are asked for again.
+- **While there is no session** needs stay open: they end with NOT_THERE when the next upstream is used. With only one upstream they, and what is under way, go on when it is back.
+- **A session** is replaced before it is too old (6.4), and when nothing has come for 10 s although something was sent that has to be acknowledged: an upstream that was started again does not know it any more. The old one goes on until the new one has said HELLO. The next try after a failure begins after 1 s, then after twice as long each time, 60 s at most.
 
 ## 15. Logs and counters
 

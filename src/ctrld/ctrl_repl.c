@@ -19,7 +19,6 @@
 #include "ctrl_state.h"
 
 #define CHUNK CTL_CHUNK_DEFAULT
-#define OBJ_HDR 8                                /* "KRO1", type (2), codec (1), reserved (1) */
 #define IN_SIZE (2 * CTL_KCR_MAX)
 #define ENTRY_FIX (2 * CTL_HASH_LEN)             /* of a plan, behind the name: the id that is wanted, and the one that the peer has */
 #define ANY_PEER UINT32_MAX
@@ -48,20 +47,24 @@ typedef struct {
     unsigned feed;
     uint32_t born;                               /* ctrl_feed_t.number: the place can have another feed by now */
     uint8_t key[CTL_HASH_LEN];
-    uint8_t *zone;                               /* the entries of the plan; when they were read: those that are taken, with the id that the manifest has, and none that the peer has */
+    uint8_t *zone;                               /* those entries of the plan that are taken, with the id that the manifest has, and none that the peer has */
     size_t len;
-    bool reading;                                /* zone has plan octets; those up to `at` were looked up, and `len` of them are taken, at the front */
-    size_t plan, at;
+    uint8_t *all;                                /* behind them, in the same piece of memory: the entries as the peer has sent them, `plan` octets */
+    size_t plan, at;                             /* those up to `at` were looked up */
+    bool reading;                                /* ... and that goes on */
+    bool more;                                   /* some that are there have no room in the batch */
     uint64_t octets;                             /* of the streams of the zones that are taken */
     unsigned peer;                               /* who came first */
 } job_t;
 
 /* a call that waits, at the index that it has in ctl_rpc_t */
 typedef struct {
-    enum { W_NONE = 0, W_HEAD, W_PLAN } kind;
+    enum { W_NONE = 0, W_HEAD, W_PLAN, W_BUCKETS } kind;
     char feed[CTL_NAME_LEN];
     uint8_t id[KRM_ID_LEN];                      /* W_HEAD: what the peer has; zero: nothing */
-    uint64_t until, order;                       /* W_HEAD; W_PLAN: of the job */
+    uint64_t until, order;                       /* W_HEAD; W_PLAN: of the job, W_BUCKETS: as they came */
+    uint8_t *ids;                                /* W_BUCKETS: the nids that are wanted; else NULL */
+    size_t nids;
 } waiting_t;
 
 /* an object that a peer fetches */
@@ -524,13 +527,43 @@ static void build_trouble(ctrl_repl_t *r, uint64_t mono, bool made) {
     }
 }
 
-/* Everybody who waits for the batch hears what has become of it */
+/* None of the zones that were put into the batch can be read now, and there are others in the plan, which had no room beside them: the plan is read again without the first ones */
+static void plan_rest(job_t *j) {
+    size_t to = 0, tried = 0, name_len = 0, l;
+    for (size_t at = 0; at < j->plan; at += l) {
+        uint8_t *const p = j->all + at;
+        l = entry_len(p, j->plan - at, &name_len);
+        if (tried < j->len && memcmp(j->zone + tried, p, name_len) == 0) {      /* (both are in the same order, and no name begins with another whole one) */
+            tried += l;
+            continue;
+        }
+        memmove(j->all + to, p, l);
+        to += l;
+    }
+    j->plan = to;
+    j->at = j->len = 0;
+    j->octets = 0;
+    j->more = false;
+    j->reading = true;
+}
+
+/* Everybody who waits for the batch hears what has become of it.  An answer without a batch says that nothing of the plan is there: so not before every zone of it was asked for */
 static void build_end(ctrl_repl_t *r, uint64_t mono) {
     r->again = true;
     const batch_t *const b = build_keep(r, mono);
+    job_t *const j = r->b.j;
+    const bool rest = !b && !r->b.fail && j->more;
     if (!b) file_remove(r, r->b.number);
-    if (job_feed(r, r->b.j)) build_trouble(r, mono, b != NULL);
-    for (unsigned i = 0; i < CTL_CALLS; i++) if (r->wait[i].kind == W_PLAN && r->wait[i].order == r->b.j->order) plan_answer(r, i, mono, r->b.fail ? r->b.fail : CTL_ST_OK, b);
+    if (job_feed(r, j)) build_trouble(r, mono, b != NULL);
+    for (unsigned i = 0; i < CTL_CALLS; i++) {
+        if (r->wait[i].kind != W_PLAN || r->wait[i].order != j->order) continue;
+        if (!rest) plan_answer(r, i, mono, r->b.fail ? r->b.fail : CTL_ST_OK, b);
+        else if (r->resp->rpc.call[i].peer != j->peer) plan_answer(r, i, mono, CTL_ST_BUSY, NULL);      /* (its plan can have other zones beside these: it asks again) */
+    }
+    if (rest) {
+        plan_rest(j);
+        r->b.j = NULL;                           /* (it goes on) */
+    }
     build_clear(r);
 }
 
@@ -629,7 +662,7 @@ static bool plan_ok(const uint8_t *p, size_t len) {
     return n > 0;
 }
 
-/* The next entries of a plan, about 64 KiB of buckets.  Those that go into the batch are moved to the front.  The others are left out: what is not in the manifest any more, and what has no room,
+/* The next entries of a plan, about 64 KiB of buckets.  Those that go into the batch are copied to j->zone.  The others are left out: what is not in the manifest any more, and what has no room,
  * which is asked for again.  CTL_ST_OK: go on until none is left; else it is over, because only with CTL_ST_OK what is left out is known to be so.
  *
  * What the peer says that it wants or has decides nothing: a batch has the version that the server has when it is made.  So two plans with the same names are the same one, and nobody has a batch
@@ -641,7 +674,7 @@ static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
     ctrl_feed_t *const f = &r->feed[j->feed];
     size_t name_len, read = 0;
     for (size_t l; j->at < j->plan && read < CTL_KCR_DATA_MAX; j->at += l) {
-        uint8_t *const p = j->zone + j->at;
+        const uint8_t *const p = j->all + j->at;
         krm_entry_t e;
         l = entry_len(p, j->plan - j->at, &name_len);
         const unsigned was = f->cached;
@@ -650,8 +683,11 @@ static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
         read += f->cached != was ? f->bucket[f->cached - 1].len : 128;
         if (!is || e.state != KRM_PRESENT) continue;
         const bool alone = e.size > REPL_ALONE;
-        if (j->octets && (alone || j->octets + e.size > REPL_BATCH_MAX)) continue;
-        memmove(j->zone + j->len, p, name_len);
+        if (j->octets && (alone || j->octets + e.size > REPL_BATCH_MAX)) {
+            j->more = true;
+            continue;
+        }
+        memcpy(j->zone + j->len, p, name_len);
         memcpy(j->zone + j->len + name_len, e.id, KRM_ID_LEN);
         memset(j->zone + j->len + name_len + KRM_ID_LEN, 0, CTL_HASH_LEN);
         j->len += l;
@@ -746,13 +782,88 @@ static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t
     r->wait[i] = (waiting_t){ .kind = W_NONE };
     memcpy(r->wait[i].feed, f->name, sizeof(r->wait[i].feed));
     if (no != CTL_ST_OK || !feed_serves(f, r->resp->peer[k->peer].name)) return plan_answer(r, i, mono, no, NULL);      /* (no zone of the plan is there for this peer) */
-    if (!j || !(zone = malloc(t.len))) return plan_answer(r, i, mono, CTL_ST_BUSY, NULL);
-    memcpy(zone, t.val, t.len);
-    *j = (job_t){ .order = ++r->orders, .feed = (unsigned)(f - r->feed), .born = f->number, .zone = zone, .reading = true, .plan = t.len, .peer = k->peer };
+    if (!j || !(zone = malloc(2 * t.len))) return plan_answer(r, i, mono, CTL_ST_BUSY, NULL);
+    memcpy(zone + t.len, t.val, t.len);
+    *j = (job_t){ .order = ++r->orders, .feed = (unsigned)(f - r->feed), .born = f->number, .zone = zone, .all = zone + t.len, .reading = true, .plan = t.len, .peer = k->peer };
     r->wait[i].kind = W_PLAN;
     r->wait[i].order = j->order;
     r->again = true;
     plan_go_on(r, j, mono);
+}
+
+/* === buckets, many in one answer ================================================================================================================================== */
+
+static void buckets_answer(ctrl_repl_t *r, unsigned i, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len) {
+    waiting_t *const w = &r->wait[i];
+    free(w->ids);
+    w->ids = NULL;
+    w->kind = W_NONE;
+    finish(r, &r->resp->rpc.call[i], mono, status, tlv, len);
+}
+
+/* Each once: else one small bucket after the other could be read from the disk again and again for one answer */
+static bool buckets_ok(const uint8_t *p, size_t len) {
+    if (len == 0 || len % KRM_ID_LEN || len / KRM_ID_LEN > REPL_BUCKETS) return false;
+    for (size_t a = KRM_ID_LEN; a < len; a += KRM_ID_LEN) for (size_t b = 0; b < a; b += KRM_ID_LEN) if (memcmp(p + a, p + b, KRM_ID_LEN) == 0) return false;
+    return true;
+}
+
+/* A peer has two of them at a time, and one is answered in a turn, so that the work of a turn is that for one answer, as with a plan: 64 KiB of buckets, each read once */
+static void buckets(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
+    const unsigned i = (unsigned)(k - r->resp->rpc.call);
+    unsigned n = 0;
+    ctl_tlv_t t;
+    for (unsigned o = 0; o < CTL_CALLS; o++) n += r->wait[o].kind == W_BUCKETS && r->resp->rpc.call[o].peer == k->peer;
+    r->wait[i] = (waiting_t){ .kind = W_NONE };
+    if (!ctl_tlv_find(body, len, CTL_T_BUCKETS, &t) || !buckets_ok(t.val, t.len)) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
+    uint8_t *const ids = n < REPL_FETCHES ? malloc(t.len) : NULL;
+    if (!ids) return finish(r, k, mono, CTL_ST_BUSY, NULL, 0);
+    memcpy(ids, t.val, t.len);
+    r->wait[i] = (waiting_t){ .kind = W_BUCKETS, .order = ++r->orders, .ids = ids, .nids = t.len / KRM_ID_LEN };
+    memcpy(r->wait[i].feed, f->name, sizeof(r->wait[i].feed));
+    r->again = true;
+}
+
+/* The one that came first gets its answer: the buckets in the order in which they were asked for, each with its length in front, as many as there is room for.  The length 0: it is not in the
+ * present manifest of the feed, or has no room in an answer at all, and BULK_GET says which.  true: there are others */
+static bool buckets_go_on(ctrl_repl_t *r, uint64_t mono) {
+    static uint8_t t[CTL_RPC_REQ_MAX];           /* (as resp_max of the operation) */
+    const size_t cap = sizeof(t) - CTL_ENV_LEN;
+    unsigned i = CTL_CALLS, more = 0;
+    for (unsigned o = 0; o < CTL_CALLS; o++) {
+        if (r->wait[o].kind != W_BUCKETS) continue;
+        more++;
+        if (i == CTL_CALLS || r->wait[o].order < r->wait[i].order) i = o;
+    }
+    if (i == CTL_CALLS) return false;
+    const waiting_t *const w = &r->wait[i];
+    const char *const peer = r->resp->peer[r->resp->rpc.call[i].peer].name;
+    ctrl_feed_t *const f = feed_for(r, w->feed, peer);
+    size_t n = CTL_TLV_HDR;
+    if (!f || !feed_serves(f, peer)) {
+        buckets_answer(r, i, mono, CTL_ST_NOT_FOUND, NULL, 0);
+        return more > 1;
+    }
+    int rc = f->making ? CTL_ERR_BUSY : 0;
+    for (size_t k = 0; k < w->nids && rc == 0; k++) {
+        const int no = feed_bucket_no(f, w->ids + k * KRM_ID_LEN);
+        uint32_t len = no < 0 ? 0 : f->bucket[no].len;
+        if (len > cap - CTL_TLV_HDR - 4) len = 0;
+        if (cap - n < 4 + (size_t)len) break;
+        const uint8_t *const p = len ? feed_bucket_at(f, (unsigned)no, &rc) : NULL;
+        if (rc != 0) break;
+        ctl_put32(t + n, len);
+        if (p) memcpy(t + n + 4, p, len);
+        n += 4 + (size_t)len;
+    }
+    if (rc != 0) {
+        buckets_answer(r, i, mono, f->making ? CTL_ST_BUSY : unread(r, rc), NULL, 0);
+        return more > 1;
+    }
+    ctl_put16(t, CTL_T_BUCKETS);
+    ctl_put32(t + 2, (uint32_t)(n - CTL_TLV_HDR));
+    buckets_answer(r, i, mono, CTL_ST_OK, t, n);
+    return more > 1;
 }
 
 void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
@@ -764,6 +875,7 @@ void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t 
     if (!f) return finish(r, k, now.mono, CTL_ST_NOT_FOUND, NULL, 0);    /* one that is not there, and one that is not for this peer: the same answer */
     if (k->op->op == CTL_OP_REPL_HEAD) head(r, k, now, f, body, len);
     else if (k->op->op == CTL_OP_REPL_CHANGES) changes(r, k, now.mono, f, body, len);
+    else if (k->op->op == CTL_OP_REPL_BUCKETS) buckets(r, k, now.mono, f, body, len);
     else plan(r, k, now.mono, f, body, len);
 }
 
@@ -775,8 +887,7 @@ static uint64_t waits_look(ctrl_repl_t *r, uint64_t mono) {
         ctl_call_t *const k = &r->resp->rpc.call[i];
         if (w->kind == W_NONE) continue;
         if (!k->s || k->answered) {
-            w->kind = W_NONE;
-            finish(r, k, mono, CTL_ST_TIMEOUT, NULL, 0);
+            buckets_answer(r, i, mono, CTL_ST_TIMEOUT, NULL, 0);
             continue;
         }
         if (w->kind != W_HEAD) continue;
@@ -1033,6 +1144,7 @@ uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
     uint64_t next = waits_look(r, now.mono);
     if (r->later && r->later < next) next = r->later;
     if (!r->over && plans_go_on(r, now.mono)) r->again = true;
+    if (!r->over && buckets_go_on(r, now.mono)) r->again = true;
     if (!r->over) build_go_on(r, now.mono);
     for (unsigned i = 0; i < r->nfeeds; i++) {
         trouble_t *const t = &r->trouble[i];
@@ -1154,6 +1266,7 @@ void ctrl_repl_free(ctrl_repl_t *r) {
         free(r->batch[i].hash);
     }
     for (int i = 0; i < REPL_JOBS; i++) free(r->job[i].zone);
+    for (int i = 0; i < CTL_CALLS; i++) free(r->wait[i].ids);
     for (int i = 0; i < CTL_KCR_FEEDS; i++) {
         feed_free(&r->feed[i]);
         free(r->pend[i]);
