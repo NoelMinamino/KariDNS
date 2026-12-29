@@ -9114,8 +9114,7 @@ static void test_replstatus_lines(void) {
     repl_status_t s = { .view = "__default__", .feed = "customers", .state = REPL_ST_OK, .zones = 1, .upstream = "ns1", .up = 1, .nup = 2, .age = 12, .expires = 86400, .first = "x.test." };
     assert(replstatus_line(l, sizeof(l), &s, true) == strlen(l) && strcmp(l, "take customers ok from ns1 (1 of 2), 1 zone, confirmed 12 s ago\n") == 0);
     s = (repl_status_t){ .view = "in", .feed = "partners", .state = REPL_ST_STALE, .zones = 500, .missing = 14, .unavailable = 3, .refused = 2, .held = 1, .age = CTL_AGE_NONE, .expires = 86400 * 400, .first = "x.test.", .why = "no upstream" };
-    assert(replstatus_line(l, sizeof(l), &s, true) == strlen(l) && strncmp(l, "take partners stale (view 'in') 500 zones, 14 missing, 3 unavailable, 2 refused, 1 held over; the first zone expires 1971-02-0", 122) == 0 &&
-           strstr(l, " (x.test.): no upstream\n"));
+    assert(replstatus_line(l, sizeof(l), &s, true) == strlen(l) && strcmp(l, "take partners stale (view 'in') 500 zones, 14 missing, 3 unavailable, 2 refused, 1 held over; the first zone expires 1971-02-05 00:00:00 UTC (x.test.): no upstream\n") == 0);
     s = (repl_status_t){ .feed = "all", .state = REPL_ST_NO_LIST, .age = 0, .why = "the start is not over" };
     assert(replstatus_line(l, sizeof(l), &s, false) == strlen(l) && strcmp(l, "give all no-list 0 zones: the start is not over\n") == 0);
     assert(replstatus_line(l, 10, &s, false) == 9 && strlen(l) == 9);

@@ -1352,6 +1352,18 @@ static void secondaries(void) {
 }
 
 /* How old the zones are (docs/kdctl1-spec.md 13.5, "The age"): after secondaries() */
+static void ages_never(void) {                   /* a moment that nobody knows is no number */
+    pub_zone_t z = { .old = true, .when = CTL_WHEN_NEVER, .old_said = 1 };
+    age_note(&z, true, CTL_WHEN_NEVER);
+    CHECK(z.old_said == 1);
+    age_note(&z, true, 5000);
+    CHECK(z.old_said == 0 && z.when == 5000);
+    z.old_said = 1;
+    age_note(&z, true, 5999);
+    CHECK(z.old_said == 1 && z.when == 5000);
+    age_note(&z, true, CTL_WHEN_NEVER);
+    CHECK(z.old_said == 0 && z.when == CTL_WHEN_NEVER);
+}
 static bool says_age(const char *zone, bool old, uint32_t age) {      /* until karidns-ctrl hears that, up to 2 s more or less */
     for (const int64_t end = dns_mono_ms() + 10000; dns_mono_ms() < end; (void)frame(REPL_NEWS_MS)) {
         const known_t *const k = known(0, zone);
@@ -1598,6 +1610,7 @@ static void differences(void) {
     pthread_mutex_unlock(&K.mu);
     d_file(102, 3);
     reload_zone(V, "d.test.");
+    for (int i = 0; i < 600 && !(right(0, V, "big.test.") && right(0, V, "d.test.")); i++) (void)frame(100);      /* (a zone of 30,000 records takes its time under a sanitizer) */
     settled();
     CHECK(full && right(0, V, "d.test.") && right(0, V, "big.test.") && !known(0, "big.test.")->diff && D.diffs[0] <= n + 1 && none_kept());
 }
@@ -2028,6 +2041,7 @@ int main(void) {
     RUN(memory);
     RUN(secondaries);
     RUN(ages);
+    RUN(ages_never);
     RUN(relay);
     RUN(differences);
     RUN(secondaries_db);

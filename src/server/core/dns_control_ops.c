@@ -30,6 +30,7 @@
 #include "dns_thread_name.h"
 #include "dns_tls_link.h"
 #include "dns_update_queue.h"
+#include "dns_utc_text.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_repl_sub.h"
@@ -1548,7 +1549,6 @@ static void cmd_plugins(const ctrl_cmd_t *x) {
 STATIC_TEST size_t replstatus_line(char *out, size_t cap, const repl_status_t *s, bool take) {
   static const char *const STATE[] = { "ok", "behind", "stale", "no-list", "refused" };
   char view[80] = "", age[48] = "", when[32], more[420] = "";
-  struct tm tm;
   size_t n = 0;
   if (s->view[0] && strcmp(s->view, "__default__") != 0) snprintf(view, sizeof(view), " (view '%s')", s->view);
   if (s->age != CTL_AGE_NONE && (take || s->relay)) snprintf(age, sizeof(age), ", confirmed %u s ago", s->age);
@@ -1558,7 +1558,8 @@ STATIC_TEST size_t replstatus_line(char *out, size_t cap, const repl_status_t *s
   if (s->unavailable) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu unavailable", (unsigned long long)s->unavailable);
   if (s->refused) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu refused", (unsigned long long)s->refused);
   if (s->held) n += (size_t)snprintf(more + n, sizeof(more) - n, ", %llu held over", (unsigned long long)s->held);
-  if (s->expires > 0 && s->state != REPL_ST_OK && localtime_r(&s->expires, &tm) && strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tm))
+  dns_utc_text((int64_t)s->expires, when, sizeof(when));      /* (localtime_r() can open a file, which ends this process) */
+  if (s->expires > 0 && s->state != REPL_ST_OK)
     (void)snprintf(more + n, sizeof(more) - n, "; the first zone expires %s (%.200s)", when, s->first);
   const int k = snprintf(out, cap, "%s %s %s%s%s%s%s%s\n", take ? "take" : "give", s->feed, STATE[s->state], view, more, age, s->why[0] ? ": " : "", s->why);
   return k < 0 ? 0 : (size_t)k < cap ? (size_t)k : cap - 1;

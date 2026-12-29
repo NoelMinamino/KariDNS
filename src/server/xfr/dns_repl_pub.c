@@ -1000,8 +1000,10 @@ static bool diff_say(diff_t *d, uint16_t feeds, const uint8_t *name, size_t len)
 
 /* What is known of the age of the zone now.  A moment that is made from a time of day moves within a second */
 static void age_note(pub_zone_t *z, bool old, ctl_when_t when) {
-  if (old != z->old || (old && (when > z->when ? when - z->when > 999 : z->when - when > 999))) z->old_said = 0;
-  else return;
+  bool other = when != z->when;
+  if (when != CTL_WHEN_NEVER && z->when != CTL_WHEN_NEVER) other = when > z->when ? when - z->when > 999 : z->when - when > 999;      /* (NEVER is no number to calculate with) */
+  if (old == z->old && !(old && other)) return;
+  z->old_said = 0;
   z->old = old;
   z->when = when;
 }
