@@ -98,14 +98,24 @@ void repl_sub_prepare(void) {
 
 /* ---- the zones and the feeds.  Of the thread, as everything below ---- */
 
+/* What is known of the entry that is served for a zone, and of its version.  It is true of that entry only: know() gives nothing of it for another one, and know_set() is the one place that writes it */
+typedef struct {
+  uint64_t of;                             /* zone_db_entry_t.id; 0: none */
+  uint32_t copy_ok;                        /* not stored: when the version of the copy was the confirmed one for the last time */
+  bool known;                              /* `held` is the content id of its version */
+  bool ok;                                 /* ... and what the manifest in force of the owner says */
+  bool stored;                             /* the stored copy has the version that is served */
+  bool big;                                /* this version is too large for a store */
+  bool unread;                             /* no memory for the stored copy at the start: it is tried again */
+  uint8_t held[KRS_ID_LEN];
+} know_t;
+
 enum { WAIT_NOT = 0, WAIT_DUE, WAIT_LATER };
 typedef struct zone {
   struct zone *hnext;                      /* of the same slot of Z */
   struct zone *prev, *next;                /* of the same owner */
   struct zone *wnext;                      /* of the same list of zones that wait */
   const char *view;                        /* interned (zone_view_name()): compared as a pointer */
-  uint64_t of;                             /* the entry (zone_db_entry_t.id) that this is about */
-  uint64_t entry;                          /* the same when `held` is its version; 0: that is not known, or it has none */
   uint64_t refused;                        /* the first octets of the id that a rule of this server refused, and the configuration that had this rule */
   uint64_t refused_gen;
   int64_t at;                              /* it waits until then */
@@ -118,12 +128,7 @@ typedef struct zone {
   uint8_t wait, tries;
   bool hashed;                             /* it is in the slots of Z */
   bool dead;                               /* it is not served any more, and only here because it waits or because of its need */
-  bool ok;                                 /* `held` is what the manifest in force of its owner says */
-  bool stored;                             /* the stored copy has the version that is served */
-  bool big;                                /* this version is too large for a store */
-  bool unread;                             /* no memory for the stored copy at the start: it is tried again */
-  uint32_t copy_ok;                        /* not stored: when the version of the copy was the confirmed one for the last time */
-  uint8_t held[KRS_ID_LEN];
+  const know_t k;                          /* (const: the compiler lets nothing but know_set() write it) */
   char name[];                             /* absolute, lower case */
 } zone_t;
 
@@ -160,7 +165,8 @@ typedef struct {
   char up[CTL_KCA_UPSTREAMS][CTL_NAME_LEN];      /* the profiles of its upstreams */
   int nup;
   repl_manifest_t *now;                    /* in force; NULL: there was none since the start */
-  repl_pending_t *pend;                    /* its buckets are being fetched */
+  repl_pending_t *pend;                    /* its buckets are being fetched ... */
+  int64_t pend_since, pend_at;             /* ... since then (0: nothing is; what was given up for lack of room is still waited for); and the last one came then, or the root */
   repl_manifest_t *cand;                   /* whole, and not in force yet */
   int64_t applied, apply_at;
   unsigned apply_tries;
@@ -368,6 +374,16 @@ static void zone_reap(zone_t *z) {
   if (z->wait == WAIT_NOT) free(z);
 }
 
+static know_t know(const zone_t *z, const zone_db_entry_t *e) { return e && z->k.of == e->id ? z->k : (know_t){ .of = e ? e->id : 0 }; }
+static void know_set(zone_t *z, know_t k) {
+  T.unread += (size_t)k.unread - (size_t)z->k.unread;
+  memcpy((void *)(uintptr_t)&z->k, &k, sizeof(k));
+}
+static void know_ok(zone_t *z, know_t k, bool ok) {
+  k.ok = ok;
+  know_set(z, k);
+}
+
 static zone_db_entry_t *zone_entry(const zone_t *z);
 static void zone_link(zone_t *z, unsigned owner) {
   sub_t *const s = &S[owner];
@@ -379,11 +395,10 @@ static void zone_link(zone_t *z, unsigned owner) {
   s->nzones++;
   Z.live++;
   z->dead = false;
-  z->ok = false;
   if (owner == NOBODY) z->over = dns_mono_ms();
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
-  z->of = e ? e->id : 0;
+  know_ok(z, know(z, e), false);
   if (e && owner != NOBODY) replica_entry_feed(e, s->feed);
   else if (e && !atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_relaxed)) replica_entry_feed(e, NULL);
   rcu_aux_read_unlock();
@@ -401,9 +416,7 @@ static void zone_unlink(zone_t *z) {
 
 static void zone_drop(zone_t *z) {
   zone_unlink(z);
-  if (z->unread) T.unread--;
-  z->unread = z->stored = z->big = false;
-  z->entry = 0;
+  know_set(z, (know_t){ 0 });
   zone_reap(z);
 }
 
@@ -418,7 +431,7 @@ static void zone_due(zone_t *z) {
 
 /* It has another content than it has to have, as far as is known: it is looked at when there is room for a need */
 static void zone_want(zone_t *z) {
-  if (!z->dead && !z->ok && !z->need && z->wait == WAIT_NOT && z->owner != NOBODY) zone_due(z);
+  if (!z->dead && !z->k.ok && !z->need && z->wait == WAIT_NOT && z->owner != NOBODY) zone_due(z);
 }
 
 /* The same after a failure: not before some time is over */
@@ -495,7 +508,7 @@ static uint32_t need_open(sub_t *s, uint8_t object, uint16_t bucket, zone_t *z, 
   s->what[i] = (need_t){ .object = object, .bucket = bucket, .z = z };
   memcpy(s->what[i].id, id, CTL_KCA_ID);
   s->nneeds++;
-  out_put(ctl_kca_put_need(out_tail(), T.need, s->num, object, id, z && z->entry ? z->held : NULL, z ? w : NULL, z ? name_wire(z->name, w) : 0));
+  out_put(ctl_kca_put_need(out_tail(), T.need, s->num, object, id, z && z->k.known ? z->k.held : NULL, z ? w : NULL, z ? name_wire(z->name, w) : 0));
   return T.need;
 }
 
@@ -570,9 +583,10 @@ static bool copy_write(zone_t *z) {
   xfr_repl_copy_t c;
   zone_db_entry_t *const e = zone_entry_held(z);
   if (!e) return true;
+  know_t k = know(z, e);
   rcu_aux_read_lock();
   const zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-  const bool data = v && v->image && v->image->n_rrs > 0, still = !z->ok || z->owner == NOBODY;
+  const bool data = v && v->image && v->image->n_rrs > 0, still = !k.ok || z->owner == NOBODY;
   rcu_aux_read_unlock();
   pthread_mutex_lock(&e->writer_lock);
   const bool fed = zone_xr(e)->rx_sh != NULL;      /* (the version that is served came from a feed, now or before the start) */
@@ -580,19 +594,20 @@ static bool copy_write(zone_t *z) {
   const bool there = xfr_store_replica_look(e, &c) && c.image;
   bool ok = true;
   if (!there && !fed) goto out;            /* (held over from a zone { }, whichever feed has it by now: a restart ends that, because its settings are in no copy) */
-  if (!there || c.serial != atomic_load_explicit(&e->serial, memory_order_relaxed)) z->stored = false;      /* (the store has found it damaged, or lost it) */
-  if (data && fed && !z->stored && !z->big) {
+  if (!there || c.serial != atomic_load_explicit(&e->serial, memory_order_relaxed)) k.stored = false;      /* (the store has found it damaged, or lost it) */
+  if (data && fed && !k.stored && !k.big) {
     const int r = xfr_store_replica_put(e, still);
-    z->stored = r == 0;
-    z->big = r == -EFBIG;
+    k.stored = r == 0;
+    k.big = r == -EFBIG;
     if (r == 0) goto out;
   }
   if (!there) goto out;                    /* (no copy: nothing wrong is said of it) */
-  if (!z->stored || c.still != still || !c.mine) {
-    const time_t t = !z->stored ? (time_t)z->copy_ok : atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed);
-    if (z->stored || !c.still || !c.mine) ok = xfr_store_replica_mark(e, c.serial, t ? t : c.last_ok, still || !z->stored) == 0;
+  if (!k.stored || c.still != still || !c.mine) {
+    const time_t t = !k.stored ? (time_t)k.copy_ok : atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed);
+    if (k.stored || !c.still || !c.mine) ok = xfr_store_replica_mark(e, c.serial, t ? t : c.last_ok, still || !k.stored) == 0;
   }
 out:
+  know_set(z, k);
   xfr_entry_release(e);
   return ok;
 }
@@ -616,7 +631,9 @@ static bool goes(void *ud, const char *name, bool local);
 /* The copy of a zone that goes, or has gone.  false: it could not be deleted, and is tried again with the next pass */
 static bool copy_delete(const char *view, const char *name) { return xfr_store_replica_delete(view, name, goes, (void *)(uintptr_t)view) >= 0; }
 static void zone_copy_delete(zone_t *z) {
-  z->stored = false;
+  know_t k = z->k;
+  k.stored = false;
+  know_set(z, k);
   if (copy_delete(z->view, z->name)) return;
   left_t *const n = realloc(P.left, (P.nleft + 1) * sizeof(*n));
   if (n) P.left = n;
@@ -690,15 +707,16 @@ static void zone_id(zone_t *z) {
   rcu_aux_read_unlock();
   pthread_mutex_unlock(&e->writer_lock);
   const bool copy = xfr_store_replica_look(e, &c) && c.image && c.mine, lost = x && atomic_exchange(&x->xfr_axfr_once, false);
-  z->stored = v && copy && c.serial == atomic_load_explicit(&e->serial, memory_order_relaxed);
-  if (z->unread != (!v && copy)) T.unread += z->unread ? (size_t)-1 : 1;
-  z->unread = !v && copy;
+  know_t k = know(z, e);
+  k.stored = v && copy && c.serial == atomic_load_explicit(&e->serial, memory_order_relaxed);
+  k.unread = !v && copy;
   const char *text = NULL, *why;
   size_t len = 0;
   if (v && !lost && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &text, &len) == 1) {
     const krs_image_opts_t o = { .apex = z->name, .settings = text, .settings_len = len };
-    if (krs_image_id(v->image, &o, z->held, NULL, &why) == KRS_OK) z->entry = e->id;
+    k.known = krs_image_id(v->image, &o, k.held, NULL, &why) == KRS_OK;
   }
+  know_set(z, k);
   if (v) atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
   zone_ext_shared_unref(sh);
   xfr_entry_release(e);
@@ -757,12 +775,12 @@ static void unread_look(int64_t now) {
   if (!T.unread || now < T.unread_at) return;
   for (size_t i = 0; i < Z.slots; i++) {
     for (zone_t *z = Z.slot[i]; z; z = z->hnext) {
-      zone_db_entry_t *const e = z->unread ? zone_entry_held(z) : NULL;
+      zone_db_entry_t *const e = z->k.unread ? zone_entry_held(z) : NULL;
       if (!e) continue;
       (void)xfr_store_replica_restore(e);
       xfr_entry_release(e);
       zone_id(z);
-      if (z->entry) zone_want(z);
+      if (z->k.known) zone_want(z);
     }
   }
   T.unread_at = again(&T.unread_tries);
@@ -773,7 +791,7 @@ static void unread_look(int64_t now) {
 /* Is content with this id of use for the zone? */
 static bool zone_takes(const sub_t *s, const zone_t *z, const uint8_t *id) {
   krm_entry_t e;
-  if (z->dead || z->owner == NOBODY || !zone_listed(z, &S[z->owner], &e) || (z->entry && memcmp(z->held, id, KRS_ID_LEN) == 0)) return false;
+  if (z->dead || z->owner == NOBODY || !zone_listed(z, &S[z->owner], &e) || (z->k.known && memcmp(z->k.held, id, KRS_ID_LEN) == 0)) return false;
   return &S[z->owner] == s || (e.state == KRM_PRESENT && memcmp(e.id, id, KRS_ID_LEN) == 0);      /* (from its feed a newer one than the wanted one is taken too) */
 }
 
@@ -832,9 +850,8 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   const bool first = !cur || !cur->image || cur->image->n_rrs == 0, newer = first || serial_is_newer(n.serial, atomic_load_explicit(&e->serial, memory_order_relaxed));
   uint32_t refresh, retry, expire;
   xfr_clamp_timers(&eff, n.refresh, n.retry, n.expire, &refresh, &retry, &expire);
-  if (z->stored) z->copy_ok = (uint32_t)atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed);
-  if (z->unread) T.unread--;
-  z->stored = z->big = z->unread = false;
+  const know_t was = know(z, e);
+  know_t k = { .of = e->id, .known = true, .copy_ok = was.stored ? (uint32_t)atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed) : was.copy_ok };
   if (!newer) {
     note(N_SERIAL, 1, "%s (view '%s'), serial %u after %u", z->name, z->view, n.serial, atomic_load_explicit(&e->serial, memory_order_relaxed));
     ixfr_history_reset(e);
@@ -851,8 +868,8 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   zone_ext_shared_unref(old);
   atomic_store_explicit(&x->obs.last_transfer_time, (uint64_t)time(NULL), memory_order_relaxed);
   notify_request_soon(e);
-  memcpy(z->held, id, KRS_ID_LEN);
-  z->entry = e->id;
+  memcpy(k.held, id, KRS_ID_LEN);
+  know_set(z, k);
   xfr_entry_release(e);
   return NULL;
 }
@@ -888,10 +905,11 @@ static void zone_whole(sub_t *s) {
   const char *const text = krs_build_settings(o->zone, &len), *const why = zone_install(z, img, text, len, id);
   if (why && !why[0]) return object_no_memory(s);
   if (why) return zone_refused(s, id, why);
-  z->ok = zone_listed(z, &S[z->owner], &e) && e.state == KRM_PRESENT && memcmp(e.id, id, KRS_ID_LEN) == 0;
+  know_ok(z, z->k, zone_listed(z, &S[z->owner], &e) && e.state == KRM_PRESENT && memcmp(e.id, id, KRS_ID_LEN) == 0);
   z->tries = 0;
   z->refused = 0;
-  object_done(s, CTL_KCA_TAKEN, z->ok ? AFTER_OK : AFTER_NEWER);      /* (the manifest that names it follows) */
+  if (xfr_store_replicas_on()) (void)copy_write(z);      /* (at once, as a secondary does it after a transfer: a restart in the next minute has the zone.  What fails is tried again by the pass) */
+  object_done(s, CTL_KCA_TAKEN, z->k.ok ? AFTER_OK : AFTER_NEWER);      /* (the manifest that names it follows) */
 }
 
 /* ---- a manifest that has come ---- */
@@ -903,6 +921,8 @@ static void root_whole(sub_t *s) {
   const repl_rc_t rc = repl_pending_new(o->id, o->b, o->len, s->now, s->pend, &p, &why);
   if (rc == REPL_WRONG) return object_wrong(s, "a manifest", why);
   if (rc != REPL_OK) return object_no_memory(s);
+  s->pend_at = dns_mono_ms();
+  if (!s->pend_since) s->pend_since = s->pend_at;
   repl_pending_free(s->pend);
   repl_manifest_free(s->cand);
   s->pend = p;
@@ -912,6 +932,7 @@ static void root_whole(sub_t *s) {
   if (s->now && memcmp(repl_manifest_id(s->now), o->id, CTL_KCA_ID) == 0) {      /* (another upstream has the same one) */
     repl_pending_free(p);
     s->pend = NULL;
+    s->pend_since = 0;
     s->confirm = true;
     s->spoke = dns_mono_ms();
   }
@@ -924,21 +945,46 @@ static bool bucket_missing(const sub_t *s, unsigned bucket, const uint8_t *id) {
   return s->pend && repl_pending_missing(s->pend, bucket, &want) == (int)bucket && memcmp(want, id, CTL_KCA_ID) == 0;
 }
 
+/* The manifest that is being fetched is given up: its root comes again after a STATE.  What is still on its way for it is of no use when it comes */
+static void pend_drop(sub_t *s) {
+  repl_pending_free(s->pend);
+  s->pend = NULL;
+  s->state_at = again(&s->state_tries);
+}
+
+/* Beside the manifests that are in force there is room for one list as long as a list can be, which several feeds share when theirs are shorter.  When it is used up, the one that began first goes on and the others
+ * wait; one for which nothing has come for a while does not count */
+static repl_rc_t bucket_take(sub_t *s, unsigned bucket, const char **why) {
+  const int64_t now = dns_mono_ms();
+  uint64_t all = REPL_SUB_ZONES_MAX;
+  for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].now) all += repl_manifest_count(S[T.order[i]].now);
+  repl_rc_t rc = repl_pending_bucket(s->pend, bucket, s->o.b, s->o.len, REPL_SUB_ZONES_MAX, all, why);
+  if (rc != REPL_NO_ROOM) return rc;
+  for (unsigned i = 0; i < T.n; i++) {
+    const sub_t *const o = &S[T.order[i]];
+    if (o != s && o->pend && o->pend_since < s->pend_since && now - o->pend_at < REPL_SUB_AGAIN_MAX_MS) return rc;
+  }
+  for (unsigned i = 0; i < T.n; i++) if (&S[T.order[i]] != s && S[T.order[i]].pend) pend_drop(&S[T.order[i]]);
+  return repl_pending_bucket(s->pend, bucket, s->o.b, s->o.len, REPL_SUB_ZONES_MAX, all, why);
+}
+
 static void bucket_whole(sub_t *s) {
   const object_t *const o = &s->o;
   const unsigned bucket = s->what[o->need].bucket;
   const char *why = "";
   if (!bucket_missing(s, bucket, o->id)) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (a newer root has come between its parts) */
-  const repl_rc_t rc = repl_pending_bucket(s->pend, bucket, o->b, o->len, REPL_SUB_ZONES_MAX, &why);
+  const repl_rc_t rc = bucket_take(s, bucket, &why);
   if (rc == REPL_WRONG) return object_wrong(s, "a part of the manifest", why);
   if (rc == REPL_NO_MEMORY) return object_no_memory(s);
-  if (rc == REPL_MANY) {                   /* (as in sub_apply(); what is still on its way for it is of no use when it comes) */
-    note(N_MANY, 1, "'%s'", s->feed);
-    repl_pending_free(s->pend);
-    s->pend = NULL;
-    s->state_at = again(&s->state_tries);
+  if (rc == REPL_MANY || rc == REPL_NO_ROOM) {
+    if (rc == REPL_MANY) {
+      note(N_MANY, 1, "'%s'", s->feed);
+      s->pend_since = 0;
+    }
+    pend_drop(s);
     return object_done(s, CTL_KCA_TAKEN, AFTER_OK);
   }
+  s->pend_at = dns_mono_ms();
   s->bucket_tries = 0;
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
@@ -1315,7 +1361,6 @@ static void look_done(look_t *k) {
     const unsigned to = z->to;
     if (k->held[i] != REPLICA_NAME_FREE) continue;
     z->to = NOBODY;
-    z->entry = 0;
     zone_link(z, to);
     k->add.p[i] = NULL;
   }
@@ -1326,7 +1371,10 @@ static void sub_match(sub_t *s) {
   krm_entry_t e;
   for (zone_t *z = s->zones; z; z = z->next) {
     const bool there = zone_listed(z, s, &e) && e.state == KRM_PRESENT;
-    z->ok = there && z->entry && memcmp(z->held, e.id, KRS_ID_LEN) == 0;
+    rcu_aux_read_lock();
+    const know_t k = know(z, zone_entry(z));
+    rcu_aux_read_unlock();
+    know_ok(z, k, there && k.known && memcmp(k.held, e.id, KRS_ID_LEN) == 0);
     if (there) zone_want(z);
   }
 }
@@ -1370,7 +1418,7 @@ static void sub_apply(sub_t *s, int64_t now) {
   const uint8_t *id;
   if (s->pend && !s->cand && repl_pending_missing(s->pend, 0, &id) < 0) {
     s->cand = repl_pending_done(s->pend);
-    if (s->cand) s->pend = NULL;
+    if (s->cand) s->pend = NULL, s->pend_since = 0;
   }
   if (!s->cand || now < s->apply_at || (s->applied && now - s->applied < REPL_SUB_TICK_MS)) return;
   repl_manifest_t *const old = s->now;
@@ -1404,11 +1452,11 @@ static void sub_confirm(sub_t *s) {
   s->confirm = false;
   s->said = now;
   for (zone_t *z = s->zones; z; z = z->next) {
-    if (!z->ok && s->fresh) zone_want(z);
-    if (!z->ok) continue;
+    if (!z->k.ok && s->fresh) zone_want(z);
+    if (!z->k.ok) continue;
     rcu_aux_read_lock();
     zone_db_entry_t *const e = zone_entry(z);
-    if (e && e->id == z->entry) {
+    if (know(z, e).ok) {
       atomic_store_explicit(&e->last_successful_transfer, now, memory_order_release);
       atomic_store_explicit(&e->expire_at, 0, memory_order_release);
     }
@@ -1435,7 +1483,7 @@ static void sub_ask(sub_t *s, int64_t now) {
       zone_reap(z);
     } else if (&S[z->owner] != s) {
       zone_want(z);
-    } else if (!z->ok && !z->need && zone_listed(z, s, &e) && e.state == KRM_PRESENT && !(z->refused == ctl_get64(e.id) && z->refused_gen == T.gen)) {
+    } else if (!z->k.ok && !z->need && zone_listed(z, s, &e) && e.state == KRM_PRESENT && !(z->refused == ctl_get64(e.id) && z->refused_gen == T.gen)) {
       z->need = need_open(s, CTL_KCA_ZONE, 0, z, e.id);
     }
   }
@@ -1560,9 +1608,9 @@ static void zones_sync(void) {
       next = z->next;
       rcu_aux_read_lock();
       const zone_db_entry_t *const e = zone_entry(z);
-      const uint64_t id = e ? e->id : 0;
+      const bool same = e && e->id == z->k.of;
       rcu_aux_read_unlock();
-      if (id && id == z->of) continue;
+      if (same) continue;
       zone_copy_delete(z);
       zone_drop(z);
       gone = true;
@@ -1592,20 +1640,24 @@ static void views_look(int64_t now) {
   else T.look_at = rc == LOOK_LATER ? now + REPL_SUB_TICK_MS : again(&T.look_tries);
 }
 
-static void work(int64_t *tick) {
-  const int64_t now = dns_mono_ms();
-  bool renew = false;
+/* The generation of a configuration that is in force with its zones and that the feeds are not from; 0: there is none.  gen: that one, when it is still so, has its feeds afterwards */
+static uint64_t config_new(uint64_t gen) {
   rcu_aux_read_lock();
   const server_config_t *const cfg = acquire_config_snapshot();
   const zone_db_snapshot_t *const snap = acquire_zone_snapshot();
-  if (cfg && snap && !atomic_load_explicit(&g_reloading, memory_order_acquire) && snap->built_gen == cfg->generation && T.gen != cfg->generation) {
-    subs_renew(cfg);
-    renew = true;
-  }
+  const bool is = cfg && snap && !atomic_load_explicit(&g_reloading, memory_order_acquire) && snap->built_gen == cfg->generation && T.gen != cfg->generation && (!gen || gen == cfg->generation);
+  const uint64_t r = is ? cfg->generation : 0;
+  if (is && gen) subs_renew(cfg);
   rcu_aux_read_unlock();
-  if (renew) {
+  return r;
+}
+
+static void work(int64_t *tick) {
+  const int64_t now = dns_mono_ms();
+  const uint64_t gen = config_new(0);
+  if (gen) zones_sync();                   /* (first: subs_renew() gives zones another owner, and they have to be those that are served) */
+  if (gen && config_new(gen)) {
     if (!T.first_gen) T.first_gen = T.gen;
-    zones_sync();
     T.adopt = T.look = true;
     T.look_at = 0;
   }

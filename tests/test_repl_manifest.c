@@ -62,7 +62,7 @@ static unsigned fetch(repl_pending_t *p, const set_t *s) {
         CHECK(memcmp(id, s->id[k], 48) == 0);
         uint8_t *const exact = malloc(s->len[k]);      /* (gone afterwards: the manifest has a copy) */
         memcpy(exact, s->b[k], s->len[k]);
-        CHECK(repl_pending_bucket(p, (unsigned)k, exact, s->len[k], 1000000, &why) == REPL_OK);
+        CHECK(repl_pending_bucket(p, (unsigned)k, exact, s->len[k], 1000000, 2000000, &why) == REPL_OK);
         free(exact);
     }
     return n;
@@ -119,8 +119,8 @@ static void manifests(void) {
     for (int k = -1; (k = repl_pending_missing(p, (unsigned)(k + 1), &id)) >= 0;) {
         CHECK(!repl_pending_done(p));
         if (put++ == 600) break;
-        CHECK(repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], 1000000, &why) == REPL_OK);
-        CHECK(repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], 1000000, &why) == REPL_WRONG);      /* (twice) */
+        CHECK(repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], 1000000, 2000000, &why) == REPL_OK);
+        CHECK(repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], 1000000, 2000000, &why) == REPL_WRONG);      /* (twice) */
     }
     CHECK(repl_pending_new(b.rid, b.root, b.rlen, NULL, p, &q, &why) == REPL_OK);
     repl_pending_free(p);
@@ -138,10 +138,10 @@ static void manifests(void) {
     CHECK(repl_pending_new(a.rid, a.root, a.rlen, NULL, NULL, &p, &why) == REPL_OK);
     const int k0 = repl_pending_missing(p, 0, &id), k1 = repl_pending_missing(p, (unsigned)k0 + 1, &id);
     a.b[k0][a.len[k0] - 1] ^= 1;
-    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, &why) == REPL_WRONG);
+    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, 2000000, &why) == REPL_WRONG);
     a.b[k0][a.len[k0] - 1] ^= 1;
-    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k1], a.len[k1], 1000000, &why) == REPL_WRONG && repl_pending_bucket(p, KRM_BUCKETS, a.b[k1], a.len[k1], 1000000, &why) == REPL_WRONG);
-    CHECK(repl_pending_missing(p, 0, &id) == k0 && repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, &why) == REPL_OK);
+    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k1], a.len[k1], 1000000, 2000000, &why) == REPL_WRONG && repl_pending_bucket(p, KRM_BUCKETS, a.b[k1], a.len[k1], 1000000, 2000000, &why) == REPL_WRONG);
+    CHECK(repl_pending_missing(p, 0, &id) == k0 && repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, 2000000, &why) == REPL_OK);
     repl_pending_free(p);
     /* a root that names the bucket of another number under this one: its hash is right, and it is refused all the same */
     static krm_root_t r;
@@ -150,7 +150,7 @@ static void manifests(void) {
     uint8_t rb[KRM_ROOT_MAX];
     const size_t rl = krm_root_encode(&r, rb);
     CHECK(krm_manifest_id(rb, rl, x) && repl_pending_new(x, rb, rl, mb, NULL, &p, &why) == REPL_OK);
-    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k1], a.len[k1], 1000000, &why) == REPL_WRONG && !repl_pending_done(p));
+    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k1], a.len[k1], 1000000, 2000000, &why) == REPL_WRONG && !repl_pending_done(p));
     repl_pending_free(p);
 
     /* no memory, at every allocation, and a hash function that fails: nothing is lost */
@@ -166,16 +166,17 @@ static void manifests(void) {
     }
     CHECK(repl_pending_new(a.rid, a.root, a.rlen, NULL, NULL, &p, &why) == REPL_OK);
     repl_test_fail_alloc = 1;
-    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, &why) == REPL_NO_MEMORY && repl_test_fail_alloc == 0 && repl_pending_missing(p, 0, &id) == k0);
+    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, 2000000, &why) == REPL_NO_MEMORY && repl_test_fail_alloc == 0 && repl_pending_missing(p, 0, &id) == k0);
     krm_test_fail_hash = true;
-    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, &why) == REPL_NO_MEMORY && repl_pending_new(a.rid, a.root, a.rlen, NULL, NULL, &q, &why) == REPL_NO_MEMORY && !q);
+    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, 2000000, &why) == REPL_NO_MEMORY && repl_pending_new(a.rid, a.root, a.rlen, NULL, NULL, &q, &why) == REPL_NO_MEMORY && !q);
     krm_test_fail_hash = false;
-    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, &why) == REPL_OK);
+    CHECK(repl_pending_bucket(p, (unsigned)k0, a.b[k0], a.len[k0], 1000000, 2000000, &why) == REPL_OK);
     repl_pending_free(p);
     repl_pending_free(NULL);
     /* too many zones, by this manifest or by all together: no memory is taken for the bucket that goes over it, and everything that goes gives its room back */
     for (int round = 0; round < 3; round++) {
-        const uint64_t most = round == 0 ? a.n - 1 : a.n;
+        const uint64_t most = round == 0 ? a.n - 1 : a.n, all = 2 * a.n;
+        const repl_rc_t full = round == 2 ? REPL_NO_ROOM : REPL_MANY;
         repl_manifest_t *const mc = round == 2 ? take(&a, NULL, &fa) : NULL;      /* (mb is there too: with these two there is room for less than a third one) */
         CHECK(repl_pending_new(a.rid, a.root, a.rlen, NULL, NULL, &p, &why) == REPL_OK);
         int k = -1;
@@ -184,13 +185,13 @@ static void manifests(void) {
             krm_bucket_t open;
             CHECK(krm_bucket_open(&open, (unsigned)k, a.b[k], a.len[k], &why));
             repl_test_fail_alloc = 1;
-            rc = repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], most, &why);
-            CHECK((rc == REPL_MANY) == (repl_test_fail_alloc == 1) && (rc == REPL_MANY) == (had + open.left > (round == 2 ? a.n - b.n : most)));
+            rc = repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], most, all, &why);
+            CHECK((rc == full) == (repl_test_fail_alloc == 1) && (rc == full) == (had + open.left > (round == 2 ? a.n - b.n : most)));
             repl_test_fail_alloc = 0;
-            if (rc == REPL_NO_MEMORY) rc = repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], most, &why);
+            if (rc == REPL_NO_MEMORY) rc = repl_pending_bucket(p, (unsigned)k, a.b[k], a.len[k], most, all, &why);
             had += open.left;
         }
-        CHECK((rc == REPL_MANY) == (round != 1));
+        CHECK((rc == full) == (round != 1));
         repl_pending_free(p);
         repl_manifest_free(mc);
     }

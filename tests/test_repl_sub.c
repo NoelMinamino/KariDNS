@@ -812,7 +812,116 @@ static void no_room(void) {
     go(50);
     root(t);
     UNTIL(in_force(t) && replicas("out") == 0);
+    /* two feeds that have the same zones, and more together than the server takes: that is allowed, and lists that change do not stay away.  Both change at once: there is no room for both lists under way, so one waits for
+     * the other */
+    const unsigned lists = D.lists;
+    conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\n");
+    UNTIL(D.lists > lists);
+    s = sub_named("one");
+    t = sub_named("two");
+    s->from = &U[0];
+    t->from = &U[1];
+    atomic_store(&t_most, 100);
+    for (int u = 0; u < 2; u++) for (int i = 0; i < U[u].n; i++) U[u].z[i].in = false;
+    for (uint32_t v = 1; v <= 4; v++) {
+        for (int i = 0; i < 90; i++) {
+            snprintf(n, sizeof(n), "%d.over.test.", i);
+            has(&U[0], n, v, 1, NULL);
+            if (i < 60) has(&U[1], n, v, 1, NULL);
+        }
+        manifest(&U[0]);
+        manifest(&U[1]);
+        root(s);
+        if (v == 3) {                            /* the one that began first stops in the middle of its list: the other one does not wait for it for ever */
+            for (int i = 0; i < 60; i++) (void)frame(5), (void)serve_one(s);
+            while (s->token) CHECK(frame(20000) == 1);
+            s->from = NULL;
+        }
+        root(t);
+        const int64_t until = dns_mono_ms() + 20000;
+        unsigned ss = s->states, ts = t->states;
+        while (!((v == 3 || in_force(s)) && in_force(t)) && dns_mono_ms() < until) {
+            go(20);
+            if (ss != s->states && s->from && !in_force(s) && !s->token) ss = s->states, root(s);
+            if (ts != t->states && !in_force(t) && !t->token) ts = t->states, root(t);
+        }
+        CHECK(in_force(t) && (v == 3 || (in_force(s) && replicas(VIEW) == 90)));
+        if (v == 3) s->from = &U[0];
+        else UNTIL(served("0.over.test.", v) && served("89.over.test.", v));
+    }
     atomic_store(&t_most, 1000000);
+    unlink(t_file);
+}
+
+/* Reloads one after the other, some of them so fast that the thread sees only what several have made of it, in which feeds, a zone { } of a name of theirs and a zone of the database come and go.  In the end the
+ * configuration has both feeds and nothing else: then every zone is that of its feed */
+static void db_zone_at(const char *name, uint32_t serial, bool alone);
+static void db_gone(const char *name);
+static void random_reloads(void) {
+    static const char *const Z[] = { "a.test", "both.test", "d.test" };
+    zone_file();
+    for (int u = 0; u < 2; u++) for (int i = 0; i < U[u].n; i++) U[u].z[i].in = false;
+    hello();
+    has(&U[0], "a.test.", 5, 2, NULL);
+    has(&U[0], "c.test.", 6, 2, NULL);
+    has(&U[0], "both.test.", 7, 2, NULL);
+    has(&U[1], "d.test.", 8, 2, NULL);
+    has(&U[1], "both.test.", 9, 2, NULL);
+    manifest(&U[0]);
+    manifest(&U[1]);
+    const uint64_t was = t_seed;
+    for (int r = 0; r < 120; r++) {
+        if (r == 60) {
+            t_seed = (uint64_t)time(NULL) * 1000003u + (uint64_t)getpid();
+            printf("    seed %llu\n", (unsigned long long)t_seed);
+            fflush(stdout);
+        }
+        char hist[600] = "";
+        const unsigned k = 1 + (unsigned)(t_rand() % 4);
+        bool db = false;
+        for (unsigned i = 0; i <= k; i++) {
+            char c[2000];
+            const bool last = i == k;
+            const unsigned f = last ? 3 : (unsigned)(t_rand() % 4), z = last ? 9 : (unsigned)(t_rand() % 5);
+            const bool turned = t_rand() % 2;
+            size_t l = (size_t)snprintf(c, sizeof(c), RC);
+            if (turned && (f & 2)) l += (size_t)snprintf(c + l, sizeof(c) - l, "replicate \"two\" { " UP " };\n");
+            if (f & 1) l += (size_t)snprintf(c + l, sizeof(c) - l, "replicate \"one\" { " UP " };\n");
+            if (!turned && (f & 2)) l += (size_t)snprintf(c + l, sizeof(c) - l, "replicate \"two\" { " UP " };\n");
+            if (z < 3) (void)snprintf(c + l, sizeof(c) - l, "zone \"%s\" { type master; file \"%s\"; };\n", Z[z], t_file);
+            snprintf(hist + strlen(hist), sizeof(hist) - strlen(hist), " [feeds %u, zone %s]", f, z < 3 ? Z[z] : "-");
+            if (t_rand() % 3 == 0 || last) conf("%s", c);
+            else reload("%s", c);
+            if (!last && t_rand() % 4 == 0) {
+                if (db) db_gone("a.test.");
+                else db_zone_at("a.test.", 70, false);
+                db = !db;
+                snprintf(hist + strlen(hist), sizeof(hist) - strlen(hist), " db %d", db);
+            }
+            if (t_rand() % 4 == 0) usleep((useconds_t)(t_rand() % 50000));
+        }
+        if (db) db_gone("a.test.");
+        #define RIGHT (served("a.test.", 5) && served("c.test.", 6) && served("d.test.", 8) && (served("both.test.", 7) || served("both.test.", 9)))
+        int64_t said = 0;
+        for (const int64_t end = dns_mono_ms() + 20000; !RIGHT && dns_mono_ms() < end;) {
+            (void)frame(1);
+            for (unsigned i = 0; i < D.nsub; i++) {
+                csub_t *const s = &D.s[i];
+                if (!s->from) s->from = strcmp(s->feed, "one") == 0 ? &U[0] : &U[1];
+                (void)serve_one(s);
+                if (in_force(s) || !s->states || s->token || dns_mono_ms() - said < 100) continue;
+                root(s);
+                said = dns_mono_ms();
+            }
+        }
+        if (!RIGHT) printf("  round %d:%s\n", r, hist), state_print();
+        CHECK(RIGHT);
+        /* what the thread takes for the content of a zone is that */
+        for (unsigned i = 0; i < D.nsub; i++) if (in_force(&D.s[i]) && !D.s[i].token) fresh(&D.s[i]);
+        go(30);
+        CHECK(RIGHT);
+    }
+    t_seed = was;
     unlink(t_file);
 }
 
@@ -1083,7 +1192,7 @@ static void memory(void) {
 }
 
 /* Zones of the database and members of catalogs beside a feed.  The database has its name as soon as it can answer, and the other one is there until then; a feed and a catalog leave it to who came first */
-static void db_zone(const char *name, uint32_t serial) {
+static void db_zone_at(const char *name, uint32_t serial, bool alone) {      /* alone: no zone { } hides it */
     zone_db_entry_t *const e = create_new_zone_entry(name, VIEW);
     zone_config_t *const dc = db_zone_config_new(name, NULL);
     zone_image_t *const img = image_of(name, serial, 1);
@@ -1096,8 +1205,9 @@ static void db_zone(const char *name, uint32_t serial) {
     zone_install_version(e, v, NULL, true);
     const uint8_t dg[32] = { (uint8_t)serial, 1 };
     bool sh = true;
-    CHECK(dbreg_commit(VIEW, name, e, true, 77, serial, dg, &sh) == 0 && !sh);
+    CHECK(dbreg_commit(VIEW, name, e, true, 77, serial, dg, &sh) == 0 && !(alone && sh));
 }
+static void db_zone(const char *name, uint32_t serial) { db_zone_at(name, serial, true); }
 static void db_gone(const char *name) {
     CHECK(dbreg_delete(VIEW, name, 77) == 1);
     usleep(30000);                               /* (the thread looks before the delta, too) */
@@ -1307,6 +1417,18 @@ static void held_over(void) {
         UNTIL(served("h1.test.", 80));
         CHECK(asks("h1.test.", "198.51.100.5") && zone_feed_is("h1.test.", "db"));
     }
+    /* ... and the feed goes in the same moment: what was known of its zone is not taken for the content of the other entry when the feed is back */
+    reload(RC "replicate \"db\" { " UP " };\nreplicate \"other\" { " UP " };\n" Z4, 1, path);
+    reload(RC "replicate \"other\" { " UP " };\n");
+    look_on();
+    UNTIL(D.nsub == 1 && sub_named("other"));
+    go(60);
+    CHECK(served("h1.test.", 77) && !asks("h1.test.", "198.51.100.5"));
+    conf(HCONF);
+    UNTIL(D.nsub == 1 && (s = sub_named("db")));
+    s->from = &U[0];
+    root(s);
+    UNTIL(served("h1.test.", 80));
     has_not(&U[0], "h1.test.");
     manifest(&U[0]);
     root(s);
@@ -1523,6 +1645,12 @@ static void life_not_held(void) {
     go(100);
     CHECK(stored("w2.test.", 1, false) && served("w2.test.", 1));
     atomic_store(&t_wait, false);
+    has(&U[0], "w3.test.", 1, 1, NULL);          /* a zone that comes has its copy at once too */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("w3.test.", 1));
+    go(500);
+    CHECK(stored("w3.test.", 1, false));
     /* the clock of the wall was wrong for a while, and is set back: the record of the feed follows it, else the zones would never expire after a restart */
     atomic_store(&t_pass, 100);
     const time_t right = time(NULL);
@@ -1711,6 +1839,7 @@ int main(void) {
     RUN(databases);
     RUN(held_over);
     RUN(no_room);
+    RUN(random_reloads);
     atomic_store(&g_test_threads_stop, true);
     usleep(300000);
     gc_snapshot_wait_idle();
