@@ -2917,13 +2917,15 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   }
 
   /* S5 B-1: 応答を作る側が読むイメージ。公開の直前に 1 回だけ作る (クエリの経路では作らない) */
-  z_standby->image = zone_image_freeze(z_standby, entry->domain);
+  char refused[400];
+  z_standby->image = zone_image_freeze_why(z_standby, entry->domain, refused, sizeof(refused));
   if (!z_standby->image) {
       /* a zone that is not published keeps its serial and timers (the values above were taken from the new file) */
       entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after reload for '%s'", entry->domain);
+      if (refused[0]) syslog(LOG_ERR, "[Zone] (zone.load.parse) zone '%s' not loaded from '%s': %s", entry->domain, file, refused);
+      else syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after reload for '%s'", entry->domain);
       return RELOAD_ERR_PARSE;
   }
 
