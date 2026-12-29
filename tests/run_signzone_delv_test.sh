@@ -25,7 +25,7 @@ command -v delv >/dev/null 2>&1 || { [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] &
 case $SZ in /*) ;; *) SZ=$(pwd)/$SZ ;; esac
 
 PORT=$(kari_port 0 15561)
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-signzone-delv.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-signzone-delv.XXXXXX") || exit 1
 chmod 755 "$W"
 USER_OPT=""
 [ "$(id -u)" = "0" ] && USER_OPT='user "nobody"; group "nobody";'

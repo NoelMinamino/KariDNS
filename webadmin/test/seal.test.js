@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Sealer, keyId, loadSealer, rotateSealKey, MAX_PLAIN, MAX_SEALED } from '../lib/seal.js';
+import { Sealer, keyId, loadSealer, rotateSealKey, PURPOSES, MAX_PLAIN, MAX_SEALED } from '../lib/seal.js';
 import { rmDir } from './helpers.js';
 
 const key = (n) => Buffer.alloc(32, n);
@@ -75,11 +75,14 @@ test('limits and mistakes of the caller', () => {
   assert.throws(() => new Sealer('x'.repeat(32)), /32 bytes/);
 });
 
-test('the key before a rotation opens lists of servers and no operator file', () => {
+test('the key before a rotation opens lists of servers and nothing else', () => {
   const before = new Sealer(key(1));
   const after = new Sealer(key(2), key(1));
   assert.deepEqual(after.open('servers', before.seal('servers', DOC)), { doc: DOC, current: false });
-  assert.equal(after.open('operator', before.seal('operator', { v: 1 })), null);
+  for (const purpose of Object.keys(PURPOSES).filter((p) => p !== 'servers')) {
+    assert.equal(after.open(purpose, before.seal(purpose, { v: 1 })), null, purpose);
+    assert.deepEqual(after.open(purpose, after.seal(purpose, { v: 1 })), { doc: { v: 1 }, current: true }, purpose);
+  }
   assert.equal(after.seal('servers', DOC).split('.')[1], keyId(key(2)));
 });
 

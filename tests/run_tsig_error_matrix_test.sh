@@ -17,7 +17,7 @@ ROOT="$DIR/.."
 BIN="$ROOT/karidns-asan"
 DAG="$ROOT/dag"
 
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-tsig.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-tsig.XXXXXX") || exit 1
 chmod 755 "$W" # readable after the privilege drop when run as root
 USER_OPT=""
 if [ "$(id -u)" = "0" ]; then

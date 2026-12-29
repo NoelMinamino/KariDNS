@@ -22,7 +22,7 @@ RECORDS=${RECORDS:-100000}; ZONES=${ZONES:-100000}; GRANTS=${GRANTS:-10000}; RUN
 [ -f db/karidns_ext.pgsql.sql ] || { echo "run from the top of the source tree" >&2; exit 2; }
 PGOPTIONS="-c client_min_messages=warning"; export PGOPTIONS
 DB=karidns_rlsbench_$$; API=kb_api_$$; WR=kb_wr_$$
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/rlsbench.XXXXXX")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/rlsbench.XXXXXX") || exit 1
 P="psql -X -q -At -v ON_ERROR_STOP=1 -d $DB"
 PM="psql -X -q -At -v ON_ERROR_STOP=1 -d postgres"
 cleanup() {

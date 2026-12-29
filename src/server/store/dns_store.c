@@ -9614,6 +9614,32 @@ bad:
   free(copy);
   return -EBADMSG;
 }
+int store_image_stamp(const store_t *cs, uint32_t zid, uint64_t *gen) {
+  store_t *s = (store_t *)cs;
+  if ((uint64_t)zid >= st_cell_cap(s) || zt_state_fast(s, zid) == STORE_STATE_FREE) return -ENOENT;
+  r64_t rt, rc;
+  int r = zrec_read(s, zid, &rt, &rc);
+  if (r < 0) return r;
+  zt_t t;
+  zt_unpack(&rt, &t);
+  if (t.state != STORE_STATE_STORED) return -ENOENT;
+  const uint32_t sn = (uint32_t)(t.loc >> ST_LOC_SHIFT);
+  const uint64_t off = (t.loc & ST_LOC_MASK) * 64;
+  rhdr_t h;
+  if (sn == 0 || sn > ST_MAXSEG || off < ST_SEGHDR || off + sizeof(h) > ST_SEG_MAX) return -EBADMSG;
+  seg_t *g = seg_get(s, sn);
+  if (!g) return -EBADMSG;
+  if (s->mode == STORE_MODE_MAP) {
+    if (off + sizeof(h) > g->maplen) return -EBADMSG;
+    memcpy(&h, g->map + off, sizeof(h));
+  } else {
+    r = st_pread_all(g->fd, &h, sizeof(h), (off_t)off);
+    if (r < 0) return r;
+  }
+  if (h.magic != ST_MAGIC_REC || h.zid != zid || h.view != t.view || h.klen != t.klen || h.img_len != t.img_len || h.kind != 0) return -EBADMSG;
+  *gen = h.stamp_gen;
+  return 0;
+}
 void store_img_release(const store_t *s, store_img_t *img) {
   if (!img || !img->data) return;
   if (img->priv_) free(img->priv_);

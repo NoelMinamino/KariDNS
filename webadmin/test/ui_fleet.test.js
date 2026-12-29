@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { parseConfig } from '../lib/config.js';
-import { Router, listen, closeServer } from '../lib/http.js';
+import { Router, closeServer } from '../lib/http.js';
 import { STATELESS_ROUTES, createOperator, statelessApp } from '../lib/stateless.js';
 import { Sealer } from '../lib/seal.js';
 import { ApiError } from '../lib/errors.js';
@@ -13,8 +13,7 @@ import { createFleetPage } from '../ui/js/fleetpage.js';
 import { createFleet, createStore, readEvents } from '../ui/js/fleet.js';
 import { createApi } from '../ui/js/api.js';
 import { FakeDocument, FakeEvent, FakeWindow, byText, findAll, makeClock, problem, reply } from './fakedom.js';
-import { fetchBadPort } from './fakeidp.js';
-import { ORIGIN, memLog } from './helpers.js';
+import { ORIGIN, listenFresh, memLog } from './helpers.js';
 
 const PORT = { ns1: 8001, ns2: 8002, odd: 8003 };
 // every server has a key of its own; n: which one it is
@@ -71,8 +70,7 @@ async function service(answer, sealer = new Sealer(Buffer.alloc(32, 3)), enroll 
   const calls = [];
   const app = statelessApp({ config, log: memLog(), sealer, adapter: { call: async (s, command, args) => { calls.push([s.id, command, args]); return answer(s, command); }, enroll, fingerprint: async () => OWN } });
   Object.assign(app.fleet, { secondMs: 1, shareMs: 0 });
-  let srv = await listen(app, new Router(STATELESS_ROUTES));
-  while (fetchBadPort(srv.address().port)) { await closeServer(srv, 0); srv = await listen(app, new Router(STATELESS_ROUTES)); }
+  const srv = await listenFresh(app, new Router(STATELESS_ROUTES));
   srv.unref();
   const operator = await createOperator(sealer, 'alice', config.settings);
   return { app, calls, operator, base: `http://127.0.0.1:${srv.address().port}`, close: async () => { app.fleet.close(); await closeServer(srv, 100); await app.drain(); } };
@@ -85,7 +83,7 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
   document.getElementById('app').setAttribute('id', 'fleet');
   const clock = makeClock();
   const fetchLike = async (url, init) => {
-    const mine = hook(url, init);
+    const mine = await hook(url, init);
     if (mine) return mine;
     const res = await fetch(svc.base + url, { ...init, headers: { ...init.headers, Origin: ORIGIN, ...(jar.cookie ? { Cookie: jar.cookie } : {}) } });
     const set = res.headers.get('set-cookie');
@@ -512,7 +510,9 @@ test('a server is enrolled: what root has to do, the fingerprint of this host, a
   }
 });
 
-test('a server gets a new key while two tabs are open and a code is typed: both lists are right in the end, nothing typed is lost, and nothing spins', async () => {
+// slow: how long the service takes for the changes, in ms.  A stream has a round every 15 ms here, and each brings the news again until they are saved: that must not become a
+// question of its own every time
+for (const slow of [0, 300]) test(`a server gets a new key while two tabs are open and a code is typed: both lists are right in the end, nothing typed is lost, and nothing spins${slow ? ', also when the service is slow' : ''}`, async () => {
   let turn = 0;                                                        // the key the server uses
   const confirmed = new Set();
   // as karidns-ctrl does it: the first run hands out the next key, the one that brings it back confirms it
@@ -525,7 +525,10 @@ test('a server gets a new key while two tabs are open and a code is typed: both 
   const svc = await service(answer2);
   try {
     const [idb, jar, asked] = [fakeIdb(), {}, []];
-    const hook = (url) => { asked.push(url.split('/v1')[1]); };
+    const hook = async (url) => {
+      asked.push(url.split('/v1')[1]);
+      if (slow && url.endsWith('/fleet/changes')) await new Promise((r) => { setTimeout(r, slow); });
+    };
     const one = await browser(svc, { idb, jar, hook });
     await one.signIn();
     await one.has(/no list/);
@@ -548,6 +551,8 @@ test('a server gets a new key while two tabs are open and a code is typed: both 
     const rounds = svc.calls.length;
     await until(() => svc.calls.length > rounds + 40, 'many more rounds');
     const n = (p) => asked.filter((x) => x === p).length;
+    // the list has news twice (the next key, then the key that was confirmed).  For each a tab asks once, and again only when the other one saved in between (TRIES, 3 at most);
+    // then it opens a new stream.  Neither depends on the time that anything takes
     assert.ok(n('/fleet/stream') <= 8 && n('/fleet/changes') <= 12, `${n('/fleet/stream')} streams, ${n('/fleet/changes')} changes`);
     // a browser that cannot save: told, and tried again with the rounds only; the state goes on
     idb.full = true;

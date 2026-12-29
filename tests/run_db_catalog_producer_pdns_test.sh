@@ -110,11 +110,14 @@ i=0; while kari_poll i 150 && [ -z "$(./dag @127.0.0.1 -p $PK cat.test AXFR +noa
 norm() {   # norm FILE: owner type rdata in lower case, the SOA and the TTL left out, sorted
     ./dag @127.0.0.1 -p "$2" cat.test AXFR +nohexdump +noall +answer 2>/dev/null | awk '$3 != "IN" || $4 == "SOA" { next } { o = tolower($1); t = $4; r = ""; for (k = 5; k <= NF; k++) r = r (k > 5 ? " " : "") $k; print o, t, (t == "TXT" ? r : tolower(r)) }' | sort > "$1"
 }
+# (PowerDNS was seen to answer the SOA over UDP and to give no AXFR a moment later, under load, 2026-12-28: wait for the transfer as well, and say what dag said when it never comes)
+i=0; while kari_poll i 150 && [ -z "$(./dag @127.0.0.1 -p $PP cat.test AXFR +noall +answer +nohexdump 2>/dev/null)" ]; do sleep 0.2; i=$((i + 1)); done
+[ "$i" -gt 0 ] && echo "  (PowerDNS gave its first AXFR after $i more looks)"
 norm "$T/karidns.axfr" $PK
 norm "$T/pdns.axfr" $PP
 NK=$(wc -l < "$T/karidns.axfr" | tr -d ' '); NP=$(wc -l < "$T/pdns.axfr" | tr -d ' ')
 echo "== the AXFR of cat.test: $NK records from KariDNS, $NP from PowerDNS"
-[ "$NP" -gt 10 ] && pass "PowerDNS made the catalog ($NP records)" || { fail "PowerDNS gave $NP records"; sed 's/^/         /' "$T/pdns.log" | tail -10; }
+[ "$NP" -gt 10 ] && pass "PowerDNS made the catalog ($NP records)" || { fail "PowerDNS gave $NP records"; ./dag @127.0.0.1 -p $PP cat.test AXFR +nohexdump 2>&1 | tail -5 | sed 's/^/         /'; sed 's/^/         /' "$T/pdns.log" | tail -10; }
 if cmp -s "$T/karidns.axfr" "$T/pdns.axfr"; then pass "the record sets are the same (names, types, data: $NK records)"; else fail "the record sets differ"; diff "$T/karidns.axfr" "$T/pdns.axfr" | head -20 | sed 's/^/         /'; fi
 grep -q "pdns-member-catalog" "$T/karidns.axfr" && pass "the PRODUCER member has the group pdns-member-catalog in both" || fail "pdns-member-catalog"
 SK=$(./dag @127.0.0.1 -p $PK cat.test AXFR +nohexdump +noall +answer 2>/dev/null | awk '$4 == "SOA" { print $7; exit }')

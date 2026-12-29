@@ -25,7 +25,7 @@ for t in dnssec-signzone dnssec-keygen; do
 done
 HERE=$(cd "$(dirname "$0")" && pwd)
 ZONE_SRC="$HERE/signzone/signzone_rich.zone"
-TMP=$(mktemp -d /tmp/kz_oracle.XXXXXX)
+TMP=$(mktemp -d /tmp/kz_oracle.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 129' HUP
 FAILED=0

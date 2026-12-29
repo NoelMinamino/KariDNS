@@ -47,6 +47,7 @@
  *   begin-count      ZONE_BEGIN declares 9 RRs, the image has 3                         -> protocol error
  *   unknown-tag      ZONE_BEGIN with an unknown TLV tag                                 -> protocol error
  *   zone-data        a message of type 5 (the ZONE_DATA of the loaders before 0.7 M3)   -> protocol error
+ *   served-batch     SERVED_ASK (0.8) inside a batch                                    -> protocol error
  *   no-image-flag    a primary zone that is not an image                                -> protocol error
  *   hello-no-image   a HELLO without KDB_FEAT_IMAGE                                     -> protocol error
  *   hello-version    a HELLO with another image version                                 -> protocol error
@@ -324,6 +325,12 @@ static void bad_zone(int fd, const char *mode) {
         image_zone_ex(fd, z, 5, 0, img, 9, NULL, NULL);          /* ZONE_BEGIN says 9 RRs, the header says 5 */
     } else if (strcmp(mode, "unknown-tag") == 0) {
         zone_begin(fd, z, 0, 0, 2, 99);
+    } else if (strcmp(mode, "served-batch") == 0) {
+        uint8_t b[32], one[8] = { 0, 0, 0, 0, 0, 0, 0, 1 }, pos[4] = { 0 };
+        size_t n = tlv(b, 1, one, 8);
+        n += tlv(b + n, 2, "v", 1);
+        n += tlv(b + n, 3, pos, 4);
+        send_msg(fd, "KDB1", 22, b, n);
     } else if (strcmp(mode, "zone-data") == 0) {
         uint8_t b[32] = { 0x12, 0x34, 0x84, 0 };
         send_msg(fd, "KDB1", 5, b, sizeof(b));

@@ -716,13 +716,15 @@ zone_db_entry_t *snapshot_get_zone_in_view(zone_db_snapshot_t *snap, const char 
   return find_zone_exact_in_view(snapshot_find_view(snap, view_name), domain);
 }
 
+zdir_elem_t *zdir_find_own(const view_snapshot_t *view, const char *domain) {
+  zdir_elem_t *el = view ? zdir_lookup(view->dir, domain) : NULL;
+  return el && view_owns_elem(el) ? el : NULL;
+}
+
 /* the member of a catalog zone with this name that the view itself holds (not one that it shares by in-view), or NULL */
 static zone_db_entry_t *view_own_member(const view_snapshot_t *view, const char *domain) {
-  const zdir_tab_t *t = zdir_tab_of(view);
-  if (!t) return NULL;
-  const size_t klen = zone_key_len(domain);
-  const zdir_elem_t *el = zdir_tab_find(t, calc_fnv1a_strn(domain, klen), domain, klen);
-  zone_db_entry_t *e = el && view_owns_elem(el) ? zdir_entry(el) : NULL;
+  const zdir_elem_t *el = zdir_find_own(view, domain);
+  zone_db_entry_t *e = el ? zdir_entry(el) : NULL;
   return e && e->is_catalog_member ? e : NULL;
 }
 
@@ -4249,6 +4251,10 @@ bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t
 bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, size_t cap) { return dbreg_err_get_st(view, zone, zid, 0, out, cap); }
 /* the version stamp of a record as the file ring keeps it with a text: the text is for that version of the zone, and is not shown for another */
 static uint64_t dbreg_err_stamp(const dbdir_rec_t *r) { return r->stamp_gen ^ (r->stamp_time * 0x9E3779B97F4A7C15ull); }
+bool dbreg_err_get_version(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *out, size_t cap) {
+    const dbdir_rec_t r = { .stamp_gen = gen, .stamp_time = time };
+    return dbreg_err_get_st(view, zone, zid, dbreg_err_stamp(&r), out, cap);
+}
 
 void dbreg_err_stats(size_t *n, uint64_t *noted, uint64_t *dropped) {
     if (n) *n = atomic_load_explicit(&g_err.n, memory_order_relaxed);
@@ -8540,6 +8546,54 @@ int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_s
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     return r;
+}
+
+void dbreg_each_named(const char *view, const char *name, dbreg_walk_cb cb, void *ud) {
+    const uint32_t h = zdir_name_hash(name);
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    for (size_t v = 0; v < g_dbreg_nviews; v++) {
+        const dbreg_view_t *rv = &g_dbreg_views[v];
+        const dbreg_zone_t *z = view && strcasecmp(rv->name, view) != 0 ? NULL : dbreg_find(rv, name, h);
+        if (z && !cb(ud, rv->name, z)) break;
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
+static int attached_cmp(const void *a, const void *b) {
+    const dbreg_attached_t *x = a, *y = b;
+    return x->pos < y->pos ? -1 : x->pos > y->pos;
+}
+/* z is listed when the attach table has it and no published element of the heap directory has taken its place.  false: out of memory */
+static bool attached_push(dbreg_attached_t **out, size_t *n, zdir_elem_t *z) {
+    const dbdir_ops_t *ops = dbdir();
+    if (!(z->kind & ZDIR_K_STORED) || !zdir_entry(z) || atomic_load_explicit(&z->state, memory_order_acquire) == ZDIR_ST_REPLACED) return true;
+    const size_t pos = ops->attach_pos(z);
+    if (pos == SIZE_MAX) return true;
+    dbreg_attached_t *na = realloc(*out, (*n + 1) * sizeof(*na));
+    if (!na) return false;
+    na[*n] = (dbreg_attached_t){ .el = z, .pos = pos };
+    *out = na;
+    ++*n;
+    return true;
+}
+bool dbreg_attached_named(const char *view, const char *name, dbreg_attached_t **out, size_t *n) {
+    const uint32_t h = zdir_name_hash(name);
+    bool ok = true;
+    *out = NULL;
+    *n = 0;
+    if (!dbdir()) return true;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    for (size_t v = 0; ok && v < g_dbreg_nviews; v++) {
+        dbreg_view_t *rv = &g_dbreg_views[v];
+        if (view && strcasecmp(rv->name, view) != 0) continue;
+        zdir_elem_t *z = dbreg_find(rv, name, h);
+        if (z) ok = attached_push(out, n, z);
+        for (size_t i = 0; ok && i < rv->n_sold; i++)                /* (one that has left the registry and answers until the next delta is published) */
+            if (rv->sold[i].z->hash == h && domain_names_match_ci(rv->sold[i].z->name, name)) ok = attached_push(out, n, rv->sold[i].z);
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (*n > 1) qsort(*out, *n, sizeof(**out), attached_cmp);
+    return ok;
 }
 
 /* 0.6.2: the counts of karictl dbstatus walk every element of the registry.  Under one hold of g_zone_db_rebuild_lock that took 23-37 ms per walk

@@ -149,6 +149,7 @@ typedef struct {
     uint8_t locator[CTL_LOCATOR_LEN];
     ctl_addr_t from;
     ctl_loc_budget_t budget;
+    ctl_peer_budget_t calls;                     /* of its sessions, which have no peer yet: the requests (12.4a) */
 } ctl_window_enroll_t;
 
 /* why a datagram was dropped: the step of 7.2 */

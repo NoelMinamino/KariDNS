@@ -1145,6 +1145,7 @@ typedef struct dbdir_ops {
   void (*attach_remove)(const zdir_elem_t *el);
   size_t (*attach_count)(void);
   zdir_elem_t *(*attach_get)(uint32_t zid);
+  size_t (*attach_pos)(const zdir_elem_t *el);                               /* where attach_next() comes to the element; SIZE_MAX: it is not in the table (read section) */
   zdir_elem_t *(*attach_next)(size_t *pos);                                  /* the elements of the attach table, in table order (read section); *pos starts at 0; NULL at the end */
   zdir_elem_t *(*attach_sample)(uint64_t r);                                    /* an element of the attach table picked at random (r: the random number; NULL: none); the registry lock is held (S5: eviction by sampling) */
   uint64_t (*attach_tab_id)(void);                                           /* identifies the table a position belongs to (a table that grew is another one) */
@@ -1172,6 +1173,8 @@ bool view_ivdb_alloc(view_snapshot_t *view, size_t names);
 bool view_ivdb_add(view_snapshot_t *view, const char *name, const view_snapshot_t *src);
 void view_ivdb_free(view_snapshot_t *view);
 
+/* the zone of exactly this name that the view's heap directory has itself (view_owns_elem()), or NULL */
+zdir_elem_t *zdir_find_own(const view_snapshot_t *view, const char *domain);
 /* Is the element a zone of this view, rather than a zone shared with an earlier view through zone { in-view } (the same
  * zone_db_entry_t as in the owner view; entry->view_name is the owner's)?  Anything that walks the zones of every view once per
  * zone must skip the shared ones. */
@@ -1705,6 +1708,8 @@ bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, 
 bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t stamp, char *out, size_t cap);
 /* the text of a zone for a caller that holds the registry lock (`karictl zonestatus`): the stamp of the store's record is looked up here (a cell that is being written: no sink text) */
 bool dbreg_err_get_locked(const char *view, const char *zone, uint32_t zid, char *out, size_t cap);
+/* ... for a caller that has the stamp of the store's record (gen, time) */
+bool dbreg_err_get_version(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *out, size_t cap);
 /* forget the zone's text in the memory ring (callable with the registry lock held); true: a sink is installed and dbreg_err_sink_clear(zid) is to follow once no lock is held */
 bool dbreg_err_forget(const char *view, const char *zone);
 void dbreg_err_sink_clear(uint32_t zid);
@@ -1780,6 +1785,12 @@ static inline uint64_t dbreg_feed_key(const uint8_t digest[32]) {
   memcpy(&k, digest, sizeof(k));      /* (of a hash) */
   return k | 1;                       /* (0: no version) */
 }
+/* The zones of the registry with this name, one at most in a view (view NULL: in every view), without a walk: cb under the lock, false ends it. */
+void dbreg_each_named(const char *view, const char *name, dbreg_walk_cb cb, void *ud);
+/* The zones of the store that are in memory with this name (view NULL: in every view), as a walk with attach_next() would find them and in its order, without one.  For a read section; *out is
+ * the caller's to free, also after false (out of memory). */
+typedef struct { zdir_elem_t *el; size_t pos; } dbreg_attached_t;
+bool dbreg_attached_named(const char *view, const char *name, dbreg_attached_t **out, size_t *n);
 /* What the directory costs (D1a, design 3.1), in bytes as requested from malloc: the registry's elements and hash tables (*registry_bytes,
  * *elements of them), and the index tables of the active snapshot's views with their tick lists (*index_bytes).  The entries and images are not in it. */
 void dbreg_dir_bytes(size_t *elements, size_t *registry_bytes, size_t *index_bytes);

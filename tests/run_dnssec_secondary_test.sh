@@ -47,7 +47,7 @@ EPORT=$(kari_port 100 15512)    # secondary "ext"
 IPORT=$(kari_port 200 15513)    # secondary "ixfr"
 RPORT=$(kari_port 300 15514)    # relay to the primary
 ZONES="wn.test n3.test wo.test"
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-dnssec2nd.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-dnssec2nd.XXXXXX") || exit 1
 chmod 755 "$W" # readable after the privilege drop when run as root
 USER_OPT=""
 if [ "$(id -u)" = "0" ]; then

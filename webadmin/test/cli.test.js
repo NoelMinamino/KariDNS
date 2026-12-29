@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import net from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs, main, USAGE, VERSION, DEFAULT_CONFIG } from '../lib/cli.js';
 import { openBackend, inspect, createAdmin, rotateTotpKey, rotationPending, syncDir } from '../lib/setup.js';
@@ -16,6 +15,7 @@ import { parseConfig, loadConfig, validate, keepRestartKeys } from '../lib/confi
 import { SqliteBackend } from '../lib/db.js';
 import { runChild } from '../../node/lib/run.js';
 import { sqlite, makeFiles, confText, memLog, deploy, rmDir } from './helpers.js';
+import { freePort } from './fakeidp.js';
 
 const sink = () => { let t = ''; return { write: (s) => { t += s; }, get text() { return t; } }; };
 const run = async (argv, deps = {}) => {
@@ -993,9 +993,7 @@ test('the real server on real files: it listens, answers, makes its key file, st
   try {
     makeFiles(dir);
     fs.chmodSync(path.join(dir, 'auth.sqlite3'), 0o600);
-    const port = await new Promise((resolve) => {
-      const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
-    });
+    const port = await freePort();
     const conf = path.join(dir, 'karidns-webadmin.conf');
     fs.writeFileSync(conf, confText(dir, { listen: `127.0.0.1:${port}`, 'public-origin': `http://127.0.0.1:${port}` }));
     fs.chmodSync(conf, 0o644);                                          // (whatever the umask: a file the group can write is refused)

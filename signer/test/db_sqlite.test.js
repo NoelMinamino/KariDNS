@@ -387,7 +387,7 @@ test('catch-up: signer zones without a state row, and zones that changed after t
     // the zones whose reload had not worked, by their warning
     await t.db.recordNotice(a, 'careful; the note: down');
     await t.db.recordNotice(b, 'careful');
-    assert.deepEqual(await t.db.reloadsWaiting('the note: '), [{ domainId: a, zone: 'a.test', generation: gen(a), warning: 'careful; the note: down' }]);
+    assert.deepEqual(await t.db.reloadsWaiting('the note: '), [{ domainId: a, zone: 'a.test', generation: gen(a), serial: 1, warning: 'careful; the note: down' }]);
     t.db.noNotice = 'no column';
     assert.deepEqual(await t.db.reloadsWaiting('the note: '), []);
   } finally { t.done(); }

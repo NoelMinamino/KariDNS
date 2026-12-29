@@ -63,8 +63,8 @@ export class Sealer {
     if (typeof text !== 'string' || text.length > MAX_SEALED) return null;
     const m = FORM.exec(text);
     if (!m) return null;
-    // an account is opened with the current key only: a rotation ends every account made before it (the way to revoke one)
-    const k = this.keys.find((e, i) => e.id === m[1] && (i === 0 || purpose !== PURPOSES.operator));
+    // the old key opens lists of servers only.  A rotation ends every account made before it (the way to revoke one), and an entry or a change is used at once: none waits for a restart
+    const k = this.keys.find((e, i) => e.id === m[1] && (i === 0 || purpose === PURPOSES.servers));
     const [iv, ct, tag] = m.slice(2).map(unb64);
     if (!k || !iv || !ct || !tag) return null;
     let head = null;

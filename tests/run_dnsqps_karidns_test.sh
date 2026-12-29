@@ -15,7 +15,7 @@ DAG="./dag"
 [ -x "$DQ" ] || kari_make dnsqps >/dev/null 2>&1 || { echo "FAIL: no dnsqps"; exit 1; }
 
 PORT=$(kari_port 0 15611)
-W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_kari.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_kari.XXXXXX") || exit 1
 chmod 755 "$W"
 USER_OPT=""
 [ "$(id -u)" = "0" ] && USER_OPT='user "nobody"; group "nobody";'
