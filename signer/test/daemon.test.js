@@ -224,7 +224,7 @@ test('a reload that failed is repeated alone, with the backoff, until the server
   await m.d.tick();
   assert.equal(m.d.inflight.size, 1, 'it counts as a worker, and the zone is not signed meanwhile');
   await idle(m.d);
-  assert.deepEqual(asked[0], [{ domainId: 1, zone: 'a.test', generation: 41 }, '/work']);
+  assert.deepEqual(asked[0], [{ domainId: 1, zone: 'a.test', serial: 5, generation: 41 }, '/work']);
   m.clock.now += backoff(2);
   await m.d.tick();
   await idle(m.d);
@@ -296,11 +296,11 @@ test('a reload that failed is forgotten when the zone is signed, not when a run 
 test('a signer that is started asks once for the reloads that had not worked', async () => {
   const asked = [];
   const m = make({ reload: async (ctx, z) => { asked.push(z); return {}; } });
-  m.db.reloadsWaiting = async (note) => [{ domainId: 1, zone: 'a.test', generation: 41, warning: `careful; ${note}down` }, { domainId: 2, zone: 'b.test', generation: 7, warning: `${note}down` }];
+  m.db.reloadsWaiting = async (note) => [{ domainId: 1, zone: 'a.test', serial: 5, generation: 41, warning: `careful; ${note}down` }, { domainId: 2, zone: 'b.test', serial: 6, generation: 7, warning: `${note}down` }];
   await m.d.start();
   while (find(m.calls, 'recordNotice').length < 2) await new Promise((r) => setTimeout(r, 5));
   await m.d.stop();
-  assert.deepEqual(asked, [{ domainId: 1, zone: 'a.test', generation: 41 }, { domainId: 2, zone: 'b.test', generation: 7 }]);
+  assert.deepEqual(asked, [{ domainId: 1, zone: 'a.test', serial: 5, generation: 41 }, { domainId: 2, zone: 'b.test', serial: 6, generation: 7 }]);
   assert.deepEqual(find(m.calls, 'recordNotice').map((c) => c[2]), ['careful', null]);
   assert.equal(m.signed.length, 0);
   const f = make();
@@ -315,12 +315,12 @@ test('PostgreSQL: the daemon looks at the servers while a rollover waits for the
   m.ctx.config.settings.database = 'pg';
   let rows = [{ serverId: 'ns1', generation: 9, ok: true, failedZones: '' }, { serverId: 'ns2', generation: 8, ok: true, failedZones: '' }];
   let asked = 0;
-  m.db.lastReloadRequest = async () => 9;
   m.db.serverStatus = async () => { asked++; if (!rows) throw new Error('no such table'); return rows; };
   const pass = async () => { m.clock.now += REQUEST_POLL; await m.d.tick(); };
   await pass();
   assert.equal(asked, 0);
   m.d.served.signed(1, 'a.test', 'K', 300);
+  m.d.served.requested(1, 9);
   await pass();
   assert.deepEqual([asked, m.d.served.cached(1, 'K'), m.d.served.waitsFor(1, 'K')], [1, Infinity, ['ns2']]);
   const good = rows;

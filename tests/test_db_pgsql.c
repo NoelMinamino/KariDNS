@@ -2055,6 +2055,9 @@ static int cb_req(void *ud, const db_reload_row_t *r) {
     return a->stop_after && a->n >= a->stop_after;
 }
 
+static char at[DB_REQ_AT];               /* (the mark of the last request read) */
+static bool oth;
+
 static void test_requests(void) {
     printf("reload requests (B11)\n");
     db_conn_t *c = open_drv(NULL);
@@ -2064,7 +2067,7 @@ static void test_requests(void) {
     CHECK(D->check_schema(c, &si) == 0);
     CHECK(si.has_reload_requests && si.has_server_status);
     uint64_t mx = 99;
-    CHECK(D->requests_max(c, &mx) == 0 && mx == 0);
+    CHECK(D->requests_max(c, &mx, at) == 0 && mx == 0);
 
     /* the order, a NULL zone (all), a named zone, force */
     Q("INSERT INTO karidns_reload_requests DEFAULT VALUES");
@@ -2073,20 +2076,20 @@ static void test_requests(void) {
     qacc_t *a = calloc(1, sizeof(*a));
     uint64_t last = 0;
     bool gap = true;
-    CHECK(D->requests_max(c, &mx) == 0 && mx == 3);
-    CHECK(D->reload_requests(c, 0, cb_req, a, &last, &gap) == 0);
+    CHECK(D->requests_max(c, &mx, at) == 0 && mx == 3);
+    CHECK(D->reload_requests(c, 0, "", cb_req, a, &last, at, &gap, &oth) == 0);
     CHECK_MSG(a->n == 3 && last == 3 && !gap, "n=%d last=%llu gap=%d", a->n, (unsigned long long)last, gap);
     CHECK(a->gen[0] == 1 && a->gen[1] == 2 && a->gen[2] == 3);
     CHECK(a->all[0] && !a->all[1] && !a->all[2]);
     CHECK(!strcmp(a->zone[1], "a.test") && !strcmp(a->zone[2], "b.test"));
     CHECK(!a->force[0] && !a->force[1] && a->force[2]);
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 1, cb_req, a, &last, &gap) == 0 && a->n == 2 && last == 3 && !gap && a->gen[0] == 2);
+    CHECK(D->reload_requests(c, 1, "", cb_req, a, &last, at, &gap, &oth) == 0 && a->n == 2 && last == 3 && !gap && a->gen[0] == 2);
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 3, cb_req, a, &last, &gap) == 0 && a->n == 0 && last == 3 && !gap);
+    CHECK(D->reload_requests(c, 3, "", cb_req, a, &last, at, &gap, &oth) == 0 && a->n == 0 && last == 3 && !gap);
     memset(a, 0, sizeof(*a));
     a->stop_after = 1;
-    CHECK(D->reload_requests(c, 0, cb_req, a, &last, &gap) == DB_STOPPED && a->n == 1 && last == 1);
+    CHECK(D->reload_requests(c, 0, "", cb_req, a, &last, at, &gap, &oth) == DB_STOPPED && a->n == 1 && last == 1);
 
     /* a request rolled back leaves a hole: the first row after it is not after + 1 */
     Q("BEGIN");
@@ -2094,33 +2097,72 @@ static void test_requests(void) {
     Q("ROLLBACK");
     Q("INSERT INTO karidns_reload_requests (zone) VALUES ('c.test')");
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 3, cb_req, a, &last, &gap) == 0 && a->n == 1 && a->gen[0] == 5 && last == 5 && gap);
+    CHECK(D->reload_requests(c, 3, "", cb_req, a, &last, at, &gap, &oth) == 0 && a->n == 1 && a->gen[0] == 5 && last == 5 && gap);
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 4, cb_req, a, &last, &gap) == 0 && a->n == 1 && !gap);
+    CHECK(D->reload_requests(c, 4, "", cb_req, a, &last, at, &gap, &oth) == 0 && a->n == 1 && !gap);
 
     /* the INSERT trigger keeps the newest 1000; more rows than one query (500) are all delivered */
     Q("INSERT INTO karidns_reload_requests (zone) SELECT 'bulk' || g || '.test' FROM generate_series(1, 1100) g");
     char v[64];
     qv(g_admin, "SELECT count(*) FROM karidns_reload_requests", v, sizeof(v));
     CHECK_MSG(!strcmp(v, "1000"), "pruned to %s rows", v);
-    CHECK(D->requests_max(c, &mx) == 0 && mx == 1105);
+    CHECK(D->requests_max(c, &mx, at) == 0 && mx == 1105);
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 5, cb_req, a, &last, &gap) == 0);
+    CHECK(D->reload_requests(c, 5, "", cb_req, a, &last, at, &gap, &oth) == 0);
     CHECK_MSG(a->n == 1000 && last == 1105 && gap && a->gen[0] == 106 && a->gen[999] == 1105, "n=%d first=%llu last=%llu gap=%d", a->n,
               (unsigned long long)a->gen[0], (unsigned long long)last, gap);
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 1104, cb_req, a, &last, &gap) == 0 && a->n == 1 && last == 1105 && !gap);
+    CHECK(D->reload_requests(c, 1104, "", cb_req, a, &last, at, &gap, &oth) == 0 && a->n == 1 && last == 1105 && !gap);
     /* a zone name with a byte the callback must see as it is (untrusted text; the loader checks it) */
     Q("INSERT INTO karidns_reload_requests (zone) VALUES (E'x\\ny.test')");
     memset(a, 0, sizeof(*a));
-    CHECK(D->reload_requests(c, 1105, cb_req, a, &last, &gap) == 0 && a->n == 1 && !strcmp(a->zone[0], "x\ny.test"));
+    CHECK(D->reload_requests(c, 1105, "", cb_req, a, &last, at, &gap, &oth) == 0 && a->n == 1 && !strcmp(a->zone[0], "x\ny.test"));
 
+    /* 0.8: is the database the one that the request `after` was read from?  Its request of that number and time says so; what is pruned with all before it is a gap */
+    {
+        char m0[DB_REQ_AT], m1[DB_REQ_AT];
+        const uint64_t l0 = last;
+        snprintf(m0, sizeof(m0), "%s", at);
+        CHECK(m0[0] && D->requests_max(c, &mx, m1) == 0 && mx == l0 && !strcmp(m0, m1));
+        memset(a, 0, sizeof(*a));
+        CHECK(D->reload_requests(c, l0, m0, cb_req, a, &last, at, &gap, &oth) == 0 && !oth && !gap && a->n == 0 && last == l0 && !strcmp(at, m0));
+        CHECK(D->reload_requests(c, 5, m0, cb_req, a, &last, at, &gap, &oth) == 0 && !oth && gap && a->n == 1000 && last == l0 && !strcmp(at, m0));
+        db_status_t h = { l0, true, "", "ns-h", m0 };
+        CHECK_MSG(D->report_status(c, &h) == 0, "%s", D->errmsg(c));
+        h.generation = 5;                                   /* (pruned) */
+        CHECK_MSG(D->report_status(c, &h) == 0, "%s", D->errmsg(c));
+        /* the next request, read from the one before */
+        Q("INSERT INTO karidns_reload_requests (zone) VALUES ('n.test')");
+        memset(a, 0, sizeof(*a));
+        CHECK(D->reload_requests(c, l0, m0, cb_req, a, &last, at, &gap, &oth) == 0 && !oth && !gap && a->n == 1 && last == l0 + 1 && strcmp(at, m0) != 0);
+        snprintf(m1, sizeof(m1), "%s", at);
+        /* a backup of before the last request: it is not there; then others with its number, or higher ones */
+        for (int k = 0; k < 3; k++) {
+            char q[200];
+            snprintf(q, sizeof(q), "DELETE FROM karidns_reload_requests WHERE generation > %llu", (unsigned long long)l0);
+            Q(q);
+            snprintf(q, sizeof(q), "ALTER TABLE karidns_reload_requests ALTER COLUMN generation RESTART WITH %llu", (unsigned long long)(l0 + (k == 2 ? 2 : 1)));
+            Q(q);
+            if (k) Q("INSERT INTO karidns_reload_requests (zone) VALUES ('other.test')");
+            memset(a, 0, sizeof(*a));
+            CHECK_MSG(D->reload_requests(c, l0 + 1, m1, cb_req, a, &last, at, &gap, &oth) == 0 && oth && a->n == 0, "case %d: other %d, %d row(s)", k, oth, a->n);
+            db_status_t o = { l0 + 1, true, "", "ns-o", m1 };
+            CHECK_MSG(D->report_status(c, &o) == DB_ERR_HISTORY, "case %d", k);
+        }
+        char n[32];
+        qv(g_admin, "SELECT count(*) FROM karidns_server_status WHERE server_id = 'ns-o'", n, sizeof(n));
+        CHECK(!strcmp(n, "0"));
+        Q("DELETE FROM karidns_server_status");
+        Q("DELETE FROM karidns_reload_requests");           /* (an empty table) */
+        CHECK(D->reload_requests(c, l0, m0, cb_req, a, &last, at, &gap, &oth) == 0 && oth);
+        CHECK(D->requests_max(c, &mx, at) == 0 && mx == 0 && !at[0]);
+    }
     /* not inside a snapshot (the read snapshot must not be mixed with anything) */
     CHECK(D->begin_snapshot(c) == 0);
-    CHECK(D->reload_requests(c, 0, cb_req, a, &last, &gap) == -1);
+    CHECK(D->reload_requests(c, 0, "", cb_req, a, &last, at, &gap, &oth) == -1);
     CHECK_HAS(D->errmsg(c), "snapshot");
-    CHECK(D->requests_max(c, &mx) == -1);
-    db_status_t st0 = { 1, true, "", "ns1" };
+    CHECK(D->requests_max(c, &mx, at) == -1);
+    db_status_t st0 = { 1, true, "", "ns1", NULL };
     CHECK(D->report_status(c, &st0) == -1);
     CHECK_HAS(D->errmsg(c), "snapshot");
     D->end_snapshot(c);
@@ -2188,17 +2230,17 @@ static void test_status(void) {
     PGresult *r = PQexec(c->pg, "SHOW default_transaction_read_only");
     CHECK(r && PQresultStatus(r) == PGRES_TUPLES_OK && !strcmp(PQgetvalue(r, 0, 0), "on"));
     PQclear(r);
-    db_status_t s1 = { 7, true, "", "ns1" };
+    db_status_t s1 = { 7, true, "", "ns1", NULL };
     CHECK_MSG(D->report_status(c, &s1) == 0, "%s", D->errmsg(c));
     char row[600];
     status_row("ns1", row, sizeof(row));
     CHECK_MSG(!strcmp(row, "7|true||true"), "row: %s", row);
     /* upsert: the same server id, another outcome, with the lines of failed zones; another server id is another row */
-    db_status_t s2 = { 9, false, "z.test.: reason one\nw.test.: reason \\010 two", "ns1" };
+    db_status_t s2 = { 9, false, "z.test.: reason one\nw.test.: reason \\010 two", "ns1", NULL };
     CHECK(D->report_status(c, &s2) == 0);
     status_row("ns1", row, sizeof(row));
     CHECK_MSG(!strcmp(row, "9|false|z.test.: reason one\nw.test.: reason \\010 two|true"), "row: %s", row);
-    db_status_t s3 = { 4, true, NULL, "ns2" };
+    db_status_t s3 = { 4, true, NULL, "ns2", NULL };
     CHECK(D->report_status(c, &s3) == 0);
     status_row("ns2", row, sizeof(row));
     CHECK_MSG(!strcmp(row, "4|true||true"), "row: %s", row);
@@ -2207,7 +2249,7 @@ static void test_status(void) {
     /* a value that is not text (an invalid UTF-8 byte): the server refuses it, the transaction is rolled back, the connection works on */
     char enc[32];
     qv(g_admin, "SHOW server_encoding", enc, sizeof(enc));
-    db_status_t sbad = { 10, false, "\xff\xfe: bad", "ns1" };
+    db_status_t sbad = { 10, false, "\xff\xfe: bad", "ns1", NULL };
     int rc = D->report_status(c, &sbad);
     if (strcmp(enc, "SQL_ASCII") != 0) {                  /* a SQL_ASCII database takes any byte */
         CHECK_MSG(rc == -1, "invalid UTF-8: %d", rc);
@@ -2216,12 +2258,12 @@ static void test_status(void) {
     }
     CHECK(D->report_status(c, &s1) == 0);
     /* the server id: 1..64 bytes */
-    db_status_t se = { 1, true, "", "" };
+    db_status_t se = { 1, true, "", "", NULL };
     CHECK(D->report_status(c, &se) == -1);
     char longid[80];
     memset(longid, 'a', 65);
     longid[65] = '\0';
-    db_status_t sl = { 1, true, "", longid };
+    db_status_t sl = { 1, true, "", longid, NULL };
     CHECK(D->report_status(c, &sl) == -1);
     longid[64] = '\0';
     CHECK(D->report_status(c, &sl) == 0);
@@ -2247,7 +2289,7 @@ static void test_status(void) {
         CHECK_HAS(D->errmsg(c), "permission denied");
         CHECK(strstr(D->errmsg(c), "retry later") == NULL);
         uint64_t mx = 0;
-        CHECK(D->requests_max(c, &mx) == 0);                       /* the aborted transaction was rolled back */
+        CHECK(D->requests_max(c, &mx, at) == 0);                       /* the aborted transaction was rolled back */
         status_row("ns1", row, sizeof(row));
         CHECK_MSG(!strncmp(row, "7|true|", 7), "nothing written: %s", row);
         CHECK(qx(c->pg, "RESET ROLE"));
@@ -2277,8 +2319,8 @@ static void test_status(void) {
         CHECK_MSG(!si.has_reload_requests && !si.has_server_status, "no tables, no flags");
         uint64_t mx = 0, lg_ = 0;
         bool g_ = false;
-        CHECK(D->requests_max(c2, &mx) == DB_ERR_UNAVAILABLE);
-        CHECK(D->reload_requests(c2, 0, cb_req, NULL, &lg_, &g_) == DB_ERR_UNAVAILABLE);
+        CHECK(D->requests_max(c2, &mx, at) == DB_ERR_UNAVAILABLE);
+        CHECK(D->reload_requests(c2, 0, "", cb_req, NULL, &lg_, at, &g_, &oth) == DB_ERR_UNAVAILABLE);
         CHECK(D->report_status(c2, &s1) == DB_ERR_UNAVAILABLE);
         CHECK_HAS(D->errmsg(c2), "does not exist");
         D->close(c2);

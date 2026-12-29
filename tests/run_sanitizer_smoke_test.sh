@@ -329,7 +329,7 @@ echo "=========================================="
 
 pids=""
 # new inputs go to a scratch directory (the first one given to libFuzzer); the corpus in git is only read
-FUZZ_NEW_DIR=$(mktemp -d "${TMPDIR:-/tmp}/kari_san_fuzz.XXXXXX")
+FUZZ_NEW_DIR=$(mktemp -d "${TMPDIR:-/tmp}/kari_san_fuzz.XXXXXX") || exit 1
 . tests/fuzz/targets.sh
 fuzz_targets_check || log_fail "tests/fuzz/targets.sh does not list every harness"
 for target in $FUZZ_ALL_TARGETS; do

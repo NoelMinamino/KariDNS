@@ -863,6 +863,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
     if (store_proto) kdb_enc_u8(&g->enc, 10, 1);            /* 0.7 WP7b: the store protocol (no INVENTORY: the loader lists the zones or the changes, the Backend asks for the bodies) */
     if (store_proto && (g->loader_feat & KDB_FEAT_SIGW_MARK)) kdb_enc_u8(&g->enc, 11, 1);      /* 0.7: the signer-wait mark of a fetched body is taken (only a loader that knows the tag gets it) */
     if (g->loader_feat & KDB_FEAT_NOT_READ) kdb_enc_u8(&g->enc, 12, 1);      /* 0.7: "could not be read" is told apart from "refused" (the same) */
+    if (store_proto && (g->loader_feat & KDB_FEAT_SERVED)) kdb_enc_u8(&g->enc, 14, 1);      /* 0.8: SERVED_ASK is answered */
     if (g->loader_feat & KDB_FEAT_CATPROD) kdb_enc_u8(&g->enc, 13, 1);       /* 0.8 A10: the catalog zones the loader makes are marked and checked here; the serial this side has comes with a fetch */
     ok = kdb_enc_end(&g->enc) == 0 && !too_many && idx <= 0xFFFF &&(snap->nviews == 0 || (g->view_names && g->view_db));
   }
@@ -3538,6 +3539,7 @@ static void on_zone_hold(ing_t *g, const kdb_msg_t *m) {
     return;
   }
   const int r = dbreg_signer_mark(vname, h->name, h->source_id, h->state == KDB_HOLD_KEEP);
+  if ((r & ZDIR_SIG_MEM) && g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, h->name)) g->req_outcome = ROUT_HELD;
   if (r & (ZDIR_SIG_MEM | ZDIR_SIG_UNSIGNED)) db_signer_count((r & ZDIR_SIG_MEM) != 0, (r & ZDIR_SIG_OLD) != 0);
 }
 
@@ -3639,6 +3641,64 @@ static void on_auto_status(const kdb_msg_t *m) {
     d.sig_wait = e.sig_wait;
     as_set(&g_as[e.view], &d, e.error.p, e.error.len, e.server_id.p, e.server_id.len, e.req_error.p, e.req_error.len, e.sig_names.p, e.sig_names.len);
   }
+}
+
+/* 0.8: the loader asks which version of its zones the server answers from (SERVED_ASK): a reload request is reported as done when the zone is here, not when its entry was taken (karidns_server_status).  Every
+ * entry the loader sent before the question is recorded (stream_frame()), and the records and images say the rest: nothing is kept for it here.  The loader is not trusted: a question is bounded (KDB_SERVED_MAX
+ * zones, ING_SERVED_LOOK records), a view or a zone that is not there is answered as such, and the loader waits for the answer before it asks again, or its unread answers close the stream (send_enc()). */
+#define ING_SERVED_LOOK 8192
+/* (the encoder keeps an error: send_enc() closes the stream for one) */
+static void served_state(ing_t *g, int state, char *why) {
+  (void)kdb_enc_nest_begin(&g->enc, 3);
+  (void)kdb_enc_u8(&g->enc, 1, (uint8_t)state);
+  if (state != KDB_SV_REFUSED) return;
+  for (char *p = why; *p; p++)
+    if (*p < 0x20 || *p > 0x7E) *p = '?';
+  (void)kdb_enc_str(&g->enc, 2, why);
+}
+static int view_db_index(const ing_t *g, const char *name);
+static void on_served_ask(ing_t *g, const kdb_msg_t *m) {
+  const kdb_served_t *q = &m->u.served;
+  if (!g->store_proto || !(g->loader_feat & KDB_FEAT_SERVED)) {
+    protocol_error(g, "SERVED_ASK from a loader that was not told that it is answered");
+    return;
+  }
+  char view[256];
+  snprintf(view, sizeof(view), "%.*s", (int)q->view.len, q->view.p);
+  const bool have = view_db_index(g, view) >= 0;            /* (a view that a new CONFIG took away: the loader has not read it yet, and asks again) */
+  kdb_enc_reset(&g->enc);
+  (void)kdb_enc_begin(&g->enc, KDB_T_SERVED);
+  (void)kdb_enc_u64(&g->enc, 1, q->seq);
+  if (q->has_pos) {
+    static db_unserved_t out[KDB_SERVED_MAX];              /* (the ingest thread's) */
+    uint32_t pos = q->pos;
+    unsigned n = 0;
+    if (have && db_store_unserved(view, &pos, ING_SERVED_LOOK, out, KDB_SERVED_MAX, &n)) (void)kdb_enc_u32(&g->enc, 2, pos);
+    if (!have) (void)kdb_enc_u32(&g->enc, 2, pos);
+    for (unsigned i = 0; i < n; i++) {
+      if (out[i].source_id <= 0) continue;                 /* (a record without a domain id: no zone of the loader's) */
+      served_state(g, out[i].state, out[i].why);
+      (void)kdb_enc_i64(&g->enc, 3, out[i].source_id);
+      (void)kdb_enc_name(&g->enc, 4, out[i].name);
+      (void)kdb_enc_u64(&g->enc, 5, out[i].gen);
+      (void)kdb_enc_u64(&g->enc, 6, out[i].time);
+      if (out[i].gen) (void)kdb_enc_u8(&g->enc, 7, KDB_EF_STAMPED);
+      (void)kdb_enc_nest_end(&g->enc);
+    }
+  } else {
+    kdb_iter_t it;
+    kdb_served_entry_t e;
+    kdb_served_entries(m, &it);
+    while (kdb_served_ask_next(&it, &e)) {
+      const db_served_ask_t a = { .source_id = e.source_id, .name = e.name, .stamped = e.stamped, .force = e.force, .gen = e.stamp_gen, .time = e.stamp_time };
+      char why[200] = "";
+      const int s = have ? db_store_served(view, &a, why, sizeof(why)) : KDB_SV_PENDING;
+      served_state(g, s, why);
+      (void)kdb_enc_nest_end(&g->enc);
+    }
+  }
+  if (kdb_enc_end(&g->enc) != 0) g->enc.err = true;
+  send_enc(g);
 }
 
 /* D1a step 7: the zones of the loader's state file, hottest first (WARM_LIST, design 8.4).  The loader is not trusted: the parts must follow one another, at most
@@ -4414,11 +4474,12 @@ static void changes_flush(ing_t *g, const kdb_changes_t *c, const char *vname, c
     *wanted |= w;
     if (is_req[i] && (w || res[i] == DBR_KEPT)) {         /* (a version that was refused is read for the operator who asks, who is told why: the reason may be gone with the stamp as it was, a limit or a key.  The mark goes when it is taken) */
       req_fetch_start(g, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
-      if (!w && !g->req_wait && g->req_outcome == ROUT_NONE) {
+      if (!g->req_wait && g->req_outcome == ROUT_NONE) {   /* (0.8: also of a new version: "unchanged" would say that it is here) */
         g->req_outcome = ROUT_FAILED;
-        snprintf(g->req_reason, sizeof(g->req_reason), "%s", "this version was refused before, and it cannot be read again now");
+        snprintf(g->req_reason, sizeof(g->req_reason), "%s", w ? "the zone cannot be read now; it is read in the background, and the version before serves until then" : "this version was refused before, and it cannot be read again now");
       }
     }
+    if (is_req[i] && res[i] == DBR_HELD) g->req_outcome = ROUT_HELD;
     if (re[i].hold && res[i] != DBR_HELD) send_hold_result(g, c->view, ents[i].name, ents[i].source_id, w ? KDB_ST_APPLIED : KDB_ST_UNCHANGED);
   }
 }
@@ -4549,6 +4610,9 @@ static void handle_msg(ing_t *g, const kdb_msg_t *m) {
     break;
   case KDB_T_AUTO_STATUS:
     on_auto_status(m);
+    break;
+  case KDB_T_SERVED_ASK:
+    on_served_ask(g, m);
     break;
   case KDB_T_WARM_LIST:
     on_warm_list(g, m);
@@ -5825,11 +5889,12 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || done.probe || done.timedout || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
     if (later || done.sec_res == SECR_REFUSED) {
       uint32_t hz;
-      waits = db_recon_hold(done.view_name, done.zone, &done.st, &hz) == DBC_OK;
+      waits = db_recon_hold(done.view_name, done.zone, &done.st, !later, &hz) == DBC_OK;
       if (waits && later) later_put(g, &done, hz);
       if (!waits && !done.dropped && db_store_wanted_again(done.view_name, done.zone, &done.st, NULL)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
     } else if (ok || done.loader_failed) {
       db_recon_unhold_zone(done.view_name, done.zone);
+      if (ok) db_recon_took(done.view_name, done.zone, &done.st);
     }
   }
   if (!ok && !waits && done.bulk && done.nonstore && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);      /* (the scan asks for it once more; not for one that is on the list, whose answer is the end of it) */
@@ -5881,7 +5946,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
 static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, int64_t sid, bool nonstore) {
   if (g->fetch_fd < 0 || g->req_wait) return;
   /* (the view's index in the newest table, which the loader's fetch stream and every other request use: the CHANGES message may be of a batch with an older CONFIG generation, numbered
-   * otherwise.  A view that is gone is not fetched: the request is answered as "unchanged", as with no free place) */
+   * otherwise.  A view that is gone is not fetched: the request fails, as with no free place, changes_flush()) */
   const int vi = view_db_index(g, view_name);
   if (vi < 0) return;
   const uint16_t view = (uint16_t)vi;
@@ -5901,7 +5966,7 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   ing_freq_t *r = NULL;
   for (uint32_t i = 0; i < ING_FETCH_MAX && !r; i++)
     if (!g->freq[i].active) r = &g->freq[i];
-  if (!r) return;                                        /* (no free place: the zone is read by the scan, the request is answered as "unchanged") */
+  if (!r) return;                                        /* (no free place: the zone is read by the scan) */
   memset(r, 0, sizeof(*r));
   r->active = true;
   r->id = ++g->fseq;
@@ -5947,6 +6012,19 @@ static void req_fetch_done(ing_t *g, const ing_freq_t *done, bool ok, const char
       break;
     default:                                             /* the body was not needed after all (the version here is the database's): "unchanged"; or it waits for the signer */
       g->req_outcome = g->rf_held ? ROUT_HELD : ROUT_NONE;
+      if (!g->rf_held && dbdir() && done->st_valid) {      /* 0.8: not needed, or not taken, as the zone changed again meanwhile?  The record says which */
+        int64_t sid = 0;
+        db_stamp_t cur;
+        char why[200];
+        const bool rec = db_store_zone_stamp(done->view_name, done->zone, &cur, &sid);
+        const db_served_ask_t a = { .source_id = sid, .name = done->zone };
+        const int s = rec ? db_store_served(done->view_name, &a, why, sizeof(why)) : KDB_SV_NONE;
+        if (s == KDB_SV_HELD) g->req_outcome = ROUT_HELD;
+        else if (s == KDB_SV_PENDING) {
+          g->req_outcome = ROUT_FAILED;
+          snprintf(g->req_reason, sizeof(g->req_reason), "%s", "the zone changed again while it was read; the newer version is read next");
+        }
+      }
       break;
     }
     g->req_serial = g->rf_serial;
@@ -7938,6 +8016,13 @@ static zone_db_entry_t *await_zone(const char *zone, const char *view, uint8_t p
 zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) { return await_zone(zone, view, KDB_FETCH_PRIO_QUERY); }
 zone_db_entry_t *db_ingest_feed_await_zone(const char *zone, const char *view) { return await_zone(zone, view, KDB_FETCH_PRIO_BACKGROUND); }
 
+uint32_t db_ingest_signer_waiting(void) {
+  uint32_t n = 0;
+  as_data_t d;
+  for (size_t i = 0; i < KARIDNS_DB_MAX_VIEWS; i++)
+    if (as_get(&g_as[i], &d) && (d.flags & KDB_AS_AUTO)) n += d.sig_wait;
+  return n;
+}
 bool db_ingest_enabled(void) {
   return atomic_load_explicit(&g_ing_kq, memory_order_acquire) >= 0;
 }
@@ -8180,8 +8265,6 @@ static void st_view_end(status_ctx_t *c, size_t from) {
 static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z);
 static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   status_ctx_t *c = ud;
-  if (c->view && strcasecmp(c->view, view) != 0) return true;
-  if (!domain_names_match_ci(z->name, c->zone)) return true;
   c->matches++;
   for (size_t v = 0; c->seen && v < c->snap->view_count; v++)
     if (c->snap->views[v].name && strcasecmp(c->snap->views[v].name, view) == 0) c->seen[v] = true;
@@ -8279,15 +8362,13 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
   status_ctx_t c = { .zone = zone, .view = view, .out = out, .cap = cap };
   if (zone) {
     enum { MORE_ROOM = 160 };                            /* kept for the line that says how many views are not shown */
-    dbreg_cursor_t cur;
-    memset(&cur, 0, sizeof(cur));
     zone_db_snapshot_t *const zsnap = acquire_retained_zone_snapshot();
     c.snap = zsnap;
     c.seen = zsnap ? calloc(zsnap->view_count + 1, sizeof(*c.seen)) : NULL;
     if (cap > 2 * MORE_ROOM) c.cap = cap - MORE_ROOM;
     rcu_aux_read_lock();                                 /* the entries' settings blocks are read */
     c.cfg = acquire_config_snapshot();
-    (void)dbreg_walk(&cur, status_cb, &c);
+    dbreg_each_named(view, zone, status_cb, &c);
     rcu_aux_read_unlock();
     if (zsnap && dbdir()) {                              /* 0.7 S3: a zone of the store that is not in memory has no registry element: one index lookup per view, no attach */
       char canon[260];

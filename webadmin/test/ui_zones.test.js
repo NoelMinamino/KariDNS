@@ -591,7 +591,10 @@ test('the update button: asks for a reload, then looks at the servers every 5 s 
   servers[0].generation = 7;
   await ui.clock.advance(5000);
   assert.match(ui.q('section[aria-labelledby="update-title"]').textContent, /1 of 2 servers have loaded the change\./);
-  servers[1].generation = 8;
+  Object.assign(servers[1], { generation: 8, ok: false, pending_zones: ['other.test.', 'Example.test.'] });          // (the request is applied, the zone is not read yet)
+  await ui.clock.advance(5000);
+  assert.match(ui.q('section[aria-labelledby="update-title"]').textContent, /1 of 2 servers have loaded the change\./);
+  servers[1].pending_zones = ['other.test.'];
   await ui.clock.advance(5000);
   assert.match(ui.q('section[aria-labelledby="update-title"]').textContent, /All 2 servers have loaded the change\./);
   assert.equal(ui.clock.pending() > 0, true, 'only the session timer is left');
@@ -668,13 +671,17 @@ test('the update button: SQLite3 has no server status (no polling); the refusals
 
 test('S14: the servers: generation applied, state and the zones that did not load; the note of SQLite3; refresh on demand; a failure', async () => {
   let r = { servers: [
-    { dataset: 'main', server_id: 'ns-<a>', generation: 7, applied_at: '2026-11-09T00:00:00Z', ok: false, failed_zones: ['bad.test.: no SOA', 'x\u0001y'] },
-    { dataset: 'main', server_id: 'ns-b', generation: 7, applied_at: null, ok: true, failed_zones: [] }] };
+    { dataset: 'main', server_id: 'ns-<a>', generation: 7, applied_at: '2026-11-09T00:00:00Z', ok: false, state: 'failed', failed_zones: ['bad.test.: no SOA', 'x\u0001y'], held_zones: [], pending_zones: [] },
+    { dataset: 'main', server_id: 'ns-b', generation: 7, applied_at: null, ok: true, state: 'ok', failed_zones: [], held_zones: [], pending_zones: [] },
+    { dataset: 'main', server_id: 'ns-d', generation: 7, applied_at: null, ok: false, state: 'pending', failed_zones: [], held_zones: [], pending_zones: ['p.test.'] },
+    { dataset: 'main', server_id: 'ns-c', generation: 7, applied_at: null, ok: false, state: 'held', failed_zones: [], held_zones: ['h.test.'], pending_zones: [] }] };
   const ui = await bootApp({ routes: { 'GET /servers': () => reply(200, r) }, hash: '#/servers' });
   const tr = ui.qa('tbody tr');
   assert.deepEqual(tr[0].childNodes.map((c) => c.textContent), ['ns-<a>', 'main', '7', tr[0].childNodes[3].textContent, 'some zones did not load', 'bad.test.: no SOAx\\001y']);
   assert.match(tr[0].childNodes[3].textContent, /2026/);
   assert.deepEqual(tr[1].childNodes.map((c) => c.textContent).slice(3), ['-', 'every zone loaded', '-']);
+  assert.deepEqual(tr[2].childNodes.map((c) => c.textContent).slice(4), ['zones are still being read', 'p.test.: not read yet, the version before is served']);
+  assert.deepEqual(tr[3].childNodes.map((c) => c.textContent).slice(4), ['zones wait for the signer', 'h.test.: waits for the signer, the version before is served']);
   assert.equal(ui.link(/^Servers$/).getAttribute('aria-current'), 'page');
   r = { servers: [], note: 'a SQLite3 deployment has no server status table: ask the server with karictl status' };
   await ui.click(ui.button(/^Refresh$/));

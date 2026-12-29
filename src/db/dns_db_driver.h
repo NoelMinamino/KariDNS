@@ -48,6 +48,7 @@
 #define DB_ERR_NEED_SCHEMA3 (-5)    /* 0.7 store (design 5, decision D3): the paged calls (manifest_page, current_cursor, changes_page) need karidns_zone_state and karidns_changes (schema version 3,
                                        db/karidns_ext.*.sql); a plain PowerDNS schema has neither.  db_errmsg() names the missing table.  Not transient: the loader reports it (and that the
                                        change log is required above 100,000 zones) instead of retrying. */
+#define DB_ERR_HISTORY (-7)         /* report_status: the database does not have the request the row is about: it was restored from a backup, or is another one; nothing was written */
 #define DB_ERR_DATA (-6)            /* a row that was read has a value that is none (a cell of the wrong type, a NUL byte in a text): what the database has, and it stays so until somebody changes it.  Not a
                                        database that cannot be read, which says nothing of its rows (-1, DB_ERR_RETRY) */
 #define DB_ERRLEN 400
@@ -94,7 +95,9 @@ typedef struct {
     bool ok;
     const char *failed_zones;
     const char *server_id;
+    const char *requested_at;       /* 0.8: the mark of the request `generation` (reload_requests): the row is written only while that request is one of the database (DB_ERR_HISTORY); NULL: whatever it has */
 } db_status_t;
+#define DB_REQ_AT 40                /* the mark of a reload request: when it was made */
 
 /* B11: one row of karidns_reload_requests.  zone NULL = every zone of the source. */
 typedef struct {
@@ -420,10 +423,12 @@ typedef struct db_driver {
      * reload_requests: the rows with generation > after, in generation order, to cb (a non-zero return stops the scan: DB_STOPPED).
      *   *max_gen = the highest generation seen (or after).  *gap = the first row is not after + 1 (requests were pruned or rolled
      *   back; the caller reloads everything).  Generations are made visible in order by the INSERT trigger of db/karidns_ext.pgsql.sql
-     *   (an advisory lock), so a reader that remembers a generation never skips a later-committed lower one. */
+     *   (an advisory lock), so a reader that remembers a generation never skips a later-committed lower one.
+     *   0.8: after_at / max_at: the mark of the request `after` / of *max_gen ("": none).  *other: the database does not have the request `after` as it was: it was restored from a backup, or is another one, and
+     *   its generations are of another count, whatever they say.  Nothing is delivered then: begin at 0.  (Requests are pruned from the first on: a request that went with all before it is a gap.) */
     int (*watch_requests)(db_conn_t *c);
-    int (*requests_max)(db_conn_t *c, uint64_t *generation);
-    int (*reload_requests)(db_conn_t *c, uint64_t after, db_reload_cb cb, void *ud, uint64_t *max_gen, bool *gap);
+    int (*requests_max)(db_conn_t *c, uint64_t *generation, char at[DB_REQ_AT]);
+    int (*reload_requests)(db_conn_t *c, uint64_t after, const char *after_at, db_reload_cb cb, void *ud, uint64_t *max_gen, char max_at[DB_REQ_AT], bool *gap, bool *other);
     /* B12 (`karicheck db`): everything the schema check of design 7.2 can say, read only, inside or outside a snapshot: the required PowerDNS
      * tables and columns (all that are missing, not only the first), the karidns_* tables and their version, the change log triggers when
      * o->auto_reload, and (PostgreSQL) the privileges of the role the connection uses, as far as the catalog functions

@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 OUT=${1:-man}
 mkdir -p "$OUT"
 TODAY=$(date +%Y-%m-%d)
-TMP=$(mktemp "${TMPDIR:-/tmp}/karidns_man.XXXXXX")
+TMP=$(mktemp "${TMPDIR:-/tmp}/karidns_man.XXXXXX") || exit 1
 trap 'rm -f "$TMP" "$TMP.page"' EXIT
 
 # page FILE SECTION NAME OPTION...: man/NAME.SECTION from docs/FILE
