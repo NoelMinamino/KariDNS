@@ -4636,6 +4636,21 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
+  /* The class of a query, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the cookie answers,
+   * the question count and every zone.  0 and NONE are a FORMERR; HS is a class with no view here: REFUSED, EDE 18 Prohibited; any other than IN, CH and
+   * ANY is NOTIMP.  (ANY is answered from the IN data, where BIND says FORMERR.  NOTIFY and UPDATE have their rule below.) */
+  if (((req[2] >> 3) & 0x0F) == 0 && qdcount > 0) {
+    const size_t c_end = qs.n_read == 1 ? qs.read_end : get_question_end_offset(req, req_len, 1);
+    const uint16_t cls = c_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[c_end - 2] << 8) | req[c_end - 1]) : 1;
+    if (__builtin_expect(cls != 1 && cls != 3 && cls != 255, 0)) {
+      t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (no view is chosen: as for BADVERS above) */
+      qe_why("the query class is not supported");
+      if (cls == 4) add_ede(&edns, send_ede, 18, "Query refused due to access control (no view matched)");
+      const uint8_t rc = cls == 4 ? 5 : cls == 0 || cls == 254 ? 1 : 4;
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, qs.echo, &edns, is_tcp, cfg);
+    }
+  }
+
   /* RFC 10029 §3.3: an MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with OPT (RFC 6891 §7).  After BADVERS, as
    * the other option errors (the meaning of an option is the EDNS version's) */
   const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
@@ -5177,17 +5192,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * name that is not a zone here (a forward zone too) is refused as one, then a client that may not transfer is refused (the UDP IXFR below; a program
      * zone in the transfer checks of the zone types). */
 
-    if (__builtin_expect(qclass == 1, 1)) {
-      // IN class (fast path)
-    } else if (qclass == 255) {
-      // ANY class
-    } else if (qclass == 3) {
-      // CH class
-    } else {
-      add_ede(&edns, send_ede, 0, NULL);
-      qe_why("the query class is not supported");
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg); // REFUSED
-    }
   q_offset += 4;
   memcpy(res, req, q_offset);
   /* (the question name is put into the compression table only where an answer is written with it -- the two serializations below and, after the response cache missed, resolve_name(); a cache hit, the most frequent answer, copies its body whole and never reads the table.  compress_ctx_init_packet() above is still made for every query.) */

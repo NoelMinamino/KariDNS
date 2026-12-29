@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -908,12 +908,12 @@ bytes), so the plugin itself is responsible for setting TC=1 on UDP.
 to a program zone are forwarded directly to the plugin as a single
 query-response transaction. Multi-envelope streaming AXFR is not supported. A
 transfer request that is not shaped like one (RFC 5936 \[u00A7]2.1, RFC 1995
-\[u00A7]3) is answered FORMERR, and one of a class other than IN REFUSED (EDE
-20), before the plugin is asked (see "The class of a transfer
-request"). \fBallow\-transfer\fR does not apply to a program zone: whether an
-AXFR or IXFR is answered is the plugin's decision. It gets the client address
-with every query and can refuse (REFUSED) whom it does not want to serve the
-whole zone to.
+\[u00A7]3) is answered FORMERR, and one of class CH or ANY REFUSED (EDE 20),
+before the plugin is asked (see "The class of a transfer request"; other
+classes: "The class of a query"). \fBallow\-transfer\fR does not apply to a
+program zone: whether an AXFR or IXFR is answered is the plugin's decision. It
+gets the client address with every query and can refuse (REFUSED) whom it does
+not want to serve the whole zone to.
 .IP \(bu 2
 \fBSecurity & Isolation\fR: Plugin processes are started by the manager process
 (outside the Capsicum sandbox, as \fBkaridns\-dbloader\fR is) and drop
@@ -1662,14 +1662,15 @@ comparisons, \fBkaricheck\fR).
 .IP \(bu 2
 \fBClasses\fR: \fBIN\fR (the default when the class is omitted), \fBCH\fR,
 \fBHS\fR and \fBCLASSnn\fR are kept with the record. The server answers queries
-of class IN and CH; records of other classes are loaded but not answered
-(queries of those classes are REFUSED). \fBNONE\fR, \fBANY\fR, \fBCLASS0\fR and
-class 65302 (used internally by KariDNS) are errors. \fBA zone has one class\fR,
-the class of its first record (a record without a class has it): a later record
-of another class is a zone file error at its line, with BIND's text
-(\fBlib/dns/master.c\fR) \fBclass 'CH' != zone class 'IN'\fR (\fBclass 'IN' !=
-zone class 'CH'\fR when the first record is a CH one). The same holds for the
-records of \fB$INCLUDE\fR files and \fB$GENERATE\fR.
+of class IN and CH; records of other classes are loaded but not answered (a
+query of class HS is REFUSED, of any other such class NOTIMP: "The class of a
+query"). \fBNONE\fR, \fBANY\fR, \fBCLASS0\fR and class 65302 (used internally by
+KariDNS) are errors. \fBA zone has one class\fR, the class of its first record
+(a record without a class has it): a later record of another class is a zone
+file error at its line, with BIND's text (\fBlib/dns/master.c\fR) \fBclass 'CH'
+!= zone class 'IN'\fR (\fBclass 'IN' != zone class 'CH'\fR when the first record
+is a CH one). The same holds for the records of \fB$INCLUDE\fR files and
+\fB$GENERATE\fR.
 .IP \(bu 2
 \fBOmitted TTL\fR (same order as BIND): the TTL on the record; else \fB$TTL\fR
 (RFC 2308 \[u00A7]4); else the last TTL written explicitly on a record (RFC 1035

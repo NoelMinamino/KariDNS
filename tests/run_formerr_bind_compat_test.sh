@@ -17,6 +17,9 @@
 #     a name inside a zone is no zone either (it was answered with the zone's SOA); an AXFR over UDP of a built-in CHAOS zone is a FORMERR
 #   - a FORMERR repeated to one address, port and ID is answered every time (UDP and TCP), as named 9.20 does (its ns_client_error() formerrcache is
 #     reset with each request by ns__client_setup()); KariDNS has no loop guard
+#   - the class of a query (compared with named 9.20.32): 0 and NONE are a FORMERR with the question, HS (no view has it) REFUSED + EDE 18, any other than
+#     IN, CH and ANY NOTIMP; decided before the views, so before allow-query, allow-transfer and BADCOOKIE.  Class ANY is answered from the IN data
+#     (named: FORMERR)
 # Uses tests/tsig_query.pl (core Perl only).
 # ==============================================================================
 . "$(dirname "$0")/lib_proc.sh"
@@ -67,11 +70,13 @@ ns1 IN A 192.0.2.1
 www IN A 192.0.2.2
 EOF
 sed 's/ax\.test/nt.test/g' "$T/ax.zone" > "$T/nt.zone"
+sed 's/ax\.test/nq.test/g' "$T/ax.zone" > "$T/nq.zone"
 chmod 644 "$T"/*.zone
 cat > "$T/k.conf" <<EOF
 options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; tcp-connection-reuse yes; $USER_OPT };
 zone "ax.test" { type master; file "$T/ax.zone"; allow-transfer { 127.0.0.1; }; allow-update { 127.0.0.1; }; };
 zone "nt.test" { type master; file "$T/nt.zone"; allow-transfer { none; }; };
+zone "nq.test" { type master; file "$T/nq.zone"; allow-query { none; }; };
 zone "fw.test" { type forward; forwarders { 127.0.0.1 port $CLOSED; }; forward-timeout 500; };
 EOF
 "$KARIDNS" -f "$T/k.conf" >> "$T/server.log" 2>&1 &
@@ -141,6 +146,32 @@ for tr in "" --tcp; do
 done
 t "UPDATE of class CH for a zone that is not here"   '^rcode=4 tc=0 aa=0 qd=1 ' --name nx.test --type SOA --opcode 5 --class 3
 t "NOTIFY of an NS record for a zone that is not here" '^rcode=1 tc=0 aa=0 qd=1 ' --name nx.test --type NS --opcode 4
+
+echo "== the class of a query: 0 / NONE FORMERR, HS REFUSED + EDE 18, an unknown one NOTIMP; before the views, the ACLs, BADCOOKIE and the zone"
+CQ='tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0 tsig=none'
+for tr in "" --tcp; do
+    w=${tr:-udp}; w=${w#--}
+    for c in 0 254; do
+        t "$w: class $c"                             "^rcode=1 $CQ ede=-" $tr --name www.ax.test --type A --class $c --edns-version 0
+    done
+    for c in 2 65000; do
+        t "$w: class $c"                             "^rcode=4 $CQ ede=-" $tr --name www.ax.test --type A --class $c --edns-version 0
+    done
+    t "$w: class HS"                                 "^rcode=5 $CQ ede=18" $tr --name www.ax.test --type A --class 4 --edns-version 0
+done
+t "class 2 without OPT"                              '^rcode=4 tc=0 aa=0 qd=1 an=0 ns=0 ar=0 opt=none' --name www.ax.test --type A --class 2
+t "class 2, QTYPE ANY over UDP: NOTIMP, not TC"      "^rcode=4 $CQ" --name ax.test --type ANY --class 2 --edns-version 0
+t "class 2, a name that is not here"                 "^rcode=4 $CQ" --name nx.test --type A --class 2 --edns-version 0
+t "tcp: AXFR of class 2"                             "^rcode=4 $CQ" --tcp --name ax.test --type AXFR --class 2 --edns-version 0
+t "tcp: AXFR of class NONE, a client allow-transfer refuses: FORMERR first" "^rcode=1 $CQ ede=-" --tcp --name nt.test --type AXFR --class 254 --edns-version 0
+t "tcp: AXFR of class HS"                            "^rcode=5 $CQ ede=18" --tcp --name ax.test --type AXFR --class 4 --edns-version 0
+t "class IN, allow-query refuses (the control)"      "^rcode=5 $CQ ede=18" --name www.nq.test --type A --edns-version 0
+t "class 2, allow-query refuses: NOTIMP first"       "^rcode=4 $CQ ede=-" --name www.nq.test --type A --class 2 --edns-version 0
+# a client cookie with a server cookie that was never ours
+BADCK=000a0018010203040506070801000000000000010000000000000000
+t "class IN, a bad server cookie over UDP: BADCOOKIE (the control)" '^rcode=23 ' --name www.ax.test --type A --edns-version 0 --opt-data $BADCK
+t "class 2, a bad server cookie: NOTIMP first"       '^rcode=4 ' --name www.ax.test --type A --class 2 --edns-version 0 --opt-data $BADCK
+t "class NONE, a bad server cookie: FORMERR first"   '^rcode=1 ' --name www.ax.test --type A --class 254 --edns-version 0 --opt-data $BADCK
 
 echo "== AXFR over UDP: the zone and allow-transfer first, then FORMERR"
 t "a zone the client may transfer: FORMERR"          '^rcode=1 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0 tsig=none ede=-' --name ax.test --type AXFR --edns-version 0
