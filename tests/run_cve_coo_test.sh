@@ -2,7 +2,7 @@
 # ==============================================================================
 # tests/run_cve_coo_test.sh - catalog zone CoO tracking under allocation failure
 # ==============================================================================
-# A catalog zone with 20 members, each with a coo property (RFC 9432 §5.3.1) whose
+# A catalog zone with 20 members, each with a coo property (RFC 9432 §4.3.1) whose
 # target is a 253-octet name, is loaded while tests/oom_coo_wrapper.c makes the
 # first allocation of the pending-CoO table (16 entries) fail. The server must log
 # the failure, skip CoO tracking for that member, keep the long names within their
