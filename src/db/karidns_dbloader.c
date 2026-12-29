@@ -10569,6 +10569,11 @@ static int run_stream(int fd) {
         bool lforce = false;
         fev_drain(io, -1);                   /* the zones the fetch thread served since the last turn (at most a second ago: the poll below times out) */
         sigw_stuck_check(io);                  /* 0.7 signer-wait: a signer that keeps zones waiting is said */
+        if (startup_done && !io->have_newcfg && !io->eof && sk_run(&x, io) != 0) {      /* (its question goes out before the requests below: they can let go the zones that wait now) */
+            if (g_stop || io->eof) goto stopped;
+            status = EXIT_ERROR;
+            goto done;
+        }
         if (io->again) {                       /* D1a: zones the Backend wants whole (SEND_BODY) */
             io->again = false;
             need_load = true;

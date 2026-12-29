@@ -796,7 +796,11 @@ run_hold() {   # run_hold on|none
                 i=0; while [ $i -lt 100 ] && [ ! -e "$FPAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
                 [ -e "$FPAUSE.on" ] || bad=$((bad + 1))
                 change sg.test "$S" $((S + 1)) "192.0.2.$((100 + c))"; S=$((S + 1))
+                rm -f "$FHOLD.on"; : > "$FHOLD"; chmod 666 "$FHOLD"         # (the next signature comes after the body was read: only then it is the changed one)
                 rm -f "$FPAUSE"
+                i=0; while [ $i -lt 100 ] && [ ! -e "$FHOLD.on" ]; do sleep 0.1; i=$((i + 1)); done
+                [ -e "$FHOLD.on" ] || bad=$((bad + 1))
+                rm -f "$FHOLD"
                 wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 || bad=$((bad + 1))
             done
             [ $bad = 0 ] && pass "$c times signed, and changed again before the signed version was read" || fail "$bad of $c rounds were not as wanted"
