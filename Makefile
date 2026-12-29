@@ -2164,7 +2164,7 @@ $(COV_FUZZ_DIR)/fuzz_ctrl_state: $(FUZZ_CTRL_STATE_SRCS)
 
 $(COV_FUZZ_DIR)/fuzz_ctrl_admin: $(FUZZ_CTRL_ADMIN_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
-	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CTRL_ADMIN_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CTRL_ADMIN_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto -lz
 
 $(COV_FUZZ_DIR)/fuzz_ctrl_kcw_backend: $(FUZZ_CTRL_KCW_BACKEND_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
@@ -2916,7 +2916,7 @@ $(FUZZ_CTRL_STATE_TARGET): $(FUZZ_CTRL_STATE_SRCS:.c=.fz.o)
 
 fuzz_ctrl_admin: $(FUZZ_CTRL_ADMIN_TARGET)
 $(FUZZ_CTRL_ADMIN_TARGET): $(FUZZ_CTRL_ADMIN_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CTRL_ADMIN_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CTRL_ADMIN_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto -lz
 
 fuzz_karictl_report: $(FUZZ_KARICTL_REPORT_TARGET)
 $(FUZZ_KARICTL_REPORT_TARGET): $(FUZZ_KARICTL_REPORT_SRCS:.c=.fz.o)
