@@ -10777,6 +10777,18 @@ static void test_b9a_alias_lua_queries(void) {
         atomic_store(&g_config_db.active, &next);
         alias_test_scan();
         assert(alias_test_job_count() == 4);                 /* (two targets, A and AAAA) */
+        /* ... and the data: a version that belongs to a later configuration is not looked at (there was none before it) */
+        zone_x_t *const x = calloc(1, sizeof(*x)), *const had = atomic_load(&z.entry.ext);
+        assert(x);
+        atomic_store(&x->gate_gen, 1);
+        atomic_store(&z.entry.ext, x);
+        atomic_store(&z.entry.gated, true);
+        alias_test_reset();
+        alias_test_scan();
+        assert(alias_test_job_count() == 0);
+        atomic_store(&z.entry.gated, false);
+        atomic_store(&z.entry.ext, had);
+        free(x);
         z.snap.cfg = &next;
         atomic_store(&g_config_db.active, &cfg);
         alias_test_reset();
