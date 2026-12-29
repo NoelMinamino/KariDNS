@@ -117,9 +117,12 @@ typedef struct {
   bool query : 1;                          /* it has an allow-query of its own, which does not go with it (one of the database cannot have any) */
   bool sec : 1;                            /* a secondary zone: with conf one of the configuration or a member of a catalog zone, else one of the database */
   bool expired : 1;                        /* ... whose time was over when it was looked at */
+  bool old : 1;                            /* ... that is older than its feeds: they say since when (docs/kdctl1-spec.md 13.5, "The age") */
   uint16_t feeds;                          /* the feeds that have it, a bit for each; 0: it has left them */
   uint16_t off;                            /* those of them that have no secondary zones, and have it only because it hides a primary one of the database: for them it is unavailable */
   uint16_t known, said;                    /* those that were told of it, and of these those that have its present state */
+  uint16_t old_in, old_said;               /* the feeds where karidns-ctrl has it as old, and of these those that have the present moment */
+  ctl_when_t when;                         /* old: when the server where it begins was last known to have this version */
   uint64_t order, set;                     /* the state that was looked at last: the number of its publication, or its key in the database, and a hash of its settings (set 0: unavailable) */
 } pub_zone_t;
 
@@ -129,6 +132,10 @@ typedef struct {
   uint8_t view;
   bool later;                              /* a feed of a kind that this server does not give yet (a relay): it never has a whole set */
   bool secs;                               /* it has every secondary zone of the view too */
+  bool aged;                               /* its zones do not all begin here: karidns-ctrl hears again and again that they are as old as they may be, 1 s */
+  int64_t age_at;                          /* ... last at this time */
+  size_t names_at;                         /* with this T.changes its names were looked for: ... */
+  bool sec, lost;                          /* ... some are secondary zones; some are nowhere */
   bool owed;                               /* something was said of it since its last COMPLETE, or it had none, or it has other peers: a new one waits for it */
   bool told;                               /* in the log: that it had a whole set ... */
   uint64_t said;                           /* ... and a hash of the reason why it has none for long.  0: it is not in the log, or it is over */
@@ -162,6 +169,7 @@ typedef struct {
   uint8_t *said;                           /* the FEED frames of karidns-ctrl, and FEEDS behind them */
   size_t nsaid;
   uint32_t *slot, *due;                    /* slot: open addressing, index + 1; due: a ring of cap + 1 places.  First come, first served: whatever is looked at again and again, each has its turn */
+  size_t changes;                          /* of the names, or of what kind of zone one is */
   size_t n, cap, mask, ndue, due0;         /* due0: the place of the first one */
   size_t must;                             /* so many of the first ones have to be looked at before a set is whole: those that a walk or a new table has found.  What is published later comes with a later
                                             * set, or a zone that changes all the time would keep every set from being whole */
@@ -296,6 +304,7 @@ static pub_zone_t *table_add(pub_table_t *t, unsigned vi, const char *name, uint
   pub_zone_t *const z = &t->zone[t->n];
   *z = (pub_zone_t){ .name = n, .view = (uint8_t)vi, .feeds = feeds };
   *slot_of(t, vi, n) = (uint32_t)++t->n;
+  t->changes++;
   return z;
 }
 
@@ -441,6 +450,7 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
       p->later = f->replicated != NULL;
       p->secs = f->secondaries;
       p->owed = true;
+      p->names_at = (size_t)-1;
       for (unsigned i = 0; i < T.nfeeds; i++) {      /* what the log has heard of it stays */
         if (strcmp(T.feed[i].name, p->name) != 0 || T.feed[i].def != def) continue;
         p->told = T.feed[i].told;
@@ -581,7 +591,8 @@ typedef struct {
   const zone_image_t *img;                 /* NULL: only order and set are known */
   uint32_t serial;
   uint64_t order, set;
-  bool query, expired;                     /* as in pub_zone_t */
+  bool query, expired, old;                /* as in pub_zone_t */
+  ctl_when_t when;
   krs_image_opts_t o;
 } pin_t;
 typedef enum { PIN_OK, PIN_NONE, PIN_LATER } pin_rc_t;      /* PIN_NONE: it is unavailable; PIN_LATER: a reload is under way */
@@ -671,6 +682,22 @@ static pin_rc_t pin_db(const pub_zone_t *z, pin_t *p) {
   return rc;
 }
 
+#define LATE_MS 60000                      /* a refresh that is so much over its time has failed, whatever hinders it */
+
+/* Is this secondary zone older than a feed says of all its zones, and since when?  Its last refresh says how long the primary itself has not heard of the server where the zone begins: what the EXPIRE
+ * option (RFC 7314) had left of the SOA EXPIRE (without the option: that it has).  A refresh that succeeds proves nothing more: in a circle of secondary zones they succeed for ever */
+static bool zone_old(const zone_db_entry_t *e, int64_t now, ctl_when_t *when) {
+  const zone_x_t *const x = zone_xr(e);
+  const int64_t ok = atomic_load_explicit(&x->xfr_ok_ms, memory_order_acquire);
+  const time_t last = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire), at = atomic_load_explicit(&e->expire_at, memory_order_acquire);
+  const int64_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
+  const int64_t gone = at > 0 && last > 0 && expire > at - last ? expire - (at - last) : 0;
+  *when = ok ? ok : ctl_when_stored(now, last, time(NULL));      /* (0: none since the start) */
+  if (*when != CTL_WHEN_NEVER) *when -= gone * 1000;
+  return !ok || gone > 0 || atomic_load_explicit(&x->xfr_failed, memory_order_acquire) ||
+         now - ok > (int64_t)atomic_load_explicit(&e->refresh, memory_order_relaxed) * 1000 + LATE_MS;
+}
+
 /* The version of the zone that is served now.  PIN_OK: pin_drop() has to follow, and until then everything in p stays; the next pin_take() writes over it */
 static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
   const char *const view = T.view[z->view].name;
@@ -687,6 +714,7 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
     const zone_config_t *const set = zone_entry_config(cfg, e);      /* (of a secondary zone with those that its primary has sent, as the transfers of this server have them) */
     p->query = set && zext(set)->acl.query;
     p->expired = z->sec && zone_expiry_state(cfg, e) == ZX_EXPIRED;
+    p->old = z->sec && zone_old(e, dns_mono_ms(), &p->when);
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
     zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
     if (v && !p->expired && img_set(p, v->image)) rc = settings_take(p, cfg, set, zone_vname(e), v->image);
@@ -740,6 +768,39 @@ static size_t name_wire(const char *name, uint8_t out[CTL_KCR_NAME_MAX]) {
 
 /* ---- what is said of the zones ---- */
 
+/* What is known of the age of the zone now.  A moment that is made from a time of day moves within a second */
+static void age_note(pub_zone_t *z, bool old, ctl_when_t when) {
+  if (old != z->old || (old && (when > z->when ? when - z->when > 999 : z->when - when > 999))) z->old_said = 0;
+  else return;
+  z->old = old;
+  z->when = when;
+}
+
+/* (one that nobody has ever confirmed is as old as can be) */
+static uint32_t age_max(uint32_t age) { return age > CTL_AGE_MAX ? CTL_AGE_MAX : age; }
+
+/* The zones of the feed whose age is another one than karidns-ctrl has.  Of a set that is made: behind its last zone, in front of its COMPLETE */
+static bool ages_say(pub_feed_t *f, unsigned i, int64_t now) {
+  uint8_t b[CTL_KCR_WANT_MAX], w[CTL_KCR_NAME_MAX];
+  const uint16_t bit = (uint16_t)(1u << i);
+  bool aged = false;
+  if (!f->owed && now - f->age_at < REPL_NEWS_MS) return true;
+  f->age_at = now;
+  for (size_t k = 0; k < T.n; k++) {
+    pub_zone_t *const z = &T.zone[k];
+    if (!z->sec || !(z->said & bit) || (z->off & bit)) continue;
+    aged = true;
+    if (!z->set || (z->old ? (z->old_said & bit) != 0 : !(z->old_in & bit))) continue;
+    if (!put(b, ctl_kcr_put_old(b, (uint16_t)i, w, name_wire(z->name, w), z->old ? age_max(ctl_age(now, z->when)) : CTL_AGE_NONE))) return false;
+    z->old_said |= bit;
+    if (z->old) z->old_in |= bit;
+    else z->old_in &= (uint16_t)~bit;
+  }
+  if (!aged && !f->aged) return true;
+  f->aged = aged;
+  return put(b, ctl_kcr_put_age(b, (uint16_t)i, aged ? 1 : 0));
+}
+
 static bool say_gone(unsigned feed, const char *name) {
   uint8_t b[CTL_KCR_WANT_MAX], w[CTL_KCR_NAME_MAX];
   T.feed[feed].owed = true;
@@ -761,7 +822,11 @@ static bool zone_look(pub_zone_t *z) {
   pin_t p;
   if (!z->feeds) return true;              /* (it has left them) */
   pin_rc_t pr = pin_take(z, &p);
-  if (pr != PIN_LATER) z->query = p.query, z->expired = p.expired;
+  if (pr != PIN_LATER) {
+    z->query = p.query;
+    z->expired = p.expired;
+    age_note(z, p.old, p.when);
+  }
   if (pr != PIN_LATER && p.order == z->order && p.set == z->set && !(z->feeds & ~z->said)) {
     pin_drop(&p);
     return true;
@@ -787,6 +852,7 @@ static bool zone_look(pub_zone_t *z) {
     z->known |= (uint16_t)(1u << i);
     if (!put(b, ctl_kcr_put_zone(b, (uint16_t)i, w, n, p.serial, size, there && !(z->off >> i & 1) ? id : NULL))) return false;
     z->said |= (uint16_t)(1u << i);
+    if (!there) z->old_in &= (uint16_t)~(1u << i), z->old_said &= (uint16_t)~(1u << i);      /* (that ends with it) */
   }
   return true;
 }
@@ -910,16 +976,19 @@ static const char *catalogs_state(const pub_view_t *v) {
 }
 
 /* What a feed with secondary zones waits for, before the names are compared.  One that names its zones: only when some of them are such, or are nowhere: a member that is not made yet has not gone */
-static const char *secondaries_state(const pub_feed_t *f, unsigned i) {
-  bool sec = f->secs, lost = f->secs;
-  for (int k = 0; !lost && k < f->nzones; k++) {
-    const pub_zone_t *const z = table_find(&T, f->view, f->zones[k]);
-    if (!z || !(z->feeds >> i & 1)) lost = sec = true;
-    else sec = sec || z->sec;
+static const char *secondaries_state(pub_feed_t *f, unsigned i) {
+  if (f->names_at != T.changes) {
+    f->names_at = T.changes;
+    f->sec = f->lost = f->secs;
+    for (int k = 0; !f->lost && k < f->nzones; k++) {
+      const pub_zone_t *const z = table_find(&T, f->view, f->zones[k]);
+      if (!z || !(z->feeds >> i & 1)) f->lost = f->sec = true;
+      else f->sec = f->sec || z->sec;
+    }
   }
-  if (!sec) return NULL;
+  if (!f->sec) return NULL;
   if (g_db && !g_db->restored()) return "the stored copies of the secondary zones are still being read";
-  const char *const why = lost ? catalogs_state(&T.view[f->view]) : NULL;
+  const char *const why = f->lost ? catalogs_state(&T.view[f->view]) : NULL;
   if (why || atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_seq_cst) == T.names) return why;      /* (after the catalogs: a mark that is there counts for names that were read later) */
   T.gen = 0;                               /* (the table is made again) */
   return "its zones are being listed";
@@ -946,6 +1015,7 @@ static void sets_look(void) {
     pub_feed_t *const f = &T.feed[i];
     uint8_t b[64];
     const int64_t now = dns_mono_ms();
+    if (!f->owed && !ages_say(f, i, now)) return;
     const char *const why = feed_state(f, i, now);
     if (why) {
       const uint64_t said = hash_text(HASH_START, why) | 1;
@@ -956,7 +1026,7 @@ static void sets_look(void) {
       syslog(LOG_WARNING, "[CTRL] (ctrl.feed.incomplete) feed '%s' has had no complete set for %d s: %s.  Peers keep the set they have", f->name, REPL_LATE_MS / 1000, why);
       continue;
     }
-    if (f->owed && !put(b, ctl_kcr_put_complete(b, (uint16_t)i))) return;
+    if (f->owed && (!ages_say(f, i, now) || !put(b, ctl_kcr_put_complete(b, (uint16_t)i)))) return;
     if (!f->told || f->said) {
       size_t n = 0, no = 0, nq = 0;
       char query[100] = "";
@@ -975,11 +1045,15 @@ static void sets_look(void) {
 
 /* The zone is no longer in these feeds */
 static void zone_leaves(pub_zone_t *z, uint16_t gone) {
+  if (!(z->feeds & gone)) return;
   for (unsigned k = 0; k < T.nfeeds; k++) if ((z->known & gone) >> k & 1) (void)say_gone(k, z->name);
+  T.changes++;
   z->feeds &= (uint16_t)~gone;
   z->known &= (uint16_t)~gone;
   z->said &= (uint16_t)~gone;
   z->off &= (uint16_t)~gone;
+  z->old_in &= (uint16_t)~gone;
+  z->old_said &= (uint16_t)~gone;
 }
 
 /* the walk has come to this one */
@@ -1011,6 +1085,7 @@ static void walk_zone(void *ud, const char *name, int what, uint64_t key, uint64
   const bool same = z->sec == sec;
   z->walk = v->walk;
   zone_leaves(z, z->feeds & (uint16_t)~feeds);      /* (a primary zone that is a secondary one now) */
+  if (z->feeds != feeds || !same) T.changes++;
   z->feeds = feeds;
   z->sec = sec;
   if (same && !sec && !(feeds & ~z->said) && key == z->order && there == (z->set != 0)) return;      /* (of a secondary one the key says nothing) */
@@ -1146,11 +1221,11 @@ static void news_read(void) {
   }
 }
 
-#define EXPIRY_LOOK 20000                  /* secondary zones that are looked at in one tick, a few ms */
-/* A secondary zone that expires, or that a refresh brings back without another version, is published by nobody: this looks for them, a part of the zones each time */
-static void expiry_look(void) {
+#define SECONDARY_LOOK 20000               /* secondary zones that are looked at in one tick, a few ms */
+/* A secondary zone that expires, or that a refresh finds as it was, or does not reach its primary, is published by nobody: this looks for them, a part of the zones each time */
+static void secondaries_look(void) {
   static size_t at;
-  int left = EXPIRY_LOOK;
+  int left = SECONDARY_LOOK;
   if (!atomic_load_explicit(&g_published_secondaries, memory_order_relaxed)) return;
   rcu_aux_read_lock();
   server_config_t *const cfg = acquire_config_snapshot();
@@ -1161,7 +1236,11 @@ static void expiry_look(void) {
     if (!z->sec || !z->feeds) continue;
     left--;
     zone_db_entry_t *const e = snapshot_get_zone_in_view(snap, T.view[z->view].name, z->name);
-    if (e && e->is_secondary && (zone_expiry_state(cfg, e) == ZX_EXPIRED) != z->expired) look_later(z);
+    if (!e || !e->is_secondary) continue;
+    ctl_when_t when;
+    const bool old = zone_old(e, dns_mono_ms(), &when);
+    if ((zone_expiry_state(cfg, e) == ZX_EXPIRED) != z->expired) look_later(z);
+    else if (!z->due) age_note(z, old, when);      /* (else it is of a version that nobody has heard of yet) */
   }
   rcu_aux_read_unlock();
 }
@@ -1183,6 +1262,7 @@ static bool table_renew(void) {
     if (strcmp(t.feed[i].name, T.feed[i].name) != 0 || t.feed[i].def != T.feed[i].def) continue;
     same |= (uint16_t)(1u << i);
     t.feed[i].owed = T.feed[i].owed || t.feed[i].peers != T.feed[i].peers;
+    t.feed[i].aged = T.feed[i].aged;
   }
   pub_table_t old = T;
   T = t;
@@ -1208,6 +1288,10 @@ static bool table_renew(void) {
     z->set = o->set;
     z->known = known & z->feeds;
     z->said = o->said & z->known;
+    z->old = o->old;
+    z->when = o->when;
+    z->old_in = o->old_in & z->known;
+    z->old_said = o->old_said & z->known;
   }
   table_free(&old);
   L.fresh = false;
@@ -1250,7 +1334,7 @@ static void step(int64_t *news) {
   if (on && tick) {
     const uint64_t rebuilt = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
     news_read();
-    expiry_look();
+    secondaries_look();
     const int64_t read = dns_mono_ms();
     *news = read + REPL_NEWS_MS + WALK_SHARE * (read - now);      /* (names that no table has cost a look into the store each: however many come, most of the time is for the zones that are due) */
     for (size_t i = 0; rebuilt != T.rebuilt && i < T.n; i++) if (!T.zone[i].conf) look_later(&T.zone[i]);

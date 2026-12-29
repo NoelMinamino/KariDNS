@@ -45,7 +45,10 @@ static atomic_int t_late = 400;
 #define calloc t_calloc
 #undef strdup
 #define strdup t_strdup
+static _Atomic time_t t_wall;                    /* somebody has set the clock by so much */
+#define time(p) (time(p) + atomic_load(&t_wall))
 #include "../src/server/xfr/dns_repl_pub.c"
+#undef time
 #undef malloc
 #undef calloc
 #undef strdup
@@ -180,7 +183,7 @@ static uint64_t want_id(const char *view, const char *zone, uint8_t id[KRS_ID_LE
 
 /* --- karidns-ctrl ------------------------------------------------------------------------------------------------------------------------------------------------- */
 #define KNOWN 4000
-typedef struct { bool in, there; uint32_t serial; uint64_t size; uint8_t id[KRS_ID_LEN]; char name[80]; } known_t;
+typedef struct { bool in, there, old; uint32_t age, serial; uint64_t size; uint8_t id[KRS_ID_LEN]; char name[80]; } known_t;
 static struct {
     int in, out;
     uint8_t *b;
@@ -193,6 +196,9 @@ static struct {
     unsigned peers[16];
     known_t z[16][KNOWN];
     unsigned said[16], whole[16], gone[16];      /* ZONE and GONE frames, COMPLETE frames; GONE frames */
+    unsigned aged[16], olds[16];                 /* AGE frames, OLD frames */
+    uint32_t age[16];
+    bool open[16], ages[16];                     /* a set is being said; and its ages came already */
 } D;
 
 static void hands(void) {                        /* new pipes for the Backend */
@@ -228,14 +234,17 @@ static void take(void) {
         known_t *k = known(f->feed, name);
         D.said[f->feed]++;
         if (f->type == CTL_KCR_GONE) {
-            CHECK(k);                            /* only what was there goes */
+            CHECK(k && !D.ages[f->feed]);        /* only what was there goes */
+            D.open[f->feed] = true;
             D.gone[f->feed]++;
             k->in = false;
             return;
         }
         for (int i = 0; !k && i < KNOWN; i++) if (!D.z[f->feed][i].in) k = &D.z[f->feed][i];
         CHECK(k);
-        *k = (known_t){ .in = true, .there = f->state == 0, .serial = f->serial, .size = f->size };
+        CHECK(!D.ages[f->feed]);                 /* (the ages of a set stand behind its last zone) */
+        D.open[f->feed] = true;
+        *k = (known_t){ .in = true, .there = f->state == 0, .old = k->in && k->old && f->state == 0, .age = k->age, .serial = f->serial, .size = f->size };
         snprintf(k->name, sizeof(k->name), "%.79s", name);
         memcpy(k->id, f->id, KRS_ID_LEN);
     } else if (f->type == CTL_KCR_FEED) {
@@ -255,8 +264,24 @@ static void take(void) {
         D.nfeeds = D.npend;
         D.npend = 0;
         D.lists++;
+    } else if (f->type == CTL_KCR_AGE) {
+        CHECK(f->feed < D.nfeeds);
+        D.age[f->feed] = f->age;
+        D.aged[f->feed]++;
+        D.ages[f->feed] = D.open[f->feed];
+    } else if (f->type == CTL_KCR_OLD) {
+        char name[256];
+        size_t next;
+        CHECK(f->feed < D.nfeeds && expand_wire_name_to_buffer(f->zone, f->zone_len, 0, &next, name, sizeof(name)) > 0);
+        known_t *const k = known(f->feed, name);
+        CHECK(k && k->there && (f->state || k->old));
+        k->old = f->state;
+        k->age = f->age;
+        D.olds[f->feed]++;
+        D.ages[f->feed] = D.open[f->feed];
     } else if (f->type == CTL_KCR_COMPLETE) {
         CHECK(f->feed < D.nfeeds);
+        D.open[f->feed] = D.ages[f->feed] = false;
         D.whole[f->feed]++;
     }
 }
@@ -274,6 +299,7 @@ static int frame(int ms) {
             if (!D.greeted) CHECK(D.f.type == CTL_KCR_HELLO && D.f.version == CTL_KCR_VERSION);
             D.greeted = true;
             take();
+            if (D.f.type == CTL_KCR_AGE) return frame((int)(end > dns_mono_ms() ? end - dns_mono_ms() : 0));      /* (it comes all the time) */
             return 1;
         }
         const int64_t left = end - dns_mono_ms();
@@ -1248,6 +1274,91 @@ static void secondaries(void) {
 #undef NOTE
 }
 
+/* How old the zones are (docs/kdctl1-spec.md 13.5, "The age"): after secondaries() */
+static bool says_age(const char *zone, bool old, uint32_t age) {      /* until karidns-ctrl hears that, up to 2 s more or less */
+    for (const int64_t end = dns_mono_ms() + 10000; dns_mono_ms() < end; (void)frame(REPL_NEWS_MS)) {
+        const known_t *const k = known(0, zone);
+        if (k && k->old == old && (!old || (k->age + 2 >= age && k->age <= age + 2))) return true;
+    }
+    const known_t *const k = known(0, zone);
+    printf("%s: old %d, age %u\n", zone, k ? k->old : -1, k ? k->age : 0);
+    return false;
+}
+static void ages(void) {
+    const char *const V = "__default__";
+    conf(SECS("catalog-zone yes; "), SECS_ARGS);
+    settled();
+    zone_db_entry_t *const e = entry_of(V, "q.test.");
+    zone_x_t *const x = zone_x_need(e);
+    const uint32_t refresh = atomic_load(&e->refresh);
+    CHECK(refresh && atomic_load(&e->expire) == 86400);
+    /* none of its zones begins here but one: 1 s, again and again.  A feed with primary zones alone says nothing, which means 0 */
+    const unsigned n = D.aged[0];
+    settled();
+    CHECK(D.age[0] == 1 && D.aged[0] > n && D.aged[1] == 0 && D.olds[1] == 0);
+    /* since the start nobody has heard of the primary: the time of the stored copy or of the file */
+    atomic_store(&x->xfr_ok_ms, 0);
+    atomic_store(&e->expire_at, 0);
+    atomic_store(&e->last_successful_transfer, time(NULL) - 500);
+    CHECK(says_age("q.test.", true, 500));
+    /* the clock is a month ahead: with a refresh since the start nothing counts but the monotonic one */
+    for (int i = 1; i < 3; i++) atomic_store(&zone_x_need(entry_of(V, i == 1 ? "c1.test." : "c2.test."))->xfr_ok_ms, dns_mono_ms());
+    atomic_store(&x->xfr_ok_ms, dns_mono_ms());
+    atomic_store(&e->last_successful_transfer, time(NULL));
+    CHECK(says_age("q.test.", false, 0));
+    settled();
+    const unsigned o = D.olds[0];
+    atomic_store(&t_wall, 30 * 86400);
+    settled();
+    CHECK(D.olds[0] == o && !known(0, "q.test.")->old);
+    atomic_store(&t_wall, 0);
+    /* the primary is a secondary itself, and has not heard of its own one for 100 s, whatever the refresh says; what it says is not repeated */
+    atomic_store(&e->expire_at, time(NULL) + 86400 - 100);
+    CHECK(says_age("q.test.", true, 100));
+    settled();
+    const unsigned m = D.olds[0];
+    settled();
+    CHECK(D.olds[0] == m);
+    /* a new version: its age stands behind it, and in front of COMPLETE (take() looks) */
+    const unsigned w = D.whole[0];
+    atomic_store(&e->expire_at, time(NULL) + 86400 - 300);
+    arrives(V, "q.test.", "q", 1000, "");
+    atomic_store(&e->expire_at, time(NULL) + 86400 - 300);
+    whole(0, w + 1);
+    CHECK(known(0, "q.test.")->serial == 1000 && says_age("q.test.", true, 300));
+    /* in a circle of secondaries each one says a second less than all of it */
+    atomic_store(&e->last_successful_transfer, time(NULL));
+    atomic_store(&e->expire_at, atomic_load(&e->last_successful_transfer) + 86400 - 1);
+    CHECK(says_age("q.test.", true, 1));
+    /* the last refresh has failed; it comes back */
+    atomic_store(&e->expire_at, 0);
+    CHECK(says_age("q.test.", false, 0));
+    atomic_store(&x->xfr_ok_ms, dns_mono_ms() - 40000);
+    atomic_store(&x->xfr_failed, true);
+    CHECK(says_age("q.test.", true, 40));
+    atomic_store(&x->xfr_failed, false);
+    CHECK(says_age("q.test.", false, 0));
+    /* no refresh, and nobody says why */
+    atomic_store(&x->xfr_ok_ms, dns_mono_ms() - (int64_t)refresh * 1000 - 50000);
+    settled();
+    CHECK(!known(0, "q.test.")->old);
+    atomic_store(&x->xfr_ok_ms, dns_mono_ms() - (int64_t)refresh * 1000 - 61000);
+    CHECK(says_age("q.test.", true, refresh + 61));
+    /* one that expires is not there, so it has no age; and a new karidns-ctrl hears of all ages again */
+    acquire_config_snapshot()->serve_stale = false;
+    atomic_store(&e->expire_at, time(NULL) - 5);
+    for (int i = 0; i < 500 && known(0, "q.test.")->there; i++) (void)frame(REPL_NEWS_MS);
+    CHECK(!known(0, "q.test.")->there && !known(0, "q.test.")->old);
+    atomic_store(&e->expire_at, 0);
+    CHECK(says_age("q.test.", true, refresh + 61));
+    drop();
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    CHECK(D.age[0] == 1 && known(0, "q.test.")->old && known(0, "q.test.")->age + 5 >= refresh + 61);
+    settled();
+}
+
 #define DBSEC "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n" \
            "view \"src\" { match-clients { 192.0.2.1; }; database none; " SLAVE("s", "") SLAVE("c1", "catalog-zone yes; ") " };\n" \
            "view \"db\" { " SLAVE("h", "") "publish-feed \"with\" { peers { r1; }; secondaries yes; }; publish-feed \"plain\" { peers { r1; }; }; };\n"
@@ -1475,6 +1586,7 @@ int main(void) {
     RUN(full);
     RUN(memory);
     RUN(secondaries);
+    RUN(ages);
     RUN(secondaries_db);
     drop();
     atomic_store(&g_test_threads_stop, true);
