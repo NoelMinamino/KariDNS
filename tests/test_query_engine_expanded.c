@@ -4945,12 +4945,11 @@ static void test_query_engine_qclass_hesiod_refused(void) {
     printf("  -> QCLASS HS REFUSED passed.\n");
 }
 
-static void test_query_engine_unknown_qclass_refused(void) {
-    printf("[TEST] Query Engine: Unknown QCLASS (65000) REFUSED response...\n");
+static void test_query_engine_other_qclass_rcode(void) {
+    printf("[TEST] Query Engine: RCODE of the other query classes (as BIND 9.20)...\n");
     uint8_t qpkt[256];
     size_t qlen = 0;
     build_dns_query(qpkt, &qlen, 0x3333, "example.com.", 1, false);
-    qpkt[qlen - 2] = 0xFD; qpkt[qlen - 1] = 0xE8; // 65000
     compress_ctx_t comp_ctx;
     compress_ctx_init(&comp_ctx);
     const rate_limit_config_t *rrl = NULL;
@@ -4958,10 +4957,26 @@ static void test_query_engine_unknown_qclass_refused(void) {
     memset(&empty_snap, 0, sizeof(empty_snap));
     atomic_init(&empty_snap.reader_count, 10);
     uint8_t rpkt[512];
-    int rlen = process_dns_query(qpkt, qlen, rpkt, sizeof(rpkt), "example.com.", 1, "127.0.0.1", &comp_ctx, false, &rrl, &empty_snap);
-    assert(rlen >= 12);
-    assert((rpkt[3] & 0x0F) == 5); // REFUSED
-    printf("  -> Unknown QCLASS REFUSED passed.\n");
+    static const struct { uint16_t cls; int rcode; } t[] = { { 65000, 4 }, { 2, 4 }, { 0, 1 }, { 254, 1 }, { 255, 1 }, { 4, 5 } };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        qpkt[qlen - 2] = (uint8_t)(t[i].cls >> 8); qpkt[qlen - 1] = (uint8_t)t[i].cls;
+        compress_ctx_init(&comp_ctx);
+        int rlen = process_dns_query(qpkt, qlen, rpkt, sizeof(rpkt), "example.com.", 1, "127.0.0.1", &comp_ctx, false, &rrl, &empty_snap);
+        assert(rlen >= 12);
+        assert((rpkt[3] & 0x0F) == t[i].rcode);
+        assert(rpkt[5] == 1);                                 /* the question is echoed */
+    }
+    /* the meta-types in a question (class IN): MAILB / MAILA NOTIMP, the others FORMERR */
+    static const struct { uint16_t type; int rcode; } m[] = { { 41, 1 }, { 129, 1 }, { 248, 1 }, { 249, 1 }, { 250, 1 }, { 253, 4 }, { 254, 4 } };
+    qpkt[qlen - 2] = 0; qpkt[qlen - 1] = 1;
+    for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
+        qpkt[qlen - 4] = (uint8_t)(m[i].type >> 8); qpkt[qlen - 3] = (uint8_t)m[i].type;
+        compress_ctx_init(&comp_ctx);
+        int rlen = process_dns_query(qpkt, qlen, rpkt, sizeof(rpkt), "example.com.", m[i].type, "127.0.0.1", &comp_ctx, false, &rrl, &empty_snap);
+        assert(rlen >= 12);
+        assert((rpkt[3] & 0x0F) == m[i].rcode);
+    }
+    printf("  -> the other query classes and the meta-types passed.\n");
 }
 
 static void test_query_engine_out_of_zone_query_refused(void) {
@@ -8967,7 +8982,7 @@ static void test_query_engine_feature_case_222(void) {
 }
 
 static void test_query_engine_feature_case_223(void) {
-    printf("[TEST] Query Engine: Unknown QCLASS returns REFUSED...\n");
+    printf("[TEST] Query Engine: Unknown QCLASS returns NOTIMP...\n");
     zone_db_snapshot_t snap = {0};
     compress_ctx_t comp_ctx;
     memset(&comp_ctx, 0, sizeof(comp_ctx));
@@ -8985,7 +9000,7 @@ static void test_query_engine_feature_case_223(void) {
     uint8_t res[512];
     int len = process_dns_query(req, off, res, sizeof(res), "example.com.", 1, "127.0.0.1", &comp_ctx, false, &rrl_cfg, &snap);
     assert(len >= 12);
-    assert((res[3] & 0x0F) == 5); // REFUSED
+    assert((res[3] & 0x0F) == 4); // NOTIMP
 }
 
 static void test_query_engine_feature_case_224(void) {
@@ -13799,7 +13814,7 @@ int main(void) {
     test_query_engine_opcode_status_notimp();
     test_query_engine_qclass_chaos_version_bind();
     test_query_engine_qclass_hesiod_refused();
-    test_query_engine_unknown_qclass_refused();
+    test_query_engine_other_qclass_rcode();
     test_query_engine_out_of_zone_query_refused();
     test_query_engine_formerr_truncated_question();
         test_query_engine_cname_intermediate_noerror_synthesis();

@@ -31,3 +31,5 @@ tests/run_tinydns_soa_location_test.sh	^SKIP djbdns reference \(set DJBDNS_DIR
 # the upgrade checks run the previous release beside this tree (KARI_OLD_TREE, a built tree of it): no CI job builds one, run them by hand before a release
 tests/run_upgrade_files_test.sh	SKIP: set KARI_OLD_TREE
 tests/run_upgrade_db_test.sh	SKIP: set KARI_OLD_TREE
+# named-checkconf 9.20.32 does not call allow-query-on deprecated yet, the 9.20 after it does (the change is in its branch): compared when the package has it
+tests/run_karicheck_unknown_statement_test.sh	\[SKIP\] comparison with named-checkconf: none that deprecates allow-query-on

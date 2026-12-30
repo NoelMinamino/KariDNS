@@ -4636,6 +4636,24 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
+  /* The class of a request, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the
+   * cookie answers, the opcode, the question count and every zone.  0, NONE and ANY are a FORMERR (a NOTIFY / UPDATE of class NONE or ANY was one above); HS
+   * is a class with no view here: REFUSED, EDE 18 Prohibited; any other than IN and CH is NOTIMP.  (CH: a NOTIFY or UPDATE has its rule below.)  An opcode
+   * other than QUERY, NOTIFY and UPDATE: HS, NONE and ANY alike, without the question; every other class, 0 too, is the NOTIMP of the opcode below. */
+  const uint8_t cls_opcode = (req[2] >> 3) & 0x0F;
+  if (qdcount > 0) {
+    const bool cls_known_op = cls_opcode == 0 || cls_opcode == 4 || cls_opcode == 5;
+    const size_t c_end = qs.n_read == 1 ? qs.read_end : get_question_end_offset(req, req_len, 1);
+    const uint16_t cls = c_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[c_end - 2] << 8) | req[c_end - 1]) : 1;
+    if (__builtin_expect(cls != 1 && cls != 3, 0) && (cls_known_op || cls == 4 || cls == 254 || cls == 255)) {
+      t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (no view is chosen: as for BADVERS above) */
+      qe_why("the query class is not supported");
+      if (cls == 4) add_ede(&edns, send_ede, 18, "Query refused due to access control (no view matched)");
+      const uint8_t rc = cls == 4 ? 5 : cls == 0 || cls == 254 || cls == 255 ? 1 : 4;
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, cls_known_op ? qs.echo : 0, &edns, is_tcp, cfg);
+    }
+  }
+
   /* RFC 10029 §3.3: an MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with OPT (RFC 6891 §7).  After BADVERS, as
    * the other option errors (the meaning of an option is the EDNS version's) */
   const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
@@ -4712,8 +4730,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
   }
 
-  /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: a class other than IN
-   * (ANY and NONE were a FORMERR above) has no view here -- NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
+  /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: class CH (the other classes
+   * than IN were answered above) is NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
    * §4.7: QTYPE=SOA; named answers FORMERR), the question echoed with the OPT.  (An UPDATE whose zone section is not an SOA is the FORMERR of the UPDATE code below.) */
   if (opcode == 4 || opcode == 5) {
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
@@ -4727,13 +4745,20 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   /* RFC 9824 3.5: an explicit query for the NXNAME meta-type MUST get FORMERR; EDE 30 Invalid Query Type is the MAY of the same section.
-   * Before the zone, as the RRSIG question below.  A forward or program zone is not this server's data: it relays the question and returns
-   * the forwarder's or the plugin's answer as it comes, as for ANY and RRSIG (qe_relayed_zone()); the "MUST NOT forward" of 3.5 is a
-   * resolver's rule. */
-  if (opcode == 0 && qdcount == 1 && qtype == 128 && !qe_relayed_zone(zone_cfg_any)) {
+   * Before the zone, as the RRSIG question below; a name in a forward or program zone too: the question is not relayed ("MUST NOT forward" in 3.5, and named
+   * refuses a meta-type before it recurses or forwards). */
+  if (opcode == 0 && qdcount == 1 && qtype == 128) {
     qe_why("a question for the meta-type NXNAME (RFC 9824 3.5)");
     add_ede(&edns, send_ede, 30, "NXNAME queries are not allowed");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+  }
+
+  /* The other meta-types in a question, as BIND 9.20 (lib/ns/query.c ns_query_start()): MAILB and MAILA are NOTIMP; OPT, TKEY, TSIG and the unassigned types
+   * of 129-248 are FORMERR (NXNAME above; IXFR, AXFR and ANY have answers of their own).  Before the zone, as NXNAME: nor does a forward or program zone get
+   * the question. */
+  if (opcode == 0 && qdcount == 1 && __builtin_expect(qtype == 41 || (qtype > 128 && qtype < 255 && qtype != 251 && qtype != 252), 0)) {
+    qe_why("a question for a meta-type");
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, qtype == 253 || qtype == 254 ? 4 : 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
 
   /* 0.7: a question for type RRSIG alone is a FORMERR with EDE 30 Invalid Query Type (IANA EDE registry), whatever the name, the class, the
@@ -5172,45 +5197,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 18, "Query refused due to access control");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
-    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
-    if (db_entry) {
-        time_t deadline = zone_expire_deadline(db_entry);
-        const time_t qnow = deadline > 0 ? time(NULL) : 0;
-        if (deadline > 0 && qnow > deadline) {
-            /* 0.7 (secondary store D9): serve-stale answers with the data (RFC 8767 §4) until secondary-stale-max, when set, has passed after the deadline (RFC 8767 §5: a bounded
-             * stale period); then SERVFAIL + EDE 24 as without serve-stale.  (Only an expired zone gets here: the lookup of the limit is not on the path of a live zone.) */
-            bool serve_stale = zone_expired_serves_stale(cfg_for_ede, zone_cfg_any, zone_vname(db_entry), deadline, qnow);
-            if (serve_stale) atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
-            if (!serve_stale) {
-                /* R-18: 期限切れのゾーンは答えられない。RFC 8914 §4.25 (24 Invalid Data) が
-                 * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
-                 * 答えたときのもので、下の serve-stale の経路だけで使う。 */
-                add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
-                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
-            } else {
-                add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
-                stale_ede_added = true;
-            }
-        }
-    }
-
     uint16_t qclass = (req[q_offset + 2] << 8) | req[q_offset + 3];
 
     /* An AXFR over UDP (RFC 5936 §4.2: TCP only) is a FORMERR after the checks of a transfer, as BIND's ns_xfr_start() makes them whatever the transport: a
      * name that is not a zone here (a forward zone too) is refused as one, then a client that may not transfer is refused (the UDP IXFR below; a program
      * zone in the transfer checks of the zone types). */
 
-    if (__builtin_expect(qclass == 1, 1)) {
-      // IN class (fast path)
-    } else if (qclass == 255) {
-      // ANY class
-    } else if (qclass == 3) {
-      // CH class
-    } else {
-      add_ede(&edns, send_ede, 0, NULL);
-      qe_why("the query class is not supported");
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg); // REFUSED
-    }
   q_offset += 4;
   memcpy(res, req, q_offset);
   /* (the question name is put into the compression table only where an answer is written with it -- the two serializations below and, after the response cache missed, resolve_name(); a cache hit, the most frequent answer, copies its body whole and never reads the table.  compress_ctx_init_packet() above is still made for every query.) */
@@ -5275,6 +5267,29 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
+  /* The zone's expiry, after the cookie answers above: ns__query_start() of BIND 9.20 sends BADCOOKIE (and, from the next 9.20, TC=1 to ANY over UDP)
+   * before the zone is looked up, so an expired zone is not a SERVFAIL to a client that does not get its data yet. */
+    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
+    if (db_entry) {
+        time_t deadline = zone_expire_deadline(db_entry);
+        const time_t qnow = deadline > 0 ? time(NULL) : 0;
+        if (deadline > 0 && qnow > deadline) {
+            /* 0.7 (secondary store D9): serve-stale answers with the data (RFC 8767 §4) until secondary-stale-max, when set, has passed after the deadline (RFC 8767 §5: a bounded
+             * stale period); then SERVFAIL + EDE 24 as without serve-stale.  (Only an expired zone gets here: the lookup of the limit is not on the path of a live zone.) */
+            bool serve_stale = zone_expired_serves_stale(cfg_for_ede, zone_cfg_any, zone_vname(db_entry), deadline, qnow);
+            if (serve_stale) atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+            if (!serve_stale) {
+                /* R-18: 期限切れのゾーンは答えられない。RFC 8914 §4.25 (24 Invalid Data) が
+                 * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
+                 * 答えたときのもので、下の serve-stale の経路だけで使う。 */
+                add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
+                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
+            } else {
+                add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
+                stale_ede_added = true;
+            }
+        }
+    }
   if (db_entry && view) {
     const zone_config_t *zcfg = zone_cfg_any;
     const bool fwd_zone = zcfg && zcfg->type && dns_ascii_case_eq(zcfg->type, "forward");

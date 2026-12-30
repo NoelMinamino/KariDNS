@@ -264,6 +264,9 @@ static void test_zone_files(void) {
             if (pdns_zone_add_meta(z, &meta[i]) != 0) rc = -1;
         if (rc == 0 && zrows_feed_ext(&rows, z) != 0) rc = -1;           // B8: tags, tinydns attributes, tag definitions
         if (rc == 0) rc = pdns_zone_finish(z);
+        const bool refused = strcmp(names[k], "test_lint_cname_coexist.zone") == 0;      /* (0.8: a CNAME beside a TXT: karicheck's error, and no zone of the server) */
+        if (refused) CHECK(rc != 0 && z && strstr(z->error, "CNAME and other data: 'bad.example.com.' has a CNAME and a record of type TXT"));
+        else
         CHECK_MSG(rc == 0, "%s: reader: %s", names[k], z ? z->error : "(null)");
         if (rc == 0) {
             CHECK_MSG(z->arena.count == fa.count, "%s: %zu RRs from rows, %zu in the file", names[k], z->arena.count, fa.count);

@@ -408,12 +408,13 @@ static void test_content(void) {
     CHECK(same_id(Z("@ IN NSEC3PARAM 1 0 0 -\n@ IN NSEC3PARAM 1 0 0 -\n"), false, Z("@ IN NSEC3PARAM 1 0 0 -\n"), false));
 
     /* places: the first CNAME or SOA that a client sees is the answer, so there the order is content */
-#define TWO(a, b) Z("$LOCATION-TAG in 10.0.0.0/8\n" a b "$LOCATION none\n")
+#define TWO(a, b) Z("$LOCATION-TAG in 10.0.0.0/8\n$LOCATION-TAG out 192.0.2.0/24\n" a b "$LOCATION none\n")
 #define CN1 "$LOCATION in\ngo IN CNAME www\n"
 #define CN2 "$LOCATION none\ngo IN CNAME ns1\n"
 #define AAA "$LOCATION in\ngo IN A 192.0.2.8\n"
+#define CN3 "$LOCATION out\ngo IN CNAME ns1\n"      /* (beside AAA: no client sees both, else the zone is refused) */
     CHECK(!same_id(TWO(CN1, CN2), false, TWO(CN2, CN1), false));
-    CHECK(!same_id(TWO(AAA, CN2), false, TWO(CN2, AAA), false));
+    CHECK(!same_id(TWO(AAA, CN3), false, TWO(CN3, AAA), false));
     CHECK(same_id(TWO(AAA, "$LOCATION none\ngo IN A 192.0.2.9\n"), false, TWO("$LOCATION none\ngo IN A 192.0.2.9\n", AAA), false));
     /* a record twice, and records elsewhere, move no place; letter case does not make another owner */
     CHECK(same_id(TWO(CN1, CN2), false, TWO(CN1, CN2 CN1), false));
@@ -422,7 +423,7 @@ static void test_content(void) {
 
     /* the records of an ordered owner say their places, no others do; NSEC and RRSIG beside a CNAME give no order */
     static const struct { const char *text; unsigned placed, all; } p[] = {
-        { TWO(CN1, CN2), 2, 5 }, { TWO(CN1 "go IN TXT x\n", AAA), 3, 6 }, { Z("go IN CNAME ns1\n"), 0, 4 },
+        { TWO(CN1, CN2), 2, 5 }, { TWO(CN3 "$LOCATION in\ngo IN TXT x\n", AAA), 3, 6 }, { Z("go IN CNAME ns1\n"), 0, 4 },
         { Z("go IN CNAME ns1\ngo IN NSEC www CNAME NSEC\n"), 0, 5 }, { Z("@ IN NSEC3PARAM 1 0 0 -\n"), 0, 4 }, { Z("@ IN NSEC3PARAM 1 0 0 -\n@ IN NSEC3PARAM 1 0 0 AB\n"), 4, 5 },
         { Z("$LOCATION-TAG in 10.0.0.0/8\nd IN DNAME example.net.\n$LOCATION in\nd IN DNAME example.org.\n"), 2, 5 },
     };
@@ -615,7 +616,7 @@ static void test_random(unsigned rounds) {
         g_rnd = r + 1;
         char *text = random_zone();
         zone_image_t *img = load(text);
-        if (!img) {                                   /* two CNAMEs for the same clients */
+        if (!img) {                                   /* two CNAMEs, or a CNAME and other data, for the same clients */
             free(text);
             continue;
         }
@@ -1174,7 +1175,7 @@ static void test_image(void) {
     {   /* an ordered owner with too many records: 65,536 fit */
         for (int k = 0; k < 2; k++) {
             char *t = malloc(4000000);
-            size_t n = (size_t)sprintf(t, "$TTL 300\n%sgo IN CNAME ns1\n", SOA);
+            size_t n = (size_t)sprintf(t, "$TTL 300\n$LOCATION-TAG in 10.0.0.0/8\n$LOCATION-TAG out 192.0.2.0/24\n%s$LOCATION out\ngo IN CNAME ns1\n$LOCATION in\n", SOA);
             for (int i = 0; i < 65535 + k; i++) n += (size_t)sprintf(t + n, "go IN A 10.%d.%d.%d\n", i >> 16, (i >> 8) & 255, i & 255);
             img = load(t);
             CHECK(img != NULL);
@@ -1223,6 +1224,17 @@ static void test_build(void) {
     s.n = 0;
     stream("$TTL 300\n$LOCATION-TAG in 10.0.0.0/8\n$LOCATION in\n@ IN SOA ns1 host 1 2 3 4 5\n$LOCATION none\n@ IN SOA ns1 host 2 2 3 4 5\n", false, &o, &s, id);
     CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "SOA"));
+    /* a CNAME beside other data: a rule that this server has for every zone, with its reason, and not "no memory".  (No server sends such a zone: here the tag that keeps the two apart becomes that of the other) */
+    for (int k = 0; k < 2; k++) {
+        s.n = 0;
+        stream("$TTL 300\n" SOA "$LOCATION-TAG xy 10.0.0.0/8\n$LOCATION-TAG xz 192.0.2.0/24\n$LOCATION xz\ngo IN CNAME ns1\n$LOCATION xy\ngo IN A 192.0.2.8\n", false, &o, &s, id);
+        size_t at = s.n;
+        while (at > 0 && memcmp(s.p + at - 1, "xz", 2) != 0) at--;      /* (the last one: that of the CNAME record) */
+        CHECK(at > 0);
+        if (at > 0 && k) s.p[at] = 'y';
+        const krs_rc_t rc = build(&s, 0, 0, 0, id2, NULL, &why);
+        CHECK_MSG(k ? rc == KRS_E_LIMIT && strstr(why, "CNAME and other data: 'go.example.test.' has a CNAME and a record of type A ") : rc == KRS_OK, "%d: %d: %s", k, rc, why);
+    }
     /* TTLs of one RRset that differ: this server would make them equal, so it would serve another content.  (No server sends them: the last octet of a TTL is changed here) */
     s.n = 0;
     stream("$TTL 300\n" SOA "www IN A 192.0.2.1\nwww IN A 192.0.2.2\n", false, &o, &s, id);

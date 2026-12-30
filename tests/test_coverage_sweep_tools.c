@@ -1543,6 +1543,9 @@ static void test_checkzone_options(void) {
     assert(zone_lint_max_ttl(&a, 300) == -1);
     octets[1] = 28;
     assert(zone_lint_max_ttl(&a, 300) == 1);
+    rec[0].type_code = rec[1].type_code = 24;                                 /* SIG: one RRset whatever it covers (BIND 9.20.32) */
+    assert(zone_lint_max_ttl(&a, 300) == -1);
+    rec[0].type_code = rec[1].type_code = 46;
 
     /* the resolver of the host: addresses and a name that cannot be asked for (no question leaves the host) */
     zone_lint_addrs_t ad;

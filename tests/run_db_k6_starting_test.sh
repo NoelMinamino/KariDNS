@@ -17,7 +17,7 @@
 # Phase D, the zone store, an empty store and a database of KZ zones: exactly one begin line and one end line (the end line after `initial load complete`), `state: ready` in dbstatus, the
 #   Prometheus and JSON outputs of karictl stats, and `karictl reload` does not begin the state again.
 # Phase E, `store none`, three views (D1): vb's database cannot be read, va's can, vn has "database none;" (loopback aliases 127.0.0.2/3/4 as the clients of the views): va answers REFUSED for a name no zone
-#   covers although the state is still `starting`, vb is not answered (dag exit 9, counted), vn is REFUSED, class ANY in vb is REFUSED, an UPDATE for vb is answered; the database of vb comes: ready.
+#   covers although the state is still `starting`, vb is not answered (dag exit 9, counted), vn is REFUSED, class ANY in vb is a FORMERR, an UPDATE for vb is answered; the database of vb comes: ready.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./karictl, the server and the loader.  SKIP otherwise (and without KARIDNS_TEST_START_WARN_S in the server: make evict).
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -287,7 +287,7 @@ if (select($r, undef, undef, 10) > 0) { my $buf; $s->recv($buf, 4096); printf("a
 print "no answer\n"; exit 9;
 EOP
     perl "$T/upd.pl" 127.0.0.3 "$PA" 5 1 > "$T/upd.out" 2>&1 && grep -q '^answered' "$T/upd.out" && pass "E: an UPDATE for the silent view is answered ($(cat "$T/upd.out"))" || fail "E: UPDATE in vb: $(cat "$T/upd.out")"
-    perl "$T/upd.pl" 127.0.0.3 "$PA" 0 255 > "$T/any.out" 2>&1 && grep -q 'rcode=5 ' "$T/any.out" && pass "E: class ANY in the silent view is REFUSED, not dropped" || fail "E: class ANY in vb: $(cat "$T/any.out")"
+    perl "$T/upd.pl" 127.0.0.3 "$PA" 0 255 > "$T/any.out" 2>&1 && grep -q 'rcode=1 ' "$T/any.out" && pass "E: class ANY in the silent view is a FORMERR, not dropped" || fail "E: class ANY in vb: $(cat "$T/any.out")"
     mv "$T/dbEb.gone" "$T/dbEb"
     waitfor 90 st_has '^database: ready' && pass "E: the database of vb came: ready" || { fail "E: the state did not end"; say_state; tail -12 "$T/a.log"; }
     vq 127.0.0.3 nx1.test SOA | status_of | grep -q REFUSED && pass "E: vb is REFUSED for a name no zone covers after the start" || fail "E: vb after the start: $(vq 127.0.0.3 nx1.test SOA | status_of)"

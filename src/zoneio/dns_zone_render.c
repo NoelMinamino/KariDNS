@@ -126,7 +126,7 @@ static int zr_read(const char *zone, const char *owner, const char *type, bool p
     row.ttl = 3600;
     row.prio = prio;
     row.prio_null = prio_null;
-    if (pdns_zone_add_record(*pz, &row) != 0 || pdns_zone_finish(*pz) != 0) {
+    if (pdns_zone_add_record(*pz, &row) != 0 || pdns_zone_finish_rows(*pz) != 0) {
         zr_reason(err, (*pz)->error);
         return 1;
     }

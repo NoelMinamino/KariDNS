@@ -389,7 +389,7 @@ static void test_protocol_anomalies(void) {
     }
 
     /* Foreign classes are not served: CH / HS -> REFUSED, except the built-in CHAOS zones (version.bind, hostname.bind, id.server: batch 7, BIND's _bind
-     * view; this configuration has no text for them, so version.bind is NODATA with the SOA); QCLASS=ANY (*) is answered from the IN data */
+     * view; this configuration has no text for them, so version.bind is NODATA with the SOA); QCLASS=ANY (*) is a FORMERR, as BIND */
     put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "version.bind.", 16, 3);
     ask(&q, "version.bind.", 16, "192.0.2.100", false, &r);
     CHECK(&r, r.rcode == 0 && r.counts[0] == 0 && r.counts[1] == 1);
@@ -401,7 +401,7 @@ static void test_protocol_anomalies(void) {
     CHECK(&r, r.rcode == 5);
     put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 1, 255);
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
-    CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 1) == 1);
+    CHECK(&r, r.rcode == 1 && r.counts[0] == 0);
 
     /* RFC 1995 2: IXFR over UDP. Client already current -> the single SOA; older client -> SOA + TC so it retries via TCP.
      * allow-transfer is checked first (BIND ns_xfr_start()): a client that may not transfer is REFUSED + EDE 18 */
@@ -492,6 +492,32 @@ static void test_expired_secondary_zone(void) {
     g_gr.cfg.serve_stale = false;
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
     CHECK(&r, r.rcode == 2 && r.counts[0] == 0);                                          /* RFC 1035 3.3.13 */
+    /* as BIND 9.20: the cookie answers come before the zone is looked at, so before the SERVFAIL of an expired zone */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 255, 1);
+    ask(&q, "www.example.", 255, "192.0.2.100", false, &r);
+    CHECK(&r, r.rcode == 0 && (r.msg[2] & 0x02) && r.counts[0] == 0);                       /* ANY over UDP: TC=1 */
+    ask(&q, "www.example.", 255, "192.0.2.100", true, &r);
+    CHECK(&r, r.rcode == 2);
+    uint8_t opt_cc[12] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, opt_cc, sizeof(opt_cc));
+    ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+    size_t clen = 0; uint32_t ottl = 0;
+    const uint8_t *ck = gr_find_cookie(&r, &clen, &ottl);
+    CHECK(&r, r.rcode == 2 && ck && clen == 24);
+    if (ck && clen == 24) {
+        uint8_t opt_full[28] = { 0, 10, 0, 24 };
+        memcpy(opt_full + 4, ck, 24);
+        put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, opt_full, sizeof(opt_full));
+        ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+        CHECK(&r, r.rcode == 2);                                                           /* a valid cookie: SERVFAIL */
+        ask(&q, "www.example.", 1, "192.0.2.101", false, &r);
+        CHECK(&r, r.rcode == 7 && r.counts[0] == 0);                                       /* another's cookie: BADCOOKIE (23) */
+    }
+    /* a class this server has nothing of is REFUSED, expired zone or not (BIND refuses it before any zone too) */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 1, 4);
+    ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
+    CHECK(&r, r.rcode == 5);
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 1, 1);
     g_gr.cfg.serve_stale = true;                                                          /* RFC 8767 serve-stale */
     ask(&q, "www.example.", 1, "192.0.2.100", false, &r);
     CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 1) == 1);
@@ -1348,7 +1374,7 @@ static void test_any_udp_tc_and_rrsig_formerr(void) {
     /* the same over TCP: answered, every RRset (minimal-any no), RRSIGs as records of their own with DO=0 */
     ask(&q, "host.s.example.", 255, ip, true, &r);
     CHECK(&r, r.rcode == 0 && !TC(r) && r.aa && gr_count(&r, 1, 1) == 1 && gr_count(&r, 1, 16) == 1);
-    /* a name in no zone, and class ANY: TC=1 too (before the REFUSED), as BIND's check comes before its zone lookup */
+    /* a name in no zone: TC=1 too (before the REFUSED), as BIND's check comes before its zone lookup.  Class ANY: the FORMERR of the class, never TC=1 */
     put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "nosuch.invalid.", 255, 1);
     ask(&q, "nosuch.invalid.", 255, ip, false, &r);
     CHECK(&r, r.rcode == 0 && TC(r) && r.counts[0] == 0);
@@ -1356,7 +1382,7 @@ static void test_any_udp_tc_and_rrsig_formerr(void) {
     CHECK(&r, r.rcode == 5 && !TC(r));
     put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 0); put_question(&q, "host.s.example.", 255, 255);
     ask(&q, "host.s.example.", 255, ip, false, &r);
-    CHECK(&r, r.rcode == 0 && TC(r) && r.counts[0] == 0);
+    CHECK(&r, r.rcode == 1 && !TC(r) && r.counts[0] == 0);
     /* a built-in CHAOS zone (version.bind) */
     put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 0); put_question(&q, "version.bind.", 255, 3);
     ask(&q, "version.bind.", 255, ip, false, &r);
@@ -1393,16 +1419,20 @@ static void test_any_udp_tc_and_rrsig_formerr(void) {
     CHECK(&r, r.rcode == 0 && !TC(r) && r.aa && gr_count(&r, 1, 46) == 1 && gr_count(&r, 1, 13) == 0);   /* DO=1, signed: one RRset + its RRSIG */
     g_gr.cfg.minimal_any = false;
 
-    /* RRSIG questions: FORMERR + EDE 30, the question echoed, AA=0, over UDP and TCP, DO=0 and DO=1, class IN and ANY, any name */
+    /* RRSIG questions: FORMERR + EDE 30, the question echoed, AA=0, over UDP and TCP, DO=0 and DO=1, class IN and CH, any name (class ANY: below) */
     struct { const char *name; uint16_t cls; bool tcp; bool edns_do; } rq[] = {
         { "host.s.example.", 1, false, false }, { "host.s.example.", 1, true, true }, { "alias.s.example.", 1, false, true },
-        { "host.s.example.", 255, true, false }, { "nosuch.invalid.", 1, false, false }, { "version.bind.", 3, false, false },
+        { "nosuch.invalid.", 1, false, false }, { "version.bind.", 3, false, false },
     };
     for (size_t i = 0; i < sizeof(rq) / sizeof(rq[0]); i++) {
         put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 1); put_question(&q, rq[i].name, 46, rq[i].cls); put_opt(&q, 0, 0, rq[i].edns_do ? 0x8000 : 0, NULL, 0);
         ask(&q, rq[i].name, 46, ip, rq[i].tcp, &r);
         CHECK(&r, r.rcode == 1 && !r.aa && !TC(r) && r.counts[0] == 0 && r.msg[5] == 1 && gr_ede_code(&r) == 30);
     }
+    /* class ANY: the FORMERR of the class, before the type is looked at (no EDE 30) */
+    put_hdr(&q, 0x4592, 0x0000, 1, 0, 0, 1); put_question(&q, "host.s.example.", 46, 255); put_opt(&q, 0, 0, 0, NULL, 0);
+    ask(&q, "host.s.example.", 46, ip, true, &r);
+    CHECK(&r, r.rcode == 1 && !r.aa && r.counts[0] == 0 && r.msg[5] == 1 && gr_ede_code(&r) != 30);
     /* an MQTYPE-Query option that asks for RRSIG (RFC 10029) */
     g_gr.cfg.rfc10029_mqtype_enable = true;
     static const uint8_t mq_rrsig[] = { 0, 20, 0, 2, 0, 46 };   /* MQTYPE-Query (option 20) asking for RRSIG besides A */

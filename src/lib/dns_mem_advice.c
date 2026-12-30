@@ -530,6 +530,8 @@ int ma_rt_tick(ma_rt_t *st, const ma_rt_in_t *in, const ma_est_t *e, char *buf, 
         if (in->fetch_rate && (cap == 0 || in->fetch_rate < cap)) cap = in->fetch_rate;
         if (cap) util = (uint32_t)(inst_s * 100 / cap > 999 ? 999 : inst_s * 100 / cap);
     }
+    /* most of the reads brought no zone: the queries wait for zones that are refused, or for a database that is away, and no memory helps (the line db.queries.dropped says why) */
+    if (delta(in->failed, p.failed) > inst + delta(in->attaches, p.attaches)) over = 0;
     bool load = cap && util >= MA_UTIL_PCT;
     if (!e->limit) {                                           /* (no limit: only the page-ins) */
         load = false;

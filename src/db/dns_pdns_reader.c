@@ -1855,9 +1855,15 @@ int pdns_zone_finish(pdns_zone_t *z) {
                 }
             }
         }
+        if (validate_zone_cname(&z->arena, &verr, why, sizeof(why)) < 0) {      /* (the last check: the rest of the zone is good, cname_beside) */
+            zfail(z, false, 0, "%s", why);
+            z->cname_beside = true;
+            return -1;
+        }
     }
     return 0;
 }
+int pdns_zone_finish_rows(pdns_zone_t *z) { return pdns_zone_finish(z) == 0 || z->cname_beside ? 0 : -1; }
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* KDB1 encoding                                                                                                  */

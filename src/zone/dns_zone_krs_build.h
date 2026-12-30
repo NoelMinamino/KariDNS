@@ -20,7 +20,7 @@ void krs_build_free(krs_build_t *b);
 krs_rc_t krs_build_add(krs_build_t *b, const uint8_t *data, size_t len);
 
 /* The end of the stream.  KRS_OK: *img is the caller's (zone_image_free()), id the content id.  KRS_E_MISMATCH: this server would serve another content than the one that was sent.
- * KRS_E_LIMIT: a rule that this server has for every zone refuses it (validate_zone_pdns_types(), validate_zone_rdata()) */
+ * KRS_E_LIMIT: a rule that this server has for every zone refuses it (validate_zone_pdns_types(), validate_zone_cname(), validate_zone_rdata()) */
 krs_rc_t krs_build_finish(krs_build_t *b, uint8_t id[KRS_ID_LEN], zone_image_t **img);
 
 /* After KRS_OK of krs_build_finish(): the canonical text of the settings, as long as b is there; every stream that was taken has them */

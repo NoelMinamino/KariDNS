@@ -394,6 +394,20 @@ static void test_runtime(void) {
     b = rt0(10000);
     b.park_timeout = MA_OVERLOAD_MIN - 1;
     CHECK(ma_rt_tick(&st, &b, &e, t, sizeof(t)) == 0, "one below the overload threshold");
+    /* the queries wait for a zone that is refused: most of the reads bring no zone, and no memory-limit helps.  When as many zones come as do not, it is said as before */
+    for (int k = 0; k < 2; k++) {
+        memset(&st, 0, sizeof(st));
+        a = rt0(0);
+        ma_rt_tick(&st, &a, &e, t, sizeof(t));
+        b = rt0(10000);
+        b.store = true;
+        b.park_full = 5000;
+        b.misses = 200000;
+        b.failed = 1000;
+        b.attaches = k ? 1000 : 3;
+        p = ma_rt_tick(&st, &b, &e, t, sizeof(t));
+        CHECK(k ? p == LOG_WARNING && strstr(t, "too small for the traffic") : p == 0, "reads that bring no zone, %d: %d %s", k, p, t);
+    }
     /* the capacity from fetch-rate and from the ingest thread's busy share, and the text of both */
     memset(&st, 0, sizeof(st));
     a = rt0(0);

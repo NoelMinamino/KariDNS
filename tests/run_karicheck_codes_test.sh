@@ -250,6 +250,8 @@ dbconf '' "$DBD/noanswer" root; fx conf.database.identity-root conf "$T/f.conf"
 # zone checks
 printf '$ORIGIN nottl.test.\nns1 IN A 192.0.2.1\n@ 300 IN SOA ns1 h 1 7200 3600 1209600 300\n@ 300 IN NS ns1\n' > "$T/nottl.zone"
 fx zone.ttl.missing zone nottl.test "$T/nottl.zone"
+: > "$T/zero.zone"
+fx zone.empty zone zero.test "$T/zero.zone"
 zfix zone.limits lim.test 'max-records 2;' ''
 # settings above 32 KiB: the zone has no content id
 printf 'options { };\nzone "lim.test" { type master; file "%s/lim.test.zone"; allow-transfer { %s }; };\n' "$T" "$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "10.0.%d.%d; ", int(i / 250), i % 250 }')" > "$T/cid.conf"
