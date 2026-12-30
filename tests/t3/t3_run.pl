@@ -28,12 +28,13 @@ use lib dirname(__FILE__);
 use T3Model;
 
 # file: primary zones of files; db: of an SQLite3 database, with a zone store; named: a primary of BIND; replica: takes a feed; relay: ... and gives it on; secondary: by AXFR and a catalog zone, and
-# gives them.  expire: of the zones x.  A replica hears of its origin every 30 s, and one level more adds as much
+# gives them.  expire: of the zones x.  A replica hears of its origin every 30 s, and one level more adds as much; after a kill -9 it goes by times that were
+# stored up to a minute before
 my %SET = (
     files => { servers => [ [ 'O', 'file' ], [ 'L', 'replica', 'O' ], [ 'K', 'replica', 'O' ] ], expire => 45 },
     db => { servers => [ [ 'O1', 'db' ], [ 'O2', 'file' ], [ 'L', 'replica', 'O1', 'O2' ] ], expire => 45 },
-    chain => { servers => [ [ 'O', 'file' ], [ 'R1', 'relay', 'O' ], [ 'R2', 'relay', 'R1' ], [ 'L', 'replica', 'R2', 'R1' ] ], expire => 130 },
-    cross => { servers => [ [ 'O', 'db' ], [ 'R1', 'relay', 'O', 'R2' ], [ 'R2', 'relay', 'O', 'R1' ], [ 'L', 'replica', 'R1', 'R2' ] ], expire => 150 },
+    chain => { servers => [ [ 'O', 'file' ], [ 'R1', 'relay', 'O' ], [ 'R2', 'relay', 'R1' ], [ 'L', 'replica', 'R2', 'R1' ] ], expire => 170 },
+    cross => { servers => [ [ 'O', 'db' ], [ 'R1', 'relay', 'O', 'R2' ], [ 'R2', 'relay', 'O', 'R1' ], [ 'L', 'replica', 'R1', 'R2' ] ], expire => 170 },
     axfr => { servers => [ [ 'P', 'file' ], [ 'S', 'secondary', 'P' ], [ 'L', 'replica', 'S' ] ], expire => 110 },
     xfr => { servers => [ [ 'P', 'file' ], [ 'S', 'secondary', 'P' ] ], expire => 60 },          # (the first half of axfr by itself: no feed)
     named => { servers => [ [ 'P', 'named' ], [ 'S', 'secondary', 'P' ], [ 'L', 'replica', 'S' ] ], expire => 110 },

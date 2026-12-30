@@ -685,7 +685,7 @@ replicate "customers" {                      # or inside a view
 
 **A restart** needs no upstream: the zone store has a copy of each zone, and they all answer before the first query is taken. Without a store (`zone-store none`) the zones are in memory only, and are fetched again.
 
-**How many.** Up to 100,000 zones are recommended, which is what was measured, with zones of six records and on a server with six CPUs: they came in 16 s, take 4 to 5 KB of memory each with their records, all answered 1 s after a restart, and cost about a hundredth of a CPU while nothing changes. Like every secondary they are always in memory. From an upstream with one slow CPU that was busy with queries, 10,000 took 22 s: the queries come first there. 1,000,000 are the most that a server takes; a list that would lead above that is not used, and what is there stays until it expires (`ctrl.feed.room`).
+**How many.** Up to 100,000 zones are recommended, which is what was measured, with zones of six records and on a server with six CPUs: they came in 18 s, take 4 to 5 KB of memory each with their records, all answered 1 s after a restart, and cost about a hundredth of a CPU while nothing changes. With the upstream, a relay and a server behind it on one host with eight CPUs, that last one had them after 54 s, when the two began without any, and a change after 3 s. Like every secondary they are always in memory. From an upstream with one slow CPU that was busy with queries, 10,000 took 22 s: the queries come first there. 1,000,000 are the most that a server takes; a list that would lead above that is not used, and what is there stays until it expires (`ctrl.feed.room`).
 
 `named` and `named-checkconf` do not know the statement.
 
