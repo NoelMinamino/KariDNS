@@ -32,7 +32,9 @@ bad() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && printf '%s\
 PPORT=$(kari_port 0 $((21000 + $$ % 20000)))
 SPORT=$(kari_port 1 $((PPORT + 1)))
 # m1.test is a member of the catalog; 0.7 transfers a member on only with an allow-transfer that its primary sent
-ZONES="ex.test cat.test m1.test"
+# key.test is transferred with a TSIG key alone, also from the secondary (the allow-transfer that its primary sent)
+ZONES="ex.test key.test cat.test m1.test"
+KEY="c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI="
 mkdir "$T/p" "$T/s"
 # a server that is started as root must drop to a user; the zone store of the secondary is that user's (the control sockets stay in root's directories)
 USERLINE=""
@@ -46,22 +48,27 @@ ex_zone() {     # ex_zone SERIAL: the records of the last serial stay, one new r
     printf 'www IN A 192.0.2.10\nwww IN AAAA 2001:db8::10\n*.wild IN TXT "w"\nsub IN NS ns.sub\nns.sub IN A 192.0.2.20\n_s._tcp IN SRV 1 2 53 www\n'
     _i=2; while [ "$_i" -le "$1" ]; do printf 'r%d IN A 192.0.2.%d\n' "$_i" "$_i"; _i=$((_i + 1)); done
 }
-ex_zone 1 > "$T/p/ex.zone"
+key_zone() { zone_file key.test "$1"; printf 'www IN A 192.0.2.%d\n' "$1"; }
+ex_zone 1 > "$T/p/ex.zone"; key_zone 1 > "$T/p/key.zone"
 { zone_file cat.test 1; printf 'version IN TXT "2"\nabc.zones IN PTR m1.test.\n'; } > "$T/p/cat.zone"
 zone_file m1.test 1 > "$T/p/m1.zone"
 
 cat > "$T/p/k.conf" <<EOF
+key "k" { algorithm hmac-sha256; secret "$KEY"; };
 options { directory "$T/p"; listen-on port $PPORT { 127.0.0.1; }; listen-on-v6 { none; }; pid-file "none"; $USERLINE allow-transfer { 127.0.0.1; };
     notify explicit; also-notify { 127.0.0.1 port $SPORT; }; notify-delay 0; };
 control-channel { socket "$T/p/ctl"; secret "dXBncmFkZXVwZ3JhZGV1cGdyYWRldXBncmFkZXVwZ3I="; };
 zone "ex.test" { type primary; file "ex.zone"; };
+zone "key.test" { type primary; file "key.zone"; allow-transfer { key "k"; }; also-notify { 127.0.0.1 port $SPORT key "k"; }; };
 zone "cat.test" { type primary; file "cat.zone"; };
 zone "m1.test" { type primary; file "m1.zone"; allow-transfer { 127.0.0.1; }; };
 EOF
 cat > "$T/s/k.conf" <<EOF
+key "k" { algorithm hmac-sha256; secret "$KEY"; };
 options { directory "$T/s"; listen-on port $SPORT { 127.0.0.1; }; listen-on-v6 { none; }; pid-file "none"; $USERLINE allow-transfer { 127.0.0.1; };
     zone-store "$T/s/store"; catalog-zones { zone "cat.test"; }; };
 zone "ex.test" { type secondary; primaries { 127.0.0.1 port $PPORT; }; };
+zone "key.test" { type secondary; primaries { 127.0.0.1 port $PPORT key "k"; }; };
 zone "cat.test" { type secondary; primaries { 127.0.0.1 port $PPORT; }; };
 EOF
 printf 'socket "%s";\nkey "karictl" { algorithm "hmac-sha256"; secret "dXBncmFkZXVwZ3JhZGV1cGdyYWRldXBncmFkZXVwZ3I="; };\n' "$T/p/ctl" > "$T/p/karictl.conf"
@@ -84,9 +91,9 @@ stop() {            # stop PID
 }
 stop_p() { stop "$P_PID"; P_PID=""; }
 stop_s() { stop "$S_PID"; S_PID=""; }
-up() {              # up SERIAL-OF-ex.test LABEL: both servers answer for every zone
+up() {              # up SERIAL LABEL (the serial of ex.test and key.test): both servers answer for every zone
     for z in $ZONES; do
-        _n=1; [ "$z" = ex.test ] && _n=$1
+        _n=1; case $z in ex.test|key.test) _n=$1 ;; esac
         for port in ${P_PID:+$PPORT} $SPORT; do
             wait_serial "$port" "$z" "$_n" || { bad "$2: no serial $_n of $z on port $port" "$(tail -8 "$T/s/log")"; return 1; }
         done
@@ -95,18 +102,19 @@ up() {              # up SERIAL-OF-ex.test LABEL: both servers answer for every 
 }
 dump() {            # dump PORT: the records of every zone
     for z in $ZONES; do
-        "$DAG" -r @127.0.0.1 -p "$1" "$z" AXFR +noall +answer +nohexdump +time=5 2>/dev/null | awk '$3 == "IN" { $1 = $1; print }' | LC_ALL=C sort
+        _y=""; [ "$z" = key.test ] && _y="-y hmac-sha256:k:$KEY"
+        "$DAG" -r @127.0.0.1 -p "$1" $_y "$z" AXFR +noall +answer +nohexdump +time=5 2>/dev/null | awk '$3 == "IN" { $1 = $1; print }' | LC_ALL=C sort
     done
 }
 same() {            # same LABEL WANT GOT
     if [ -s "$2" ] && cmp -s "$2" "$3"; then ok "$1"; else bad "$1" "$(diff "$2" "$3")"; fi
 }
 restored() {        # the secondary read its copies from the store (the catalog member after its catalog) and asked for no transfer
-    if grep -q "secondaries: 2 restored" "$T/s/log" && ! grep -q "Successfully transferred" "$T/s/log"; then ok "$1"; else bad "$1" "$(grep -E 'secondaries:|transferred' "$T/s/log")"; fi
+    if grep -q "secondaries: 3 restored" "$T/s/log" && ! grep -q "Successfully transferred" "$T/s/log"; then ok "$1"; else bad "$1" "$(grep -E 'secondaries:|transferred' "$T/s/log")"; fi
 }
 reload_p() {        # reload_p BUILD SERIAL
-    ex_zone "$2" > "$T/p/ex.zone"
-    "$1/karictl" -c "$T/p/karictl.conf" reload ex.test > "$T/p/ctl.out" 2>&1 || bad "reload of serial $2" "$(cat "$T/p/ctl.out")"
+    ex_zone "$2" > "$T/p/ex.zone"; key_zone "$2" > "$T/p/key.zone"
+    for z in ex.test key.test; do "$1/karictl" -c "$T/p/karictl.conf" reload $z > "$T/p/ctl.out" 2>&1 || bad "reload of $z, serial $2" "$(cat "$T/p/ctl.out")"; done
 }
 
 echo "-- the previous release: primary and secondary"

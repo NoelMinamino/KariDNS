@@ -13,8 +13,10 @@ From 0.6.2: first the part "Upgrading from 0.6.2 to 0.7" at the end of this page
 
 1. **0.8 refuses some data that 0.7.2 took.** What happens to such a zone:
    - a zone file of a primary: SERVFAIL after the restart (at a reload the old data stays);
-   - a zone of the database, with the zone store (the default): the version in the store goes on being served, **no later change of the zone is served**, and
-     the start logs nothing about it. With `store none;` the zone is not served (REFUSED);
+   - a zone of the database with a CNAME beside other data (the most likely case): the version in the zone store is not used either. **Queries for the zone get
+     no answer at all** (the client times out; SERVFAIL with `not-ready-answer servfail;`), and the start logs `store.damaged` and `db.zone.rejected`;
+   - a zone of the database with other refused data, with the zone store (the default): the version in the store goes on being served, **no later change of the
+     zone is served**, and the start logs nothing about it. With `store none;` no refused zone of the database is served (REFUSED);
    - a secondary: its stored copy is not served (it stays on disk), the same data from the primary is rejected, and the zone is not answered.
 2. **Some configurations that 0.7.2 started with do not start** (see "What 0.8 refuses"), **and a zone of the database takes no `allow-transfer` or
    `allow-update` from `options` and `view` any more** (see "Do this before").
@@ -32,12 +34,13 @@ cp -Rp /usr/local/etc/karidns /var/backups/karidns-etc     # and your zone files
 pg_dump -Fc -f /var/backups/pdns.dump pdns                 # PostgreSQL
 sqlite3 /var/db/karidns/zones.sqlite3 ".backup /var/backups/zones.sqlite3"     # SQLite3 (and auth.sqlite3 of the WebAdmin)
 pkg create -o /var/backups karidns-db                      # the installed package as a file, to go back: karidns, -sqlite3, -postgresql or -db
+pkg create -o /var/backups karidns-signer karidns-webadmin # and these two, where they are installed
 ```
 
 Which zones take dynamic updates:
 
 ```sh
-grep -rnE 'allow-update|update-policy' /usr/local/etc/karidns
+grep -rnE --exclude '*.sample' 'allow-update|update-policy' /usr/local/etc/karidns
 sqlite3 /var/db/karidns/zones.sqlite3 "SELECT DISTINCT d.name FROM domains d JOIN domainmetadata m ON m.domain_id = d.id WHERE m.kind IN ('ALLOW-DNSUPDATE-FROM', 'TSIG-ALLOW-DNSUPDATE')"
 sqlite3 /var/db/karidns/zones.sqlite3 "SELECT d.name FROM domains d JOIN domainmetadata m ON m.domain_id = d.id JOIN karidns_profiles p ON p.name = m.content WHERE m.kind = 'X-KARIDNS-PROFILE' AND (p.settings LIKE '%allow-update%' OR p.settings LIKE '%update-policy%')"
 ```
@@ -147,7 +150,8 @@ grep -E '\((zone\.load\.[a-z]+|db\.zone\.rejected|start\.config|store\.damaged|x
 - `status` says `server is up and running`, and `secondaries expired: 0` stays.
 - `zonestatus`: the same serial at the primary and the secondaries. `serial=0` means that the zone is **not** loaded.
 - `zone.load.parse`, `zone.load.failed`, `db.zone.rejected`: data that 0.8 refuses. A zone of the database that is served from the store logs nothing at the
-  start: `karicheck db` of (b) is what finds it.
+  start: `karicheck db` of (b) is what finds it. `store.damaged` with `db.zone.rejected` for the same zone of the database: a CNAME beside other data. Correct the
+  records in the database and raise the serial; the zone is read again (without `auto-reload`: `karictl reload example.com`).
 - `store.damaged` at the first start for a zone with records of type 61440 to 61567 (`DELEG`): the stored copy of 0.7 does not say where such a zone is delegated. Nothing to do: the zone
   is read from the database or transferred again.
 - `store.damaged` at a secondary: its stored copy cannot be used and is kept. The zone is answered again when the primary sends data that 0.8 takes: repair it
@@ -156,7 +160,8 @@ grep -E '\((zone\.load\.[a-z]+|db\.zone\.rejected|start\.config|store\.damaged|x
   `karictl reload example.com force` (`karictl reload -force` reads only the zones that changed, not these). At each secondary of 0.8:
   `karictl retransfer example.com`.
 - **A zone whose updates you lost**: get the records from a secondary as in (a), then run `karictl retransfer example.com` at every secondary.
-- Then install the signer and the WebAdmin, run `karidns-signer --check` and `karidns-webadmin --check`, start them, and start the updaters.
+- Then install the signer and the WebAdmin (`pkg add -f`), check them with `service karidns_signer oneconfigtest` and `service karidns_webadmin oneconfigtest`
+  (this is `--check` as the user of the service; as root `--check` reports files of another owner), start them, and start the updaters.
 - Remove `check-0.8.conf` and `/usr/local/karidns-0.8`.
 
 `karictl`, the server, the signer, the WebAdmin, `karidns-zone` and `karicheck` are of one release: update them together.
@@ -213,13 +218,20 @@ A primary zone only: apex CDS or CDNSKEY with an algorithm that no apex DNSKEY h
 `karicheck` does not report these. Read every hit of:
 
 ```sh
-grep -rnE 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /usr/local/etc/karidns
+grep -rnE --exclude '*.sample' 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /usr/local/etc/karidns
 ```
 
 - `none`, `!none`, `{ }`, `!key`, `transfers-out 0`, `additional-from-auth no` mean something else now: see below.
 - **Zones of the database that relied on the `allow-transfer` or `allow-update` of `options` or a `view`** (nothing in the configuration points at them): give
   them their own (`ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR`, `ALLOW-DNSUPDATE-FROM`, `TSIG-ALLOW-DNSUPDATE`, or a profile) and set `acl-ceiling`, or their
-  secondaries and updaters are refused. A zone that takes updates: save it first, (a).
+  secondaries and updaters are refused. A zone that takes updates: save it first, (a). When a list of `options` or of a `view` is meant for these zones, this
+  names the ones without a list of their own (SQLite3 and PostgreSQL):
+
+```sql
+SELECT name FROM domains WHERE id NOT IN (SELECT domain_id FROM domainmetadata WHERE kind IN
+  ('ALLOW-AXFR-FROM', 'TSIG-ALLOW-AXFR', 'X-KARIDNS-PROFILE'));          -- for updates: 'ALLOW-DNSUPDATE-FROM', 'TSIG-ALLOW-DNSUPDATE', 'X-KARIDNS-PROFILE'
+```
+
 - **`update-quota`** (from a BIND configuration) is obeyed now, and it is 100 when it is not written.
 - **`version.bind`, `hostname.bind`, `id.server`** follow `allow-query` and `allow-query-on` of `options` alone. If a `view` decides who gets them, write it in
   `options`.
@@ -379,7 +391,8 @@ tar -xf /var/backups/karidns-db-0.7.2.pkg -C /usr/local/karidns-0.7.2
    type 61440 to 61567, which it reads or transfers again.
 6. **Look again at what changes its meaning back:** `transfers-out 0;` refuses every transfer; `none`, `!none` and `{ }` mean what they did; database zones take
    the lists of `options` again.
-7. `pkg add -f /var/backups/karidns-db-0.7.2.pkg` (and the 0.7.2 packages of the signer and the WebAdmin), `karicheck conf`, `service karidns restart`.
+7. Stop the signer and the WebAdmin. `pkg add -f /var/backups/karidns-db-0.7.2.pkg` (and the 0.7.2 packages of the signer and the WebAdmin), `karicheck conf`,
+   `service karidns restart`, then start the two again. (`pkg add -f` leaves programs that only 0.8 has, such as `karidns-tls`; 0.7.2 does not use them.)
 
 **What does not come back by itself:**
 

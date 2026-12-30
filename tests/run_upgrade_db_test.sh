@@ -4,7 +4,8 @@
 # Needs a built tree of the previous release: KARI_OLD_TREE=/path (karidns, karidns-dbloader, karidns-zone, db/*.sqlite3.sql), and the sqlite3 tool;
 # SKIP (exit 0) otherwise.  This tree serves the database as the old release left it (no SQL applied), the SQL files of this tree are applied twice to
 # the database in use, and the previous release then runs on the new schema.  The answers must stay, and a change made with karidns-zone of the release
-# that serves must be served.  As root the server runs its loader as nobody.
+# that serves must be served.  Two zones hold data that this tree refuses and the previous release took, a CNAME beside an A and an EUI48 with colons: what
+# docs/UPGRADING.md says of them ("Three things", 1).  As root the server runs its loader as nobody.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tests/lib_proc.sh"
@@ -53,6 +54,13 @@ done
 printf '$ORIGIN ex.test.\n$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 30\n@ IN NS ns1\n@ IN MX 10 www\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.10\nwww IN AAAA 2001:db8::10\n*.wild IN TXT "w"\n' > "$T/ex.zone"
 "$OLD/karidns-zone" import --no-config --sqlite3 "$DB" ex.test "$T/ex.zone" > "$T/zone.out" 2>&1 || { bad "the import" "$(cat "$T/zone.out")"; exit 1; }
 sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains WHERE name = 'ex.test'"
+for z in cn eui; do
+    sed "s/ex\\.test/$z.test/" "$T/ex.zone" > "$T/$z.zone"
+    "$OLD/karidns-zone" import --no-config --sqlite3 "$DB" $z.test "$T/$z.zone" > "$T/zone.out" 2>&1 || { bad "the import of $z.test" "$(cat "$T/zone.out")"; exit 1; }
+done
+addrow() { sqlite3 "$DB" "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, '$2.$1', '$3', '$4', 300, 0, 0 FROM domains WHERE name = '$1'"; }
+addrow cn.test www CNAME ns1.cn.test
+addrow eui.test e EUI48 00:11:22:33:44:55
 dbmode
 
 printf 'socket "%s";\nkey "karictl" { algorithm "hmac-sha256"; secret "dXBncmFkZXVwZ3JhZGV1cGdyYWRldXBncmFkZXVwZ3I="; };\n' "$T/ctl/s" > "$T/karictl.conf"
@@ -93,6 +101,7 @@ same() { if [ -s "$2" ] && cmp -s "$2" "$3"; then ok "$1"; else bad "$1" "$(diff
 echo "-- the previous release on its schema"
 start "$OLD" old
 change "$OLD" 2 "previous release"
+if answers e.eui.test EUI48 00-11-22-33-44-55 && answers www.cn.test CNAME ns1.cn.test.; then ok "the previous release serves the two zones that this tree refuses"; else bad "cn.test and eui.test" "$(tail -8 "$T/log")"; fi
 dump > "$T/before"
 stop
 
@@ -101,6 +110,16 @@ start "$NEW" new
 dump > "$T/after"
 same "the answers of this tree on the old schema are those of the previous release" "$T/before" "$T/after"
 change "$NEW" 3 "old schema"
+if answers e.eui.test EUI48 00-11-22-33-44-55; then ok "text that this tree refuses: the version in the store is served"; else bad "eui.test is not served from the store" "$(tail -8 "$T/log")"; fi
+O=$("$DAG" -r @127.0.0.1 -p "$PORT" ns1.cn.test A +norecurse +nohexdump +time=1 +tries=1 2>&1)
+case $O in *status:*) bad "a CNAME beside an A: the zone is answered" "$O" ;; *) ok "a CNAME beside an A: the version in the store is not used, no answer" ;; esac
+grep -q '(store\.damaged).*cn\.test.*CNAME and other data' "$T/log" && grep -q '(db\.zone\.rejected).*cn\.test.*CNAME and other data' "$T/log" && ok "...and the log says so: store.damaged, db.zone.rejected" || bad "the log of cn.test" "$(grep cn.test "$T/log")"
+addrow eui.test late A 192.0.2.77
+"$NEW/karictl" -c "$T/karictl.conf" reload eui.test > "$T/ctl.out" 2>&1 && bad "a later change of eui.test is taken" "$(cat "$T/ctl.out")"
+if answers e.eui.test EUI48 00-11-22-33-44-55 && ! "$DAG" -r @127.0.0.1 -p "$PORT" late.eui.test A +short +norecurse +nohexdump | grep -q 192.0.2.77; then ok "...a later change of it is not served, the version before stays"; else bad "eui.test after a change" "$(tail -8 "$T/log")"; fi
+sqlite3 "$DB" "UPDATE records SET content = '00-11-22-33-44-55' WHERE name = 'e.eui.test'; DELETE FROM records WHERE name = 'www.cn.test' AND type <> 'CNAME'"
+for z in cn eui; do "$NEW/karictl" -c "$T/karictl.conf" reload $z.test > "$T/ctl.out" 2>&1 || bad "reload of the corrected $z.test" "$(cat "$T/ctl.out")"; done
+if answers late.eui.test A 192.0.2.77 && answers www.cn.test CNAME ns1.cn.test.; then ok "both are served when their records are corrected"; else bad "the corrected zones" "$(tail -8 "$T/log")"; fi
 
 echo "-- the SQL files of this tree, twice, while the server runs"
 for round in 1 2; do
