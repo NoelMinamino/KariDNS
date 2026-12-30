@@ -46,7 +46,7 @@ m_start() {
         { echo "options { directory \"$M\"; pid-file none; listen-on port $MP { 127.0.0.1; }; listen-on-v6 { none; }; recursion no; dnssec-validation no; notify explicit; }; controls { };"; m_zones; } > "$M/m.conf"
         "$NAMED" -g -n 2 -c "$M/m.conf" > "$M/m.log" 2>&1 & MPID=$!
     else
-        { echo "options { pid-file \"none\"; port $MP; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; notify explicit; };"; m_zones; } > "$M/m.conf"
+        { echo "options { pid-file \"none\"; user \"nobody\"; group \"nobody\"; port $MP; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; notify explicit; };"; m_zones; } > "$M/m.conf"
         "$KARIDNS" -f -c "$M/m.conf" > "$M/m.log" 2>&1 & MPID=$!
     fi
     kari_wait_port "$MP" 20
