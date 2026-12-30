@@ -94,7 +94,7 @@ static struct {
 
 static keep_t **keep_slot(const zone_db_entry_t *e) { return &K.slot[(e->id * 2654435761u >> 7) & 1023]; }
 
-/* A version is about to be replaced (zone_publish_ex(), with the writer lock of the zone).  The one that the thread has looked at last is the first one that is replaced after it: a later one is not kept
+/* A version has just been replaced, and is not retired yet (zone_published(), with the writer lock of the zone).  The one that the thread has looked at last is the first one that is replaced after it: a later one is not kept
  * beside it.  Nothing is let go here, because that can free the entry whose lock is held */
 static void replaced(zone_db_entry_t *e, zone_version_t *v) {
   unsigned vi = 0;
@@ -842,7 +842,7 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
     p->expired = z->sec && zone_expiry_state(cfg, e) == ZX_EXPIRED;
     p->old = z->sec && zone_old(e, dns_mono_ms(), &p->when);
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
-    zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    zone_version_t *const v = zone_version_for(e, cfg);
     if (v && !p->expired && img_set(p, v->image)) rc = settings_take(p, cfg, set, zone_vname(e), v->image);
     if (rc == PIN_OK) {
       xfr_entry_hold(e);

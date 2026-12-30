@@ -36,7 +36,7 @@
 
 #include "dns_server_internal.h"
 #include "dns_update_queue.h"
-#include "dns_long_work.h"
+#include "long_work_probe.h"
 #include "dns_tls_link.h"
 #include "dns_park.h"
 #include "dns_snapshot_rcu.h"
@@ -1019,6 +1019,8 @@ static void test_tcp_rest_hand_over(void) {
 /* 0.8: the answer of an UPDATE leaves from the thread that did it, and the connection is closed or goes back to its worker (tcp_update_answer()) */
 /* 0.8: a long work pauses while a query needs the CPU, and only then */
 extern bool queries_need_cpu(long_work_t *w);
+extern bool queries_take_all(void);
+extern int g_usable_cpus;
 static void test_queries_need_cpu(void) {
     printf("[TEST] Server Core: does a query need the CPU of a long work...\n");
     static worker_ctx_t ctx[3];
@@ -1043,7 +1045,7 @@ static void test_queries_need_cpu(void) {
 #define TAKE_ALL() do { for (int i_ = 0; i_ < 2; i_++) while (kevent(kq[i_], NULL, 0, ev, 4, &none) > 0) { } } while (0)
     long_work_t w = { 0 };
     queries_watch(&w);
-    assert(w.give_way == queries_need_cpu);
+    assert(w.give_way == queries_need_cpu && w.all_busy == queries_take_all && w.sleeps_max == long_work_sleeps(g_usable_cpus));
     TAKE_ALL();
     assert(w.give_way(&w));                  /* the first time always */
     atomic_store(&ctx[0].query_count, 7);    /* (the query that brought the work) */
@@ -1063,11 +1065,30 @@ static void test_queries_need_cpu(void) {
         t = dns_mono_ms() - t0;
         assert(t >= 100 && w.until_ms <= t0 + t);
     }
+    /* a query that came while the thread had nothing to do says nothing about now; the next one does */
+    atomic_fetch_add(&ctx[0].query_count, 1);
+    w.seen_ms -= 1000;
+    assert(!w.give_way(&w));
+    atomic_fetch_add(&ctx[0].query_count, 1);
+    assert(w.give_way(&w) && w.until_ms != 0);
+    w.until_ms = 0;
+    /* no CPU is free: each of the workers has something that it has not taken */
+    assert(!w.all_busy());
+    assert(send(sv[1], "q", 1, 0) == 1 && w.give_way(&w) && !w.all_busy());
+    EV_SET(&ev[0], sv[1], EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    assert(kevent(kq[0], ev, 1, NULL, 0, NULL) == 0 && w.all_busy());
+    /* the server stops: nobody asks any more */
+    g_backend_should_exit = 1;
+    assert(!w.give_way(&w) && !w.all_busy());
+    g_backend_should_exit = 0;
+    assert(w.give_way(&w) && w.all_busy());
+    TAKE_ALL();
+    assert(!w.give_way(&w) && !w.all_busy());
     /* a worker that has given up its kqueue is not asked */
     assert(send(sv[1], "q", 1, 0) == 1 && w.give_way(&w));
     tcp_rest_take(1, kq[1], true);
     assert(!w.give_way(&w));
-    /* where another process reads the queries: always */
+    /* where another process reads the queries: always, from the first query on */
     static tls_shm_t tls;
     g_tls_srv.shm = &tls;
     assert(!w.give_way(&w));
@@ -1077,8 +1098,23 @@ static void test_queries_need_cpu(void) {
     assert(!w.give_way(&w));
     g_be_udp_count = 0;
     assert(w.give_way(&w));
+    const uint64_t asked[3] = { ctx[0].query_count, ctx[1].query_count, ctx[2].query_count };
+    for (int i = 0; i < 3; i++) atomic_store(&ctx[i].query_count, 0);
+    assert(!w.give_way(&w));
+    atomic_store(&ctx[2].query_count, asked[2]);
+    assert(w.give_way(&w));
 #undef TAKE_ALL
     tcp_rest_take(0, kq[0], true);
+    assert(!w.all_busy());                   /* (no worker is there) */
+    /* a thread that builds beside the queries has its own */
+    assert(t_long_work == NULL);
+    long_work_watch_set(NULL);
+    long_work_thread();
+    assert(t_long_work == NULL);             /* (nobody has said who needs the CPU) */
+    long_work_watch_set(queries_watch);
+    long_work_thread();
+    assert(t_long_work && t_long_work != &w && t_long_work->give_way == queries_need_cpu && t_long_work->all_busy == queries_take_all);
+    t_long_work = NULL;
     for (int i = 0; i < 2; i++) {
         close(kq[i]);
         close(sv[i]);
@@ -2841,6 +2877,8 @@ static void test_control_socket_thread_and_commands(void) {
     const uint32_t tls_no = tls_reload_request();
     assert(read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.a == tls_no);
     pthread_t th;
+    atomic_store(&g_lwp_threads, 0);
+    long_work_watch_set(lwp_watch);
     res = pthread_create(&th, NULL, control_thread_func, NULL);
     assert(res == 0);
     usleep(10000);
@@ -3086,6 +3124,8 @@ static void test_control_socket_thread_and_commands(void) {
     close(cfd2);
 
     test_stop_thread(th);
+    long_work_watch_set(NULL);
+    assert(atomic_load(&g_lwp_threads) == 1);      /* (0.8: a reload is built beside the queries) */
     atomic_store(&g_privilege_drop_complete, saved_drop);
     g_tls_srv.req_fd = -1;
     g_tls_srv.shm = NULL;

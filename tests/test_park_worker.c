@@ -757,6 +757,7 @@ int main(void) {
     cfg.send_extended_errors = true;
     atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
     rebuild_zone_db_from_config(&cfg, false);
+    acquire_zone_snapshot()->cfg = NULL;         /* (the tests below put configurations in force without making the zones again: the one in force counts, snapshot_config()) */
     zdir_elem_t *el = the_elem();
     CHECK(el != NULL && zdir_entry(el) != NULL);
     zone_db_entry_t *entry = zdir_entry(el);
@@ -2161,12 +2162,14 @@ int main(void) {
         size_t res_up_len = 0, res_tc_len = 0;
         atomic_store_explicit(&g_config_db.active, &cfgD, memory_order_release);
         rebuild_zone_db_from_config(&cfgD, false);
+        acquire_zone_snapshot()->cfg = NULL;
         el = the_elem();
         entry = zdir_entry(el);
         IXQ(0x7801, 1, false); FLUSH(); a = read_answer(sk[1]);
         CHECK(a.got && a.id == 0x7801 && a.rcode == 5 && a.ede == 18 && a.ancount == 0);          /* (a zone in memory: REFUSED without allow-transfer) */
         atomic_store_explicit(&g_config_db.active, &cfgA, memory_order_release);
         rebuild_zone_db_from_config(&cfgA, false);
+        acquire_zone_snapshot()->cfg = NULL;
         el = the_elem();
         entry = zdir_entry(el);
         IXQ(0x7802, 1, false); FLUSH(); a = read_answer(sk[1]);
@@ -2234,6 +2237,7 @@ int main(void) {
         zone_ext_shared_unref(ash);
         atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
         rebuild_zone_db_from_config(&cfg, false);
+        acquire_zone_snapshot()->cfg = NULL;
         el = the_elem();
         entry = zdir_entry(el);
         atomic_store(&el->entry, NULL);
@@ -2263,6 +2267,7 @@ int main(void) {
         cfgB.send_extended_errors = true;
         atomic_store_explicit(&g_config_db.active, &cfgB, memory_order_release);
         rebuild_zone_db_from_config(&cfgB, false);
+        acquire_zone_snapshot()->cfg = NULL;
         zone_db_snapshot_t *snb = acquire_retained_zone_snapshot();
         zdir_elem_t *oel = zdir_find_exact(snapshot_find_view(snb, "default"), "other.test.");
         release_zone_snapshot(snb);
@@ -2327,6 +2332,7 @@ int main(void) {
         #undef ASK
         atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
         rebuild_zone_db_from_config(&cfg, false);
+        acquire_zone_snapshot()->cfg = NULL;
         el = the_elem();
         entry = zdir_entry(el);
         atomic_store(&el->entry, NULL);

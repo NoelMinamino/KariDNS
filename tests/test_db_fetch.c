@@ -957,6 +957,11 @@ static void test_views_change(int ctrl, kdb_enc_t *e) {
     #undef ASK
 }
 
+/* 0.8: which zones are built beside the queries (dns_long_work.h): all but the body that a query waits for */
+extern void (*_Atomic ing_test_job_hook)(bool fetched, bool fill, bool pauses);
+static _Atomic unsigned g_jobs_seen[2][2][2];
+static void job_seen(bool fetched, bool fill, bool pauses) { atomic_fetch_add(&g_jobs_seen[fetched][fill][pauses], 1); }
+
 /* 0.8 B3: the loader ends in the middle of a batch.  What is there is half of what the database has, and only a batch that has looked at all of the view again ends that */
 static void loader_new(int ctrl, kdb_enc_t *e, int a[2], int f[2], ch_t *mc) {
     kdb_msg_t m;
@@ -1011,6 +1016,7 @@ static void test_batch_cut(int ctrl, kdb_enc_t *e) {
 }
 
 int main(void) {
+    atomic_store(&ing_test_job_hook, job_seen);
     test_outq_room();
     test_kq_rebuild();
     printf("[the Backend side of the fetch stream]\n");
@@ -3676,6 +3682,9 @@ int main(void) {
     test_views_change(c[0], &e);
     usleep(300000);
     gc_snapshot_wait_idle();                          /* (the cleanup threads of the retired snapshots are joined, as the manager does before it forks) */
+    printf("  zones built: %u of a batch, %u for a query, %u for the fill\n", g_jobs_seen[0][0][1], g_jobs_seen[1][0][0], g_jobs_seen[1][1][1]);
+    CHECK(g_jobs_seen[0][0][1] > 0 && g_jobs_seen[1][0][0] > 0);
+    CHECK(g_jobs_seen[0][0][0] == 0 && g_jobs_seen[0][1][0] == 0 && g_jobs_seen[1][0][1] == 0 && g_jobs_seen[1][1][0] == 0);
     printf("\n%d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) return 1;
     printf("=== test_db_fetch: all checks passed ===\n");

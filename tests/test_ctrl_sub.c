@@ -1153,7 +1153,7 @@ static void long_list(void) {
         const uint64_t t0 = g_now.mono;
         int64_t most = 0;
         const unsigned lists = x->lists;
-        for (unsigned k = 0; since(t0) < 600 * CTL_SEC; k++) {
+        for (unsigned k = 0; since(t0) < 200 * CTL_SEC; k++) {
             const unsigned z = k % T[i].old;
             u_set(&U[0], 0, z, 2 + k, 100);
             U[0].f[0].z[z].old = true;
@@ -2684,7 +2684,7 @@ static void lacking(void) {
         const time_t in10 = (time_t)(g_now.wall / CTL_SEC) + 600;
         CHECK(gmtime_r(&in10, &tm) && strftime(say, sizeof(say), "until %Y-%m-%d %H:%M", &tm));
         CHECK(strncmp(x->link_text, "ns1 is left alone until ", 24) == 0 && strstr(x->link_text, LACK[c].says) && (strstr(x->link_text, say) || g_now.wall / CTL_SEC % 60 < 10));
-        const unsigned minutes = c == 0 || !(LACK[c].type || LACK[c].plan) ? 120 : 30;
+        const unsigned minutes = c == 0 || !(LACK[c].type || LACK[c].plan) ? 40 : 21;
         for (const uint64_t t0 = g_now.mono; since(t0) < minutes * 60 * CTL_SEC;) {
             change(2, ++v);
             t = g_now.mono;

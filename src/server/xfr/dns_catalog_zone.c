@@ -269,25 +269,31 @@ void catalog_recheck_tick(void) {
 /* MADE: the members are those of the version with this publish_order (rebuild_catalog_members() has said so); BROKEN: this version cannot be used, and those that are there stay; NO_MEMORY: nothing
  * has changed, and it is tried again; NOTHING: there is no version, or it is not for this view any more */
 typedef enum { CATALOG_MADE, CATALOG_BROKEN, CATALOG_NO_MEMORY, CATALOG_NOTHING } catalog_rc_t;
-static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order);
+static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, zone_version_t *next, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order);
 
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name) {
+    catalog_process_membership_of(catalog_entry, NULL, catalog_cfg, view_name);
+}
+
+/* next: a version of the catalog zone that is not published yet (the caller's, the control thread): only what it does not list any more goes.  NULL: the published one, and all of it */
+void catalog_process_membership_of(zone_db_entry_t *catalog_entry, zone_version_t *next, const zone_config_t *catalog_cfg, const char *view_name) {
     if (!catalog_entry || !catalog_cfg) return;
-    /* (read before the version: a publication between the two makes the mark one of an older version, never the other way round) */
-    const uint64_t order = atomic_load_explicit(&catalog_entry->publish_order, memory_order_seq_cst);
-    const catalog_rc_t rc = catalog_members_make(catalog_entry, catalog_cfg, view_name, order);
-    if (rc == CATALOG_BROKEN) catalog_made_broken(catalog_entry, order);
+    /* (read before the version: a publication between the two makes the mark one of an older version, never the other way round.  0, of no version: when only what `next` does not list goes, its members are
+     * not made yet, and nobody may say which there are until they are) */
+    const uint64_t order = next ? 0 : atomic_load_explicit(&catalog_entry->publish_order, memory_order_seq_cst);
+    const catalog_rc_t rc = catalog_members_make(catalog_entry, next, catalog_cfg, view_name, order);
+    if (rc == CATALOG_BROKEN && !next) catalog_made_broken(catalog_entry, order);
     if (rc == CATALOG_NO_MEMORY) atomic_store(&g_catalog_recheck, true);      /* (the next tick tries again) */
 }
 
-static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order) {
+static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, zone_version_t *next, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order) {
     if (catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return CATALOG_NOTHING;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
 
     /* 制御スレッドと受信転送スレッドから呼ばれる。arena の走査中に UPDATE などの
      * writer がこの arena を standby として再利用しないよう、読み取り区間に入れる。
      * 区間は rebuild_zone_db_snapshot() の前で抜ける (ロック待ちを区間に含めない)。*/
     rcu_aux_read_lock();
-    zone_version_t *arena = atomic_load_explicit(&catalog_entry->rcu.active, memory_order_acquire);
+    zone_version_t *arena = next ? next : atomic_load_explicit(&catalog_entry->rcu.active, memory_order_acquire);
     const zone_image_t *img = arena ? arena->image : NULL;
     if (!img) {
         rcu_aux_read_unlock();
@@ -380,6 +386,17 @@ static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, const z
         }
     }
     release_config_snapshot(cfg);
+    if (next) {                               /* (the list of the entry belongs to the thread that processes this catalog zone, a primary one) */
+        const zone_x_t *const x = zone_xr(catalog_entry);
+        int *tab = NULL, *chain = NULL, kept = 0;
+        size_t size = 0;
+        catalog_member_hash_build(x->catalog_members, x->catalog_member_count, &tab, &chain, &size);
+        for (int i = 0; i < new_desired_count; i++)
+            if (catalog_member_index(x->catalog_members, x->catalog_member_count, tab, chain, size, new_desired[i].domain, new_desired[i].unique_id) >= 0) new_desired[kept++] = new_desired[i];
+        new_desired_count = kept;
+        free(tab);
+        free(chain);
+    }
 
     // RFC 9432 §5.1: 壊れたカタログゾーンの検出
     // (1) 同一 <unique-N> に複数のPTRレコードが存在しないか

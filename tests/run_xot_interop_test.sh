@@ -150,6 +150,8 @@ wait_for() { # SECONDS COMMAND...: until it succeeds
 }
 serial_at() { "$DAG" @127.0.0.1 -p "$1" "$2.test" SOA +short +nohexdump +time=2 +tries=1 2>/dev/null | awk '{ print $3 }'; }
 has() { [ "$(serial_at "$1" "$2")" = "$3" ]; }
+# a NOTIFY again every 10 s: named gives a transfer up when connect() says "address in use" for the port it was given, and asks again only at the RETRY of the SOA
+arrives() { for _t in 1 2 3 4 5 6; do wait_for 10 has "$1" "$2" "$3" && return 0; ctl notify "$2.test" >/dev/null 2>&1; done; return 1; }
 records() { sed -E 's/[[:space:]]+/ /g; s/(tsig|cert|both)\.test\./Z./g' | grep -E ' IN ' | grep -v '^;' | sort; }
 of_primary() { # ZONE: the records that karidns gives over TLS
     _o=""; [ "$(key_of $1)" = - ] || _o="-y hmac-sha256:k1:$TSECRET"
@@ -181,7 +183,7 @@ for serial in 1 2; do
     for who in $WHO; do
         case $who in named) q=$B ;; nsd) q=$N ;; esac
         for z in $G_ZONES; do
-            wait_for 60 has "$q" $z $serial || { fail "$who, $z.test: serial '$(serial_at "$q" $z)', not $serial"; continue; }
+            arrives "$q" $z $serial || { fail "$who, $z.test: serial '$(serial_at "$q" $z)', not $serial"; continue; }
             of_primary $z > "$W/p.out"; of_secondary "$q" $z > "$W/q.out"
             [ "$(wc -l < "$W/p.out")" -gt 2000 ] && cmp -s "$W/p.out" "$W/q.out" && pass "$who, a zone $(what $z): version $serial, all $(wc -l < "$W/q.out" | tr -d ' ') records" \
                 || fail "$who, $z.test, version $serial: $(wc -l < "$W/p.out") records here, $(wc -l < "$W/q.out") there: $(diff "$W/p.out" "$W/q.out" | head -3)"

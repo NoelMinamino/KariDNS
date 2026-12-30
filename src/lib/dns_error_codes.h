@@ -42,7 +42,7 @@ X (ZONE_LOAD_FAILED, "zone.load.failed", "E", 2, "Startup Config", "the summary 
 X (ZONE_LOAD_READ, "zone.load.read", "E", 1, "Zone", "a zone file cannot be read")
 X (ZONE_LOAD_PARSE, "zone.load.parse", "E", 9, "Zone", "a zone has an error in its syntax or data")
 X (ZONE_LOAD_LIMIT, "zone.load.limit", "E", 3, "Zone", "a zone is over max-records, max-records-per-type, max-types-per-name or max-zone-ttl")
-X (ZONE_LOAD_MEMORY, "zone.load.memory", "E", 9, "Zone ZoneLoader", "a zone could not be built, usually for want of memory")
+X (ZONE_LOAD_MEMORY, "zone.load.memory", "E", 10, "Zone ZoneLoader", "a zone could not be built, usually for want of memory")
 X (ZONE_EXPIRED, "zone.expired", "EW", 4, "Zone", "a secondary zone is past its SOA EXPIRE; the word after secondary-expired: says what happened")
 X (CATALOG_BROKEN, "catalog.broken", "E", 5, "Catalog", "a catalog zone breaks a rule of RFC 9432 and is not processed; the member zones stay as they were")
 

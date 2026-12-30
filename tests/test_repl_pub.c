@@ -198,19 +198,35 @@ static void zone_file(const char *file, const char *zone, unsigned serial, unsig
 #define RC "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
 static uint64_t g_gen;
 /* A reload: the configuration is in force first, then the snapshot is made.  Old configurations stay: the thread may read them */
-static server_config_t *conf_only(const char *fmt, ...) {
+static server_config_t *conf_new(const char *fmt, va_list ap) {
     char text[16384];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);
-    va_end(ap);
     server_config_t *const c = calloc(1, sizeof(*c));
     CHECK(c && parse_named_conf(text, c) == 0);
-    c->generation = ++g_gen;
+    c->generation = c->rules_gen = ++g_gen;
+    return c;
+}
+static server_config_t *conf_only(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    server_config_t *const c = conf_new(fmt, ap);
+    va_end(ap);
     (void)rcu_writer_publish(&g_config_db.active, c);
     return c;
 }
-#define conf(...) do { repl_pub_reload(true); server_config_t *const c_ = conf_only(__VA_ARGS__); CHECK(rebuild_zone_db_from_config(c_, true) >= 0); repl_pub_reload(false); repl_pub_config(); } while (0)
+/* as the control thread does it: the configuration comes into force with its zones */
+static void in_force_now(server_config_t *c, bool published) { if (published) (void)rcu_writer_publish(&g_config_db.active, c); }
+static void conf_reload(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    server_config_t *const c = conf_new(fmt, ap);
+    va_end(ap);
+    repl_pub_reload(true);
+    CHECK(rebuild_zone_db_in_force(c, true, NULL, 0, in_force_now, true) >= 0 && acquire_config_snapshot() == c);
+    repl_pub_reload(false);
+    repl_pub_config();
+}
+#define conf(...) conf_reload(__VA_ARGS__)
 
 static zone_db_entry_t *entry_of(const char *view, const char *zone) {
     zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), view, zone);
@@ -705,6 +721,23 @@ static void news(void) {
     zone_file("lost", "lost.test.", 9, 1);
     reload_zone("__default__", "lost.test.");
     whole(0, 5);
+    CHECK(right(0, "__default__", "lost.test."));
+    /* a reload has the new version in place, and the configuration that it belongs to is not in force yet: the feeds have the version before (zone_version_for()) */
+    zone_db_entry_t *const e = entry_of("__default__", "lost.test.");
+    zone_version_t *const before = atomic_load(&e->rcu.active);
+    atomic_fetch_add(&before->xfr_refs, 1);
+    atomic_store(&zone_x(e)->gate_old, before);
+    atomic_store(&zone_x(e)->gate_gen, acquire_config_snapshot()->rules_gen + 1);
+    atomic_store(&e->gated, true);
+    zone_file("lost", "lost.test.", 10, 2);
+    reload_zone("__default__", "lost.test.");
+    whole(0, 6);
+    CHECK(known(0, "lost.test.")->serial == 9);
+    atomic_store(&e->gated, false);
+    atomic_fetch_sub(&before->xfr_refs, 1);
+    zone_file("lost", "lost.test.", 9, 1);
+    reload_zone("__default__", "lost.test.");
+    whole(0, 7);
     CHECK(right(0, "__default__", "lost.test."));
 }
 
@@ -1701,8 +1734,13 @@ static void differences(void) {
     reload_zone(V, "d.test.");
     settled();
     CHECK(right(0, V, "d.test.") && k->diff);
+    /* a reload that brings both another configuration and another version of the zone, with the same settings: a difference as well */
+    d_file(81, 5);
+    conf(DIFFS("allow-transfer { 192.0.2.7; };") "zone \"q.test\" { type master; file \"%s/p\"; };\n", g_dir, g_dir, g_dir);
+    settled();
+    CHECK(right(0, V, "d.test.") && k->serial == 81 && k->diff);
     /* the new version takes longer to be read than an old one is kept (a zone of millions of records) */
-    d_file(9, 6);
+    d_file(90, 6);
     atomic_store(&t_read_ms, 2300);
     reload_zone(V, "d.test.");
     for (int i = 0; i < 200 && !right(0, V, "d.test."); i++) (void)frame(50);
