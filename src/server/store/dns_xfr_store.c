@@ -1534,13 +1534,13 @@ static bool gc_delete(store_t *st, uint16_t vid, const char *key, size_t klen, u
 }
 
 /* gen0: the rebuilds counted when the pass began; *changed: another one came, and the rest is left to the next pass.
- * consok: the keys of the database catalog consumers that are registered and have refreshed since the start; exempt gets the view tag (+ 1) of every other consumer whose copy is found */
+ * consok: the keys of the database catalog consumers that are registered and whose members are known (cat_unknown()); exempt gets the view tag (+ 1) of every other consumer whose copy is found */
 static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exempt, const hset_t *consok, bool cur_ok, const dbvs_t *dv, uint64_t gen0, bool *changed) {
   if (!cur_ok || !atomic_load_explicit(&X.zs_built, memory_order_acquire)) return 0;      /* (a set that could not be made completely deletes nothing) */
   zbits_t b;
   if (!zs_copy(&b)) return 0;
   uint64_t deleted = 0;
-  /* (P3: the members' copies are judged after the walk: a database catalog consumer whose own copy is seen in it and that has not refreshed (not restored yet: its restore job, or the
+  /* (P3: the members' copies are judged after the walk: a database catalog consumer whose own copy is seen in it and whose members are not known (not restored yet: its restore job, or the
    * loader, makes it later) keeps its view's members, M6 per view.  Before P3 a member of a database consumer lost its copy at the first pass of a start, when no consumer existed yet) */
   typedef struct { uint32_t zid, tag; } gcm_t;
   gcm_t *mem = NULL;
@@ -1605,7 +1605,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
     }
   }
   for (size_t i = 0; i < nm; i++) {
-    if (hset_has(exempt, (uint64_t)mem[i].tag + 1)) continue;                             /* (M6: a catalog of that view has not refreshed since the start) */
+    if (hset_has(exempt, (uint64_t)mem[i].tag + 1)) continue;                             /* (M6: the members of a catalog of that view are not known, cat_unknown()) */
     store_zone_t z;
     store_read_lock();
     const int gr = store_zone_get(st, mem[i].zid, &z);
@@ -1621,6 +1621,14 @@ out:
   free(mem);
   if (deleted) atomic_fetch_add_explicit(&X.gc_deleted, deleted, memory_order_relaxed);
   return deleted;
+}
+
+/* Which members a catalog zone has is not known: no usable version of it has made them since the start (a broken one came last before the stop, its file cannot be read, ...), or, of a secondary, no refresh has
+ * ended yet.  The copies of the members of its view stay until it is: a restart with a broken catalog must not cost them (named keeps the files too).  A usable version is made by a rebuild, which asks for the
+ * pass that deletes the copies of the members it does not list */
+static bool cat_unknown(zone_db_entry_t *e) {
+  const zone_x_t *const x = zone_xr(e);
+  return atomic_load_explicit(&x->catalog_made, memory_order_acquire) == 0 || (e->is_secondary && !atomic_load_explicit(&x->xfr_refreshed, memory_order_acquire));
 }
 
 static uint64_t pass_run(bool *snap_deferred) {
@@ -1643,6 +1651,15 @@ static uint64_t pass_run(bool *snap_deferred) {
   if (!dv) cur_ok = false;
   for (int i = 0; dv && i < dv->n; i++)
     if (held_has(dv->v[i].tag)) dv->v[i].none = true;  /* (the line is gone, and its copies have no restore jobs yet: the next pass) */
+  /* (the catalog zones of the configuration, primaries too; one that the snapshot does not have yet is as unknown) */
+  for (const view_config_t *cv = cfg ? cfg->views : NULL; cv; cv = cv->next) {
+    view_snapshot_t *const vs = cv->name ? snapshot_find_view(snap, cv->name) : NULL;
+    for (const zone_config_t *z = cv->name ? cv->zones : NULL; z; z = z->next) {
+      if (!z->is_catalog) continue;
+      zone_db_entry_t *const ce = vs ? find_zone_exact_in_view(vs, z->domain) : NULL;
+      if (!ce || cat_unknown(ce)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(cv->name) + 1) && cur_ok;
+    }
+  }
   for (size_t v = 0; v < snap->view_count; v++) {
     size_t count = 0;
     zdir_elem_t *const *list = zdir_tick_list(&snap->views[v], &count);
@@ -1652,10 +1669,10 @@ static uint64_t pass_run(bool *snap_deferred) {
       if (e->source == ZONE_SRC_REPLICA) {
         /* (0.8 B3: its copy is none of the GC's; a copy of the start is restored below) */
       } else if (e->source == ZONE_SRC_DB) {
-        /* (a database catalog consumer that has not refreshed keeps its members' copies too: M6 per view) */
+        /* (a database catalog consumer whose members are not known keeps their copies too: M6 per view) */
         const zone_config_t *dz = zone_entry_config((server_config_t *)cfg, e);
-        if (dz && dz->is_catalog && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
-        else if (dz && dz->is_catalog) {               /* (a consumer that refreshed: its copy, which the walk of the GC sees, does not hold its view's members) */
+        if (dz && dz->is_catalog && cat_unknown(e)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
+        else if (dz && dz->is_catalog) {               /* (a consumer whose members are known: its copy, which the walk of the GC sees, does not hold its view's members) */
           char ck[XFR_KEY_MAX + 1];
           const int cl = xfr_key_make(zone_vname(e), XFR_K_DB_CONSUMER, e->domain, ck, sizeof(ck));
           if (cl > 0) cur_ok = hset_add(&consok, key_hash(ck, (size_t)cl)) && cur_ok;
@@ -1664,11 +1681,7 @@ static uint64_t pass_run(bool *snap_deferred) {
       } else {
         xinfo_t xi;
         /* (an entry with no key, a name too long or a view whose tag collides, is not in the set; its pending bit is cleared by the restore like any other: RS_NOINFO) */
-        if (entry_info(e, cfg, snap, &xi)) {
-          cur_ok = hset_add(&cur, key_hash(xi.key, (size_t)xi.klen)) && cur_ok;
-          if (xi.kind == XFR_K_CATALOG && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire))
-            cur_ok = hset_add(&exempt, (uint64_t)xi.view_tag + 1) && cur_ok;
-        }
+        if (entry_info(e, cfg, snap, &xi)) cur_ok = hset_add(&cur, key_hash(xi.key, (size_t)xi.klen)) && cur_ok;
       }
       if (atomic_load_explicit(&zone_xr(e)->xfr_store_retry, memory_order_acquire) != 0) {     /* (0.7: a store write that waited for the end of an unlogged fill) */
         if (nr == rcap) {

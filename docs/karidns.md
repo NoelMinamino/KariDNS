@@ -1886,8 +1886,11 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   whole zone at its first refresh after a restart, which brings the settings again, as when its text cannot be read. Moving the store
   directory away (with its copies) starts `settings.dat` anew.
 - **Removal.** A zone that leaves the configuration, changes to another type or leaves its catalog loses its copy (the copies of a
-  catalog's members are kept until every catalog zone of the view has refreshed once after a start, so that a catalog whose own copy
-  could not be used does not take them with it). A change of ownership of a member (`coo`) with the same unique-id (RFC 9432 §4.3.1) keeps it; another
+  catalog's members are kept until, after a start, every catalog zone of the view has refreshed once **and has had a usable version**, so
+  that a catalog whose own copy could not be used, or that is broken, does not take them with it: the members of a catalog that is broken
+  when the server starts are not served, as with BIND 9.20, and answer from their copies when a good version comes. As long as one catalog
+  zone of the view stays broken, the copies of the members that left any of them while the server was stopped stay on disk too; take a
+  catalog zone that is no longer used out of the configuration). A change of ownership of a member (`coo`) with the same unique-id (RFC 9432 §4.3.1) keeps it; another
   unique-id, in the same catalog or in the new one, makes a new zone of the member (§5.4), as with BIND 9.20.
   The copy of a **member that leaves its catalog**, and of a database secondary whose row is deleted, goes before the zone does (0.8), or
   right after it for a member whose catalog zone was deleted from the database or whose name a zone of the database took: a

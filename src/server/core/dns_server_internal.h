@@ -618,8 +618,8 @@ struct zone_x_s {
   _Atomic(time_t) notify_next;                  /* notify-delay: the time before which the next set of NOTIFY messages for the zone is not sent (the control thread writes it; read when the zone leaves memory) */
   _Atomic(time_t) last_stale_log_time;
   /* 0.7 (secondary store D9): the `[Zone] (zone.expired) secondary-expired:` events of the control thread's tick (only it writes them): 0 not expired, 1 expired (the event was said), 2 the
-   * secondary-stale-max limit was reached; exp_since is the deadline that passed.  xfr_refreshed: a refresh (transferred or up to date) ended since the start (the GC exemption of a
-   * catalog's members, 5).  xfr_axfr_once: the next refresh asks for the whole zone (a restored copy whose received settings were not kept, R2) */
+   * secondary-stale-max limit was reached; exp_since is the deadline that passed.  xfr_refreshed: a refresh (transferred or up to date) ended since the start (with catalog_made the GC exemption of
+   * a catalog's members, 5: dns_xfr_store.c cat_unknown()).  xfr_axfr_once: the next refresh asks for the whole zone (a restored copy whose received settings were not kept, R2) */
   time_t exp_since;
   _Atomic(const char *) tls_why;                /* 0.8 A3: why TLS kept a primary from being used at the last refresh (a constant text), NULL: nothing */
   _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */

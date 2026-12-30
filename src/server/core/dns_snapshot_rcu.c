@@ -8233,7 +8233,10 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, zdir_elem_t ***
             if (turned || by != by_before) pin_charge_set_locked(z, zdir_entry(z));
             if (!sh && turned && by_before == DBREG_SH_VIEW && zdir_entry(z) && zdir_entry(z)->is_secondary) {
                 zone_x_t *const zx = zone_x(zdir_entry(z));             /* (a catalog consumer is back without its members, which the tick makes: until its next refresh the GC keeps their copies, as after a start) */
-                if (zx) atomic_store_explicit(&zx->xfr_refreshed, false, memory_order_release);
+                if (zx) {
+                    atomic_store_explicit(&zx->xfr_refreshed, false, memory_order_release);
+                    atomic_store_explicit(&zx->xfr_first_pass, false, memory_order_release);      /* (... and that refresh asks for the pass that deletes those of the members it does not list) */
+                }
             }
             if (unhide && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) {
                 store_unhide_locked(rv, z);                              /* (B1: z may be freed now; a zone of the store never enters the list) */

@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -36,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "dns_catalog_zone.h"
 #include "dns_config_parser.h"
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
@@ -475,8 +477,7 @@ static int life_start(const char *store_stmt, bool want) {
 }
 
 /* a "transfer": the version of serial `serial` installed in the entry as handle_axfr_event() does (timers from the SOA), with the given last refresh and expire_at */
-static void install(zone_db_entry_t *e, uint32_t serial, uint8_t origin, time_t last_ok, time_t expire_at) {
-  zone_image_t *img = zi_zone(e->domain, serial, NULL, NULL, 0);
+static void install_image(zone_db_entry_t *e, zone_image_t *img, uint32_t serial, uint8_t origin, time_t last_ok, time_t expire_at) {
   if (!img) { CHECK(img != NULL); return; }
   zone_version_t *v = zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL);
   pthread_mutex_lock(&e->writer_lock);
@@ -491,6 +492,9 @@ static void install(zone_db_entry_t *e, uint32_t serial, uint8_t origin, time_t 
   e->xfr_origin = origin;
   zone_install_version(e, v, cur, false);
   pthread_mutex_unlock(&e->writer_lock);
+}
+static void install(zone_db_entry_t *e, uint32_t serial, uint8_t origin, time_t last_ok, time_t expire_at) {
+  install_image(e, zi_zone(e->domain, serial, NULL, NULL, 0), serial, origin, last_ok, expire_at);
 }
 
 static void refresh_end(zone_db_entry_t *e, int outcome, time_t at) {
@@ -616,7 +620,7 @@ static void catalog_members(const char *const *names, const char *const *uids, i
   server_config_t *cfg = acquire_config_snapshot();
   const zone_config_t *cc = zone_entry_config(cfg, cat);
   rcu_aux_read_unlock();
-  CHECK(rebuild_catalog_members("v1", cat, cc, m, n, atomic_load(&cat->publish_order)) != NULL);       /* (as catalog_process_membership() does it) */
+  CHECK(rebuild_catalog_members("v1", cat, cc, m, n, atomic_load(&cat->publish_order) + 1) != NULL);       /* (as catalog_process_membership() does it; + 1: also when the test has published no version of the zone, 0 says that nothing was made) */
   release_config_snapshot(cfg);
 }
 
@@ -1839,6 +1843,189 @@ static int leave_bench(void) {
   return g_failed;
 }
 
+/* life 18 (0.8): the copies of the members stay as long as nobody knows the members of a catalog zone of the view: no usable version of it has made them since the start.  Before, one refresh was enough: a broken
+ * catalog, a restart, and the copies of all members were deleted.  The versions here are real ones, processed as the transfer thread does it. */
+/* catalog zone files: serial, version records, members (names m<x>.test, unique-ids u<x>) */
+static void cat18_text(char *out, size_t cap, const char *zone, uint32_t serial, int versions, const char *members) {
+  size_t n = (size_t)snprintf(out, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 host %u 3600 600 86400 300\n@ NS invalid.\n", zone, serial);
+  for (int i = 0; i < versions; i++) n += (size_t)snprintf(out + n, cap - n, "version TXT \"%d\"\n", 2 + i);
+  for (const char *m = members; *m; m++) n += (size_t)snprintf(out + n, cap - n, "u%c.zones PTR m%c.test.\n", *m, *m);
+}
+static bool g_cat18_primary;                                               /* cat.test is a primary, its file is <dir>/cat18.zone */
+static server_config_t *conf18(bool cat2, bool ma) {
+  char conf[2048];
+  char cat[700];
+  if (g_cat18_primary) snprintf(cat, sizeof(cat), "type master; file \"%s/cat18.zone\"", g_dir);
+  else snprintf(cat, sizeof(cat), "type slave; masters { 192.0.2.1; }; primary-settings no");
+  snprintf(conf, sizeof(conf), "options { %s };\nview \"v1\" { match-clients { any; };\n  zone \"cat.test\" { %s; catalog-zone yes; };\n%s%s};\n", g_store, cat,
+           cat2 ? "  zone \"cat2.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; catalog-zone yes; };\n" : "",
+           ma ? "  zone \"ma.test\" { type forward; forwarders { 192.0.2.9; }; };\n" : "");
+  server_config_t *c = calloc(1, sizeof(*c));
+  if (!c || parse_named_conf(conf, c) != 0) { printf("  [FAIL] the configuration does not parse\n"); _exit(1); }
+  return c;
+}
+static void reconf18(bool cat2, bool ma) {
+  server_config_t *c = conf18(cat2, ma);
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  rebuild_zone_db_from_config(c, false);
+  wait_pass();
+}
+static int start18(bool cat2) {
+  server_config_t *c = conf18(cat2, false);
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  xfr_store_want(true);
+  rebuild_zone_db_from_config(c, false);
+  char msg[1024];
+  int lvl = 0;
+  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c)) { printf("  [FAIL] the store: %s\n", msg); return -1; }
+  xfr_store_wait_start(5000);
+  wait_pass();
+  return 0;
+}
+/* a transfer of the catalog zone that has come (xfr_attempt(), axfr_bg_thread_func()) */
+static void cat18(const char *zone, uint32_t serial, int versions, const char *members) {
+  char text[1024];
+  zone_db_entry_t *e = ent(zone);
+  CHECK(e != NULL);
+  if (!e) return;
+  cat18_text(text, sizeof(text), zone, serial, versions, members);
+  install_image(e, zi_from_text_ex(zone, text, true), serial, XFR_ORIGIN_XFR, time(NULL), 0);
+  rcu_aux_read_lock();
+  server_config_t *cfg = acquire_config_snapshot();
+  const zone_config_t *zc = zone_entry_config(cfg, e);
+  if (zc) catalog_process_membership(e, zc, "v1");
+  release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
+  zone_x_t *const x = zone_x_need(e);
+  if (x) atomic_store(&x->xfr_refreshed, true);
+  refresh_end(e, XFR_OUT_TRANSFERRED, time(NULL));
+  wait_pass();
+}
+static bool has18(const char *zone) {
+  store_zone_t z;
+  return rec(zone, XFR_K_MEMBER, &z);
+}
+static unsigned serves18(const char *zone) {                              /* 0: no such zone, or no data */
+  zone_db_entry_t *e = ent(zone);
+  return e && e->is_catalog_member ? (unsigned)atomic_load(&e->serial) : 0;
+}
+static void copies18(void) {                                               /* the copies of the members ma, mb and mc, with the serials 4, 5 and 6 */
+  put_raw_member("ma.test.", "ua", 4);
+  put_raw_member("mb.test.", "ub", 5);
+  put_raw_member("mc.test.", "uc", 6);
+}
+static int life18(void) {                                                  /* one catalog zone */
+  printf("[life 18: a broken catalog after a start, one catalog zone]\n");
+  rcu_aux_thread_pin();
+  if (start18(false) != 0) return 1;
+  copies18();
+  for (int versions = 0; versions <= 2; versions += 2) {                   /* no version, two of them; the list itself is shorter */
+    cat18("cat.test.", 2 + (uint32_t)versions, versions, "a");
+    printf("  a broken catalog (%d version records) has refreshed: the copies are %s\n", versions, has18("ma.test.") && has18("mb.test.") && has18("mc.test.") ? "there" : "GONE");
+    CHECK(has18("ma.test.") && has18("mb.test.") && has18("mc.test."));
+    CHECK(serves18("ma.test.") == 0);
+  }
+  reconf18(false, false);                                                  /* (another pass) */
+  CHECK(has18("ma.test.") && has18("mb.test.") && has18("mc.test."));
+  /* the usable one: its members answer from their copies, the copy of the one that has left goes, and that without another refresh */
+  cat18("cat.test.", 7, 1, "ab");
+  printf("  a usable one: ma serves serial %u, mb %u, the copy of mc is %s\n", serves18("ma.test."), serves18("mb.test."), has18("mc.test.") ? "THERE" : "gone");
+  CHECK(serves18("ma.test.") == 4 && serves18("mb.test.") == 5);
+  CHECK(has18("ma.test.") && has18("mb.test.") && !has18("mc.test."));
+  /* broken again while it runs: the members and their copies stay */
+  cat18("cat.test.", 8, 0, "");
+  CHECK(serves18("ma.test.") == 4 && serves18("mb.test.") == 5 && has18("ma.test.") && has18("mb.test."));
+  /* a usable one without a member: nobody is left */
+  cat18("cat.test.", 9, 1, "");
+  CHECK(!ent("ma.test.") && !has18("ma.test.") && !has18("mb.test."));
+  db_store_stop();
+  return g_failed;
+}
+static int life18b(void) {                                                 /* two */
+  printf("[life 18b: two catalog zones, one stays broken]\n");
+  rcu_aux_thread_pin();
+  if (start18(true) != 0) return 1;
+  copies18();
+  cat18("cat2.test.", 2, 0, "bc");
+  cat18("cat.test.", 2, 1, "a");
+  printf("  cat.test is usable and lists ma: it serves serial %u; the copies of mb and mc, which cat2.test may have, are %s\n", serves18("ma.test."), has18("mb.test.") && has18("mc.test.") ? "there" : "GONE");
+  CHECK(serves18("ma.test.") == 4 && has18("mb.test.") && has18("mc.test."));
+  /* a member that the broken one had is in the usable one now, with the same unique-id: it answers from its copy (RFC 9432 §4.3.1) */
+  cat18("cat.test.", 3, 1, "ab");
+  CHECK(serves18("mb.test.") == 5 && has18("mc.test."));
+  /* the broken one is mended, and says that mb is its own too (the first catalog keeps it) and mc is not there */
+  cat18("cat2.test.", 3, 1, "b");
+  CHECK(serves18("ma.test.") == 4 && serves18("mb.test.") == 5 && has18("ma.test.") && has18("mb.test.") && !has18("mc.test."));
+  db_store_stop();
+  return g_failed;
+}
+static int life18c(void) {                                                 /* the broken one leaves the configuration; a name of the configuration */
+  printf("[life 18c: the broken catalog zone is taken out of the configuration]\n");
+  rcu_aux_thread_pin();
+  if (start18(true) != 0) return 1;
+  copies18();
+  cat18("cat2.test.", 2, 2, "bc");
+  cat18("cat.test.", 2, 1, "a");
+  CHECK(serves18("ma.test.") == 4 && has18("mb.test.") && has18("mc.test."));
+  reconf18(false, false);
+  printf("  without cat2.test: ma serves serial %u, the copies of mb and mc are %s\n", serves18("ma.test."), has18("mb.test.") || has18("mc.test.") ? "THERE" : "gone");
+  CHECK(serves18("ma.test.") == 4 && has18("ma.test.") && !has18("mb.test.") && !has18("mc.test."));
+  /* ma.test is a zone of the configuration now: the member goes, and its copy, although cat.test still lists it */
+  reconf18(false, true);
+  CHECK(serves18("ma.test.") == 0 && !has18("ma.test."));
+  db_store_stop();
+  return g_failed;
+}
+static int life18d(void) {                                                 /* a primary catalog zone */
+  printf("[life 18d: a primary catalog zone whose file is broken at the start]\n");
+  rcu_aux_thread_pin();
+  char text[1024];
+  g_cat18_primary = true;
+  cat18_text(text, sizeof(text), "cat.test.", 2, 0, "ab");
+  wfile("cat18.zone", text, time(NULL) - 100);
+  if (start18(false) != 0) return 1;
+  copies18();
+  reconf18(false, false);
+  printf("  the copies are %s\n", has18("ma.test.") && has18("mb.test.") && has18("mc.test.") ? "there" : "GONE");
+  CHECK(has18("ma.test.") && has18("mb.test.") && has18("mc.test."));
+  cat18_text(text, sizeof(text), "cat.test.", 3, 1, "ab");
+  wfile("cat18.zone", text, time(NULL) - 50);
+  reconf18(false, false);
+  CHECK(serves18("ma.test.") == 4 && serves18("mb.test.") == 5 && !has18("mc.test."));
+  db_store_stop();
+  return g_failed;
+}
+/* `keep N`: N copies wait for a broken catalog; a pass over them, and the sweep when a usable one lists none of them */
+static int keep_bench(void) {
+  rcu_aux_thread_pin();
+  if (start18(false) != 0) return 1;
+  char nm[32], ui[16];
+  for (int i = 0; g_failed == 0 && i < g_leave_n; i++) {
+    snprintf(nm, sizeof(nm), "z%07d.test.", i);
+    snprintf(ui, sizeof(ui), "u%07d", i);
+    put_raw_member(nm, ui, 1);
+  }
+  cat18("cat.test.", 2, 0, "");
+  struct rusage r0, r1;
+  getrusage(RUSAGE_SELF, &r0);
+  int64_t t0 = dns_mono_ns();
+  reconf18(false, false);
+  int64_t t1 = dns_mono_ns();
+  getrusage(RUSAGE_SELF, &r1);
+  printf("  %d copies wait: a reconfiguration with its pass %.1f ms, max RSS %+ld KB\n", g_leave_n, (double)(t1 - t0) / 1e6, (long)(r1.ru_maxrss - r0.ru_maxrss));
+  CHECK(has18("z0000000.test.") && has18(nm));
+  t0 = dns_mono_ns();
+  cat18("cat.test.", 3, 1, "a");
+  while (has18(nm) && dns_mono_ns() - t0 < 120000000000ll) usleep(1000);
+  wait_pass();
+  t1 = dns_mono_ns();
+  getrusage(RUSAGE_SELF, &r1);
+  printf("  a usable catalog without them: the copies are deleted after %.1f ms, max RSS %+ld KB\n", (double)(t1 - t0) / 1e6, (long)(r1.ru_maxrss - r0.ru_maxrss));
+  CHECK(!has18("z0000000.test.") && !has18(nm));
+  db_store_stop();
+  return g_failed;
+}
+
 /* ---- P4 (R1, D5): the settings the primaries sent are kept in settings.dat with the copies ----
  * life R1: r.test and r2.test get one text (written once), r3.test another one past the cap (not kept: XFR_SF_RX_LOST, xfr.rx_capped); an up-to-date refresh keeps the id; zonestatus; an image
  * over 2 GiB is not stored (a fake length).  Between the lives the test makes r2's state name an id settings.dat does not have, and appends hostile records of the kind (no text, a text the
@@ -2965,19 +3152,19 @@ static int run_child(int (*fn)(void)) {
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   signal(SIGPIPE, SIG_IGN);
-  if (argc > 1 && strcmp(argv[1], "leave") == 0) {
+  long_work_watch_set(lwp_watch);
+  if (argc > 1 && (strcmp(argv[1], "leave") == 0 || strcmp(argv[1], "keep") == 0)) {
     g_leave_n = argc > 2 ? atoi(argv[2]) : 100000;
     snprintf(g_dir, sizeof(g_dir), "/tmp/test_xfr_store.XXXXXX");
     if (getenv("TMPDIR")) snprintf(g_dir, sizeof(g_dir), "%s/test_xfr_store.XXXXXX", getenv("TMPDIR"));
     if (g_leave_n < 1 || !mkdtemp(g_dir)) return 2;
     snprintf(g_store, sizeof(g_store), "zone-store \"%s/store\";", g_dir);
-    (void)run_child(leave_bench);
+    (void)run_child(argv[1][0] == 'k' ? keep_bench : leave_bench);
     char rm[600];
     snprintf(rm, sizeof(rm), "rm -rf '%s'", g_dir);
     if (system(rm) != 0) printf("  (could not remove %s)\n", g_dir);
     return g_failed ? 1 : 0;
   }
-  long_work_watch_set(lwp_watch);
   test_state();
   test_key();
   test_identity();
@@ -3017,6 +3204,11 @@ int main(int argc, char **argv) {
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/store13\";", g_dir);
   run_child(life13);
   run_child(life13b);
+  int (*const l18[])(void) = { life18, life18b, life18c, life18d };
+  for (int i = 0; i < 4; i++) {
+    snprintf(g_store, sizeof(g_store), "zone-store \"%s/store18%d\";", g_dir, i);
+    run_child(l18[i]);
+  }
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);

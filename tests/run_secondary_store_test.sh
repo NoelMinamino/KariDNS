@@ -22,7 +22,8 @@
 # 11b. (0.8) the store directory is gone: the WARNING store.new with the number of the secondaries; also at the first start, not at a restart
 # 12. catalog zones (RFC 9432): restart with the primary down -> catalog and members answered; the catalog's copy unusable at the
 #     restart -> the members' copies are kept (GC exemption) and restored when the catalog arrives; a change of ownership with the same
-#     unique-id across a restart keeps the copy; a unique-id change while stopped resets that member
+#     unique-id across a restart keeps the copy; a unique-id change while stopped resets that member; (0.8) a broken catalog over a restart
+#     does not cost the members their copies, also with a second catalog, and what the good one does not list goes then
 # 16. zone-store none: no store; a config-only server: the store is made, Capsicum on, no ECAPMODE
 # 17. secondary-stale-max: EDE 3 up to the limit, then SERVFAIL + EDE 24 and the stale-limit ERROR
 # R1. (P4) the settings the primary sent are kept in settings.dat: in force at once after a restart, no whole transfer; R2 when the cap is reached (KARIDNS_TEST_XFR_RX_CAP)
@@ -630,6 +631,89 @@ wait_serial cat.test 3 15 || fail "12: catalog serial 3"
 wait_xfr_ge xfr.gc_deleted 1 15 || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | tail -25; fail "12: the member with a new unique-id kept the old copy"; }      # (0.8: the old member leaves its catalog: its copy goes then, not when the new one looks for a copy)
 wait_serial m2.test 1 15 || fail "12: the reset member did not transfer"
 pass "12: a unique-id change while stopped resets that member (its old copy is deleted)"
+stop_secondary
+# 0.8: a broken catalog (no version record) comes, the server is started again, and one refresh of it ends: the members are not made, their copies stay (they were deleted, and the members had no data when
+# the good catalog was back while their primary was away)
+cat12() { # zone serial version-lines members...: a catalog zone file
+    _cz=$1; _cs=$2; _cv=$3; shift 3
+    {
+        printf '$ORIGIN %s.\n$TTL 60\n@ IN SOA ns1 hostmaster %s 1 1 %s 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' "$_cz" "$_cs" "$LONG"
+        [ "$_cv" = 0 ] || printf 'version IN TXT "2"\n'
+        for _m in "$@"; do printf 'u%s.zones IN PTR %s.test.\n' "$_m" "$_m"; done
+    } > "$W/p/$_cz.zone"
+}
+primary12() { # the primary again, without the zones of the members when $1 is "away"
+    stop_primary
+    write_primary
+    [ "${1:-}" != away ] || sed -i.bak -e '/^zone "m1.test"/d' -e '/^zone "m2.test"/d' -e '/^zone "h1.test"/d' "$W/primary.conf"
+    start_primary
+}
+refreshed12() { # zone: a refresh of the secondary has ended since the start, and a pass over the copies after it
+    _a=0
+    while kari_poll _a 100; do
+        ctl zonestatus "$1" > "$W/zs.txt" 2>&1
+        _l=$(sed -n 's/^Last-refresh: \([^ ]*\).*/\1/p' "$W/zs.txt")
+        [ -n "$_l" ] && [ "$_l" != never ] && [ "$(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$_l" +%s 2>/dev/null || date -u -d "$_l" +%s 2>/dev/null || echo 0)" -gt "$T12" ] && { sleep 1; return 0; }
+        sleep 0.2
+        _a=$((_a + 1))
+    done
+    return 1
+}
+STORE12="zone-store \"$W/store12\";"
+for z in m1 m2 h1; do zone $z.test 1 $LONG; done
+cat12 cat.test 10 1 m1 m2 h1
+cat12 cat2.test 10 1
+primary12
+write_secondary "$STORE12" "$CATZ"
+start_secondary
+for z in m1 m2 h1; do wait_serial $z.test 1 15 || fail "12: the member $z.test was not transferred"; done
+wait_xfr_ge xfr.records 4 10 || fail "12: the catalog and its members were not stored"
+cat12 cat.test 11 0 m1
+kill -HUP "$PPID_"
+wait_serial cat.test 11 15 || fail "12: the broken catalog was not transferred"
+[ "$(serial_of m1.test)" = 1 ] && [ "$(serial_of m2.test)" = 1 ] || fail "12: a broken catalog took its members away while the server runs"
+stop_secondary
+primary12 away
+start_secondary
+T12=$(date +%s)
+refreshed12 cat.test || { cat "$W/zs.txt"; fail "12: no refresh of the broken catalog after the restart"; }
+q m1.test SOA; grep -q "status: REFUSED" "$W/q.txt" || fail "12: a member of a broken catalog was made at the start"
+[ "$(xfr xfr.gc_deleted)" = 0 ] && [ "$(xfr xfr.records)" = 4 ] || fail "12: the copies of the members of a broken catalog were deleted (xfr.gc_deleted $(xfr xfr.gc_deleted), xfr.records $(xfr xfr.records))"
+cat12 cat.test 12 1 m1 m2
+kill -HUP "$PPID_"
+wait_serial cat.test 12 15 || fail "12: the good catalog was not transferred"
+wait_serial m1.test 1 10 && wait_serial m2.test 1 10 || fail "12: the members do not answer from their copies (their primary does not have them)"
+wait_xfr_ge xfr.gc_deleted 1 15 && [ "$(xfr xfr.records)" = 3 ] || fail "12: the copy of a member that the good catalog does not list stayed (xfr.records $(xfr xfr.records))"
+pass "12: a broken catalog, a restart, the good one with the members' primary away: they answer from their copies, and the copy of the one that has left goes"
+stop_secondary
+# two catalog zones, the second one stays broken: nobody knows which copies are its members'; taken out of the configuration, it holds nothing any more
+cat12 cat.test 13 1 m1 h1
+cat12 cat2.test 13 1 m2
+primary12
+write_secondary "$STORE12" "$CATZ" "$CAT2Z"
+start_secondary
+for z in m1 m2 h1; do wait_serial $z.test 1 15 || fail "12: two catalogs: the member $z.test was not transferred"; done
+wait_xfr_ge xfr.records 5 10 || fail "12: two catalogs: the copies"
+cat12 cat2.test 14 0 m2
+kill -HUP "$PPID_"
+wait_serial cat2.test 14 15 || fail "12: the broken second catalog was not transferred"
+stop_secondary
+cat12 cat.test 14 1 m1
+primary12 away
+start_secondary
+T12=$(date +%s)
+wait_serial cat.test 14 15 || fail "12: the first catalog, serial 14"
+refreshed12 cat2.test || fail "12: no refresh of the broken second catalog"
+[ "$(serial_of m1.test)" = 1 ] || fail "12: the member of the good catalog"
+q m2.test SOA; grep -q "status: REFUSED" "$W/q.txt" || fail "12: the member of the broken second catalog was made"
+recs12() { [ "$(xfr xfr.records)" = "$1" ]; }
+recs12 4 || fail "12: the copies while the second catalog is broken: xfr.records $(xfr xfr.records), want 4 (cat, cat2, m1, m2; h1 left the good catalog while it runs)"
+write_secondary "$STORE12" "$CATZ"
+ctl reconfig > "$W/q.txt" 2>&1 || fail "12: reconfig without the second catalog"
+i=0; while kari_poll i 100 && ! recs12 2; do sleep 0.1; i=$((i + 1)); done
+recs12 2 || fail "12: the second catalog is out of the configuration: xfr.records $(xfr xfr.records), want 2 (cat, m1)"
+[ "$(serial_of m1.test)" = 1 ] || fail "12: the member of the good catalog after the reconfiguration"
+pass "12: two catalogs, one broken since the start: the copies wait for it, and go when it is taken out of the configuration"
 stop_secondary
 
 # =========================================================================================================== 11 (quarantine)
