@@ -24,6 +24,7 @@ struct update_place {
   uint32_t zone;                           /* the hash of the zone's name: two zones with one hash (or one name in two views) take turns, which does no harm */
   int64_t since_ms;                        /* dns_mono_ms() and time() when it came: the wait, and the clock its signature is held against */
   time_t at;
+  int64_t aside_until;                     /* dns_mono_ms(): a reload had the zone, it is not tried again before */
   /* set by the thread that read the message; msg and peer stay valid until the answer */
   const uint8_t *msg;
   size_t len;

@@ -123,10 +123,16 @@ void async_ev_ring_use(int i) {
 }
 
 static const rate_limit_config_t g_rrl;
+static _Atomic char g_held;                /* a reload has the zone of this letter */
+static _Atomic int g_held_seen;
 static _Atomic int g_no_zone, g_no_zone_seen, g_last_try;      /* the next calls find no zone; how many have; calls that say that they do not come again */
 int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx,
                           bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry, bool can_wait) {
   *entry = NULL;
+  if ((qname[0] | 32) == atomic_load(&g_held) && !t_elsewhere) {
+    atomic_fetch_add(&g_held_seen, 1);
+    return DNS_UPDATE_HELD;
+  }
   if (atomic_load(&g_no_zone) > 0) {         /* (a zone out of memory: nothing is written, and nothing is forgotten) */
     CHECK(!can_wait || !t_elsewhere);
     if (can_wait) {
@@ -287,6 +293,50 @@ static void test_order(void) {
   AWAIT(g_ndone == 2);
   CHECK(g_runs_max == 1 && g_done[0] == 1);
   update_queue_stop();
+}
+
+static void *let_go(void *arg) {
+  usleep(60000);
+  atomic_store(&g_held, 0);
+  return arg;
+}
+/* 0.8: a reload has a zone for as long as it reads files: its updates go aside, in their order, and those of other zones are done meanwhile, also with one thread */
+static void test_aside(void) {
+  for (int threads = 1; threads <= 2; threads++) {
+    begin(threads, false);
+    const update_queue_stats_t s0 = stats();
+    atomic_store(&g_held_seen, 0);
+    atomic_store(&g_held, 'a');
+    put(1, 'a');
+    put(2, 'A');
+    put(3, 'a');
+    for (int i = 0; i < 30000 && atomic_load(&g_held_seen) == 0; i++) usleep(1000);
+    CHECK(atomic_load(&g_held_seen) > 0);
+    for (unsigned n = 10; n < 20; n++) put(n, (char)('b' + n % 3));
+    AWAIT(g_ndone == 10);
+    pthread_mutex_lock(&g_lock);
+    for (unsigned i = 0; i < 10; i++) CHECK(g_done[i] >= 10);
+    pthread_mutex_unlock(&g_lock);
+    for (int i = 0; i < 30000 && stats().done != s0.done + 10; i++) usleep(1000);      /* (the queue counts an update when its work has come back, and says that to nobody) */
+    CHECK(stats().waiting + stats().running == 3 && stats().done == s0.done + 10);
+    const int seen = atomic_load(&g_held_seen);
+    usleep(100000);
+    CHECK(atomic_load(&g_held_seen) > seen && atomic_load(&g_held_seen) <= seen + 10);      /* (it is looked at again and again, not all the time) */
+    atomic_store(&g_held, 0);
+    AWAIT(g_ndone == 13);
+    CHECK(g_done[10] == 1 && g_done[11] == 2 && g_done[12] == 3);
+    /* a stop waits for them */
+    g_ndone = 0;
+    atomic_store(&g_held, 'a');
+    put(4, 'a');
+    put(5, 'a');
+    usleep(30000);
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, let_go, NULL) == 0);
+    update_queue_stop();
+    pthread_join(t, NULL);
+    CHECK(g_ndone == 2 && g_done[0] == 4 && g_done[1] == 5);
+  }
 }
 
 static void test_full(void) {
@@ -518,6 +568,7 @@ int main(void) {
   logev_set_mask(LOGC_UPDATE, LOGEV_BIT(LOG_LVL_WARNING));
   logev_set_thread_sink(log_sink, NULL);
   test_order();
+  test_aside();
   test_full();
   test_late();
   test_answer();

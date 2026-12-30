@@ -261,6 +261,11 @@ void catalog_recheck_tick(void) {
 }
 
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name) {
+    catalog_process_membership_of(catalog_entry, NULL, catalog_cfg, view_name);
+}
+
+/* next: a version of the catalog zone that is not published yet (the caller's, the control thread): only what it does not list any more goes.  NULL: the published one, and all of it */
+void catalog_process_membership_of(zone_db_entry_t *catalog_entry, zone_version_t *next, const zone_config_t *catalog_cfg, const char *view_name) {
     if (!catalog_entry || !catalog_cfg) return;
     if (catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
 
@@ -268,7 +273,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
      * writer がこの arena を standby として再利用しないよう、読み取り区間に入れる。
      * 区間は rebuild_zone_db_snapshot() の前で抜ける (ロック待ちを区間に含めない)。*/
     rcu_aux_read_lock();
-    zone_version_t *arena = atomic_load_explicit(&catalog_entry->rcu.active, memory_order_acquire);
+    zone_version_t *arena = next ? next : atomic_load_explicit(&catalog_entry->rcu.active, memory_order_acquire);
     const zone_image_t *img = arena ? arena->image : NULL;
     if (!img) {
         rcu_aux_read_unlock();
@@ -361,6 +366,17 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
         }
     }
     release_config_snapshot(cfg);
+    if (next) {                               /* (the list of the entry belongs to the thread that processes this catalog zone, a primary one) */
+        const zone_x_t *const x = zone_xr(catalog_entry);
+        int *tab = NULL, *chain = NULL, kept = 0;
+        size_t size = 0;
+        catalog_member_hash_build(x->catalog_members, x->catalog_member_count, &tab, &chain, &size);
+        for (int i = 0; i < new_desired_count; i++)
+            if (catalog_member_index(x->catalog_members, x->catalog_member_count, tab, chain, size, new_desired[i].domain, new_desired[i].unique_id) >= 0) new_desired[kept++] = new_desired[i];
+        new_desired_count = kept;
+        free(tab);
+        free(chain);
+    }
 
     // RFC 9432 §5.1: 壊れたカタログゾーンの検出
     // (1) 同一 <unique-N> に複数のPTRレコードが存在しないか

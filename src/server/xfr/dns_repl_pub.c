@@ -633,7 +633,7 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
     const zone_config_t *const own = zone_entry_config(cfg, e);
     p->query = own && zext(own)->acl.query;
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
-    zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    zone_version_t *const v = zone_version_for(e, cfg);
     if (v && img_set(p, v->image)) rc = settings_take(p, cfg, own, zone_vname(e), v->image);
     if (rc == PIN_OK) {
       xfr_entry_hold(e);

@@ -862,10 +862,12 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   sh->ext.rx_allow_transfer = true;        /* (a canonical text has every condition of the primary) */
   pthread_mutex_lock(&e->writer_lock);
   zone_x_t *const x = zone_x(e);
-  const zone_config_t *const before = atomic_load_explicit(&x->rxcfg, memory_order_relaxed);
+  const rx_config_t *const before = rx_slot_get(&x->rxcfg);
+  atomic_store_explicit(&e->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get the version before) */
   zone_ext_shared_t *const old = zone_rx_settings_apply_locked(e, sh);
-  if (atomic_load_explicit(&x->rxcfg, memory_order_relaxed) == before) {      /* without its settings no version is installed */
+  if (rx_slot_get(&x->rxcfg) == before) {  /* without its settings no version is installed */
     zone_ext_shared_unref(zone_rx_settings_apply_locked(e, old));
+    atomic_store_explicit(&e->data_follows, false, memory_order_release);
     pthread_mutex_unlock(&e->writer_lock);
     zone_version_free(ver);
     xfr_entry_release(e);
@@ -889,6 +891,7 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   atomic_store_explicit(&e->expire_at, 0, memory_order_release);
   e->xfr_origin = XFR_ORIGIN_XFR;
   zone_install_version(e, ver, first || !newer ? NULL : cur, false);
+  atomic_store_explicit(&e->data_follows, false, memory_order_release);
   pthread_mutex_unlock(&e->writer_lock);
   zone_ext_shared_unref(old);
   atomic_store_explicit(&x->obs.last_transfer_time, (uint64_t)time(NULL), memory_order_relaxed);
