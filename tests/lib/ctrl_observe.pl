@@ -4,7 +4,7 @@
 # ==============================================================================
 # Usage: ctrl_observe.pl <socket> <base64 secret (hmac-sha256)> same            every zone of `observatory`, asked for by its name, without and with each view: the same octets, in the order of
 #                                                                               the whole list (which walks the zones); prints the zones and the rows
-#        ctrl_observe.pl <socket> <base64 secret (hmac-sha256)> ms N <command>  the median of N answers in milliseconds, one connection each
+#        ctrl_observe.pl <socket> <base64 secret (hmac-sha256)> ms N <command>  the shortest of N answers in milliseconds, one connection each (what the command costs), then the median and the longest (what the host did meanwhile)
 # Exit status 1 when an answer differs or the socket cannot be used.
 use strict;
 use warnings;
@@ -32,7 +32,7 @@ sub ask {      # the whole answer, and the time from the command to its end
 if ($what eq 'ms') {
     my ($n, @cmd) = @arg;
     my @t = sort { $a <=> $b } map { my ($r, $t) = ask("@cmd"); die "no answer to @cmd\n" if $r eq ''; $t } 1 .. $n;
-    printf "%.3f\n", 1000 * $t[$n / 2];
+    printf "%.3f (median %.3f, longest %.3f)\n", map { 1000 * $_ } @t[0, $n / 2, -1];
     exit 0;
 }
 
