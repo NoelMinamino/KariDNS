@@ -1586,13 +1586,17 @@ static bool want_serve(void) {
     L.sent = 0;
     L.slow = 0;
     status = CTL_KCR_FAILED;
+    /* how old the version is that goes out, by what was true when it was taken (p.when): the peer can hear of it before it has a list with it.  0: it begins here, and nothing else says that */
+    const bool begins = !relay && !z->sec;
+    uint32_t age = begins ? 0 : ctl_age(dns_mono_ms(), p.when);
+    if (!begins && age == 0) age = 1;
     /* (the version that was looked at last is still the present one, and the peer has the one before) */
     const diff_t *const d = relay || (p.order == z->order && p.set == z->set) ? diff_find(L.feed, L.zone, L.zone_len, L.has) : NULL;
     if (d) {
-      if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_KRD1)) && data_sink(NULL, d->b, d->len) == 0 && data_put()) status = CTL_KCR_OK;
+      if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_KRD1, age)) && data_sink(NULL, d->b, d->len) == 0 && data_put()) status = CTL_KCR_OK;
       size = d->len;                       /* (of what was sent; the id is that of the version that it makes) */
       memcpy(id, d->to, KRS_ID_LEN);
-    } else if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
+    } else if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE, age)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
     L.serving = false;
     pin_drop(&p);
   }

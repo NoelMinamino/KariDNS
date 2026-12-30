@@ -24,9 +24,15 @@ static int w_fstatfs(int fd, struct statfs *b);
 #include "../src/ctrld/ctrl_repl.c"
 #undef fstatfs
 
+/* the id of the manifest of the first feed */
+void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]);
+void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]) { memcpy(id, r->feed[0].id, KRM_ID_LEN); }
 /* what REPL_CHANGES of the first feed says */
 bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
-bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]) { return feed_changes(&r->feed[0], "me", from, out, cap, len, to); }
+bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]) {
+    uint32_t left;
+    return feed_changes(&r->feed[0], "me", from, out, cap, len, to, &left);
+}
 
 static int w_fstatfs(int fd, struct statfs *b) {
     const int rc = fstatfs(fd, b);

@@ -36,6 +36,8 @@ static inline uint32_t ctl_age(int64_t now_ms, ctl_when_t when) {
 
 /* What is known of one version from two sides: the later one is true too.  Only for the same version */
 static inline ctl_when_t ctl_when_later(ctl_when_t a, ctl_when_t b) { return a > b ? a : b; }
+/* A moment that must not be later than another one */
+static inline ctl_when_t ctl_when_most(ctl_when_t a, ctl_when_t most) { return a < most ? a : most; }
 
 /* Is a later than b, by more than ms?  With ms < 0: is it at most so much earlier?  Never is earlier than every moment, and not later than itself.  Nothing outside this file adds to a moment or
  * puts two of them in an order */
@@ -60,16 +62,15 @@ static inline ctl_when_t ctl_when_stored(int64_t now_ms, time_t stored, time_t w
     return ctl_when(now_ms, s > CTL_AGE_MAX ? CTL_AGE_MAX : (uint32_t)s);
 }
 
-/* May the manifest of an upstream that is not in use take the place of what is here?  Ages are rounded, and the way takes a moment, so two servers that know the same can seem to be that much
+/* May the manifest of an upstream take the place of what is here (13.5)?  Ages are rounded, and the way takes a moment, so what two servers know of the same moment can seem to be that much
  * apart: with less than that nobody would ever keep what it has */
 #define CTL_WHEN_SLACK 3000
-/* same: it is the manifest that is here.  have: when that was confirmed.  bare: this server has zones, and no manifest since its start: nobody can say that it is the same, so one that is as
- * old is good enough.  age: what the upstream says; 0 is said only by a server where the zones begin, and that one is always right */
-static inline bool ctl_when_takes(int64_t asked_ms, uint32_t age, bool same, bool bare, ctl_when_t have) {
+/* same: it is the manifest that is here.  have: when that was confirmed.  as_old: one that is as old is good enough: from the upstream in use, whose next manifest comes with the moment when it
+ * was confirmed itself; and from any upstream while this server has zones and no manifest, after a start, because nobody can say that it is the same.  age: what the upstream says; 0 is said
+ * only by a server where the zones begin, and that one is always right */
+static inline bool ctl_when_takes(int64_t asked_ms, uint32_t age, bool same, bool as_old, ctl_when_t have) {
     if (age == CTL_AGE_NONE) return false;
-    if (same || age == 0 || have == CTL_WHEN_NEVER) return true;
-    const ctl_when_t its = ctl_when(asked_ms, age);
-    return bare ? its >= have - CTL_WHEN_SLACK : its > have + CTL_WHEN_SLACK;
+    return same || age == 0 || ctl_when_after(ctl_when(asked_ms, age), have, as_old ? -CTL_WHEN_SLACK - 1 : CTL_WHEN_SLACK);
 }
 
 #endif

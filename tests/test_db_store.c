@@ -13283,6 +13283,7 @@ typedef struct { _Atomic bool stop; _Atomic unsigned came; pthread_t th; } rl_t;
 static void *rl_load(void *arg) {
     rl_t *const l = arg;
     for (unsigned k = 0; !atomic_load(&l->stop); k++) {
+        notify_ring_empty();                                             /* (as the control thread: a zone whose NOTIFY waits stays in memory, and here nobody else sends it) */
         zone_retire_process(true);
         (void)dbreg_test_evict("default", "rl.test.");
         const bool out = !in_memory("rl.test.");

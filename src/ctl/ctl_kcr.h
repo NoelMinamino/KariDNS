@@ -13,7 +13,7 @@
  *   ZONE      Backend: feed (2), state (1), reserved (1), serial (4), size (8), content id (48), name.  The last four of an unavailable zone: 0 and the name
  *   GONE      Backend: feed (2), reserved (2), name
  *   COMPLETE  Backend: feed (2), reserved (2).  What was said of this feed until here is a whole set
- *   BEGIN     Backend: token (8), kind (1), reserved (7).  The octets of this stream follow, as DATA: KRS1, or with kind 1 KRD1, the difference from the version that the peer has
+ *   BEGIN     Backend: token (8), kind (1), reserved (3), age (4) of the version that is given.  The octets of this stream follow, as DATA: KRS1, or with kind 1 KRD1, the difference from the version that the peer has
  *   DATA      Backend: token (8), 1 to 65,536 octets
  *   END       Backend: token (8), status (1), reserved (3), size (8), content id (48).  Without CTL_KCR_OK the last two are 0.  The size is that of the stream that was sent, the id that of the
  *             zone: with kind 1 the size of the difference, and the id of the version that it makes
@@ -58,7 +58,7 @@ typedef struct {
     uint8_t state;                               /* ZONE: 0 there, 1 unavailable; END: CTL_KCR_OK ...; OLD: 1 it is, 0 no longer */
     uint8_t kind;                                /* BEGIN */
     uint32_t serial;
-    uint32_t age;                                /* AGE, OLD */
+    uint32_t age;                                /* AGE, OLD, BEGIN */
     uint64_t size, token;
     const uint8_t *id, *has;                     /* ZONE, END, WANT, DIFF: 48 octets; WANT, DIFF: the version of the peer, the one before */
     const uint8_t *zone;                         /* ZONE, GONE, WANT, OLD, DIFF: in the buffer */
@@ -82,7 +82,8 @@ size_t ctl_kcr_put_feeds(uint8_t *out, uint16_t feeds);
 size_t ctl_kcr_put_zone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t serial, uint64_t size, const uint8_t *id);
 size_t ctl_kcr_put_gone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len);
 size_t ctl_kcr_put_complete(uint8_t *out, uint16_t feed);
-size_t ctl_kcr_put_begin(uint8_t *out, uint64_t token, uint8_t kind);
+/* age: how old this version of the zone is (13.5), CTL_AGE_NONE: that is not known */
+size_t ctl_kcr_put_begin(uint8_t *out, uint64_t token, uint8_t kind, uint32_t age);
 size_t ctl_kcr_put_cancel(uint8_t *out, uint64_t token);
 /* The CTL_KCR_HDR + 8 octets in front of len octets of data, which the writer puts behind them */
 size_t ctl_kcr_put_data(uint8_t *out, uint64_t token, size_t len);

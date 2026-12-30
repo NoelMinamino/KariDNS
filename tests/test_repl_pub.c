@@ -443,6 +443,7 @@ static void cancel(uint64_t token) {
 /* The stream until its END; the status of that.  The octets are a stream with the id of the END */
 static buf_t g_stream;                           /* its octets */
 static uint8_t g_kind;
+static uint32_t g_age;                           /* that of the version (BEGIN) */
 static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
     g_stream.n = 0;
     krs_reader_t *const r = krs_reader_new(false);
@@ -457,6 +458,7 @@ static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
         begun = true;
         if (D.f.type == CTL_KCR_BEGIN) {
             g_kind = D.f.kind;
+            g_age = D.f.age;
             continue;
         }
         (void)buf_sink(&g_stream, D.f.data, D.f.len);
@@ -1450,6 +1452,26 @@ static void ages(void) {
     CHECK(says_age("q.test.", true, 500));
     atomic_store(&e->expire_at, atomic_load(&e->last_successful_transfer) + 86400 - 100);      /* (and its primary had not heard of its own one then) */
     CHECK(says_age("q.test.", true, 600));
+    /* a zone that is handed over says how old it is by itself: a peer can have it before a list that says so (a primary zone: 0; one that nobody has ever confirmed: not known) */
+    uint8_t id[KRS_ID_LEN];
+    ask(0, "q.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_age >= 600 && g_age <= 610);
+    refreshed(e, 0, 3600);
+    ask(0, "q.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_age >= 3600 && g_age <= 3610);
+    refreshed(e, 0, 0);
+    ask(0, "q.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_age >= 1 && g_age <= 10);
+    refreshed(e, 500000, 0);                     /* (a refresh that succeeded and is not due again: the zone counts as young in the feed, plan section 5, but the version says what is known) */
+    ask(0, "q.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_age >= 500 && g_age <= 510);
+    ask(0, "p.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_age == 0);
+    atomic_store(&x->xfr_ok_ms, 0);
+    atomic_store(&e->expire_at, 0);
+    atomic_store(&e->last_successful_transfer, 0);
+    ask(0, "q.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_age == CTL_AGE_NONE);
     /* the clock is a month ahead: with a refresh since the start nothing counts but the monotonic one */
     refreshed(entry_of(V, "c1.test."), 0, 0);
     refreshed(entry_of(V, "c2.test."), 0, 0);
@@ -1640,7 +1662,7 @@ static void differences(void) {
     CHECK(right(0, V, "d.test.") && k->diff && memcmp(k->from, one, 48) == 0 && k->dsize < k->size / 10 && k1->diff && memcmp(k1->from, one, 48) == 0);
     memcpy(two, k->id, 48);
     ask_has(0, "d.test.", one);
-    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1 && g_stream.n == k->dsize && memcmp(id, two, 48) == 0 && leads_to(two));
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1 && g_age == 0 && g_stream.n == k->dsize && memcmp(id, two, 48) == 0 && leads_to(two));
     ask_has(1, "d.test.", one);
     CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1);
     ask_has(0, "d.test.", known(0, "p.test.")->id);
@@ -1934,8 +1956,13 @@ static void relay(void) {
     whole(0, w + 1);
     settled();
     CHECK(as_up("d.test.") && kd->diff && memcmp(kd->from, one, 48) == 0 && kd->dsize < kd->size / 10);
+    atomic_store(&zone_x(entry_of(V, "d.test."))->replica_confirmed, dns_mono_ms() - 1800000);
     ask_has(0, "d.test.", one);
-    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1);
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_KRD1 && g_age >= 1800 && g_age <= 1810);
+    atomic_store(&zone_x(entry_of(V, "d.test."))->replica_confirmed, 0);
+    ask(0, "d.test.");
+    CHECK(stream(id) == CTL_KCR_OK && g_kind == CTL_KCR_WHOLE && g_age == CTL_AGE_NONE);
+    atomic_store(&zone_x(entry_of(V, "d.test."))->replica_confirmed, dns_mono_ms());
     /* other settings with the new data: no difference, which nobody could use */
     pthread_mutex_lock(&entry_of(V, "d.test.")->writer_lock);
     zone_ext_shared_unref(zone_rx_settings_apply_locked(entry_of(V, "d.test."), settings_of("allow-transfer { 192.0.2.78; };\n")));

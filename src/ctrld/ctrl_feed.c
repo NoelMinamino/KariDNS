@@ -11,7 +11,7 @@
 
 #define MAKE_PIECE 65536
 
-/* --- the files: 't' a bucket of the last manifest, 'n' what was said since then ----------------------------------------------------------------------------------- */
+/* --- the files: 't' a bucket of the last manifest, 'n' what was said since then, 'k' one that is kept ----------------------------------------------------------------------------------- */
 
 static void table_name(const ctrl_feed_t *f, char kind, unsigned k, char out[32]) { snprintf(out, 32, "%c%u.%u", kind, (unsigned)f->number, k); }
 
@@ -76,6 +76,46 @@ static const uint8_t *bucket_octets(ctrl_feed_t *f, unsigned k, int *rc) {
 /* the entries of a bucket that was made here */
 static krm_bucket_t bucket_entries(const uint8_t *p, uint32_t len) { return (krm_bucket_t){ p + KRM_BUCKET_HDR, p + len, ctl_get32(p + 6) }; }
 
+/* --- what is kept for those who fetch a manifest whole -------------------------------------------------------------------------------------------------------------- */
+
+static bool kept_for(const feed_peer_t *p, uint64_t born, uint64_t gone) { return p->fills && born <= p->fills && p->fills < gone; }
+
+static void kept_free(ctrl_feed_t *f, feed_kept_t **at) {
+    feed_kept_t *const k = *at;
+    *at = k->next;
+    if (k->b) f->files->kept -= k->len;
+    else file_end(f, 'k', k->file, k->len);
+    free(k->b);
+    free(k);
+}
+
+/* The next manifest does not have this root or bucket any more: is it part of one that somebody fetches?  Without room it is not kept: then that peer has to begin again */
+static void keep(ctrl_feed_t *f, bool root, const uint8_t id[KRM_ID_LEN], const uint8_t *p, uint32_t len, uint64_t born) {
+    unsigned i = 0;
+    while (i < f->npeers && !kept_for(&f->peers[i], born, f->made + 1)) i++;
+    feed_kept_t *const k = i < f->npeers ? calloc(1, sizeof(*k)) : NULL;
+    if (!k) return;
+    *k = (feed_kept_t){ .next = f->kept, .root = root, .len = len, .file = ++f->kepts, .born = born, .gone = f->made + 1 };
+    memcpy(k->id, id, KRM_ID_LEN);
+    if (root || f->held + len <= FEED_MEM || !file_put(f, 'k', k->file, 0, p, len)) {       /* (a root is small) */
+        if (f->files->kept + len > FEED_KEEP || !(k->b = malloc(len))) {
+            free(k);
+            return;
+        }
+        memcpy(k->b, p, len);
+        f->files->kept += len;
+    }
+    f->kept = k;
+}
+
+static const feed_kept_t *kept_find(const ctrl_feed_t *f, const char *peer, bool root, const uint8_t id[KRM_ID_LEN]) {
+    const feed_peer_t *p = f->peers;
+    while (p < f->peers + f->npeers && strcmp(p->name, peer) != 0) p++;
+    if (p == f->peers + f->npeers || !p->fills) return NULL;
+    for (const feed_kept_t *k = f->kept; k; k = k->next) if (k->root == root && kept_for(p, k->born, k->gone) && memcmp(k->id, id, KRM_ID_LEN) == 0) return k;
+    return NULL;
+}
+
 /* --- a feed --------------------------------------------------------------------------------------------------------------------------------------------------------- */
 
 bool feed_start(ctrl_feed_t *f, const char *name, uint64_t def, feed_files_t *files) {
@@ -102,6 +142,7 @@ void feed_free(ctrl_feed_t *f) {
         free(b->news);
     }
     for (unsigned i = 0; f->log && i < FEED_LOG; i++) free(f->log[i].e);
+    while (f->kept) kept_free(f, &f->kept);
     free(f->bucket);
     free(f->work);
     free(f->log);
@@ -129,6 +170,7 @@ bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame) {
     free(f->peers);
     f->peers = p;
     f->npeers = frame->npeers;
+    f->look = true;
     return true;
 }
 
@@ -142,6 +184,39 @@ void feed_heard(ctrl_feed_t *f, const char *peer, const uint8_t has[KRM_ID_LEN],
         memcpy(p->has, has, KRM_ID_LEN);
         if (f->have && memcmp(has, f->id, KRM_ID_LEN) == 0) p->right = mono;
     }
+}
+
+void feed_named(ctrl_feed_t *f, const char *peer, bool whole, uint64_t mono) {
+    for (feed_peer_t *p = f->peers; p < f->peers + f->npeers; p++) {
+        if (strcmp(p->name, peer) != 0) continue;
+        f->look = f->look || p->fills;
+        p->fills = whole ? f->made : 0;
+        p->until = mono + FEED_BEGIN;
+    }
+}
+
+void feed_fetches(ctrl_feed_t *f, const char *peer, bool root, uint64_t mono) {
+    for (feed_peer_t *p = f->peers; p < f->peers + f->npeers; p++) {
+        if (strcmp(p->name, peer) != 0) continue;
+        if (root && !p->fills) p->fills = f->made;
+        if (p->fills) p->until = mono + FEED_NEXT;
+    }
+}
+
+uint64_t feed_look(ctrl_feed_t *f, uint64_t mono) {
+    uint64_t next = UINT64_MAX;
+    for (feed_peer_t *p = f->peers; p < f->peers + f->npeers; p++) {
+        if (p->fills && mono >= p->until) p->fills = 0, f->look = true;
+        if (p->fills && f->kept && p->until < next) next = p->until;
+    }
+    for (feed_kept_t **k = &f->kept; f->look && *k;) {
+        unsigned i = 0;
+        while (i < f->npeers && !kept_for(&f->peers[i], (*k)->born, (*k)->gone)) i++;
+        if (i < f->npeers) k = &(*k)->next;
+        else kept_free(f, k);
+    }
+    f->look = false;
+    return next;
 }
 
 bool feed_serves(const ctrl_feed_t *f, const char *peer) {
@@ -223,21 +298,28 @@ static bool log_put(ctrl_feed_t *f, const uint8_t *p, size_t n, bool mark) {
 
 static const feed_log_t *log_back(const ctrl_feed_t *f, unsigned back) { return &f->log[(f->log_at + FEED_LOG - 1 - back) % FEED_LOG]; }
 
-bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]) {
+bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left) {
     const feed_peer_t *const p = peer_of(f, peer);
     unsigned back = 0;
+    uint32_t behind = 0;                         /* changes since `to` */
     size_t n = 0;
+    bool full = false;
     while (back < f->log_n && !(log_back(f, back)->mark && memcmp(log_back(f, back)->e, from, KRM_ID_LEN) == 0)) back++;
     if (back == f->log_n || !p || f->logged - back < p->logged) return false;      /* (one that was taken out and is back knows ids of before, and does not hear what there was meanwhile) */
-    *len = 0;
+    *len = *left = 0;
     memcpy(to, from, KRM_ID_LEN);
     while (back-- > 0) {
         const feed_log_t *const l = log_back(f, back);
-        if (l->mark) {                           /* what came until here is whole */
+        if (l->mark && !full) {                  /* what came until here is whole */
             *len = n;
             memcpy(to, l->e, KRM_ID_LEN);
+            behind = 0;
+        } else if (l->mark) {
+            *left = behind;                      /* (what comes behind the last mark is of a manifest that is being made) */
         } else {
-            if (cap - n < l->len) break;
+            behind++;
+            full = full || cap - n < l->len;
+            if (full) continue;
             memcpy(out + n, l->e, l->len);
             n += l->len;
         }
@@ -297,8 +379,16 @@ static bool items_merge(ctrl_feed_t *f, item_t *v, uint32_t *n, krm_entry_t *out
 }
 
 /* It takes the place of the one before: in memory, or in its file */
-static void bucket_keep(ctrl_feed_t *f, unsigned k, uint8_t *b, uint32_t len) {
+static void bucket_put(ctrl_feed_t *f, unsigned k, uint8_t *b, uint32_t len, const uint8_t id[KRM_ID_LEN]) {
     feed_bucket_t *const at = &f->bucket[k];
+    if (at->len && (!b || memcmp(id, f->work->id[k], KRM_ID_LEN) != 0)) {
+        int rc;
+        const uint8_t *const old = bucket_octets(f, k, &rc);               /* (it was read a moment ago) */
+        if (old) keep(f, false, f->work->id[k], old, at->len, at->born);
+        at->born = f->made + 1;
+    } else if (!at->len) {
+        at->born = f->made + 1;
+    }
     if (f->cached == k + 1) f->cached = 0;
     if (at->b) f->held -= at->len;
     else if (at->len) file_end(f, 't', k, at->len);
@@ -368,7 +458,7 @@ static int bucket_make(ctrl_feed_t *f, unsigned k) {
     b->news = NULL;
     b->nlen = b->ncap = b->nfile = 0;
     b->again = false;
-    bucket_keep(f, k, out, n ? (uint32_t)len : 0);
+    bucket_put(f, k, out, n ? (uint32_t)len : 0, id);
     krm_root_set(f->work, k, id);
     if (n == 0) f->work->used[k >> 3] &= (uint8_t)~(1u << (7 - (k & 7)));
     return CTL_OK;
@@ -451,6 +541,8 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
     f->making = f->unfit = false;
     *changed = !f->have || memcmp(id, f->id, KRM_ID_LEN) != 0;
     if (*changed) {
+        if (f->have) keep(f, true, f->id, f->root, (uint32_t)f->root_len, f->made);
+        f->made++;
         free(f->root);
         f->root = root;
         f->root_len = len;
@@ -471,17 +563,38 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
     return CTL_OK;
 }
 
-int feed_bucket_no(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]) {
+static int bucket_no(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]) {
     for (unsigned i = 0; i < KRM_BUCKETS && !f->making; i++) if (krm_root_has(f->work, i) && memcmp(f->work->id[i], id, KRM_ID_LEN) == 0) return (int)i;
     return -1;
 }
 
-const uint8_t *feed_bucket_at(ctrl_feed_t *f, unsigned no, int *rc) { return bucket_octets(f, no, rc); }
+uint32_t feed_bucket_len(const ctrl_feed_t *f, const char *peer, const uint8_t id[KRM_ID_LEN]) {
+    const int no = bucket_no(f, id);
+    const feed_kept_t *const k = no < 0 ? kept_find(f, peer, false, id) : NULL;
+    return no >= 0 ? f->bucket[no].len : k ? k->len : 0;
+}
 
-const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc) {
-    const int no = feed_bucket_no(f, id);
+const uint8_t *feed_bucket(ctrl_feed_t *f, const char *peer, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc) {
+    const int no = bucket_no(f, id);
     *rc = f->making ? CTL_ERR_BUSY : 0;
-    if (no < 0) return NULL;
-    *len = f->bucket[no].len;
-    return feed_bucket_at(f, (unsigned)no, rc);
+    if (no >= 0) {
+        *len = f->bucket[no].len;
+        return bucket_octets(f, (unsigned)no, rc);
+    }
+    const feed_kept_t *const k = *rc == 0 ? kept_find(f, peer, false, id) : NULL;
+    if (!k) return NULL;
+    *len = k->len;
+    if (k->b) return k->b;
+    free(f->cache);
+    f->cached = 0;
+    f->cache = malloc(k->len);
+    *rc = f->cache ? file_get(f, 'k', k->file, f->cache, k->len) : CTL_ERR_BUSY;
+    return *rc == CTL_OK ? f->cache : NULL;
+}
+
+const uint8_t *feed_root(const ctrl_feed_t *f, const char *peer, const uint8_t id[KRM_ID_LEN], uint32_t *len) {
+    const bool now = f->have && memcmp(f->id, id, KRM_ID_LEN) == 0;
+    const feed_kept_t *const k = now ? NULL : kept_find(f, peer, true, id);
+    *len = now ? (uint32_t)f->root_len : k ? k->len : 0;
+    return now ? f->root : k ? k->b : NULL;
 }
