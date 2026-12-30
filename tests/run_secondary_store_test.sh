@@ -558,7 +558,8 @@ write_secondary "$STORE serve-stale yes; transfers-per-ns 64; transfers-in 64;" 
     "$(for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21; do szone "s$i.test" ''; done)"
 start_secondary KARIDNS_TEST_STALE_LOG_INTERVAL=2
 wait_serial exp.test 1 10 || fail "D9: exp.test was not transferred"
-wait_serial s21.test 1 20 || fail "D9: s21.test was not transferred"
+# (every one of them: a zone that the primary has not sent when it stops never expires, and with 20 or fewer there is no summary: flake row 30)
+for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21; do wait_serial "s$i.test" 1 20 || fail "D9: s$i.test was not transferred"; done
 stop_primary
 kari_wait_log "$W/s.log" "secondary-expired: summary: 22 zone(s) expired (21 serving stale, 1 SERVFAIL), oldest '" 20 || {
     grep "secondary-expired:" "$W/s.log" | tail -n 4; echo "secondary.expired_zones=$(xfr secondary.expired_zones)"; fail "D9: no summary line above 20 expired zones"; }
