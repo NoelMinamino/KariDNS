@@ -2,7 +2,7 @@
 # t3_long_run.sh - the distribution test T3 (0.8 B3) for hours: tests/t3/t3_run.pl with the faults of all kinds, one set-up after the other, each round with another seed.
 # Not part of the test suite (that runs the small form, tests/run_t3_*_test.sh).  Needs root, FreeBSD, and the programs of the source tree.
 #
-# Usage: sh tests/perf/t3_long_run.sh [--hours N] [--setups "files db chain cross axfr named"] [--seed N] [--round SEC] [--part SEC] [--out DIR] [--zones N,N]
+# Usage: sh tests/perf/t3_long_run.sh [--hours N] [--setups "files db chain cross two axfr named"] [--seed N] [--round SEC] [--part SEC] [--out DIR] [--zones N,N]
 #   --hours N     so long in all (24)
 #   --setups L    the set-ups, in turn (default: all that this server has the parts for)
 #   --seed N      of the first run; each run after it has the next one.  A run that fails says how to do it once more
@@ -12,7 +12,7 @@
 # Exit status: 0; 1 when a run failed; 2 for a usage error.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-HOURS=24; SETUPS="files db chain cross axfr named"; SEED=1; ROUND=120; PART=3600; OUT=./t3_long; ZONES=""
+HOURS=24; SETUPS="files db chain cross two axfr named"; SEED=1; ROUND=120; PART=3600; OUT=./t3_long; ZONES=""
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) sed -n '/^# Usage:/,/^# Exit status:/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
