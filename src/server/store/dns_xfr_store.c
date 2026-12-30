@@ -535,7 +535,7 @@ static void gone_clear(uint64_t h, uint64_t id, int64_t sid) {
   pthread_mutex_unlock(&GN.mu);
 }
 /* the copy with this key, when it has one: deleted.  The lock of the key is held.  false: it is still there */
-static bool copy_delete(store_t *st, uint16_t vid, const char *key, size_t klen) {
+static bool left_copy_delete(store_t *st, uint16_t vid, const char *key, size_t klen) {
   store_read_lock();
   const uint32_t zid = store_find(st, vid, key, klen);
   store_read_unlock();
@@ -581,7 +581,7 @@ static void *leave_begin(const char *view, const char *const *zone, size_t n) {
     const int kl = xfr_key_make(view, XFR_K_MEMBER, zone[i], k, sizeof(k));
     if (kl <= 0) continue;
     pthread_mutex_t *const cl = copy_lock(k, (size_t)kl);
-    (void)copy_delete(st, (uint16_t)vid, k, (size_t)kl);
+    (void)left_copy_delete(st, (uint16_t)vid, k, (size_t)kl);
     pthread_mutex_unlock(cl);
   }
   if (defer) {
@@ -602,7 +602,7 @@ static void leave_end(void *h, bool published) {
     if (kl <= 0) continue;
     const uint64_t kh = key_hash(k, (size_t)kl);
     pthread_mutex_t *const cl = copy_lock(k, (size_t)kl);
-    if (gone_has(kh, 0) && copy_delete(st, (uint16_t)vid, k, (size_t)kl)) gone_clear(kh, UINT64_MAX, 0);
+    if (gone_has(kh, 0) && left_copy_delete(st, (uint16_t)vid, k, (size_t)kl)) gone_clear(kh, UINT64_MAX, 0);
     pthread_mutex_unlock(cl);
   }
   pthread_mutex_lock(&GN.mu);
@@ -639,7 +639,7 @@ static void db_leave(const char *view, const char *zone, int64_t sid) {
   /* (the copy of another row of this name stays: its secondary is here already) */
   const bool other = r == 0 && sid != 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && !db_identity(&s, view, zone, sid);
   /* (the lock is held elsewhere and there is no copy: it may be this zone's first one that is written.  The pass forgets the mark if it is not) */
-  const bool ok = other || (mine && copy_delete(st, (uint16_t)vid, k, (size_t)kl));
+  const bool ok = other || (mine && left_copy_delete(st, (uint16_t)vid, k, (size_t)kl));
   if (mine) pthread_mutex_unlock(cl);
   if (ok) return;
   gone_t *g = calloc(1, sizeof(*g) + sizeof(g->k[0]));
@@ -1088,7 +1088,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   const uint64_t kh = key_hash(xi.key, (size_t)xi.klen);
   if (gone_has(kh, xi.sid)) {                                      /* (the zone was taken out for good and is back, and its copy of before is still there) */
     pthread_mutex_t *const gl = copy_lock(xi.key, (size_t)xi.klen);
-    if (gone_has(kh, xi.sid) && copy_delete(st, vid, xi.key, (size_t)xi.klen)) gone_clear(kh, UINT64_MAX, 0);
+    if (gone_has(kh, xi.sid) && left_copy_delete(st, vid, xi.key, (size_t)xi.klen)) gone_clear(kh, UINT64_MAX, 0);
     pthread_mutex_unlock(gl);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
     return RS_NONE;
