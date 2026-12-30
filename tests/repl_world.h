@@ -32,11 +32,12 @@ static uz_t *uz(up_t *u, const char *name) {
     return &u->z[u->n++];
 }
 static const char *g_extra = "";                 /* other lines of the next zones */
+static const char *g_soa = "3600 600 86400";   /* REFRESH, RETRY and EXPIRE of them */
 /* the zone of this name and serial, with so many TXT records */
 static zone_image_t *image_of(const char *name, uint32_t serial, unsigned records) {
     const size_t cap = 700 + strlen(g_extra) + records * 80;
     char *const text = malloc(cap);
-    size_t n = (size_t)snprintf(text, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.%u\n", name, serial, serial % 250 + 1);
+    size_t n = (size_t)snprintf(text, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u %s 60\n@ NS ns1\nns1 A 192.0.2.%u\n", name, serial, g_soa, serial % 250 + 1);
     n += (size_t)snprintf(text + n, cap - n, "%s", g_extra);
     for (unsigned i = 0; i < records; i++) n += (size_t)snprintf(text + n, cap - n, "n%u TXT \"%016llx%016llx\"\n", i, (unsigned long long)t_rand(), (unsigned long long)t_rand());
     zone_arena_t a;

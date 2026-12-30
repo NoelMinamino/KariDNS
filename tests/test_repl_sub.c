@@ -1814,6 +1814,163 @@ static void never_younger(void) {
     go(60);
 }
 
+/* Two feeds, and the frames of their lists of older zones in every order that the two can have: a list is about its own feed, whatever comes between its frames */
+static void two_lists(void) {
+    const unsigned lists = D.lists;
+    conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.lists > lists);
+    csub_t *const s[2] = { sub_named("one"), sub_named("two") };
+    static const char *const OLDER[2] = { "p1.test.", "q1.test." }, *const FRESHER[2] = { "p2.test.", "q2.test." };
+    uint8_t l[2][100];
+    size_t n[2];
+    g_age = CTL_AGE_NONE;
+    g_zone = (ctl_kca_zone_t){ .age = 1000 };
+    s[1]->from = &U[1];
+    for (int f = 0; f < 2; f++) {
+        has(&U[f], OLDER[f], 1, 1, NULL);
+        has(&U[f], FRESHER[f], 1, 1, NULL);
+        manifest(&U[f]);
+        root(s[f]);
+        UNTIL(served(OLDER[f], 1) && served(FRESHER[f], 1) && in_force(s[f]));
+        n[f] = wire(OLDER[f], l[f]);
+        ctl_put32(l[f] + n[f], 1000);
+        n[f] += 4;
+    }
+    UNTIL(!s[0]->token && !s[1]->token);
+    unsigned orders = 0;
+    for (unsigned o = 0; o < 1024; o++) {        /* a bit for each of ten frames: whose it is */
+        if (__builtin_popcount(o) != 5) continue;
+        int at[2] = { 0, 0 };
+        uint64_t token[2];
+        for (int f = 0; f < 2; f++) set_ok(FRESHER[f], t_time() - 500);
+        for (int k = 0; k < 10; k++) {
+            const int f = o >> k & 1;
+            switch (at[f]++) {
+                case 0: s[f]->token = token[f] = ++D.token; FRAME(ctl_kca_put_begin(f_, token[f], s[f]->num, 0, CTL_KCA_TIMES, NULL, s[f]->from->id, NULL, 0)); break;
+                case 1: data(token[f], l[f], 3); break;
+                case 2: data(token[f], l[f] + 3, n[f] - 3); break;
+                case 3: end(token[f], CTL_KCA_OK); break;
+                default: fresh_age(s[f], 0); break;
+            }
+            if (o % 7 == 0) (void)frame(1);      /* (so that the thread sees some of them one by one) */
+        }
+        UNTIL(is_old(FRESHER[0]) < 100 && is_old(FRESHER[1]) < 100 && !s[0]->token && !s[1]->token);
+        CHECK(OLD(OLDER[0], 1000) && OLD(OLDER[1], 1000));
+        orders++;
+    }
+    CHECK(orders == 252);
+    /* a zone goes over to a feed whose list is on its way and has gone past the name: it is not confirmed before the list has come again */
+    has(&U[0], "both.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s[0]);
+    UNTIL(served("both.test.", 1) && zone_feed_is("both.test.", "one"));
+    *uz(&U[1], "both.test.") = *uz(&U[0], "both.test.");
+    manifest(&U[1]);
+    root(s[1]);
+    UNTIL(in_force(s[1]) && !s[1]->token);
+    go(60);
+    const uint64_t t = s[1]->token = ++D.token;
+    FRAME(ctl_kca_put_begin(f_, t, s[1]->num, 0, CTL_KCA_TIMES, NULL, s[1]->from->id, NULL, 0));
+    g_nlist = 0;
+    older("both.test.", 1000);
+    data(t, g_list, g_nlist);
+    has_not(&U[0], "both.test.");
+    uz(&U[0], "both.test.")->s = (buf_t){ 0 };
+    manifest(&U[0]);
+    unsigned states = s[1]->states;
+    root(s[0]);
+    UNTIL(in_force(s[0]) && zone_feed_is("both.test.", "two"));
+    end(t, CTL_KCA_OK);
+    set_ok("q2.test.", t_time() - 500);
+    fresh_age(s[1], 0);
+    UNTIL(is_old("q2.test.") < 100 && s[1]->states > states);
+    CHECK(OLD("both.test.", 1000));
+    /* its new version comes for the feed that has had it, while the list of the one that has it now names it */
+    const uz_t keep = *uz(&U[1], "both.test.");
+    uz(&U[1], "both.test.")->s = (buf_t){ 0 };
+    has_not(&U[1], "both.test.");
+    *uz(&U[0], "both.test.") = keep;
+    manifest(&U[0]);
+    root(s[0]);
+    UNTIL(in_force(s[0]));
+    manifest(&U[1]);
+    root(s[1]);
+    UNTIL(in_force(s[1]) && zone_feed_is("both.test.", "one"));
+    has(&U[0], "both.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "both.test.";
+    root(s[0]);
+    UNTIL(in_force(s[0]) && s[0]->nwant == 1 && !s[0]->token);
+    const want_t w = s[0]->want[0];
+    s[0]->nwant = 0;                             /* (it is answered further down) */
+    *uz(&U[1], "both.test.") = *uz(&U[0], "both.test.");
+    manifest(&U[1]);
+    root(s[1]);
+    UNTIL(in_force(s[1]));
+    uz(&U[0], "both.test.")->s = (buf_t){ 0 };
+    has_not(&U[0], "both.test.");
+    manifest(&U[0]);
+    root(s[0]);
+    UNTIL(in_force(s[0]) && zone_feed_is("both.test.", "two") && !s[0]->token && !s[1]->token);
+    const uint64_t u = s[1]->token = ++D.token;
+    FRAME(ctl_kca_put_begin(f_, u, s[1]->num, 0, CTL_KCA_TIMES, NULL, s[1]->from->id, NULL, 0));
+    data(u, g_list, g_nlist);
+    begin(s[0], &w, CTL_KCA_ZONE, w.id);
+    data(s[0]->token, uz(&U[1], "both.test.")->s.p, uz(&U[1], "both.test.")->s.n);
+    const uint64_t v = s[0]->token;
+    end(v, CTL_KCA_OK);
+    UNTIL(served("both.test.", 2) && s[0]->token != v);
+    end(u, CTL_KCA_OK);
+    set_ok("q2.test.", t_time() - 500);
+    fresh_age(s[1], 0);
+    UNTIL(is_old("q2.test.") < 100);
+    CHECK(OLD("both.test.", 1000));
+    g_mode = SERVE;
+    g_only = NULL;
+    for (int f = 0; f < 2; f++) has_not(&U[f], OLDER[f]), has_not(&U[f], FRESHER[f]);
+    has_not(&U[1], "both.test.");
+    g_zone.age = 0;
+    g_age = 0;
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.nsub == 1);
+    csub_t *const one = sub_named("one");
+    manifest(&U[0]);
+    root(one);
+    UNTIL(in_force(one) && !zone_is(VIEW, "p1.test.").in && !zone_is(VIEW, "q1.test.").in && !zone_is(VIEW, "both.test.").in);
+    go(60);
+}
+
+/* The times of the SOA are held to the limits of this server, as for a secondary (docs/karidns.md): a zone does not expire before REFRESH + RETRY as they are used here, 300 and 500 at least */
+static void soa_times(void) {
+    static const struct { const char *soa, *limits; uint32_t expire; } BOUND[] = {
+        { "60 30 120", "", 800 }, { "60 30 799", "", 800 }, { "60 30 801", "", 801 }, { "3600 600 120", "", 4200 }, { "60 30 120", "min-refresh-time 20; min-retry-time 10; ", 120 },
+    };
+    g_age = 0;
+    g_zone = (ctl_kca_zone_t){ 0 };
+    for (uint32_t k = 0; k < sizeof(BOUND) / sizeof(BOUND[0]); k++) {
+        conf("options { %sremote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };", BOUND[k].limits);
+        go(60);
+        csub_t *const s = sub_named("one");
+        g_soa = BOUND[k].soa;
+        has(&U[0], "soa.test.", 1 + k, 1, NULL);
+        g_soa = "3600 600 86400";
+        manifest(&U[0]);
+        root(s);
+        UNTIL(served("soa.test.", 1 + k) && in_force(s));
+        const uint32_t expire = zone_is(VIEW, "soa.test.").expire;
+        const int64_t left = (int64_t)(zone_expire_deadline(snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, "soa.test.")) - t_time());
+        if (expire != BOUND[k].expire || left > expire || left < (int64_t)expire - 30) printf("SOA %s, %s: expires after %u s, in %lld s\n", BOUND[k].soa, BOUND[k].limits, expire, (long long)left);
+        CHECK(expire == BOUND[k].expire && left <= expire && left >= (int64_t)expire - 30);
+    }
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    go(60);
+    has_not(&U[0], "soa.test.");
+    manifest(&U[0]);
+    root(sub_named("one"));
+    UNTIL(!zone_is(VIEW, "soa.test.").in);
+}
+
 /* Steps: a manifest that nothing confirms, with a zone that is newer than the last FRESH.  Only STATE knows of that */
 static bool status_is(const char *feed, repl_status_state_t state, const char *why);
 static repl_status_t g_st;
@@ -3309,6 +3466,8 @@ int main(void) {
     RUN(times);
     RUN(ages);
     RUN(never_younger);
+    RUN(two_lists);
+    RUN(soa_times);
     RUN(steps);
     RUN(relay);
     RUN(status);

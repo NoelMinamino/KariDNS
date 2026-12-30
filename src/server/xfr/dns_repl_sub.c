@@ -226,6 +226,7 @@ typedef struct {
   int need;                                /* its place in the needs; -1: nobody asked for it */
   uint8_t id[CTL_KCA_ID];
   int64_t began;                           /* TIMES: the ages count from then */
+  uint32_t mark;                           /* ... and its number, which its zones get.  Of the object, not of the sub or of all: lists of several feeds are on their way at the same time */
   ctl_when_t when;                         /* a zone: of this version; and whether it is in the list of the last TIMES */
   bool listed;
   bool diff;                               /* the zone comes as a difference from the version that is held */
@@ -290,7 +291,7 @@ static struct {
   uint32_t last;                           /* the last number that was given to one */
   uint32_t need;                           /* the same for the needs */
   uint64_t moment;                         /* moment() */
-  uint32_t marks;                          /* the last number of a TIMES, of all subs */
+  uint32_t marks;                          /* the last number that a TIMES of any sub was given */
   int64_t wall;                            /* how far the clock of the wall is from the monotonic one, in ms */
   bool full;                               /* names that a manifest in force lists have found no room */
   bool look;                               /* every view has to be looked at ... */
@@ -524,8 +525,10 @@ static void zone_link(zone_t *z, unsigned owner) {
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
   know_t k = know(z, e);
-  k.mark = s->listed ? s->marks : 0;       /* (its list came when the zone was not one of it: nobody knows whether it names the zone.  FRESH goes past it until the list comes again, after a STATE) */
-  s->state = s->state || (s->listed && s->now);
+  /* (its list came when the zone was not one of it, or comes now and can have gone past the name: nobody knows whether it names the zone.  FRESH goes past it until the list comes again, after a STATE) */
+  const bool coming = s->o.open && s->o.object == CTL_KCA_TIMES;
+  k.mark = coming ? s->o.mark : s->listed ? s->marks : 0;
+  s->state = s->state || ((s->listed || coming) && s->now);
   k.ok = false;
   know_put(z, k);
   if (e) entry_is(e, s->now ? REPLICA_IS_OLD : REPLICA_IS_UNKNOWN);      /* (sub_match() follows a manifest) */
@@ -1180,7 +1183,8 @@ static void zone_whole(sub_t *s) {
   /* (of another feed than the one that has the zone: whether the list of that one names it, the next one of its lists says) */
   sub_t *const own = &S[z->owner];
   sub_confirm(own);                        /* (what was said before the zone came is not said of it) */
-  const uint32_t mark = own == s ? (o->listed ? s->marks : 0) : own->listed ? own->marks : 0;
+  const bool named = own->o.open && own->o.object == CTL_KCA_TIMES && z->k.mark == own->o.mark;      /* (by the list that comes now) */
+  const uint32_t mark = named ? z->k.mark : own == s ? (o->listed ? s->marks : 0) : own->listed ? own->marks : 0;
   const char *const text = krs_build_settings(o->zone, &len), *const why = zone_install(z, img, text, len, id, o->when, mark);
   if (why && !why[0]) return object_no_memory(s);
   if (why) return zone_refused(s, id, why);
@@ -1327,7 +1331,7 @@ static bool time_take(sub_t *s) {
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
   know_t k = know(z, e);
-  k.mark = T.marks;
+  k.mark = o->mark;
   if (e && k.ok) {                         /* (the age is that of the version that the manifest names) */
     const ctl_when_t when = ctl_when_later(k.when, ctl_when(o->began, ctl_get32(o->entry + n)));
     if (when != k.when) entry_when(e, when);
@@ -1359,7 +1363,7 @@ static void times_whole(sub_t *s) {
   if (o->nentry) return object_wrong(s, object_name(s), "it ends in the middle of a zone");
   if (!s->now || memcmp(repl_manifest_id(s->now), o->id, CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (it is not that of the zones that are here now, and comes again after the STATE) */
   sub_confirm(s);                          /* (what was said beside the list before is not said of those that only that one names) */
-  s->marks = T.marks;
+  s->marks = o->mark;
   s->listed = o->nlast > 0;
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
@@ -1393,7 +1397,7 @@ static void frame_begin(const ctl_kca_t *f) {
   if (f->object == CTL_KCA_TIMES) {        /* (of another manifest than the one in force: it comes again after the STATE) */
     if (!s->now || memcmp(repl_manifest_id(s->now), f->id, CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);
     o->began = L.empty;
-    T.marks++;
+    o->mark = ++T.marks;
   }
   o->when = ctl_when(L.empty, f->age);
   o->listed = f->listed;

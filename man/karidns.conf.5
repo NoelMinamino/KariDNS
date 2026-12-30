@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-30" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-31" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2463,8 +2463,12 @@ of the server where the zones begin, and this server counts on from there. So
 when the primary is gone, every server on the way lets the zones expire at the
 same time, not one after the other, and a server that has lost the primary
 cannot keep them alive by asking others that have lost it too. A new list, a
-zone that arrives, and a restart make no zone younger. \fBkarictl zonestatus\fR
-has the time (\fBLast\-refresh\fR, \fBExpires\fR).
+zone that arrives, and a restart make no zone younger. The time after which a
+zone expires is its SOA EXPIRE, held to the limits of this server as for a
+secondary zone: it is at least REFRESH + RETRY as they are used here
+(\fBmin\-refresh\-time\fR, \fBmin\-retry\-time\fR), so with the defaults \fBno
+zone expires before 800 s\fR, whatever its EXPIRE says. \fBkarictl zonestatus\fR
+has the times (\fBLast\-refresh\fR, \fBExpires\fR).
 .PP
 \fBAn upstream names a zone and has no version of it\fR (its file is broken
 there, it has expired there, or something else has the name on that server): the

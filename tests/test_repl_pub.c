@@ -317,6 +317,7 @@ static void send_out(size_t (*mk)(uint8_t *), const uint8_t *p, size_t n) {
     CHECK(write(D.out, p, n) == (ssize_t)n);
 }
 
+static const char *const *g_first;               /* these zones of feed 0 are older than the others: no younger age of the feed comes before all of them were said */
 static known_t *known(unsigned feed, const char *name) {
     for (int i = 0; i < KNOWN; i++) if (D.z[feed][i].in && strcmp(D.z[feed][i].name, name) == 0) return &D.z[feed][i];
     return NULL;
@@ -363,6 +364,11 @@ static void take(void) {
     } else if (f->type == CTL_KCR_AGE) {
         CHECK(f->feed < D.nfeeds);
         D.age[f->feed] = f->age;
+        for (const char *const *z = f->feed == 0 && f->age < 80 ? g_first : NULL; z && *z; z++) {
+            const known_t *const k = known(0, *z);
+            if (!k || !k->old) printf("age %u, and nothing was said of %s\n", f->age, *z);
+            CHECK(k && k->old);
+        }
         const int64_t when = f->age && f->age != CTL_AGE_NONE ? dns_mono_ms() - (int64_t)f->age * 1000 : 0;
         /* (a relay gives on what the test says; the moment of every other feed never goes back: only rounding, and the way) */
         if (when && D.when[f->feed] && strcmp(D.feed[f->feed], "on") != 0 && when < D.when[f->feed] - 1500) {
@@ -1569,6 +1575,20 @@ static void ages(void) {
     pthread_mutex_unlock(&e->writer_lock);
     CHECK(age2 <= 2000 && says_age("q.test.", false, 0));
     atomic_store(&t_unseen, 30000);
+    /* several of them: every one is said before the younger age.  (Nobody looks at them before all have their times) */
+    static const char *const THREE[] = { "c1.test.", "c2.test.", "q.test.", NULL };
+    for (int i = 0; i < 3; i++) pthread_mutex_lock(&entry_of(V, THREE[i])->writer_lock);
+    settled();                                   /* (the last look at them is said) */
+    for (int i = 0; i < 3; i++) refreshed(entry_of(V, THREE[i]), 0, 90 + (unsigned)i * 10);
+    g_first = THREE;
+    for (int i = 0; i < 3; i++) pthread_mutex_unlock(&entry_of(V, THREE[i])->writer_lock);
+    CHECK(says_age("c1.test.", true, 90) && says_age("c2.test.", true, 100) && says_age("q.test.", true, 110));
+    const unsigned n3 = D.aged[0];
+    for (int i = 0; i < 500 && D.aged[0] == n3; i++) (void)frame(REPL_NEWS_MS);
+    CHECK(D.aged[0] > n3);
+    g_first = NULL;
+    for (int i = 0; i < 3; i++) refreshed(entry_of(V, THREE[i]), 0, 0);
+    CHECK(says_age("c1.test.", false, 0) && says_age("c2.test.", false, 0));
     /* the last refresh has failed; it comes back */
     refreshed(e, 0, 0);
     CHECK(says_age("q.test.", false, 0));
@@ -1979,6 +1999,21 @@ static void relay(void) {
     atomic_store(&zone_x(a)->replica_confirmed, dns_mono_ms());
     atomic_store(&zone_x(entry_of(V, "b.test."))->replica_confirmed, dns_mono_ms());
     CHECK(says_age("a.test.", false, 0));
+    /* several of them, and with other times: every one is said before the younger age */
+    static const char *const THREE[] = { "a.test.", "b.test.", "x.test.", NULL };
+    y_confirmed(700);
+    for (int i = 0; i < 500 && D.age[0] < 700; i++) (void)frame(REPL_NEWS_MS);
+    CHECK(D.age[0] >= 700);
+    for (int i = 0; i < 3; i++) atomic_store(&zone_x(entry_of(V, THREE[i]))->replica_confirmed, dns_mono_ms() - 90000 - i * 10000);
+    g_first = THREE;
+    y_confirmed(0);
+    CHECK(says_age("a.test.", true, 90) && says_age("b.test.", true, 100) && says_age("x.test.", true, 110));
+    settled();
+    CHECK(D.age[0] < 60);
+    g_first = NULL;
+    for (int i = 0; i < 3; i++) atomic_store(&zone_x(entry_of(V, THREE[i]))->replica_confirmed, dns_mono_ms());
+    y_confirmed(0);
+    CHECK(says_age("a.test.", false, 0) && says_age("b.test.", false, 0) && says_age("x.test.", false, 0));
     /* the list comes before the new version of a zone, as always: that follows the one that karidns-ctrl knows, and goes as a difference */
     d_file(250, 5);
     g_extra = g_lines;
