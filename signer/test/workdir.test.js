@@ -7,6 +7,8 @@ import { checkWorkDir, wipeFile, wipeDir, makeZoneDir, wipeStale } from '../lib/
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ks-wd-'));
 const rm = (d) => fs.rmSync(d, { recursive: true, force: true });
+// pids of others: never the one of this process, which wipeStale() takes for its own (with fixed ones the test fails in a process that has just such a pid)
+const [P1, P2, P3] = [1, 2, 3].map((n) => process.pid + n);
 
 test('the work directory must be ours and closed', () => {
   const st = (o) => ({ isDirectory: () => true, uid: 1000, mode: 0o40700, ...o });
@@ -117,20 +119,20 @@ test('left-overs of a dead signer are wiped at start, a live one and other thing
   const d = tmp();
   try {
     const mk = (n) => { fs.mkdirSync(path.join(d, n)); fs.writeFileSync(path.join(d, n, 'Kx.private'), 'SECRET'); };
-    mk('example.test.4242.1');
-    mk('other.test.4343.7');
+    mk(`example.test.${P1}.1`);
+    mk(`other.test.${P2}.7`);
     mk('mine.test.1.1');
     fs.mkdirSync(path.join(d, 'not-ours'));
     fs.writeFileSync(path.join(d, 'not-ours/keep'), 'x');
-    fs.writeFileSync(path.join(d, 'example.test.4242.2'), 'a file, not a directory');
-    const kill = (pid) => { if (pid === 4343 || pid === 1) return true; const e = new Error('ESRCH'); e.code = 'ESRCH'; throw e; };
+    fs.writeFileSync(path.join(d, `example.test.${P1}.2`), 'a file, not a directory');
+    const kill = (pid) => { if (pid === P2 || pid === 1) return true; const e = new Error('ESRCH'); e.code = 'ESRCH'; throw e; };
     const wiped = wipeStale(d, { kill });
-    assert.deepEqual(wiped, ['example.test.4242.1']);
-    assert.ok(!fs.existsSync(path.join(d, 'example.test.4242.1')));
-    assert.ok(fs.existsSync(path.join(d, 'other.test.4343.7/Kx.private')));
+    assert.deepEqual(wiped, [`example.test.${P1}.1`]);
+    assert.ok(!fs.existsSync(path.join(d, `example.test.${P1}.1`)));
+    assert.ok(fs.existsSync(path.join(d, `other.test.${P2}.7/Kx.private`)));
     assert.ok(fs.existsSync(path.join(d, 'mine.test.1.1')));
     assert.ok(fs.existsSync(path.join(d, 'not-ours/keep')));
-    assert.ok(fs.existsSync(path.join(d, 'example.test.4242.2')));
+    assert.ok(fs.existsSync(path.join(d, `example.test.${P1}.2`)));
     // EPERM means the process exists (another user's)
     const kill2 = () => { const e = new Error('EPERM'); e.code = 'EPERM'; throw e; };
     assert.deepEqual(wipeStale(d, { kill: kill2 }), []);
@@ -160,18 +162,18 @@ test('a pid that was given out again does not keep a directory for good: the pid
       fs.utimesSync(dir, at(ageMs), at(ageMs));
     };
     const H = 3600 * 1000;
-    mk('old.test.4242.1', 5 * H);                                       // nothing written for 5 hours
-    mk('young.test.4343.1', 60 * 1000);                                 // a signing run that is going
-    mk('busy.test.4444.1', 5 * H, 60 * 1000);                           // the directory is old, but a tool writes a file in it
+    mk(`old.test.${P1}.1`, 5 * H);                                      // nothing written for 5 hours
+    mk(`young.test.${P2}.1`, 60 * 1000);                                // a signing run that is going
+    mk(`busy.test.${P3}.1`, 5 * H, 60 * 1000);                          // the directory is old, but a tool writes a file in it
     mk(`mine.test.${process.pid}.7`, 60 * 1000);                        // a pid that is ours, at the start
-    assert.deepEqual(wipeStale(d, { kill: alive, maxAgeMs: 2 * H }).sort(), ['mine.test.' + process.pid + '.7', 'old.test.4242.1']);
-    assert.ok(fs.existsSync(path.join(d, 'young.test.4343.1/Kx.private')));
-    assert.ok(fs.existsSync(path.join(d, 'busy.test.4444.1/Kx.private')));
+    assert.deepEqual(wipeStale(d, { kill: alive, maxAgeMs: 2 * H }).sort(), ['mine.test.' + process.pid + '.7', `old.test.${P1}.1`]);
+    assert.ok(fs.existsSync(path.join(d, `young.test.${P2}.1/Kx.private`)));
+    assert.ok(fs.existsSync(path.join(d, `busy.test.${P3}.1/Kx.private`)));
     // without a limit only the pid decides (and nothing of a live other process is touched)
     assert.deepEqual(wipeStale(d, { kill: alive }), []);
     // a directory that cannot be looked at is not judged old
     assert.deepEqual(wipeStale(d, { kill: alive, maxAgeMs: 0, now: () => { throw new Error('clock'); } }), []);
-    assert.ok(fs.existsSync(path.join(d, 'young.test.4343.1')));
+    assert.ok(fs.existsSync(path.join(d, `young.test.${P2}.1`)));
   } finally { rm(d); }
 });
 

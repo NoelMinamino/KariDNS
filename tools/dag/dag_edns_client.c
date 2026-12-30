@@ -228,6 +228,7 @@ uint16_t build_opt_record(uint8_t *pkt, size_t max_len, uint16_t offset,
     uint16_t flags = 0;
     if (qo->dnssec_ok) flags |= 0x8000;
     if (qo->compact_answers_ok) flags |= 0x4000;
+    if (qo->delegation_ext) flags |= DNS_EDNS_FLAG_DE;
     if (qo->ednsflags_z) flags |= qo->ednsflags_z;
     pkt[offset++] = flags >> 8; pkt[offset++] = flags & 0xFF;
 
@@ -344,17 +345,20 @@ done:
 /* RFC 3597 5: the RDATA operand of an UPDATE record (--update-add, --update-del-exact, the yxrrset prerequisite)
  * may be written "\# <length> <hex>".  When it is, decode it into rec->generic_data (the server and the serializer
  * handle it like an unknown type) and return the malloc'ed blob in *blob for the caller to free.  false: malformed
- * (reported on stderr), the operand is not sent.  Not in the generic form: true, *blob NULL. */
+ * (reported on stderr), the operand is not sent.  Not in the generic form: true, *blob NULL.  The DelegInfos of DELEG
+ * and DELEGPARAM (dns_deleg.h) become octets here in either form. */
 static bool update_generic_rdata(dns_record_t *rec, uint8_t **blob, const char *what, const char *raw) {
     *blob = NULL;
-    if (rec->rdata_count < 2 || strcmp(rec->rdata[0], "\\#") != 0) return true;
+    const bool deleg = dns_type_has_deleginfos(rec->type_code) && (rec->rdata_count == 0 || strcmp(rec->rdata[0], "\\#") != 0);
+    if (!deleg && (rec->rdata_count < 2 || strcmp(rec->rdata[0], "\\#") != 0)) return true;
     uint8_t *buf = malloc(65535);
     if (!buf) {
         fprintf(stderr, "Failed to serialize %s record: out of memory: %s\n", what, raw);
         return false;
     }
     size_t n = 0;
-    const char *why = dns_generic_rdata_parse(rec->type_code, rec->rdata, rec->rdata_count, buf, 65535, &n);
+    const char *why = deleg ? dns_deleg_from_text((const char *const *)rec->rdata, rec->rdata_count, ".", buf, 65535, &n)
+                            : dns_generic_rdata_parse(rec->type_code, rec->rdata, rec->rdata_count, buf, 65535, &n);
     if (why) {
         fprintf(stderr, "Failed to serialize %s record: %s: %s\n", what, why, raw);
         free(buf);

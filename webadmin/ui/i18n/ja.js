@@ -827,7 +827,7 @@ export default {
   'pol.f-types-hint': '空白またはカンマで区切ります。例: A AAAA CNAME TXT。DNSSEC のタイプは signer のものなので、ポリシーには入れられません。',
   'pol.f-allow': '許可するもの',
   'pol.f-wildcard': 'ワイルドカード名 (*)',
-  'pol.f-delegation': '委任 (頂点より下の NS)',
+  'pol.f-delegation': '委任 (頂点より下の NS、DELEG)',
   'pol.f-dname': 'DNAME',
   'pol.f-apex': 'ゾーンの頂点',
   'pol.f-ttl-min': 'TTL の下限',

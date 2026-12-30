@@ -49,6 +49,8 @@ log = daemon
 # nsec3-opt-out = no
 # A ZONEMD (RFC 8976) over the signed zone: off (the default), sha384 or sha512.  Best set per zone.
 # zonemd = off
+# New keys get the ADT flag of draft-ietf-dnsop-delext (default no): only for a zone all of whose servers know DELEG.
+# adt = no
 
 # --- per zone ------------------------------------------------------------------------------------------------------------------------
 # [zone example.test]

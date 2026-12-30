@@ -1933,7 +1933,7 @@ static void test_key_flags(void) {
     zs_key_t k;
     static const struct { unsigned flags; bool active; const char *msg; } bad[] = {
         { 0, true, "the Zone Key bit (bit 7) is 0" }, { 1, true, "the Zone Key bit (bit 7) is 0" }, { 0x0080, false, "the Zone Key bit (bit 7) is 0" }, { 255, true, "Zone Key bit" },
-        { 0x0300, true, "reserved" }, { 0x8101, true, "reserved" }, { 0x0102, false, "reserved" },
+        { 0x0300, true, "reserved" }, { 0x8101, true, "reserved" }, { 0x0104, false, "reserved" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         memset(err, 0, sizeof(err));
@@ -1941,10 +1941,10 @@ static void test_key_flags(void) {
         if (ok || !has(err, bad[i].msg)) fprintf(stderr, "flags %u: ok=%d err=\"%s\", wanted \"%s\"\n", bad[i].flags, ok, err, bad[i].msg);
         CHECK(!ok && has(err, bad[i].msg));
     }
-    /* what is allowed: 256, 257, and 384, 385 (RFC 5011 section 2.1: BIND lets an active revoked key sign the DNSKEY RRset) */
-    static const unsigned good_active[] = { 256, 257, 384, 385 }, good_pub[] = { 256, 257, 384, 385 };
-    for (size_t i = 0; i < 4; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_active[i], NULL, 0, true, true, err, sizeof(err))); zs_key_clear(&k); }
-    for (size_t i = 0; i < 4; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_pub[i], NULL, 0, false, true, err, sizeof(err))); CHECK(k.flags == good_pub[i]); zs_key_clear(&k); }
+    /* what is allowed: 256, 257, and 384, 385 (RFC 5011 section 2.1: BIND lets an active revoked key sign the DNSKEY RRset), and 258, 259 with the ADT flag (draft-ietf-dnsop-delext-14 section 6.1) */
+    static const unsigned good_active[] = { 256, 257, 384, 385, 258, 259 }, good_pub[] = { 256, 257, 384, 385, 258, 259 };
+    for (size_t i = 0; i < 6; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_active[i], NULL, 0, true, true, err, sizeof(err))); zs_key_clear(&k); }
+    for (size_t i = 0; i < 6; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_pub[i], NULL, 0, false, true, err, sizeof(err))); CHECK(k.flags == good_pub[i]); zs_key_clear(&k); }
     /* a published key given as DNSKEY RDATA: its own flags are checked the same way */
     zs_key_t src;
     CHECK(zs_key_init(&src, pk.pkey, 13, 257, NULL, 0, true, true, err, sizeof(err)));

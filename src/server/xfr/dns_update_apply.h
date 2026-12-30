@@ -24,6 +24,7 @@ typedef struct {
 #define UPD_WHY_NONE 0
 #define UPD_WHY_POLICY 1
 #define UPD_WHY_TOO_MANY 2
+#define UPD_WHY_DELEG 3      /* a Delegation Type (DELEG) at a name that cannot have one: the apex, a wildcard, or for those that make no zone cut themselves a name that is none (draft-ietf-deleg-13 5, draft-ietf-dnsop-delext-14 3.2, 3.3, 4.4) */
 
 int process_update_sections(const uint8_t *req, size_t req_len,
                              const char *zone_name,

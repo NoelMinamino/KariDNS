@@ -257,6 +257,10 @@ program_plugin_t *find_program_plugin(const char *view_name, const char *domain)
  * attach_nsec3_record() and of the query engine have this many entries. */
 #define DENIAL_ATTACHED_MAX 40
 
+/* What a zone cut (dns_zone_cut.h) at QNAME or above it does to the answer: nothing (there is none, or the question is one for the parent's side of the cut); a referral, which is written; or
+ * CUT_HIDES: the cut has a Delegation Type and no NS, and the client did not set DE: it gets a negative answer, and *cut is the name of the cut (it points into qname) */
+typedef enum { CUT_NONE = 0, CUT_REFERS, CUT_HIDES } cut_result_t;
+
 #ifdef KARIDNS_UNIT_TEST
 uint64_t rcache_tag(const char *qname_lc, uint16_t qtype, uint16_t qclass, uint64_t gen, uint64_t cfg_gen);
 int rcache_lookup(uint64_t tag, bool with_do, uint16_t qtype, uint8_t *dst, size_t room,
@@ -301,11 +305,11 @@ bool attach_nsec3_record(const zone_image_t *img, uint32_t rr,
                          uint8_t *res, size_t max_res_len, uint16_t *offset,
                          compress_ctx_t *comp_ctx, uint16_t *nscount,
                          const zone_image_rr_t **attached, int *attached_count);
-bool find_delegation(const zone_image_t *img, const char *qname,
+cut_result_t find_delegation(const zone_image_t *img, const char *qname,
                      const char *zone_apex, uint8_t *res,
                      size_t max_res_len, uint16_t *offset,
                      compress_ctx_t *comp_ctx, uint16_t *nscount,
-                     uint16_t *arcount, bool is_ds_query,
+                     uint16_t *arcount, uint16_t qtype, bool de, const char **cut,
                      const char client_loc[2],
                      const char *client_ecs_tag,
                      const char *client_loc_tag,

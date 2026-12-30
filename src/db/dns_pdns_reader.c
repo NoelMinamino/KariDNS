@@ -575,7 +575,7 @@ int pdns_zone_add_record(pdns_zone_t *z, const db_record_row_t *row) {
     }
     size_t cstart = 0;
     while (cstart < clen && (row->content[cstart] == ' ' || row->content[cstart] == '\t')) cstart++;
-    if (cstart == clen) {
+    if (cstart == clen && !(row->content && dns_type_has_deleginfos(get_type_code(type)))) {      /* (a DELEG without DelegInfos is a record, draft-ietf-deleg-13 3.1) */
         zfail(z, true, id, "empty content");
         return -1;
     }

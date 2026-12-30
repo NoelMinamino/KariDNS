@@ -19,6 +19,8 @@
 #include <openssl/evp.h>
 #include "dns_zone_lint.h"
 #include "dns_zone_canon.h"
+#include "dns_zone_cut.h"
+#include "dns_dnssec_key.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 
@@ -648,7 +650,8 @@ static bool lint_view_init(lint_view_t *v, const zone_arena_t *arena) {
 }
 
 static bool lint_is_cname(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 5; }
-static bool lint_is_ns(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 2; }
+/* the record makes a zone cut of its owner, when that is below the apex (dns_zone_cut.h) */
+static bool lint_is_cut(const dns_record_t *r, const void *ctx) { (void)ctx; return zone_cut_makes(r->type_code, r->name && r->name[0] == '*' && r->name[1] == '.'); }
 static bool lint_is_ptr(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 12; }
 static bool lint_is_address(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 1 || r->type_code == 28; }
 
@@ -814,7 +817,7 @@ static size_t lint_pair_hash(const char *owner, const char *target) {
     return (size_t)((dns_name_hash_ci(owner) * 16777619u) ^ dns_name_hash_ci(target));
 }
 
-/* every record strictly below a delegation (an NS RRset other than the apex's) is occluded, except the glue: an
+/* every record strictly below a delegation (an NS RRset other than the apex's, or an NS-Omitting Delegation Type) is occluded, except the glue: an
  * address record whose name is the target of an NS record of that delegation (RFC 1034 4.2.1) or of another delegation of the
  * zone (sibling glue, RFC 9471 s2.1; BIND's named-checkzone does not call it occluded either).  Each record looks for
  * the delegations above it (its ancestors in the hash index) instead of each NS record scanning the zone. */
@@ -840,7 +843,7 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
             const char *del_name = anc + 1;
             if (domain_names_match_ci(del_name, domain)) break; // apex NS is not child delegation
             if (!is_strict_subdomain_of(del_name, domain)) break;
-            const long ns_first = lint_memo_first(&nsm, arena, del_name, lint_is_ns);
+            const long ns_first = lint_memo_first(&nsm, arena, del_name, lint_is_cut);
             if (ns_first < 0) continue;   /* no delegation here */
             bool is_glue = false;
             if (r->type_code == 1 || r->type_code == 28) {
@@ -912,7 +915,7 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
     lint_memo_free(&nsm);
 }
 
-/* review dns_zone_lint.c [B7]: data that the zone cannot serve.  At a delegation point below the apex only NS, DS and the DNSSEC records
+/* review dns_zone_lint.c [B7]: data that the zone cannot serve.  At a delegation point below the apex only NS, DS, the Delegation Types and the DNSSEC records
  * belong (RFC 4035 section 2.2; A / AAAA are left alone because the glue of an NS record that names the cut itself sits there; a CNAME is
  * reported by lint_cname_coexistence()).  A name below a DNAME is refused by validate_zone_dname() for every source, so it never gets here.  One warning per record. */
 static void lint_cut_data(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
@@ -924,8 +927,8 @@ static void lint_cut_data(const char *domain, const zone_arena_t *arena, kc_tall
             switch (r->type_code) {
             case 1: case 2: case 5: case 28: case 43: case 46: case 47: case 50: break;
             default:
-                if (lint_memo_first(&memo, arena, r->name, lint_is_ns) >= 0)
-                    kc_warning(t, DC_ZONE_CUT_DATA, "Record '%s %s' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n",
+                if (!dns_type_is_delegation(r->type_code) && lint_memo_first(&memo, arena, r->name, lint_is_cut) >= 0)
+                    kc_warning(t, DC_ZONE_CUT_DATA, "Record '%s %s' is at a delegation point, where only NS, DS, Delegation Types and DNSSEC records belong (RFC 4035 section 2.2)\n",
                                r->name, r->type ? r->type : "<type>");
             }
         }
@@ -1458,7 +1461,7 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
 
 static bool lint_is_dname(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 39; }
 
-/* what a name is for the NSEC chain: 0 authoritative data, 1 a delegation point (an NS RRset below the apex), 2 occluded (below a delegation
+/* what a name is for the NSEC chain: 0 authoritative data, 1 a delegation point (dns_zone_cut.h), 2 occluded (below a delegation
  * or a DNAME: no NSEC belongs there, RFC 4035 2.3 / RFC 6672 2.3), 3 outside the zone */
 /* R3-Z1 (review of 2026-12-11): the answers "is there an NS / a DNAME at this name" are remembered per name (one memo for each question): the apex is asked
  * for every name of the zone, and the names above them each time, and a chain walk of the apex (N TXT there) is N steps. */
@@ -1471,9 +1474,9 @@ static int lint_nsec_name_kind(const zone_arena_t *a, const char *domain, const 
     for (const char *anc = strchr_unescaped(name, '.'); !apex && anc && anc[1]; anc = strchr_unescaped(anc + 1, '.')) {
         const char *up = anc + 1;
         if (domain_names_match_ci(up, domain) || !is_strict_subdomain_of(up, domain)) break;
-        if (lint_memo_first(&k->ns, a, up, lint_is_ns) >= 0 || lint_memo_first(&k->dname, a, up, lint_is_dname) >= 0) return 2;
+        if (lint_memo_first(&k->ns, a, up, lint_is_cut) >= 0 || lint_memo_first(&k->dname, a, up, lint_is_dname) >= 0) return 2;
     }
-    return (!apex && lint_memo_first(&k->ns, a, name, lint_is_ns) >= 0) ? 1 : 0;
+    return (!apex && lint_memo_first(&k->ns, a, name, lint_is_cut) >= 0) ? 1 : 0;
 }
 
 /* A set of RR types: the type bitmap of an NSEC can name any of the 65536 codes (RFC 4034 section 4.1.2), so no fixed-size list (a name used to
@@ -1519,13 +1522,13 @@ static void lint_tset_clear(lint_tset_t *s) {
 }
 
 /* the types the NSEC of `name` must list (RFC 4034 4.1.2): every type at the name, the NSEC and its RRSIGs included; at a delegation point
- * only NS, DS, NSEC and RRSIG (the rest there is glue or occluded, RFC 4035 2.3).  false: out of memory */
+ * only what the parent has there, NSEC and RRSIG (the rest is glue or occluded, RFC 4035 2.3; zone_cut_holds()).  false: out of memory */
 static bool lint_nsec_types_at(const zone_arena_t *a, const char *name, bool cut, lint_tset_t *out) {
     lint_iter_t it;
     lint_iter_init(&it, a, name);
     for (long j; (j = lint_iter_next(&it)) >= 0; ) {
         const uint16_t ty = a->records[j].type_code;
-        if (ty == 0 || (cut && ty != 2 && ty != 43 && ty != 46 && ty != 47)) continue;
+        if (ty == 0 || (cut && !zone_cut_holds(ty))) continue;
         if (!lint_tset_add(out, ty)) return false;
     }
     return true;
@@ -1794,6 +1797,99 @@ long zone_lint_max_ttl(const zone_arena_t *arena, uint32_t max) {
     return found;
 }
 
+/* ---- Delegation Types (draft-ietf-dnsop-delext-14, draft-ietf-deleg-13; dns_deleg.h, dns_zone_cut.h) ---- */
+
+static bool lint_is_type(const dns_record_t *r, const void *ctx) { return r->type_code == *(const uint16_t *)ctx; }
+
+/* the RRset of this type at the name has an RRSIG */
+static bool lint_has_rrsig(const zone_arena_t *a, const char *name, uint16_t type) {
+    lint_iter_t it;
+    lint_iter_init(&it, a, name);
+    for (long j; (j = lint_iter_next(&it)) >= 0; )
+        if (a->records[j].type_code == 46 && lint_covered_type(&a->records[j]) == type) return true;
+    return false;
+}
+
+/* does the type bitmap of the NSEC3 record that matches the name list the type?  true when there is no way to tell (no usable chain).  A name in an Opt-Out span has no NSEC3: false */
+static bool lint_nsec3_lists(const zone_arena_t *a, const char *name, uint16_t type) {
+    const nsec3_params_t *np = &a->nsec3_active;
+    if (!np->param || !np->chain) return true;
+    uint8_t wire[256], hash[20];
+    const long wl = write_uncompressed_name_ext(wire, 0, sizeof(wire), name, true);
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    const bool ok = md && wl > 0 && dns_nsec3_hash(md, wire, (size_t)wl, np->salt, np->salt_len, np->iterations, hash) == 0;
+    EVP_MD_CTX_free(md);
+    if (!ok) return true;
+    char label[33];                                                       /* base32hex (RFC 5155 section 3.3) */
+    if (dns_base32hex_encode(hash, sizeof(hash), label, sizeof(label)) != 32) return true;
+    size_t lo = 0, hi = np->chain->count;                                 /* (the chain is in the order of the hashes, build_zone_index()) */
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const nsec3_index_entry_t *e = &np->chain->entries[mid];
+        if (strncasecmp(e->rec->name, label, 32) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == np->chain->count || strncasecmp(np->chain->entries[lo].rec->name, label, 32) != 0) return false;
+    const dns_record_t *r = np->chain->entries[lo].rec;
+    for (int f = 5; !r->generic_data && f < r->rdata_count; f++)
+        if (get_type_code(r->rdata[f]) == type) return true;
+    return r->generic_data != NULL;
+}
+
+static void lint_deleg(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
+    lint_kind_t kd = {{0}, {0}};
+    bool have_dnskey = false, have_adt = false, any = false;
+    for (size_t i = 0; i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        const uint16_t ty = r->type_code;
+        if (ty == 48 && r->name && domain_names_match_ci(r->name, domain)) {
+            uint16_t flags = 0;
+            have_dnskey = true;
+            if (r->generic_data) flags = r->generic_len >= 2 ? (uint16_t)((r->generic_data[0] << 8) | r->generic_data[1]) : 0;
+            else if (r->rdata_count >= 1) (void)parse_u16(r->rdata[0], &flags);
+            if (flags & DNS_DNSKEY_FLAG_ADT) have_adt = true;
+        }
+    }
+    for (size_t i = 0; i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        const uint16_t ty = r->type_code;
+        if (!r->name || !(dns_type_is_delegation(ty) || dns_type_has_deleginfos(ty))) continue;
+        const char *tn = r->type ? r->type : "DELEG";
+        if (dns_type_has_deleginfos(ty) && r->generic_data) {
+            const unsigned n = dns_deleg_lint(r->generic_data, r->generic_len, ty == DNS_TYPE_DELEG ? r->name : NULL);
+            if (n & DNS_DELEG_L_COMBINATION)
+                kc_error(t, DC_ZONE_DELEG_KEYS, "%s record '%s' has server keys that may not be together; resolvers do not use it (one of server-ipv4 and server-ipv6, server-name, include-delegparam; "
+                         "draft-ietf-deleg section 3.4)\n", tn, r->name);
+            if (n & DNS_DELEG_L_MANDATORY)
+                kc_error(t, DC_ZONE_DELEG_KEYS, "%s record '%s': mandatory lists a key that the record does not have; resolvers do not use it (draft-ietf-deleg section 3.5)\n", tn, r->name);
+            if (n & DNS_DELEG_L_BELOW)
+                kc_error(t, DC_ZONE_DELEG_KEYS, "%s record '%s': a server-name or include-delegparam name is at or below the delegated name; resolvers do not use the record, there is no glue for it "
+                         "(draft-ietf-deleg sections 3.4, 5.1.2)\n", tn, r->name);
+            if (n & DNS_DELEG_L_NO_SERVER)
+                kc_warning(t, DC_ZONE_DELEG_NO_SERVER, "%s record '%s' names no server (no server-ipv4, server-ipv6, server-name or include-delegparam; draft-ietf-deleg section 3.4)\n", tn, r->name);
+        }
+        if (!dns_type_is_delegation(ty) || lint_first_at(arena, r->name, SIZE_MAX, lint_is_type, &ty) != (long)i) continue;       /* (the rest is said once for an RRset) */
+        const int kind = lint_nsec_name_kind(arena, domain, r->name, &kd);
+        if (domain_names_match_ci(r->name, domain)) {
+            kc_error(t, DC_ZONE_DELEG_PLACE, "%s record at the apex of zone '%s': a Delegation Type belongs to the zone above; it delegates nothing here (draft-ietf-deleg section 5)\n", tn, domain);
+        } else if (r->name[0] == '*' && r->name[1] == '.') {
+            kc_error(t, DC_ZONE_DELEG_PLACE, "%s record at the wildcard '%s': a wildcard MUST NOT have Delegation Types; it delegates nothing (draft-ietf-dnsop-delext section 4.4)\n", tn, r->name);
+        } else if (kind == 0) {
+            kc_error(t, DC_ZONE_DELEG_PLACE, "%s record '%s': there is no delegation at the name, and this Delegation Type makes none (draft-ietf-dnsop-delext sections 3.2, 3.3)\n", tn, r->name);
+        } else if (kind == 1) {
+            any = true;
+            if (have_dnskey && (!lint_has_rrsig(arena, r->name, ty) || !lint_nsec3_lists(arena, r->name, ty)))
+                kc_error(t, DC_ZONE_DELEG_UNSIGNED, "%s record '%s': the zone is signed, and this RRset has no RRSIG or is missing in the NSEC3 record of the name; sign the zone with a tool that knows "
+                         "Delegation Types (draft-ietf-dnsop-delext section 6)\n", tn, r->name);
+        }
+    }
+    if (any && have_dnskey && !have_adt)
+        kc_warning(t, DC_ZONE_DELEG_ADT, "Zone '%s' is signed and has Delegation Types, but no DNSKEY with the ADT flag (0x0002): resolvers cannot see that somebody took DELEG out of a referral "
+                   "(draft-ietf-dnsop-delext sections 6.1, 8.2; karidns-signzone keygen -f ADT)\n", domain);
+    lint_memo_free(&kd.ns);
+    lint_memo_free(&kd.dname);
+}
+
 /* B9a (design 3.6b): the notes about PowerDNS ALIAS and LUA records of a zone */
 void zone_lint_pdns_types(const zone_arena_t *arena, const char *domain, kc_tally_t *t) {
     size_t n_alias = 0, n_lua = 0;
@@ -1908,7 +2004,7 @@ static lint_found_t lint_find(lint_find_t *f, const char *name, bool *direct, co
     for (const char *p = name; p; p = lint_next_label(p)) {            /* the cut nearest to the apex is the one a query meets first */
         const bool apex = domain_names_match_ci(p, f->domain);
         if (p != name && lint_memo_first(&f->kind.dname, f->a, p, lint_is_dname) >= 0) { above = LF_DNAME; *at = p; }
-        if (!apex && lint_memo_first(&f->kind.ns, f->a, p, lint_is_ns) >= 0) { above = LF_DELEGATED; *at = p; }
+        if (!apex && lint_memo_first(&f->kind.ns, f->a, p, lint_is_cut) >= 0) { above = LF_DELEGATED; *at = p; }
         if (apex) break;
     }
     if (above != LF_NOTHING) return above;
@@ -2839,6 +2935,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     lint_check_names(in, arena, t);
     lint_nsec3(domain, arena, t);
     lint_nsec(domain, arena, t);
+    lint_deleg(domain, arena, t);
     lint_soa_timers(domain, arena, t);
     /* K-02: 他のエラーがあっても ZONEMD は検証する (結果は件数に入る) */
     verify_zonemd(domain, arena, t);

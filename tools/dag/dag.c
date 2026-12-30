@@ -169,6 +169,7 @@ const char *get_ede_error_string(uint16_t code) {
         case 27: return "Unsupported NSEC3 Iterations Value";
         case 28: return "Unable to conform to policy";
         case 29: return "Synthesized";
+        case DNS_EDE_NEW_DELEGATION_ONLY: return "New Delegation Only";     /* (draft-ietf-deleg-13 8.1) */
         /* later codes are printed by number ("; EDE: 30: (text)") */
         default: return NULL;
     }
@@ -1533,6 +1534,15 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
             }
             break;
         }
+        case DNS_TYPE_DELEGPARAM: case DNS_TYPE_DELEG: { // draft-ietf-deleg-13 3
+            char *t = dns_deleg_text_dup(&pkt[abs_offset], rdlen);
+            if (t) {
+                sink_printf(sink, "%s", t);
+                free(t);
+                return;
+            }
+            break;
+        }
         case 66: { // DSYNC (RFC 9859)
             if (rdlen >= 5) {
                 uint16_t target_type = (pkt[abs_offset] << 8) | pkt[abs_offset + 1];
@@ -2336,10 +2346,11 @@ KARIDNS_TOOL_FN void print_opt_extra_options(const uint8_t *pkt, size_t pkt_len,
 }
 
 
-KARIDNS_TOOL_FN void format_edns_flags(bool dnssec_ok, bool compact_answers_ok, char *buf, size_t buf_size) {
+KARIDNS_TOOL_FN void format_edns_flags(bool dnssec_ok, bool compact_answers_ok, bool delegation_ext, char *buf, size_t buf_size) {
     buf[0] = '\0';
     if (dnssec_ok) strncat(buf, " do", buf_size - strlen(buf) - 1);
     if (compact_answers_ok) strncat(buf, " co", buf_size - strlen(buf) - 1);
+    if (delegation_ext) strncat(buf, " de", buf_size - strlen(buf) - 1);
 }
 
 /* ADDITIONAL の最後の RR が TSIG (RFC 8945 §5.1) か SIG(0) (RFC 2931 §3.1, Type Covered 0) なら、その位置を
@@ -2485,7 +2496,7 @@ KARIDNS_TOOL_FN void print_sent_query(const uint8_t *pkt, size_t pkt_len, const 
                qdcount, ancount, nscount, arcount);
         if (qo->want_opt) {
             char flags_buf[32];
-            format_edns_flags(qo->dnssec_ok, qo->compact_answers_ok, flags_buf, sizeof(flags_buf));
+            format_edns_flags(qo->dnssec_ok, qo->compact_answers_ok, qo->delegation_ext, flags_buf, sizeof(flags_buf));
             printf(";; OPT PSEUDOSECTION:\n");
             printf("; EDNS: version: %d, flags:%s; udp: %u\n", qo->edns_version, flags_buf, qo->udp_payload_size);
             print_opt_extra_options(pkt, pkt_len, qdcount, ancount, nscount, arcount, dopt);
@@ -2712,6 +2723,10 @@ static int dag_check_rdata(const uint8_t *pkt, size_t len, uint16_t type, uint16
         DAG_NAME_AT(p);
         break;
     }
+    case DNS_TYPE_DELEGPARAM: case DNS_TYPE_DELEG:
+        if (dns_deleg_check(d, n) != NULL) return DAG_RD_FORMERR;
+        p = rend;
+        break;
     case 64: case 65: {                                      /* SVCB, HTTPS: generic_fromwire_in_svcb() and svcb_validate() */
         DAG_NEED(2);
         DAG_NAME_AT(p);
@@ -3219,7 +3234,7 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
         printf("\n;; OPT PSEUDOSECTION:\n");
         gap = false; /* dig: the first section header after the OPT pseudosection has no blank line before it */
         char flags_buf[32];
-        format_edns_flags(edns.dnssec_ok, edns.compact_answers_ok, flags_buf, sizeof(flags_buf));
+        format_edns_flags(edns.dnssec_ok, edns.compact_answers_ok, edns.delegation_ext, flags_buf, sizeof(flags_buf));
         printf("; EDNS: version: %d, flags:%s; udp: %d\n", edns.version, flags_buf, edns.udp_payload_size);
         /* dig と同じく、オプションは COOKIE/EDE も含めて受信した順に出す。拡張 RCODE は status に含める */
         print_opt_extra_options(pkt, pkt_len, qdcount, ancount, nscount, arcount, dopt);
@@ -4553,6 +4568,7 @@ KARIDNS_TOOL_FN void usage(const char *prog) {
         "  +noednsopt                   Clear all configured custom EDNS options\n"
         "  +ednsflags=N                 Set raw EDNS Z flag bits in OPT record\n"
         "  +[no]coflag                  Set Compact Answers OK (CO) flag bit in OPT record (+[no]co)\n"
+        "  +[no]deflag                  Set the Delegation Extensions (DE) flag bit in OPT record: the client knows DELEG; +trace then follows DELEG\n"
         "  +[no]ednsnegotiation         Enable/disable EDNS version negotiation fallback on BADVERS\n"
         "  +[no]showbadvers             Display diagnostic message when BADVERS fallback occurs\n"
         "\n"
@@ -4722,6 +4738,8 @@ static const char *get_system_resolver_family(int family, bool *listed) {
     return resolver;
 #endif
 }
+
+const char *dag_system_resolver(int family) { return get_system_resolver_family(family, NULL); }
 
 KARIDNS_TOOL_FN int get_system_search_domains(char domains[][256], int max_domains) {
 #ifdef _WIN32
@@ -5957,6 +5975,10 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             spec->qo.want_opt = true; spec->qo.compact_answers_ok = true;
         } else if (strcmp(arg, "+nocoflag") == 0 || strcmp(arg, "+noco") == 0) {
             spec->qo.compact_answers_ok = false;
+        } else if (strcmp(arg, "+deflag") == 0) {
+            spec->qo.want_opt = true; spec->qo.delegation_ext = true;
+        } else if (strcmp(arg, "+nodeflag") == 0) {
+            spec->qo.delegation_ext = false;
         } else if (strncmp(arg, "+ednsflags=", 11) == 0) {
             spec->qo.want_opt = true; spec->qo.ednsflags_z = (uint16_t)strtol(arg + 11, NULL, 0);
         } else if (strcmp(arg, "+ednsflags") == 0 || strcmp(arg, "+noednsflags") == 0) {
@@ -6540,6 +6562,7 @@ void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
             qo->udp_payload_size = e.udp_payload_size;
             qo->dnssec_ok = e.dnssec_ok;
             qo->compact_answers_ok = e.compact_answers_ok;
+            qo->delegation_ext = e.delegation_ext;
             if (e.has_cookie) {
                 qo->want_cookie = true;
                 memcpy(qo->client_cookie, e.client_cookie, 8);

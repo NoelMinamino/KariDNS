@@ -4509,17 +4509,18 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
             bool nf_off = false;                  /* 0.7: the name could not be handed off: it is looked up waiting for the disk */
+            const uint16_t route_type = ((req_buf[2] >> 3) & 0x0F) == 0 ? dns_route_type(req_buf, (size_t)payload_received, qtype) : 0;
           relookup_udp:
             zref_clear(&pel);
             {
               const bool nf = w->park && !w->woken && !nf_off;      /* (0.7: the first lookup of a query never waits for a page of the store's tables; a query that comes back has waited, and reads them) */
               if (nf) (void)store_reader_nofault(true);
-              route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((req_buf[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
+              route.entry = route.view ? find_zone_for_query_zref(route.view, cfg, qname, route_type, &pel) : NULL;
               zone_entry_prefetch(route.entry);   /* (0.7 form A: its lines are fetched while the request is parsed; 1-1.5 % of a worker at 20000 zones) */
               if (nf) (void)store_reader_nofault(false);
             }
             if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: the name's zone is not known without the disk: a store thread walks it (udp_park_cold()) */
-              const int pc = udp_park_cold(w, route.view, &pel, qname, qtype, ipc_msg, req_buf, (size_t)payload_received);
+              const int pc = udp_park_cold(w, route.view, &pel, qname, route_type, ipc_msg, req_buf, (size_t)payload_received);
               if (pc != 0) {
                 return;                               /* parked for the walk of its name, or dropped (overload: counted) */
               }
@@ -4531,7 +4532,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             int res_len = 0;
             bool not_ready = false, answered = false;
             if (__builtin_expect(!route.entry && !zref_present(&pel) && (!w->woken || w->lookup_woken) && !w->not_ready, 0) && lookup_wanted(route.view, req_buf[2], qclass)) {
-              if (udp_park_lookup(w, route.view, qname, qtype, ipc_msg, req_buf, (size_t)payload_received) != 0) {
+              if (udp_park_lookup(w, route.view, qname, route_type, ipc_msg, req_buf, (size_t)payload_received) != 0) {
                 return;                               /* 0.7: parked for the lookup of its name (answered when the zone is known, or REFUSED when no zone has the name), or dropped (overload: counted) */
               }
             }
@@ -4545,7 +4546,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             if (__builtin_expect(w->lookup_failed, 0) && !route.entry && !zref_present(&pel)) {      /* 0.7: the lookup failed: the answer is "not ready", as for a zone whose fetch failed, built for a name with no zone */
               char lname[DNS_NAME_TEXT_SIZE];
               pel.busy = true;
-              if (lookup_name(qname, qtype, lname, sizeof(lname))) snprintf(pel.name, sizeof(pel.name), "%s", lname);
+              if (lookup_name(qname, route_type, lname, sizeof(lname))) snprintf(pel.name, sizeof(pel.name), "%s", lname);
             }
             if (__builtin_expect(!route.entry && zref_present(&pel), 0)) {
               /* D1a: the zone is in the directory and its data is not in memory.  First the question whether this client may ask at all (the

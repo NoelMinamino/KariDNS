@@ -2633,27 +2633,27 @@ static int run_mode(const char *mode) {
         batch_end(a[0], &e, &mainc, 24, 2, 0);
         zone_db_entry_t *ent;
         rcu_aux_read_lock();
-        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 43, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "c.dsp.test.", 43, &z);
         CHECK(ent && strcmp(ent->domain, "dsp.test.") == 0 && z.zid != ZREF_NOZID);
-        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 1, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "c.dsp.test.", 1, &z);
         CHECK(ent && strcmp(ent->domain, "c.dsp.test.") == 0);
-        ent = find_zone_for_query_zref(dv, "www.c.dsp.test.", 43, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "www.c.dsp.test.", 43, &z);
         CHECK(ent && strcmp(ent->domain, "c.dsp.test.") == 0);               /* (a name inside the child is the child's) */
         rcu_aux_read_unlock();
         CHECK(evict_zone("dsp.test."));
         rcu_aux_read_lock();
-        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 43, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "c.dsp.test.", 43, &z);
         CHECK(ent == NULL && zref_present(&z) && z.entry == NULL && strcmp(zref_name(&z), "dsp.test.") == 0 && z.zstate == ZREF_ST_ABSENT);       /* (the parent is the zone to wait for) */
         rcu_aux_read_unlock();
         CHECK(attach_by_worker("dsp.test.", &k) == 1);
         /* ... and a child that is not in memory is not: the parent has the answer */
         CHECK(evict_zone("c.dsp.test."));
         rcu_aux_read_lock();
-        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 43, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "c.dsp.test.", 43, &z);
         CHECK(ent && strcmp(ent->domain, "dsp.test.") == 0);
-        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 1, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "c.dsp.test.", 1, &z);
         CHECK(ent == NULL && zref_present(&z) && strcmp(zref_name(&z), "c.dsp.test.") == 0);
-        ent = find_zone_for_query_zref(dv, "www.c.dsp.test.", 43, &z);
+        ent = find_zone_for_query_zref(dv, NULL, "www.c.dsp.test.", 43, &z);
         CHECK(ent == NULL && zref_present(&z) && strcmp(zref_name(&z), "c.dsp.test.") == 0);
         rcu_aux_read_unlock();
         CHECK(attach_by_worker("c.dsp.test.", &k) == 1);
@@ -8044,7 +8044,7 @@ static int run_s5(const char *mode) {
         zone_db_snapshot_t *sn = acquire_zone_snapshot();
         zref_t z3;
         zref_clear(&z3);
-        zone_db_entry_t *fe2 = find_zone_for_query_zref(snapshot_find_view(sn, "default"), "www.s0020.test.", 1, &z3);
+        zone_db_entry_t *fe2 = find_zone_for_query_zref(snapshot_find_view(sn, "default"), NULL, "www.s0020.test.", 1, &z3);
         rcu_aux_read_unlock();
         CHECK(fe2 == NULL && zref_present(&z3) && z3.el == zr.el);
         atomic_store(&zr.el->entry, keep);

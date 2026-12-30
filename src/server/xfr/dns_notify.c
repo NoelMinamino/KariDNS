@@ -1413,7 +1413,7 @@ static void notify_apex_targets(const zdir_elem_t *el, const zdir_apex_t *ap, vi
     if (found) continue;
     zref_t sz;                                                 /* B. a sibling zone that is in memory (one lookup: it may come into memory or leave it at any moment) */
     zref_clear(&sz);
-    zone_db_entry_t *sib = view ? find_zone_for_query_zref(view, tg, 0, &sz) : NULL;
+    zone_db_entry_t *sib = view ? find_zone_for_query_zref(view, NULL, tg, 0, &sz) : NULL;
     if (sib) {
       zone_version_t *sa = atomic_load_explicit(&sib->rcu.active, memory_order_acquire);
       if (sa && sa->image && notify_add_glue(sa->image, tg, targets, count, max, key, ns_port)) continue;
@@ -1677,7 +1677,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
       if (notify_add_glue(img, ns_target, targets, &ntargets, 64, key, ns_port)) continue;
       zref_t sib_z;                                        /* (one lookup decides: the data of the zone may come into memory or leave it at any moment) */
       zref_clear(&sib_z);
-      zone_db_entry_t *sib_entry = view ? find_zone_for_query_zref(view, ns_target, 0, &sib_z) : NULL;
+      zone_db_entry_t *sib_entry = view ? find_zone_for_query_zref(view, NULL, ns_target, 0, &sib_z) : NULL;
       if (!sib_entry) {                                    /* (a zone of the view that is out of memory: the glue of its apex, else it is read and the NOTIFY waits for it) */
         if (view && notify_sibling_out(view, &sib_z, NULL, ns_target, targets, &ntargets, 64, key, ns_port)) sib_wait = true;
         continue;

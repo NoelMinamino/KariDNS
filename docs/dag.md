@@ -344,6 +344,9 @@ Queries carry an EDNS0 OPT record and a client cookie by default (like `dig`). U
 `+[no]coflag`, `+[no]co`
 : Set the **Compact Answers OK (CO)** flag in the OPT record to signal support for Compact Denial of Existence.
 
+`+[no]deflag`
+: Set the **Delegation Extensions (DE)** flag in the OPT record (draft-ietf-dnsop-delext): the client knows the Delegation Types, of which `DELEG` is the first. A server that knows them then refers with `DELEG` records instead of `NS`, and answers a question for `DELEG` itself at a delegation. `dig` 9.20 has no such option, and its `+de` is `+defname`: the shortest form here is `+defl`. With `+trace`, `dag` follows the `DELEG` records of each referral (draft-ietf-deleg section 5.1.2): the addresses in them, the names of `server-name`, and the `DELEGPARAM` records of `include-delegparam`, at most 12 names for one referral; without `+deflag`, `+trace` follows `NS` as before. `+trace2` always follows `NS`.
+
 `+[no]ednsnegotiation`
 : Enable EDNS version negotiation fallback if a server returns `BADVERS`.
 

@@ -1734,6 +1734,21 @@ static void mq_query(const char *qname, uint16_t qtype, uint16_t mqtype, gr_resp
     g_gr.cfg.rfc10029_mqtype_enable = false;
 }
 
+/* the types that MQTYPE-Response (option 21) lists, -1: no such option */
+static int mq_listed(const gr_resp_t *r) {
+    for (size_t i = r->len; i-- > 0;) {                                 /* (the OPT RR is the last record: its options are found from the first one) */
+        size_t o = i + 11;
+        if (r->msg[i] != 0 || o > r->len || r->msg[i + 1] != 0 || r->msg[i + 2] != 41 || o + ((size_t)r->msg[i + 9] << 8 | r->msg[i + 10]) != r->len) continue;
+        while (o + 4 <= r->len) {
+            const size_t code = (size_t)r->msg[o] << 8 | r->msg[o + 1], len = (size_t)r->msg[o + 2] << 8 | r->msg[o + 3];
+            if (code == 21) return (int)(len / 2);
+            o += 4 + len;
+        }
+        return -1;
+    }
+    return -1;
+}
+
 static void test_mqtype_wildcard_existing_name(void) {
     printf("[TEST] DNSSEC: MQTYPE extra types use a wildcard only for a name that does not exist (RFC 4592)...\n");
     gr_setup("mq.test.",
@@ -1756,6 +1771,73 @@ static void test_mqtype_wildcard_existing_name(void) {
     CHECK(&r, strcasecmp(gr_first(&r, 1, 16)->name, "other.mq.test.") == 0 && t_query_rrl_info.wildcard);
     zone_arena_destroy(&g_gr.arena);
     printf("  -> MQTYPE wildcard only for a name that does not exist.\n");
+}
+
+/* RFC 10029 §3.4, §A.3: beside a DS question at a zone cut the other types have AA=0 when they are asked alone, so they are neither answered (they are the parent's side of a delegation: glue,
+ * occluded data) nor listed.  The same in a zone where the cut has no DS. */
+static void test_mqtype_ds_at_cut(void) {
+    printf("[TEST] MQTYPE: other types beside DS at a zone cut (RFC 10029 A.3)...\n");
+    gr_setup("mc.test.",
+             "$ORIGIN mc.test.\n"
+             "$TTL 300\n"
+             "@ SOA ns1 hostmaster 1 3600 600 86400 300\n"
+             "@ NS ns1\n"
+             "ns1 A 192.0.2.1\n"
+             "del NS del\n"
+             "del A 192.0.2.5\n"
+             "del TXT \"hidden\"\n"
+             "del DS 1 13 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+             "nods NS nods\n"
+             "nods A 192.0.2.6\n"
+             "host A 192.0.2.7\n"
+             "host DS 1 13 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    static const uint16_t others[] = { 1, 2, 16, 28, 47 };
+    gr_resp_t r;
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        mq_query("del.mc.test.", 43, others[i], &r);
+        CHECK(&r, r.rcode == 0 && r.aa && r.counts[0] == 1 && gr_count(&r, 1, 43) == 1);
+        CHECK(&r, mq_listed(&r) == 0);
+        mq_query("nods.mc.test.", 43, others[i], &r);
+        CHECK(&r, r.rcode == 0 && r.aa && r.counts[0] == 0 && gr_count(&r, 2, 6) == 1);
+        CHECK(&r, mq_listed(&r) == 0);
+    }
+    /* at a name that is no cut both are answered */
+    mq_query("host.mc.test.", 43, 1, &r);
+    CHECK(&r, r.rcode == 0 && r.aa && gr_count(&r, 1, 43) == 1 && gr_count(&r, 1, 1) == 1);
+    CHECK(&r, mq_listed(&r) == 1);
+    zone_arena_destroy(&g_gr.arena);
+    printf("  -> only DS is answered at the cut.\n");
+}
+
+/* RFC 1034 §4.3.2 step 3: matching goes down from the apex, so an NS RRset below another delegation is not this zone's any more */
+static void test_nested_cuts(void) {
+    printf("[TEST] Referrals: of two zone cuts the one nearest to the apex...\n");
+    gr_setup("nc.test.",
+             "$ORIGIN nc.test.\n"
+             "$TTL 300\n"
+             "@ SOA ns1 hostmaster 1 3600 600 86400 300\n"
+             "@ NS ns1\n"
+             "ns1 A 192.0.2.1\n"
+             "sub NS ns.sub\n"
+             "ns.sub A 192.0.2.2\n"
+             "x.sub NS ns.x.sub\n"
+             "ns.x.sub A 192.0.2.3\n"
+             "a.x.sub TXT \"hidden\"\n"
+             "b.a.x.sub NS ns.x.sub\n");
+    static const char *const q[] = { "x.sub.nc.test.", "foo.x.sub.nc.test.", "a.x.sub.nc.test.", "b.a.x.sub.nc.test.", "z.b.a.x.sub.nc.test.", "ns.x.sub.nc.test.", "foo.sub.nc.test." };
+    static const uint16_t types[] = { 1, 2, 43, 255 };
+    gr_resp_t r;
+    for (size_t i = 0; i < sizeof(q) / sizeof(q[0]); i++)
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+            gr_query(q[i], types[t], false, &r);
+            CHECK(&r, r.rcode == 0 && !r.aa && r.counts[0] == 0 && gr_count(&r, 2, 2) == 1 && r.counts[1] == 1);
+            CHECK(&r, strcasecmp(gr_first(&r, 2, 2)->name, "sub.nc.test.") == 0);
+        }
+    /* DS of the upper cut itself: this zone's */
+    gr_query("sub.nc.test.", 43, false, &r);
+    CHECK(&r, r.rcode == 0 && r.aa && gr_count(&r, 2, 6) == 1);
+    zone_arena_destroy(&g_gr.arena);
+    printf("  -> the upper cut.\n");
 }
 
 static void test_ds_from_parent_zone(void) {
@@ -1800,6 +1882,32 @@ static void test_ds_from_parent_zone(void) {
     assert(find_zone_for_query(&g_mz.view, "sec.pn.test.", 43) == &g_mz.entry[0]);
     g_mz.entry[2].kind = ZONE_KIND_PROGRAM;                                            // a program parent is
     assert(find_zone_for_query(&g_mz.view, "sec.pn.test.", 43) == &g_mz.entry[2]);
+    mz_free();
+
+    /* DELEG without DE: the parent answers when it delegates the name with DELEG (draft-ietf-deleg-13 5.2.2.2), in the version that goes with the configuration of the request: a reload puts the zones and
+     * the configuration in force together (zone_version_for()) */
+    mz_reset();
+    mz_add("c.dl.test.", "$ORIGIN c.dl.test.\n$TTL 300\n@ SOA ns1 h 1 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.9\n");
+    mz_add("dl.test.", "$ORIGIN dl.test.\n$TTL 300\n@ SOA ns1 h 2 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.9\nc DELEG server-ipv4=192.0.2.9\n");
+    mz_add("before.test.", "$ORIGIN dl.test.\n$TTL 300\n@ SOA ns1 h 1 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.9\nc NS ns1\n");
+    {
+        static server_config_t was, now;
+        zref_t z;
+        zone_x_t *const x = calloc(1, sizeof(*x));
+        assert(x);
+        was.rules_gen = 1;
+        now.rules_gen = 2;
+        assert(find_zone_for_query_zref(&g_mz.view, &was, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[1]);
+        atomic_store(&x->gate_old, &g_mz.arena[2].ver);
+        atomic_store(&x->gate_gen, 2);
+        atomic_store(&g_mz.entry[1].ext, x);
+        atomic_store(&g_mz.entry[1].gated, true);
+        assert(find_zone_for_query_zref(&g_mz.view, &was, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[0]);
+        assert(find_zone_for_query_zref(&g_mz.view, &now, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[1]);
+        assert(find_zone_for_query_zref(&g_mz.view, NULL, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[1]);
+        atomic_store(&g_mz.entry[1].ext, NULL);
+        free(x);
+    }
     mz_free();
 
     /* parent not served: the child answers authoritatively with NODATA from its apex (§3.1.4.1) */
@@ -2253,6 +2361,8 @@ int main(void) {
     test_dnssec_rrsig_size_limits();
     test_ds_from_parent_zone();
     test_mqtype_wildcard_existing_name();
+    test_mqtype_ds_at_cut();
+    test_nested_cuts();
     printf("=== All DNSSEC Negative-Proof Tests PASSED ===\n");
     return 0;
 }

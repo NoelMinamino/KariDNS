@@ -116,6 +116,8 @@ void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int
         why = "rejected by secure update";
       } else if (res->why == UPD_WHY_TOO_MANY) {
         why = "too many records in the update message";
+      } else if (res->why == UPD_WHY_DELEG) {
+        why = "a delegation type (DELEG) at the zone apex, at a wildcard or at a name that is no delegation";
       } else {
         why = "refused";
       }

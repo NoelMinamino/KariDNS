@@ -676,7 +676,7 @@ CREATE TABLE IF NOT EXISTS karidns_auth.rr_policies (
   name             VARCHAR(255) NOT NULL UNIQUE,
   allowed_types    TEXT[] NOT NULL CHECK (karidns_auth.rr_types_ok(allowed_types)),   -- no RRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY
   allow_wildcard   BOOLEAN NOT NULL DEFAULT false,
-  allow_delegation BOOLEAN NOT NULL DEFAULT false,         -- NS below the apex
+  allow_delegation BOOLEAN NOT NULL DEFAULT false,         -- NS and DELEG below the apex
   allow_dname      BOOLEAN NOT NULL DEFAULT false,
   apex_editable    BOOLEAN NOT NULL DEFAULT false,
   ttl_min          INTEGER NOT NULL DEFAULT 0,
@@ -1703,7 +1703,8 @@ $$;
 --   scope        the name is the zone or ends in '.<zone>' (for every grant); a subdomain master: the name is the suffix or ends in '.<suffix>' (label
 --                boundary: evilsub.example.com is not under sub.example.com); a global master: any zone, a domain master: its (schema, zone)
 --   rr_policy    the type (canon_type: TYPE2 is NS, TYPE6 is SOA, ...) is allowed and not DNSSEC-managed nor ZONEMD; the TTL (NULL counts as 0) is in range; a
---                wildcard label (*) needs allow_wildcard; NS below the apex is a delegation (allow_delegation); DNAME needs allow_dname; the apex needs
+--                wildcard label (*) needs allow_wildcard; NS, DELEG and TYPE61440 to TYPE61951 (the Delegation Types, draft-ietf-dnsop-delext) below the apex are a
+--                delegation (allow_delegation); DNAME needs allow_dname; the apex needs
 --                apex_editable and a role other than subdomain master; SOA only for a global master whose policy allows SOA and apex_editable
 --                (everybody else: bump_serial())
 --   an empty non-terminal (type NULL or '') is a bare name: it needs the scope, never the apex, and the wildcard rule; type and TTL do not matter
@@ -1727,7 +1728,7 @@ CREATE OR REPLACE FUNCTION karidns_auth.rr_ok(sch text, zone text, nm text, typ 
                      AND NOT karidns_auth.is_dnssec_type(x.t)
                      AND x.t <> 'ZONEMD'                  -- 0.8: the signer's (zonemd) or a zone file's (import), never the API's (RFC 8976)
                      AND coalesce(p_ttl, 0) BETWEEN p.ttl_min AND p.ttl_max
-                     AND (x.t <> 'NS' OR x.n = x.z OR p.allow_delegation)
+                     AND (NOT (x.t IN ('NS', 'DELEG') OR x.t ~ '^TYPE0*61(4[4-9][0-9]|[5-8][0-9]{2}|9[0-4][0-9]|95[01])$') OR x.n = x.z OR p.allow_delegation)
                      AND (x.t <> 'DNAME' OR p.allow_dname)
                      AND (x.n <> x.z OR (p.apex_editable AND g.role <> 'subdomain_master'))
                      AND (x.t <> 'SOA' OR (x.n = x.z AND g.role = 'global_master' AND p.apex_editable))

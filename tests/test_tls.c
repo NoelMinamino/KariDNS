@@ -1016,7 +1016,7 @@ static void test_sup(void) {
   memset(&none, 0, sizeof(none));
   const pid_t slow_kid = s.g.p[0].pid;
   g_lines = 0;
-  kill(slow_kid, SIGSTOP);
+  CHECK(test_stop(slow_kid));
   while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
   }
   const uint32_t late = tls_reload_request();
@@ -1030,7 +1030,7 @@ static void test_sup(void) {
   size_t rest = 0;
   const int full = almost_full(&rest);
   CHECK(full > 0);
-  kill(slow_kid, SIGSTOP);
+  CHECK(test_stop(slow_kid));
   for (int i = 0; i < full; i++) CHECK(child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0));
   CHECK(child_send_fds(s.ctl_fd, &none, rest, NULL, 0));
   const uint32_t part = tls_reload_request();
@@ -1042,7 +1042,7 @@ static void test_sup(void) {
   put_file("a.crt", g_a.crt);
   put_file("a.key", g_a.key);
   g_lines = 0;
-  kill(slow_kid, SIGSTOP);
+  CHECK(test_stop(slow_kid));
   while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
   }
   const uint32_t first = tls_reload_request();
@@ -1056,7 +1056,7 @@ static void test_sup(void) {
   unlink(kp);
   g_lines = 0;
   const unsigned long long miss = v64(&g_tls_srv.shm->reload_errors);
-  kill(slow_kid, SIGSTOP);
+  CHECK(test_stop(slow_kid));
   while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
   }
   tls_reload_request();
@@ -1066,7 +1066,7 @@ static void test_sup(void) {
   put_file("a.crt", g_b.crt);
   put_file("a.key", g_b.key);
   /* ... and when it is killed meanwhile, the next one gets them by its start */
-  kill(slow_kid, SIGSTOP);
+  CHECK(test_stop(slow_kid));
   while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
   }
   tls_reload_request();

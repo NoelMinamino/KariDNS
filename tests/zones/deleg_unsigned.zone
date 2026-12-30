@@ -1,0 +1,62 @@
+; every kind of delegation: tests/deleg_client.pl zone (draft-ietf-deleg-13, draft-ietf-dnsop-delext-14)
+$ORIGIN deleg-unsigned.test.
+$TTL 300
+@ SOA ns1 hostmaster 1 3600 600 86400 60
+@ NS ns1
+ns1 A 192.0.2.1
+host A 192.0.2.2
+host TXT "x"
+mx MX 10 g.only
+ns NS ns1.ns
+ns1.ns A 192.0.2.11
+ns1.ns AAAA 2001:db8::11
+x.ns DELEG server-ipv4=192.0.2.12
+t.ns TXT "hidden"
+nsds NS ns1.nsds
+ns1.nsds A 192.0.2.13
+nsds DS 12345 13 2 abababababababababababababababababababababababababababababababab
+both NS ns1.both
+ns1.both A 192.0.2.14
+both DELEG server-ipv4=192.0.2.14 server-ipv6=2001:db8::14
+both DELEG server-name=ns2.example.net.,ns3.example.org.
+bothds NS ns1
+bothds DELEG server-ipv4=192.0.2.15
+bothds DS 12345 13 2 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+only DELEG server-ipv6=2001:db8::33
+only DELEG include-delegparam=cfg.example.org.
+only TXT "hidden"
+a.only A 192.0.2.16
+*.only TXT "hidden"
+g.only A 192.0.2.17
+n.only NS ns1
+c.only CNAME host
+d.only DNAME host
+onlyds DELEG server-ipv4=192.0.2.18
+onlyds DS 12345 13 2 efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef
+a.onlyds A 192.0.2.18
+pres NS ns1.pres
+ns1.pres A 192.0.2.19
+pres TYPE61568 \# 4 01020304
+dem NS ns1.dem
+ns1.dem A 192.0.2.20
+dem TYPE61696 \# 1 07
+all NS ns1
+all DELEG 
+all TYPE61441 \# 2 0a0b
+all TYPE61568 \# 3 616263
+all TYPE61696 \# 0
+all DS 12345 13 2 0101010101010101010101010101010101010101010101010101010101010101
+two TYPE61441 \# 1 ff
+two TYPE61568 \# 1 fe
+two TYPE61696 \# 1 fd
+c.ent DELEG server-ipv4=192.0.2.21
+other NS g.only
+par DELEGPARAM server-ipv4=192.0.2.22
+*.w TXT "w"
+h.w A 192.0.2.23
+cn CNAME a.only
+cnat CNAME only
+cnb CNAME foo.both
+*.cw CNAME foo.bothds
+*.cx CNAME foo.only
+dn DNAME both

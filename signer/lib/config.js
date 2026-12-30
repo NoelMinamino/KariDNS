@@ -17,6 +17,8 @@ const ZONE_KEYS = {
   'nsec3-opt-out': parseBool,
   // ZONEMD over the signed zone (RFC 8976, scheme SIMPLE): off (the default), sha384 or sha512 (0.8, decision G1-D3: opt-in per zone)
   zonemd: parseEnum('off', 'sha384', 'sha512'),
+  // the ADT flag of the keys that are made (draft-ietf-dnsop-delext section 6.1): no is the default, and the draft wants it only where every server of the zone knows DELEG
+  adt: parseBool,
 };
 
 // Keys of earlier releases that are read and ignored with a warning (the daemon logs it at the start and at SIGHUP, --check prints it)
@@ -63,6 +65,7 @@ export function defaults() {
     verify: true,
     'nsec3-opt-out': false,
     zonemd: 'off',
+    adt: false,
     debounce: 5,
     timeout: 1800,
     log: 'stderr',

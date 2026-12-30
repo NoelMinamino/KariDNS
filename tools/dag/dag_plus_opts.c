@@ -49,6 +49,7 @@ static const plus_ent_t PLUS_TAB[] = {
     { "cookie",          "cookie",         3, VM_OPT,  0,      "SSS" },
     { "crypto",          "crypto",         2, VM_NONE, 0,      "SS" },
     { "defname",         "defname",        2, VM_NONE, 0,      "SS" },
+    { "deflag",          "deflag",         4, VM_NONE, 0,      "SSSS" },     /* (dig 9.20 has none, and its +de and +def are +defname) */
     { "dnssec",          "dnssec",         4, VM_NONE, 0,      "SSSS" },
     { "do",              "dnssec",         2, VM_NONE, 0,      "SS" },
     { "domain",          "domain",         3, VM_REQ,  F_NONO, "SS" },

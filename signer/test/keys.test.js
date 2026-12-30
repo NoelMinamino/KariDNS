@@ -113,11 +113,16 @@ test('karidns-signzone key dnskey: a key it cannot read is an answer of its own,
   assert.equal(got[1].tag, k.tag);
   assert.ok(got[2].error && !got[2].error.includes('SECRET'), JSON.stringify(got[2]));
   // flags the key cannot have (not a zone key, or another bit): refused by karidns-signzone too (records written here: keyRecords refuses them already)
-  const raw = [0, 258].map((f) => `${f} 1 1 ${Buffer.byteLength(k.private)}\n${k.private}\n`).join('');
+  const raw = [0, 260].map((f) => `${f} 1 1 ${Buffer.byteLength(k.private)}\n${k.private}\n`).join('');
   const rr = await runChild(SZ, ['key', 'dnskey', '--keys-fd', '3'], { timeoutMs: 30000, fd3: raw });
   const [f0, f3] = parseKeyInfo(rr.stdout, 2);
   assert.match(f0.error, /flags 0: 256 or 257/);
-  assert.match(f3.error, /flags 258: 256 or 257/);
+  assert.match(f3.error, /flags 260: 256 or 257/);
+  // the ADT flag: another key tag of the same key
+  const [adt] = await dnskey([{ flags: 259, content: k.private, active: true }]);
+  assert.equal(adt.flags, 259);
+  assert.match(adt.rdata, /^259 3 15 /);
+  assert.equal(adt.tag, k.tag + 259 - k.flags);
 });
 
 const haveMldsa = async () => {

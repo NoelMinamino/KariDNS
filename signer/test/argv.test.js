@@ -41,6 +41,8 @@ test('karidns-signzone keygen: JSON, no files; the key tags to avoid', () => {
   assert.deepEqual(keygenArgv({ zone: 'example.test', algorithm: 8, bits: 2048, ksk: false, avoid: ['8+1234', '13+7'] }),
     ['keygen', '-a', '8', '-b', '2048', '--json', '--avoid', '8+1234,13+7', 'example.test']);
   assert.deepEqual(keygenArgv({ zone: 'example.test', algorithm: 16, bits: null, ksk: false }), ['keygen', '-a', '16', '--json', 'example.test']);
+  assert.deepEqual(keygenArgv({ zone: 'example.test', algorithm: 13, ksk: true, adt: true }), ['keygen', '-a', '13', '-f', 'KSK', '-f', 'ADT', '--json', 'example.test']);
+  assert.deepEqual(keygenArgv({ zone: 'example.test', algorithm: 13, ksk: false, adt: true }), ['keygen', '-a', '13', '-f', 'ADT', '--json', 'example.test']);
   assert.deepEqual(keygenArgv({ zone: 'example.test', algorithm: 18, ksk: true, avoid: new Set(['18+59829']) }), ['keygen', '-a', '18', '-f', 'KSK', '--json', '--avoid', '18+59829', 'example.test']);
   assert.deepEqual(keygenArgv({ zone: 'example.test', algorithm: 10, bits: 4096, ksk: false }), ['keygen', '-a', '10', '-b', '4096', '--json', 'example.test']);
   // G1-D6: 2048 to 4096 bits for new RSA keys

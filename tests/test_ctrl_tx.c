@@ -9,6 +9,7 @@
 
 #include "ctl_test.h"
 #include "ctl_txrec.h"
+#include "test_fork.h"
 
 typedef struct {
     char calls[400];
@@ -108,6 +109,7 @@ typedef struct {
     ctl_addr_t to;                               /* its address */
     char said[4000];
     size_t nsaid;
+    bool ends;                                   /* it is made to end: it may be gone before all is written to it */
 } child_t;
 
 static int udp4(ctl_addr_t *a) {
@@ -167,7 +169,8 @@ static void give_set(child_t *c, bool allow, uint8_t net) {
     uint8_t b[CTL_SET_MAX];
     ctl_set_t s = { .ceiling = 1, .rate = 100000000, .dgrams = 20000, .allow_set = allow, .nallow = allow, .allow = { { 4, 8, { net } } } };
     const size_t n = ctl_set_put(b, &s);
-    CHECK(write(c->set, b, n) == (ssize_t)n);
+    const ssize_t w = write(c->set, b, n);
+    CHECK(w == (ssize_t)n || (c->ends && w < 0 && errno == EPIPE));
 }
 
 static void rec_to(child_t *c, uint8_t sock, const ctl_addr_t *to, uint8_t type, size_t len) {
@@ -180,7 +183,8 @@ static void rec_to(child_t *c, uint8_t sock, const ctl_addr_t *to, uint8_t type,
 static void put_flush(child_t *c) {
     uint8_t b[CTL_TXREC_MAX];
     const ctl_txrec_t r = { .kind = CTL_TX_FLUSH };
-    CHECK(write(c->rec, b, ctl_txrec_put(b, &r, NULL)) == CTL_TXREC_HDR);
+    const ssize_t w = write(c->rec, b, ctl_txrec_put(b, &r, NULL));
+    CHECK(w == CTL_TXREC_HDR || (c->ends && w < 0 && errno == EPIPE));
 }
 
 static bool readable(int fd, int ms) {
@@ -272,6 +276,7 @@ static void no_way_back(void) {
         fresh();
         snprintf(X->fail, sizeof(X->fail), "%s", s);
         start(&c);
+        c.ends = true;
         give_set(&c, false, 0);
         put_flush(&c);
         CHECK(finish(&c) == 1 && strncmp(c.said, "<3>[CTRL] egress helper: ", 25) == 0);
@@ -314,7 +319,7 @@ static void sending(void) {
     flushed(&c);
     CHECK(arrived(&c, 0) == 0);
     /* a set that comes before a record holds for it, also when both wait */
-    kill(c.pid, SIGSTOP);
+    CHECK(test_stop(c.pid));
     rec_to(&c, 0, &c.to, CTL_DATA, 100);
     give_set(&c, true, 10);
     kill(c.pid, SIGCONT);

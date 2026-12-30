@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -830,6 +830,19 @@ sets the flag bits to \fBN\fR, while \fB+ednsflags\fR (without \fB=\fR) or
 \fB+[no]coflag\fR, \fB+[no]co\fR
 Set the \fBCompact Answers OK (CO)\fR flag in the OPT record to signal support
 for Compact Denial of Existence.
+.TP 8
+\fB+[no]deflag\fR
+Set the \fBDelegation Extensions (DE)\fR flag in the OPT record
+(draft-ietf-dnsop-delext): the client knows the Delegation Types, of which
+\fBDELEG\fR is the first. A server that knows them then refers with \fBDELEG\fR
+records instead of \fBNS\fR, and answers a question for \fBDELEG\fR itself at a
+delegation. \fBdig\fR 9.20 has no such option, and its \fB+de\fR is
+\fB+defname\fR: the shortest form here is \fB+defl\fR. With \fB+trace\fR,
+\fBdag\fR follows the \fBDELEG\fR records of each referral (draft-ietf-deleg
+section 5.1.2): the addresses in them, the names of \fBserver\-name\fR, and the
+\fBDELEGPARAM\fR records of \fBinclude\-delegparam\fR, at most 12 names for one
+referral; without \fB+deflag\fR, \fB+trace\fR follows \fBNS\fR as
+before. \fB+trace2\fR always follows \fBNS\fR.
 .TP 8
 \fB+[no]ednsnegotiation\fR
 Enable EDNS version negotiation fallback if a server returns \fBBADVERS\fR.

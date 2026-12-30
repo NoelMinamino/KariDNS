@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS rr_policies (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   name             TEXT NOT NULL UNIQUE,
   allow_wildcard   INTEGER NOT NULL DEFAULT 0 CHECK (allow_wildcard IN (0, 1)),
-  allow_delegation INTEGER NOT NULL DEFAULT 0 CHECK (allow_delegation IN (0, 1)),      -- NS below the apex
+  allow_delegation INTEGER NOT NULL DEFAULT 0 CHECK (allow_delegation IN (0, 1)),      -- NS and DELEG below the apex
   allow_dname      INTEGER NOT NULL DEFAULT 0 CHECK (allow_dname IN (0, 1)),
   apex_editable    INTEGER NOT NULL DEFAULT 0 CHECK (apex_editable IN (0, 1)),
   ttl_min          INTEGER NOT NULL DEFAULT 0,

@@ -118,6 +118,136 @@ static int resolve_ns_addresses(char names[][256], int name_count, const ns_reso
     return count;
 }
 
+/* ---- +trace +deflag: the servers of a referral with DELEG (draft-ietf-deleg-13 5.1.2) ---- */
+#define TRACE_DELEG_QUERIES 12      /* DELEGPARAM names asked for in one hop, however they include each other (7.1) */
+#define TRACE_DELEG_NAMES 16        /* server-names whose addresses are looked up in one hop: as many as name servers of a referral with NS */
+typedef struct {
+    const char *owner;              /* the delegated name: no server or DELEGPARAM name may be at or below it */
+    const ns_resolver_t *rsv;
+    const query_opts_t *qo;
+    bool use_tcp, report;
+    char (*out)[64], (*out_names)[256];
+    int count, cap;
+    char asked[TRACE_DELEG_QUERIES][256];
+    int n_asked, n_names;
+} trace_deleg_t;
+
+static void trace_deleg_address(trace_deleg_t *t, int family, const uint8_t *addr) {
+    char a[INET6_ADDRSTRLEN];
+    if (t->qo->pref_family != AF_UNSPEC && t->qo->pref_family != family) return;
+    if (t->count >= t->cap || !inet_ntop(family, addr, a, sizeof(a))) return;
+    for (int i = 0; i < t->count; i++)
+        if (strcmp(t->out[i], a) == 0) return;
+    snprintf(t->out_names[t->count], 256, "%s", t->owner);
+    snprintf(t->out[t->count++], 64, "%s", a);
+}
+
+static void trace_deleg_param(trace_deleg_t *t, const char *name);
+
+/* one DELEG or DELEGPARAM record */
+static void trace_deleg_record(trace_deleg_t *t, const char *type, const uint8_t *rd, size_t len) {
+    const char *why = dns_deleg_check(rd, len);
+    const unsigned bad = why ? 0 : dns_deleg_lint(rd, len, t->owner);
+    size_t p = 0, vl;
+    unsigned key;
+    const uint8_t *v;
+    for (; !why && dns_deleg_next(rd, len, &p, &key, &v, &vl);)
+        for (size_t i = 0; key == 0 && i + 1 < vl; i += 2)
+            if (((v[i] << 8) | v[i + 1]) > 4) why = "a key that this client does not know is mandatory";
+    if (bad & DNS_DELEG_L_MANDATORY) why = "a mandatory key is missing";
+    else if (bad & DNS_DELEG_L_COMBINATION) why = "server keys that may not be together";
+    else if (bad & DNS_DELEG_L_BELOW) why = "it names a server below the delegation";
+    if (why) {
+        if (t->report) printf(";; a %s record is not used: %s\n", type, why);
+        return;
+    }
+    for (p = 0; dns_deleg_next(rd, len, &p, &key, &v, &vl);) {
+        for (size_t i = 0; key == 1 && i < vl; i += 4) trace_deleg_address(t, AF_INET, v + i);
+        for (size_t i = 0; key == 2 && i < vl; i += 16) trace_deleg_address(t, AF_INET6, v + i);
+        for (size_t i = 0, next; (key == 3 || key == 4) && i < vl; i = next) {
+            char name[1][256];
+            if (expand_wire_name_to_buffer(v, vl, i, &next, name[0], sizeof(name[0])) < 0) break;
+            if (key == 4) {
+                trace_deleg_param(t, name[0]);
+                continue;
+            }
+            if (t->count == t->cap) return;
+            if (t->n_names >= TRACE_DELEG_NAMES) {
+                if (t->report && t->n_names++ == TRACE_DELEG_NAMES) printf(";; more than %d server-names, the others are not looked up\n", TRACE_DELEG_NAMES);
+                return;
+            }
+            t->n_names++;
+            char ips[16][64];
+            const int n = resolve_ns_addresses(name, 1, t->rsv, t->qo, t->use_tcp, ips, NULL, 16, t->report);
+            for (int k = 0; k < n && t->count < t->cap; k++) {
+                bool seen = false;
+                for (int j = 0; j < t->count; j++) seen = seen || strcmp(t->out[j], ips[k]) == 0;
+                if (seen) continue;
+                snprintf(t->out_names[t->count], 256, "%s", name[0]);
+                snprintf(t->out[t->count++], 64, "%s", ips[k]);
+            }
+        }
+    }
+}
+
+/* include-delegparam: the DELEGPARAM records of the name, from the resolver that finds the addresses of name servers (it follows a CNAME); each name once */
+static void trace_deleg_param(trace_deleg_t *t, const char *name) {
+    for (int i = 0; i < t->n_asked; i++)
+        if (trace_name_equal(t->asked[i], name)) return;
+    if (t->n_asked == TRACE_DELEG_QUERIES) {
+        if (t->report) printf(";; more than %d DELEGPARAM names, '%.*s' is not asked for\n", TRACE_DELEG_QUERIES, shown_len(name), name);
+        return;
+    }
+    snprintf(t->asked[t->n_asked++], sizeof(t->asked[0]), "%s", name);
+    query_opts_t qo = *t->qo;
+    qo.rd_flag = true;
+    const char *server = t->rsv->is_system ? dag_system_resolver(qo.pref_family) : t->rsv->server;
+    const int port = t->rsv->is_system ? 53 : t->rsv->port;
+    uint8_t q[512], mac[64], *resp = malloc(65535);
+    size_t mac_len = 0;
+    const size_t qlen = resp ? build_and_sign_query(q, sizeof(q), name, DNS_TYPE_DELEGPARAM, &qo, mac, &mac_len) : 0;
+    const ssize_t n = qlen ? exchange_with_server(server, port, &qo, q, qlen, resp, 65535, qo.timeout_sec, t->use_tcp) : 0;
+    int used = 0;
+    if (n > 12 && trace_tsig_verified(qo.want_tsig, &qo.tsig_key, resp, (size_t)n, mac, mac_len, true)) {
+        size_t off = 12;
+        const int qd = (resp[4] << 8) | resp[5], an = (resp[6] << 8) | resp[7];
+        bool ok = true;
+        for (int i = 0; ok && i < qd; i++) {
+            char *d;
+            ok = expand_wire_name(resp, (size_t)n, off, &off, &g_dag_arena, &d) == 0;
+            off += 4;
+        }
+        for (int i = 0; ok && i < an; i++) {
+            dns_record_t rec;
+            uint16_t type;
+            if (parse_resource_record(resp, (size_t)n, &off, &g_dag_arena, &rec, &type) != 0) break;
+            if (type != DNS_TYPE_DELEGPARAM || !rec.generic_data) continue;
+            used++;
+            trace_deleg_record(t, "DELEGPARAM", rec.generic_data, rec.generic_len);
+        }
+    }
+    if (!used && t->report) printf(";; no DELEGPARAM records of '%.*s' from %s#%d\n", shown_len(name), name, server, port);
+    free(resp);
+}
+
+/* The DELEG records of the Authority section: true when it has some, and then *count servers are in out / out_names (NS is not looked at: draft-ietf-dnsop-delext-14 5.2) */
+static bool trace_deleg_referral(const uint8_t *resp, size_t n, size_t off, int nscount, const ns_resolver_t *rsv, const query_opts_t *qo, bool use_tcp, bool report,
+                                 char out[][64], char out_names[][256], int cap, int *count) {
+    trace_deleg_t t = { .rsv = rsv, .qo = qo, .use_tcp = use_tcp, .report = report, .out = out, .out_names = out_names, .cap = cap };
+    bool any = false;
+    for (int i = 0; i < nscount; i++) {
+        dns_record_t rec;
+        uint16_t type;
+        if (parse_resource_record(resp, n, &off, &g_dag_arena, &rec, &type) != 0) break;
+        if (type != DNS_TYPE_DELEG || !rec.generic_data) continue;
+        any = true;
+        t.owner = rec.name;
+        trace_deleg_record(&t, "DELEG", rec.generic_data, rec.generic_len);
+    }
+    *count = t.count;
+    return any;
+}
+
 static int run_trace_query_impl(const char *qname, const char *server, const char *qtype_s, int port, bool use_tcp, bool force_udp, bool no_hexdump_query, bool no_hexdump_response, const query_opts_t *qo, const char *hex_payload, const display_opts_t *dopt) {
     bool eff_use_tcp = (!force_udp && use_tcp);
     const char *eff_server = server;
@@ -371,18 +501,25 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
             offset += 4;
         }
 
-        char ns_names[16][256];
-        char ns_owners[16][256];
-        int ns_count = 0;
-        trace_collect_rrs_by_type(resp, n, &offset, nscount, 2 /* NS */, ns_names, ns_owners, &ns_count, 16);
-        /* X-45: an Authority section without NS (SOA, NSEC: a NODATA answer, or an RFC 9824 compact denial with
-         * RCODE NOERROR) is not a referral: the trace ends here without a message, like dig */
-        if (ns_count == 0) break;
-
         int new_target_count = 0;
         char new_target_ips[16][64];
         char new_target_names[16][256];
-        if (hop_qo.use_glue) {
+        const bool deleg = hop_qo.delegation_ext && trace_deleg_referral(resp, (size_t)n, offset, nscount, &trace_rsv, &hop_qo, eff_use_tcp, !dopt->yaml,
+                                                                         new_target_ips, new_target_names, 16, &new_target_count);
+        if (deleg && new_target_count == 0) {
+            if (!dopt->yaml) printf(";; No server addresses from the DELEG records, stopping trace.\n");
+            break;
+        }
+
+        char ns_names[16][256];
+        char ns_owners[16][256];
+        int ns_count = 0;
+        if (!deleg) trace_collect_rrs_by_type(resp, n, &offset, nscount, 2 /* NS */, ns_names, ns_owners, &ns_count, 16);
+        /* X-45: an Authority section without NS (SOA, NSEC: a NODATA answer, or an RFC 9824 compact denial with
+         * RCODE NOERROR) is not a referral: the trace ends here without a message, like dig */
+        if (ns_count == 0 && !deleg) break;
+
+        if (hop_qo.use_glue && !deleg) {
             new_target_count = trace_collect_glue(resp, n, &offset, arcount, ns_names, ns_owners, ns_count,
                                             &hop_qo, new_target_ips, new_target_names, 0, 16, !dopt->yaml);
         }

@@ -65,11 +65,12 @@ bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const
         flags = (uint16_t)(((unsigned)dnskey[0] << 8) | dnskey[1]);
     }
     /* RFC 4034 section 2.1.1: a key with the Zone Key bit (bit 7) clear MUST NOT verify an RRSIG over an RRset, so it must not be published as a zone key;
-     * RFC 5011 section 2.1: the REVOKE bit (bit 8) marks a key that is on its way out; BIND lets an active revoked key sign the DNSKEY RRset (and nothing else), so it is no error here.  Only the SEP bit (bit 15) is free. */
-    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_REVOKE | ZD_KEYFLAG_SEP))) {
+     * RFC 5011 section 2.1: the REVOKE bit (bit 8) marks a key that is on its way out; BIND lets an active revoked key sign the DNSKEY RRset (and nothing else), so it is no error here.  Only the SEP bit (bit 15) and the ADT bit
+     * (bit 14, draft-ietf-dnsop-delext-14 section 6.1) are free. */
+    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_REVOKE | ZD_KEYFLAG_SEP | ZD_KEYFLAG_ADT))) {
         emsg(err, errlen, "DNSKEY flags %u: %s", (unsigned)flags,
              !(flags & ZD_KEYFLAG_ZONE) ? "the Zone Key bit (bit 7) is 0: RFC 4034 section 2.1.1 says such a key MUST NOT verify an RRSIG" :
-                                                   "bits other than Zone Key, REVOKE and SEP are reserved (RFC 4034 section 2.1.1)");
+                                                   "bits other than Zone Key, REVOKE, ADT and SEP are reserved (RFC 4034 section 2.1.1, draft-ietf-dnsop-delext section 6.1)");
         return false;
     }
     k->pub = dns_dnssec_pubkey_from_dnskey(k->dnskey, k->dnskey_len, err, errlen);
@@ -918,8 +919,8 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
     return zd_zone_build(z, c->rrs, c->nrr, c->apex, c->apex_len, c->err, c->errlen);
 }
 
-/* -g: the DS RRset of each delegation is the one of the DS directory (BIND add_ds(): the DS RRs of the input go, the TTL of the new ones is the TTL of the NS RRset; none found: the
- * delegation has no DS RRset any more) */
+/* -g: the DS RRset of each delegation is the one of the DS directory (BIND add_ds(): the DS RRs of the input go, the TTL of the new ones is the TTL of the NS RRset, at a delegation without NS
+ * the one of the RRset that makes it; none found: the delegation has no DS RRset any more) */
 static bool replace_ds(zs_ctx_t *c) {
     zd_zone_t z0;
     if (!zd_zone_build(&z0, c->rrs, c->nrr, c->apex, c->apex_len, c->err, c->errlen)) return false;
@@ -932,7 +933,7 @@ static bool replace_ds(zs_ctx_t *c) {
         if (nm->kind != ZD_DELEG) continue;
         del[i] = true;
         for (size_t k = nm->first; k < nm->first + nm->n; k++)
-            if (zd_rr_type(&c->rrs[k]) == 2) { got[i].ttl = zd_rr_ttl(&c->rrs[k]); break; }
+            if (zone_cut_makes(zd_rr_type(&c->rrs[k]), false)) { got[i].ttl = zd_rr_ttl(&c->rrs[k]); break; }
         got[i].n = c->p->dsload(c->p->dsload_ud, c->rrs[nm->first].rec->name, &got[i].recs);
         total += got[i].n;
     }
@@ -1722,10 +1723,10 @@ static size_t name_types(const zs_ctx_t *c, const zd_name_t *nm, bool nsec3, uin
     for (size_t k = nm->first; k < nm->first + nm->n; k++) {
         uint16_t t = zd_rr_type(&c->rrs[k]);
         if (n > 0 && types[n - 1] == t) continue;
-        if (nm->kind == ZD_DELEG && t != 2 && t != 43) continue;           /* the delegation NS and what the parent has: DS (RFC 4034 section 4.1.2) */
+        if (nm->kind == ZD_DELEG && !zone_cut_holds(t)) continue;           /* the delegation NS and what the parent has: DS, the Delegation Types (RFC 4034 section 4.1.2) */
         types[n++] = t;
     }
-    bool signed_rrset = nm->kind == ZD_AUTH || nm->has_ds;
+    bool signed_rrset = nm->kind == ZD_AUTH || nm->has_signed;
     if (nm->apex) {
         types[n++] = 48;                                               /* DNSKEY */
         if (c->p->nsec3) types[n++] = 51;                              /* NSEC3PARAM */
@@ -1770,7 +1771,7 @@ static bool add_data_jobs(zs_ctx_t *c, size_t ni) {
         j->labels = nm->labels;
         if (nm->kind == ZD_AUTH) j->flags |= JF_SIGN;
         if (nm->apex && (t == 59 || t == 60)) j->flags |= JF_DNSKEY;      /* RFC 7344 section 4.1: signed with a key that is in both the DNSKEY and DS RRsets; the engine does not know the DS RRset: it takes the keys that sign the DNSKEY RRset (BIND 9.20 -x: the key-signing keys only, measured) */
-        if (nm->kind == ZD_DELEG && t == 43) j->flags |= JF_SIGN;       /* RFC 4035 section 2.2: the parent signs DS, never the delegation NS */
+        if (nm->kind == ZD_DELEG && zone_cut_signs(t)) j->flags |= JF_SIGN;   /* RFC 4035 section 2.2: the parent signs DS (and the Delegation Types, delext-14 section 6), never the delegation NS */
         k = e;
     }
     return true;

@@ -25,7 +25,7 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleepMs } from 'node:timers/promises';
 import { canonicalZone } from '../../node/lib/names.js';
 import { zoneSettings } from './config.js';
-import { algorithmText, checkKey, keptMessage, keyRecords, parseKeyInfo, parseNewKey, STORED_KEYS } from './keys.js';
+import { ADT, algorithmText, checkKey, isKsk, keptMessage, keyRecords, parseKeyInfo, parseNewKey, STORED_KEYS } from './keys.js';
 import { Served } from './served.js';
 import { makeZoneDir, wipeDir } from './workdir.js';
 import { clip } from '../../node/lib/run.js';
@@ -100,9 +100,9 @@ export async function prepareInput(src, dst, dnskeyLines) {
 // with -x a new RRset would get none of that algorithm, and the run would fail.
 export function signingMode(active) {
   if (active.length === 0) throw fail('the zone has no active key: make a key active, or add a new one');
-  const ksk = active.filter((k) => k.flags === 257);
+  const ksk = active.filter(isKsk);
   if (ksk.length === 0) throw fail('the zone has no active key-signing key (flags 257): the DS record at the parent needs one: make it active, or add a new one');
-  return ksk.every((k) => active.some((z) => z.flags === 256 && z.algorithm === k.algorithm)) ? 'split' : 'csk';
+  return ksk.every((k) => active.some((z) => !isKsk(z) && z.algorithm === k.algorithm)) ? 'split' : 'csk';
 }
 
 const keyId = (k) => `${k.algorithm}+${k.tag}`;
@@ -124,8 +124,8 @@ export function signingKeys(keys, was) {
       notices.push(go.length > 0
         ? `no key of ${name} is active, but its keys are still published: they go on signing until they are deleted (every algorithm of the DNSKEY RRset must sign, RFC 4035 section 2.2)`
         : `the keys of ${name} are published and none of them is active: the zone has no signature of that algorithm, and resolvers may refuse it (RFC 4035 section 2.2): make them active or delete them`);
-    } else if (!of.some((k) => k.active && k.flags === 257)) {
-      const go = of.filter((k) => k.flags === 257 && was.DNSKEY.has(keyId(k)));
+    } else if (!of.some((k) => k.active && isKsk(k))) {
+      const go = of.filter((k) => isKsk(k) && was.DNSKEY.has(keyId(k)));
       signers.push(...go);
       if (go.length > 0) notices.push(`no key-signing key of ${name} is active, but one is still published: it goes on signing the DNSKEY RRset until it is deleted (the DS record at the parent may be made from it)`);
     }
@@ -139,9 +139,9 @@ export function signingKeys(keys, was) {
 // are due, whatever its role is (as dnssec-signzone does), so the KSKs would go on for ever.  (Two keys may have one key tag: the signatures are counted.)
 export function signingPlan(signers, was, now, cached) {
   const mode = signingMode(signers);
-  const zsks = signers.filter((k) => k.flags === 256).map(keyId);
+  const zsks = signers.filter((k) => !isKsk(k)).map(keyId);
   const more = (id) => (was.SOA.get(id) ?? 0) > zsks.filter((z) => z === id).length;
-  if (mode !== 'split' || !signers.some((k) => k.flags === 257 && more(keyId(k)))) return { mode, anew: false };
+  if (mode !== 'split' || !signers.some((k) => isKsk(k) && more(keyId(k)))) return { mode, anew: false };
   return now >= cached && zsks.every((id) => was.SOA.has(id)) ? { mode, anew: true } : { mode: 'csk', anew: false };
 }
 
@@ -197,14 +197,14 @@ export async function keyIdsOf(ctx, dir, rows) {
 // ctx: { config (parsed), db, run(file, argv, opts), log, tools, work, clock(), sleep(ms) }
 // avoid: keyIdsOf() the keys the zone has.  karidns-signzone keygen does not see them (no key directory): a new key whose algorithm and key tag (RFC 4034 appendix B:
 // 16 bits, not unique) are those of a key of the zone, or of a key made before it in this run, is made again by karidns-signzone itself (--avoid).
-export async function generateKeys(ctx, dir, zone, request, avoid = new Set()) {
+export async function generateKeys(ctx, dir, zone, request, avoid = new Set(), adt = false) {
   const out = [];
   const taken = new Set(avoid);
   for (const ksk of requestedKeys(request)) {
-    const flags = ksk ? 257 : 256;
+    const flags = (ksk ? 257 : 256) | (adt ? ADT : 0);
     let argv;
     try {
-      argv = keygenArgv({ zone, algorithm: request.algorithm, bits: request.bits ?? undefined, ksk, avoid: [...taken] });
+      argv = keygenArgv({ zone, algorithm: request.algorithm, bits: request.bits ?? undefined, ksk, adt, avoid: [...taken] });
     } catch (e) {
       throw fail(e.message);
     }
@@ -311,7 +311,7 @@ async function runZone(ctx, job, zone, settings, dir, t0) {
   const { db } = ctx;
   const req = job.request ?? null;
   const meta = await db.getMeta(job.domainId);
-  if (req?.kind === 'add') return addKey(ctx, job, zone, dir, meta);
+  if (req?.kind === 'add') return addKey(ctx, job, zone, settings, dir, meta);
   if (!meta.signer && req?.kind !== 'enable') {
     await db.dropState(job.domainId);
     return { status: 'skipped', reason: 'the zone has no X-KARIDNS-SIGNER metadata' };
@@ -325,7 +325,7 @@ async function runZone(ctx, job, zone, settings, dir, t0) {
       st.kept = storedKeyIds(await db.storedKeysNote(job.domainId), rows);
       if (!st.kept) throw fail('the zone has cryptokeys rows but no PRESIGNED metadata: the server does not serve such a zone (online signing is not supported); remove the keys, or sign the zone with them first');
     }
-    if (rows.length === 0) st.generated = await generateKeys(ctx, dir, zone, req);       // (no key to avoid; the new ones avoid each other)
+    if (rows.length === 0) st.generated = await generateKeys(ctx, dir, zone, req, undefined, settings.adt);       // (no key to avoid; the new ones avoid each other)
   }
   try {
     return await signRun(ctx, job, zone, settings, dir, t0, st);
@@ -503,10 +503,10 @@ export async function reloadZone(ctx, { domainId, zone, serial, generation }, cw
 }
 
 // kind add: one more key for a zone the signer signs.  The next run of the zone picks it up (the daemon makes the zone due).
-async function addKey(ctx, job, zone, dir, meta) {
+async function addKey(ctx, job, zone, settings, dir, meta) {
   const req = job.request;
   if (!meta.signer) throw fail('the zone is not signed by karidns-signer (no X-KARIDNS-SIGNER metadata): request kind enable first');
-  const generated = await generateKeys(ctx, dir, zone, req, await keyIdsOf(ctx, dir, await ctx.db.getKeys(job.domainId)));
+  const generated = await generateKeys(ctx, dir, zone, req, await keyIdsOf(ctx, dir, await ctx.db.getKeys(job.domainId)), settings.adt);
   const message = `key ${generated[0].tag} (algorithm ${generated[0].algorithm}, flags ${generated[0].flags}) added`;
   const { error: err } = await insertKeysWithRetry(ctx, job.domainId, generated, ctx.keyRetryDelays, req.id, message);
   if (err) throw fail(`the new key could not be stored: ${clip(err.message, 200)}`);

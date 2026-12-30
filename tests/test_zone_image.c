@@ -958,9 +958,9 @@ static void val_targeted(const zone_image_t *img) {
     MUT("total_size+8", 0, H->total_size += 8);
     MUT("total_size-8", 0, H->total_size -= 8);
     MUT("reserved", 0, H->reserved_ = 1);
-    MUT("unknown flag", 0, H->flags |= 0x200);
+    MUT("unknown flag", 0, H->flags |= 0x400);
     MUT("unknown flag 31", 0, H->flags |= 0x80000000u);
-    for (unsigned b = 1; b < 9; b++) MUT("image flag toggled", b, H->flags ^= 1u << b);
+    for (unsigned b = 1; b < 10; b++) MUT("image flag toggled", b, H->flags ^= 1u << b);
     {
         uint32_t *cnt[] = { &H->n_names, &H->n_rrs, &H->n_ext, &H->n_canon, &H->n_n3chains, &H->hash_size, &H->zattr_len };
         for (size_t i = 0; i < sizeof(cnt) / sizeof(cnt[0]); i++) {
@@ -1011,7 +1011,7 @@ static void val_targeted(const zone_image_t *img) {
         MUT("name count+1", i, N[i].rr_count_flags += 1);
         MUT("name count 0", i, N[i].rr_count_flags &= ~ZONE_IMAGE_NAME_COUNT_MASK);
         MUT("name count huge", i, N[i].rr_count_flags |= ZONE_IMAGE_NAME_COUNT_MASK);
-        MUT("name flag 31", i, N[i].rr_count_flags |= 0x80000000u);
+        MUT("name flag 31", i, N[i].rr_count_flags ^= 0x80000000u);
         for (unsigned b = 24; b < 31; b++)
             if (b != 29) MUT("name flag toggled", i * 100 + b, N[i].rr_count_flags ^= 1u << b);
         if (!(N[i].rr_count_flags & ZONE_IMAGE_NAME_GLUE) ) {
@@ -2344,6 +2344,19 @@ static void run_repeated_rrs(void) {
             CHECK(img && img->n3_salt_len == 2);
             zone_image_free(img);
         }
+        free_zone(&z);
+    }
+
+    /* several NSEC3 RRs of one owner and one chain, some of them twice: the chain is in hash order and then in that of the zone, whatever qsort() does (found by fuzz_zone_image) */
+    for (int iter = 0; iter < 60; iter++) {
+        static const char *const own[2] = { "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM", "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR" };
+        char text[4096];
+        size_t len = (size_t)snprintf(text, sizeof(text), "%s", RP_HEAD);
+        for (int k = 0; k < 7 + iter % 20; k++) len += (size_t)snprintf(text + len, sizeof(text) - len, "%s NSEC3 1 1 12 AABBCCDD 2T7B4G4VSA5SMI47K61MV5BV1A22BOJ%u A RRSIG\n", own[prng() % 2], (unsigned)(prng() % 4));
+        zone_t z;
+        const bool ok = load_zone(&z, text, "rp.test.", NULL, false);
+        CHECK(ok);
+        if (ok) check_zone("repeated RRs: NSEC3 RRs of one owner", &z, "rp.test.");
         free_zone(&z);
     }
 

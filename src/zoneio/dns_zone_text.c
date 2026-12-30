@@ -375,6 +375,13 @@ static void put_hex(dzt_out_t *o, const uint8_t *b, size_t n) {
 /* the RDATA of a record; NULL, or why it cannot be written */
 static const char *put_rdata(dzt_t *z, const dns_record_t *r) {
     dzt_out_t *o = &z->out;
+    if (r->generic_data && dns_type_has_deleginfos(r->type_code)) {    /* (its RDATA is always octets in the record) */
+        char *t = dns_deleg_text_dup(r->generic_data, r->generic_len);
+        if (!t) return "its DelegInfos are malformed";
+        out_adds(o, t);
+        free(t);
+        return NULL;
+    }
     if (r->generic_data) {                                         /* RFC 3597 section 5 */
         out_addf(o, "\\# %u", (unsigned)r->generic_len);
         if (r->generic_len) {

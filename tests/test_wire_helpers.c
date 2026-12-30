@@ -2938,7 +2938,7 @@ static void test_wire_get_type_code_mnemonics(void) {
 static void test_wire_type_mnemonic_table(void) {
     printf("[TEST] Wire: type mnemonic table is sorted, agrees with format_type_name(), TYPEnnn and invalid input as before...\n");
     size_t n = dns_type_mnemonic_count();
-    CHECK(n == 95);   /* every row of the old ladder (and of TYPE_NAMES): TA and DLV included, no 54 */
+    CHECK(n == 97);   /* every row of the old ladder (and of TYPE_NAMES): TA and DLV, and DELEG (61440) and DELEGPARAM (54) */
     CHECK(dns_type_mnemonic_at(n, NULL) == NULL && dns_type_mnemonic_at((size_t)-1, NULL) == NULL);
     uint16_t seen[95];
     size_t nseen = 0;
