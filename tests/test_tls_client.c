@@ -30,6 +30,7 @@
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <syslog.h>
 #include <time.h>
@@ -227,6 +228,9 @@ static void *prim_thread(void *arg) {
     if (poll(&pf, 1, 20) != 1) continue;
     const int fd = accept4(p->lfd, NULL, NULL, SOCK_CLOEXEC);      /* (blocks, as the listener does not: that one has O_NONBLOCK, for another thread of the same one may have been faster) */
     if (fd < 0) continue;
+    /* (a client that has gone answers what we still send with a reset, if its host has one left in this second (prim_start()); without one a write waits for good, and with it this thread) */
+    const struct timeval gone = { 3, 0 };
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &gone, sizeof(gone)) != 0) abort();
     atomic_fetch_add(&p->conns, 1);
     char b[600];
     ssize_t r;
@@ -293,6 +297,9 @@ static void prim_start(prim_t *p) {
     p->ctx = SSL_CTX_new(TLS_server_method());
     if (SSL_CTX_use_certificate(p->ctx, p->id->x) != 1 || SSL_CTX_use_PrivateKey(p->ctx, p->id->k) != 1 || (p->mid && SSL_CTX_add1_chain_cert(p->ctx, p->mid->x) != 1)) abort();
     if (p->max) SSL_CTX_set_max_proto_version(p->ctx, p->max);
+    /* A reset is for certain only when everything before it is acknowledged: one with another number is answered with an ACK (RFC 5961 3.2), and the second reset, which that one asks for, is among the some 200 a
+     * second that a FreeBSD host sends (net.inet.icmp.icmplim): beside other tests it does not come, and the client is told nothing.  With the request everything but the tickets is acknowledged: none */
+    if (p->does == S_RESET && SSL_CTX_set_num_tickets(p->ctx, 0) != 1) abort();
     SSL_CTX_set_alpn_select_cb(p->ctx, alpn_cb, p);
     SSL_CTX_set_tlsext_servername_callback(p->ctx, sni_cb);
     SSL_CTX_set_tlsext_servername_arg(p->ctx, p);
