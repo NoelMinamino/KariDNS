@@ -1357,7 +1357,9 @@ static void relays_tick(void) {
     if (!T.feed[i].relay[0]) continue;
     if (repl_relay_get(T.view[T.feed[i].view].name, T.feed[i].relay, &r)) {
       G[i].lost = false;
-      if (G[i].have && (r.state == G[i].r.state || relay_busy(i, r.manifest))) repl_relay_drop(&r);
+      /* (the same state: every zone is as old against the others as it was, but all of them were confirmed again) */
+      if (G[i].have && r.state == G[i].r.state) G[i].r.confirmed = r.confirmed, repl_relay_drop(&r);
+      else if (G[i].have && relay_busy(i, r.manifest)) repl_relay_drop(&r);
       else if (!relay_take(i, &r)) repl_relay_drop(&r);
     } else {                               /* (its names stay: karidns-ctrl knows them, and has to hear which of them have gone) */
       G[i].lost = true;

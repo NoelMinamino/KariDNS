@@ -1418,6 +1418,26 @@ static void differences(void) {
     go(60);
 }
 
+/* The clock of the wall was set, and the thread has not looked yet: a zone that would be over by that clock is not, when it was confirmed so short a time ago */
+static void clock_set(void) {
+    zone_db_entry_t *const e = create_new_zone_entry("clock.test.", VIEW);
+    const time_t now = time(NULL);
+    CHECK(e);
+    atomic_store(&e->last_successful_transfer, now - 5 * 86400);
+    atomic_store(&e->expire, 86400);
+    atomic_store(&zone_x(e)->replica_confirmed, dns_mono_ms() - 3600000);
+    CHECK(zone_expire_deadline(e) < now);        /* (one that is no zone of a feed goes by the clock of the wall) */
+    e->source = ZONE_SRC_REPLICA;
+    CHECK(zone_expire_deadline(e) >= now + 86400 - 3600 - 2 && zone_expire_deadline(e) <= now + 86400);
+    atomic_store(&zone_x(e)->replica_confirmed, dns_mono_ms() - 2 * 86400000LL);
+    CHECK(zone_expire_deadline(e) < now);
+    atomic_store(&zone_x(e)->replica_confirmed, CTL_WHEN_NEVER);
+    CHECK(zone_expire_deadline(e) < now);
+    atomic_store(&zone_x(e)->replica_confirmed, 0);
+    CHECK(zone_expire_deadline(e) < now);
+    free_zone_db_entry(e);
+}
+
 /* The time of the zones: FRESH moves that of the versions that the manifest names, and of no other */
 static void set_ok(const char *zone, time_t t) {
     rcu_aux_read_lock();
@@ -3285,6 +3305,7 @@ int main(void) {
     RUN(long_name);
     RUN(changes);
     RUN(differences);
+    RUN(clock_set);
     RUN(times);
     RUN(ages);
     RUN(never_younger);

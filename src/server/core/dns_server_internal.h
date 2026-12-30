@@ -843,8 +843,14 @@ static inline time_t zone_expire_deadline(zone_db_entry_t *e) {
   if (at > 0) return at;
   time_t last_ok = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire);
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
-  if (last_ok > 0 && expire > 0) return last_ok + (time_t)expire;
-  return 0;
+  if (last_ok <= 0 || expire == 0) return 0;
+  const time_t deadline = last_ok + (time_t)expire;
+  if (e->source != ZONE_SRC_REPLICA) return deadline;
+  /* 0.8 B3: a zone of a feed goes by a clock that nobody sets.  kd-repl-in makes the times of the wall anew within a second when that clock was set; until then a zone that seems to be over is looked at once more */
+  const time_t now = time(NULL);
+  const int64_t confirmed = deadline < now ? atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire) : 0;
+  const uint32_t age = confirmed ? ctl_age(dns_mono_ms(), confirmed) : CTL_AGE_NONE;
+  return age != CTL_AGE_NONE && age <= expire ? now + (time_t)(expire - age) : deadline;
 }
 
 /* 0.8 B3, a secondary zone: when the server where it begins was last known to have the version that is served, as the refreshes of its primaries have said (zone_x_t.xfr_confirmed).  Without a refresh since

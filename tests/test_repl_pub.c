@@ -175,6 +175,12 @@ static void y_manifest(unsigned age) {
     Y.r.confirmed = dns_mono_ms() - (int64_t)age * 1000;
     pthread_mutex_unlock(&Y.mu);
 }
+/* every zone was confirmed again, and none is older against the others than it was: dns_repl_sub.c gives the same state then */
+static void y_again(void) {
+    pthread_mutex_lock(&Y.mu);
+    Y.r.confirmed = dns_mono_ms();
+    pthread_mutex_unlock(&Y.mu);
+}
 static void y_confirmed(unsigned age) {
     pthread_mutex_lock(&Y.mu);
     Y.r.state++;
@@ -1892,6 +1898,9 @@ static void relay(void) {
     y_confirmed(500);
     st = status_is("on", REPL_ST_STALE, "no upstream");
     CHECK(st->age >= 500 && st->age < 560);
+    y_again();
+    for (int i = 0; i < 500 && D.age[0] >= 500; i++) (void)frame(REPL_NEWS_MS);
+    CHECK(D.age[0] < 60);
     y_confirmed(0);
     ask(0, "a.test.");
     CHECK(stream(id) == CTL_KCR_OK && memcmp(id, uz(&U[0], "a.test.")->id, 48) == 0);
