@@ -27,6 +27,7 @@ is() { [ "$2" = "$3" ] && pass "$1" || fail "$1: got '$2', want '$3'"; }
 LOG="$T/s.log"
 # ask NAME TYPE: the rcode and the answer, "NOERROR CNAME good.x. A 192.0.2.9"
 ask() { ./dag @127.0.0.1 -p "$P" "$1" "$2" +noauthority +noadditional +nohexdump +time=${3:-5} +tries=2 2>/dev/null | awk '/status:/ { sub(/.*status: /, ""); sub(/,.*/, ""); s = $0 } /^[^;].*[ \t]IN[ \t]/ { a = a " " $4 " " $5 } END { print s a }'; }
+axfr() { ./dag @127.0.0.1 -p "$P" "$1" AXFR +nohexdump 2>/dev/null | grep -c '[[:space:]]SOA[[:space:]]'; }      # 0: refused
 wait_ask() { i=0; while kari_poll i 200; do [ "$(ask "$1" "$2" 1)" = "$3" ] && return 0; sleep 0.1; i=$((i + 1)); done; echo "         (last: $(ask "$1" "$2"))"; return 1; }
 said() { grep -qE "$1" "$LOG" && pass "$2" || { fail "$2"; grep -iE "cname|not loaded|not installed|reject" "$LOG" | tail -4 | cut -c1-300 | sed 's/^/         /'; }; }
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
@@ -129,7 +130,7 @@ part_db() { # part_db DRIVER on|none
     done
     install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
     rm -rf "$T/st/db"; [ "$2" = on ] && ST="store \"$T/st/db\";" || ST="store none;"
-    { echo "options { $USR port $P; listen-on { 127.0.0.1; }; pid-file \"none\"; notify no; database { $DS loader-path \"$T/karidns-dbloader\"; $ST auto-reload yes; poll-interval 1; coalesce 100; }; }; $CTL"; } > "$T/s.conf"
+    { echo "options { $USR port $P; listen-on { 127.0.0.1; }; pid-file \"none\"; notify no; database { $DS loader-path \"$T/karidns-dbloader\"; $ST auto-reload yes; poll-interval 1; coalesce 100; acl-ceiling { any; }; }; }; $CTL"; } > "$T/s.conf"
     start; kari_wait_log "$LOG" "\[DB\] initial load complete" 30 || fail "no initial load"
     wait_ask w.dgood.test A "NOERROR CNAME good.dgood.test. A 192.0.2.9" && pass "the good zone is served" || fail "dgood.test"
     # (as any refused zone of the database: without the store it is not there; with it the query waits for the zone and is dropped, not-ready-answer)
@@ -141,15 +142,18 @@ part_db() { # part_db DRIVER on|none
     _i=0; while kari_poll _i 400 60 && [ "$(ask w.dsoon.test A 1)" != "NOERROR CNAME good.dsoon.test. A 192.0.2.9" ]; do $KCTL reload dsoon.test > "$T/rl" 2>&1; sleep 0.5; _i=$((_i + 1)); done
     is "... and taken by a reload when it is over" "$(ask w.dsoon.test A)" "NOERROR CNAME good.dsoon.test. A 192.0.2.9"
     sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'w.dgood.test', 'A', '192.0.2.2', 300, 0, $F)"
+    sq "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'ALLOW-AXFR-FROM', '127.0.0.0/8')"      # (the settings that come with the version that is refused)
     sq "UPDATE records SET content = 'ns1.dgood.test h.dgood.test 2 3600 600 86400 300' WHERE domain_id = 1 AND type = 'SOA'"
     kari_wait_log "$LOG" "dgood.test.*CNAME and other data" 20 && pass "a change that puts an A beside the CNAME is refused" || fail "the change of dgood.test is not refused"
     is "...the version before stays" "$(ask w.dgood.test A)" "NOERROR CNAME good.dgood.test. A 192.0.2.9"
+    is "...and its settings: nobody may transfer it" "$(axfr dgood.test)" 0
     if [ "$2" = on ]; then stop; start; wait_ask w.dgood.test A "NOERROR CNAME good.dgood.test. A 192.0.2.9" && pass "...also after a restart (the zone store)" || fail "dgood.test after a restart"
         $KCTL dbstatus dgood.test > "$T/dbst" 2>&1; $KCTL zonestatus dgood.test >> "$T/dbst" 2>&1
         [ "$(grep -c "CNAME and other data" "$T/dbst")" = 2 ] && grep -q "status rejected (serving the last good version, serial 1)" "$T/dbst" && grep -q "result=rejected" "$T/dbst" && pass "...and the status still says that the newer version was refused, and why" || { fail "the status after a restart"; sed 's/^/         /' "$T/dbst" | cut -c1-300; }
     fi
     sq "DELETE FROM records WHERE type = 'CNAME'"; sq "UPDATE records SET content = replace(content, ' 3600 600', ' 3601 600') WHERE type = 'SOA'"
     wait_ask w.dgood.test A "NOERROR A 192.0.2.2" && wait_ask w.dbad.test TXT 'NOERROR TXT "x"' && pass "without the CNAME both are served" || fail "corrected, not served"
+    is "...with the settings of now" "$(axfr dgood.test)" 2
     stop
 }
 if [ "$(id -u)" != 0 ]; then echo "SKIP: the database part needs root (the loader runs as another user)"
