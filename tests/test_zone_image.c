@@ -2347,6 +2347,19 @@ static void run_repeated_rrs(void) {
         free_zone(&z);
     }
 
+    /* several NSEC3 RRs of one owner and one chain, some of them twice: the chain is in hash order and then in that of the zone, whatever qsort() does (found by fuzz_zone_image) */
+    for (int iter = 0; iter < 60; iter++) {
+        static const char *const own[2] = { "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM", "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR" };
+        char text[4096];
+        size_t len = (size_t)snprintf(text, sizeof(text), "%s", RP_HEAD);
+        for (int k = 0; k < 7 + iter % 20; k++) len += (size_t)snprintf(text + len, sizeof(text) - len, "%s NSEC3 1 1 12 AABBCCDD 2T7B4G4VSA5SMI47K61MV5BV1A22BOJ%u A RRSIG\n", own[prng() % 2], (unsigned)(prng() % 4));
+        zone_t z;
+        const bool ok = load_zone(&z, text, "rp.test.", NULL, false);
+        CHECK(ok);
+        if (ok) check_zone("repeated RRs: NSEC3 RRs of one owner", &z, "rp.test.");
+        free_zone(&z);
+    }
+
     /* owners with few and with many RRs (a hash table), against the comparison of every pair */
     g_label = "repeated RRs: many";
     for (unsigned n = 2; n < 400; n += 1 + n / 7) {

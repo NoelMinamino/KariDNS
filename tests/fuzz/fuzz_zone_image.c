@@ -117,7 +117,7 @@ static void check_image(zone_arena_t *a, const char *apex) {
         parse_error_t pe;
         char why[400];
         memset(&pe, 0, sizeof(pe));
-        if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) == 0 && validate_zone_rdata(a, &pe, why, sizeof(why)) == 0) fail();
+        if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) == 0 && validate_zone_cname(a, &pe, why, sizeof(why)) == 0 && validate_zone_rdata(a, &pe, why, sizeof(why)) == 0) fail();
         return;
     }
     /* an RR that the zone holds twice is once in the image (RFC 2181 section 5): the image of the zone with each once is the same, octet for octet */

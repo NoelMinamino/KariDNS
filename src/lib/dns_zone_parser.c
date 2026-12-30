@@ -3370,7 +3370,9 @@ static int cmp_nsec3_entry_params(const nsec3_index_entry_t *x, const nsec3_inde
 static int cmp_nsec3_entry(const void *a, const void *b) {
   const nsec3_index_entry_t *x = a, *y = b;
   int c = cmp_nsec3_entry_params(x, y);
-  return c != 0 ? c : cmp_nsec3_hash(x->hash, x->hash_len, y->hash, y->hash_len);
+  if (c == 0) c = cmp_nsec3_hash(x->hash, x->hash_len, y->hash, y->hash_len);
+  /* two NSEC3 RRs of one owner (RFC 5155 section 7.1 has one; a zone file can say more): in the order of the zone, as qsort() keeps none and the image has to be the same whatever else is sorted */
+  return c != 0 ? c : x->rec < y->rec ? -1 : x->rec > y->rec;
 }
 
 /* Fills `e` for an NSEC3 RR that can be indexed: all five fixed RDATA fields (or wire generic_data), and an owner whose first label is
