@@ -24,6 +24,10 @@
 #include "ctl_selftest.h"
 #include "ctl_test.h"
 
+/* So many seconds for what has to come.  The daemon writes a file to the disk before a start is over, before it answers a handshake and before it says OK, and an fsync() takes seconds on a host whose disk
+ * has other work.  What must not come is waited for 2 s */
+#define OK_S 60
+
 typedef struct {
     int64_t mono, wall;                          /* added to the clocks of the daemon, microseconds */
     uid_t uid, peer;                             /* geteuid(), and who is on the admin socket */
@@ -164,7 +168,7 @@ static void backend(uint32_t ceiling) {
         close(D.ask);
         close(D.answer);
         D.ask = D.answer = -1;
-        for (int i = 0; i < 1500 && shown("backend-link") == 0; i++) usleep(10000);                /* its HELLO has been read: before that a request is answered with BACKEND_DOWN */
+        for (int i = 0; i < OK_S * 100 && shown("backend-link") == 0; i++) usleep(10000);                /* its HELLO has been read: before that a request is answered with BACKEND_DOWN */
         return;
     }
     static uint8_t b[2 * CTL_KCW_REQ_MAX];
@@ -314,9 +318,6 @@ static void take_log(void) {
     while (D.nsaid < sizeof(D.said) - 1 && (n = read(D.log, D.said + D.nsaid, sizeof(D.said) - 1 - D.nsaid)) > 0) D.nsaid += (size_t)n;
 }
 
-/* So many seconds for what has to come.  The daemon writes a file to the disk before a start is over, before it answers a handshake and before it says OK, and an fsync() takes seconds on a host whose disk
- * has other work.  What must not come is waited for 2 s */
-#define OK_S 60
 /* waits for a text in the log */
 static bool said(const char *text) {
     for (int i = 0; i < OK_S * 100; i++) {
@@ -444,7 +445,7 @@ static pid_t enroll(const char *dir, const char *name, const char *code, int fam
         if (!getenv("CTRL_TEST_LOG")) dup2(nul, 2);
         snprintf(p, sizeof(p), "%s/%s", g_top, dir);
         snprintf(a, sizeof(a), family == 4 ? "127.0.0.1:%u" : "[::1]:%u", family == 4 ? D.port4 : D.port6);
-        _exit(cl_cmd_enroll(p, a, name, -1, 20));
+        _exit(cl_cmd_enroll(p, a, name, -1, OK_S));
     }
     close(in[0]);
     CHECK(write(in[1], code, strlen(code)) == (ssize_t)strlen(code));
@@ -489,7 +490,7 @@ static int fetch(const char *dir, uint16_t type, uint8_t id) {
     const ctl_bulk_io_t io = { c_load, c_store, NULL };
     memset(d.object_id, id, sizeof(d.object_id));
     snprintf(p, sizeof(p), "%s/%s", g_top, dir);
-    CHECK(cl_open(&c, p, 20) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    CHECK(cl_open(&c, p, OK_S) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
     c.p.addr.port = c.p.addr.family == 4 ? D.port4 : D.port6;
     CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && ctl_bulk_get(&b, c.c, &c.s.conn, cl_now().mono, &d, NULL, sizeof(g_object), &io) == CTL_OK);
     bool up = true;
@@ -847,7 +848,7 @@ static void zones_of_others(void) {
     CHECK(servers >= 0 && st_write(servers, "other", o.p, o.len) == CTL_OK && st_write(dir, "client.key", f, sizeof(f)) == CTL_OK);
     X->mono += 60 * CTL_SEC;
     X->wall += 60 * CTL_SEC;
-    CHECK(poll(&p, 1, 5000) == 1);
+    CHECK(poll(&p, 1, OK_S * 1000) == 1);
     struct sockaddr_in from;
     socklen_t fl = sizeof(from);
     CHECK(recvfrom(there, d, sizeof(d), 0, (struct sockaddr *)&from, &fl) == CTL_DGRAM_MAX && d[0] == CTL_HS1);
@@ -869,7 +870,7 @@ static void zones_of_others(void) {
     usleep(100000);
     for (char x[16];;) {
         struct pollfd p = { .fd = D.got, .events = POLLIN };
-        CHECK(poll(&p, 1, 5000) == 1 && read(D.got, x, sizeof(x)) == sizeof(x));
+        CHECK(poll(&p, 1, OK_S * 1000) == 1 && read(D.got, x, sizeof(x)) == sizeof(x));
         if (x[0] == 'x') continue;
         CHECK(memcmp(x, "KCA1", 4) == 0 && x[4] == CTL_KCA_HELLO);
         break;

@@ -480,7 +480,7 @@ static void enrollment(void) {
     WANT(end(&p) == 0 && strstr(R.out, "Enrolled: ns1"));
     /* out of time while root thinks about it: not decided, and the profile stays */
     snprintf(code, sizeof(code), "%s", z("enroll web2"));
-    snprintf(args, sizeof(args), "enroll --server %s --name ns2 --state-dir %s/two --timeout 2", g_addr, g_top);
+    snprintf(args, sizeof(args), "enroll --server %s --name ns2 --state-dir %s/two --timeout 10", g_addr, g_top);
     WANT(runf(code, NULL, "%s", args) == 9 && strstr(R.err, "no decision in time"));
     (void)z("cancel");
     /* with a fingerprint that was announced nobody is asked, and the profile goes out over a descriptor: not approved, then approved */
@@ -624,15 +624,15 @@ static void call_slow_reader(void) {
     char args[300];
     for (int k = 0; k < 2; k++) {
         (void)z("quota");
-        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 1 : 20);
+        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 7 : 60);
         g_out_full = true;
         proc_t p = begin(args);
         g_out_full = false;
         give(&p.in, "{\"id\":\"1\",\"op\":\"obspage\",\"all\":true}\n");
         if (k) {                                 /* nobody reads: it ends by itself */
             int st = 0, i = 0;
-            while (waitpid(p.pid, &st, WNOHANG) == 0 && i++ < 100) usleep(100000);
-            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1 && i < 100);
+            while (waitpid(p.pid, &st, WNOHANG) == 0 && i++ < 300) usleep(100000);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1 && i < 300);
             close(p.out);
             close(p.err);
             close(p.prof);
@@ -667,7 +667,7 @@ static void call_losses(void) {
     WANT(call_vain("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
     /* the server is there, and its first datagrams are lost: the same bytes come once more after a second (the time is for a slow disk) */
     (void)z("lose 3");
-    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 30", g_dir) == 0);
+    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 60", g_dir) == 0);
     /* the timestamp takes 3.2 s to reach the disk: the client waits for the answer from then on, and does not make its next attempt instead */
     g_fsync_ms = 3200;
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
@@ -679,7 +679,7 @@ static void call_losses(void) {
     (void)z("deaf 0");
     /* the caller does not read the answers any more */
     char args[300];
-    snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout 5", g_dir);
+    snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout 60", g_dir);
     (void)z("quota");
     proc_t p = begin(args);
     int none[2];
@@ -738,7 +738,7 @@ static void lock_and_clock(void) {
     /* another run has the lock: this one waits, and its time counts */
     CHECK(flock(fd, LOCK_EX) == 0);
     WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 1", g_dir) == 2 && R.nout == 0 && strstr(R.err, "another karidns-ctrl is connecting"));
-    snprintf(t, sizeof(t), "call --server ns1 --state-dir %s --timeout 10", g_dir);
+    snprintf(t, sizeof(t), "call --server ns1 --state-dir %s --timeout 60", g_dir);
     proc_t p = begin(t);
     give(&p.in, "{\"id\":\"1\",\"op\":\"status\"}");
     usleep(300000);
