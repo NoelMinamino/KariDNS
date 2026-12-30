@@ -429,6 +429,11 @@ tests/run_tinydns_reload_test.sh	4
 tests/run_tinydns_soa_location_test.sh	6
 tests/run_tinydns_timestamp_test.sh	1
 tests/run_trap_cleanup_status_test.sh	2
+tests/run_t3_axfr_test.sh	300
+tests/run_t3_db_test.sh	140
+tests/run_t3_files_test.sh	140
+tests/run_t3_model_test.sh	30
+tests/run_t3_relay_test.sh	300
 tests/run_tsig_error_matrix_test.sh	10
 tests/run_ttl_harmonization_test.sh	1
 tests/run_ttl_harmonization_update_test.sh	1
