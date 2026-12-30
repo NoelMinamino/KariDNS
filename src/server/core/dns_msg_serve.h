@@ -498,7 +498,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     {
       const bool nf = park_on && st->park_deadline_ms == 0 && !nf_off;      /* (0.7: as udp_one(): the first lookup never waits for a page of the store's tables) */
       if (nf) (void)store_reader_nofault(true);
-      route.entry = route.view ? find_zone_for_query_zref(route.view, qname, route_type, &pel) : NULL;
+      route.entry = route.view ? find_zone_for_query_zref(route.view, cfg, qname, route_type, &pel) : NULL;
       zone_entry_prefetch(route.entry);   /* (0.7 form A: its lines are fetched while the request is parsed; 1-1.5 % of a worker at 20000 zones) */
       if (nf) (void)store_reader_nofault(false);
     }

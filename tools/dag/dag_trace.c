@@ -120,6 +120,7 @@ static int resolve_ns_addresses(char names[][256], int name_count, const ns_reso
 
 /* ---- +trace +deflag: the servers of a referral with DELEG (draft-ietf-deleg-13 5.1.2) ---- */
 #define TRACE_DELEG_QUERIES 12      /* DELEGPARAM names asked for in one hop, however they include each other (7.1) */
+#define TRACE_DELEG_NAMES 16        /* server-names whose addresses are looked up in one hop: as many as name servers of a referral with NS */
 typedef struct {
     const char *owner;              /* the delegated name: no server or DELEGPARAM name may be at or below it */
     const ns_resolver_t *rsv;
@@ -128,7 +129,7 @@ typedef struct {
     char (*out)[64], (*out_names)[256];
     int count, cap;
     char asked[TRACE_DELEG_QUERIES][256];
-    int n_asked;
+    int n_asked, n_names;
 } trace_deleg_t;
 
 static void trace_deleg_address(trace_deleg_t *t, int family, const uint8_t *addr) {
@@ -170,6 +171,12 @@ static void trace_deleg_record(trace_deleg_t *t, const char *type, const uint8_t
                 trace_deleg_param(t, name[0]);
                 continue;
             }
+            if (t->count == t->cap) return;
+            if (t->n_names >= TRACE_DELEG_NAMES) {
+                if (t->report && t->n_names++ == TRACE_DELEG_NAMES) printf(";; more than %d server-names, the others are not looked up\n", TRACE_DELEG_NAMES);
+                return;
+            }
+            t->n_names++;
             char ips[16][64];
             const int n = resolve_ns_addresses(name, 1, t->rsv, t->qo, t->use_tcp, ips, NULL, 16, t->report);
             for (int k = 0; k < n && t->count < t->cap; k++) {

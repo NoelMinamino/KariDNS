@@ -1884,6 +1884,32 @@ static void test_ds_from_parent_zone(void) {
     assert(find_zone_for_query(&g_mz.view, "sec.pn.test.", 43) == &g_mz.entry[2]);
     mz_free();
 
+    /* DELEG without DE: the parent answers when it delegates the name with DELEG (draft-ietf-deleg-13 5.2.2.2), in the version that goes with the configuration of the request: a reload puts the zones and
+     * the configuration in force together (zone_version_for()) */
+    mz_reset();
+    mz_add("c.dl.test.", "$ORIGIN c.dl.test.\n$TTL 300\n@ SOA ns1 h 1 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.9\n");
+    mz_add("dl.test.", "$ORIGIN dl.test.\n$TTL 300\n@ SOA ns1 h 2 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.9\nc DELEG server-ipv4=192.0.2.9\n");
+    mz_add("before.test.", "$ORIGIN dl.test.\n$TTL 300\n@ SOA ns1 h 1 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.9\nc NS ns1\n");
+    {
+        static server_config_t was, now;
+        zref_t z;
+        zone_x_t *const x = calloc(1, sizeof(*x));
+        assert(x);
+        was.rules_gen = 1;
+        now.rules_gen = 2;
+        assert(find_zone_for_query_zref(&g_mz.view, &was, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[1]);
+        atomic_store(&x->gate_old, &g_mz.arena[2].ver);
+        atomic_store(&x->gate_gen, 2);
+        atomic_store(&g_mz.entry[1].ext, x);
+        atomic_store(&g_mz.entry[1].gated, true);
+        assert(find_zone_for_query_zref(&g_mz.view, &was, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[0]);
+        assert(find_zone_for_query_zref(&g_mz.view, &now, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[1]);
+        assert(find_zone_for_query_zref(&g_mz.view, NULL, "c.dl.test.", DNS_TYPE_DELEG, &z) == &g_mz.entry[1]);
+        atomic_store(&g_mz.entry[1].ext, NULL);
+        free(x);
+    }
+    mz_free();
+
     /* parent not served: the child answers authoritatively with NODATA from its apex (§3.1.4.1) */
     mz_reset();
     mz_add("sec.pn.test.", ZONE_SEC);

@@ -1212,8 +1212,9 @@ bool zref_store_walk(int sid, const char *qname, zref_t *out);      /* 0.7: a st
 bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *out);
 /* the store's id of the view (looked up once and kept in the view of the snapshot): -1 none */
 int zref_view_sid(const view_snapshot_t *view);
-/* find_zone_for_query_ex() with a zref_t; the DS rule of R-32 as there.  qtype: dns_type_for_route() of the QTYPE (43 also stands for a Delegation Type that a client asks for with DE) */
-zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qname, uint16_t qtype, zref_t *out);
+/* find_zone_for_query_ex() with a zref_t; the DS rule of R-32 as there.  qtype: dns_type_for_route() of the QTYPE (43 also stands for a Delegation Type that a client asks for with DE).
+ * cfg: the configuration of the request, for zone_version_for(); NULL: the versions that are published now */
+zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *out);
 
 /* The view that holds the zone of an element a lookup in `view` returned: the view's own name, or -- for a zone shared by in-view from the database of another view -- the owner
  * view's.  It is the name the registry knows the zone by (a request to read a zone, a wake-up, a NOTIFY, the table of transfers). */

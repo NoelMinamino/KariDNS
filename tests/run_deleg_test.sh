@@ -38,12 +38,14 @@ USER_OPT=""
 C="perl tests/deleg_client.pl"
 A=127.0.0.1:$PORT
 
+# answers PORT NAME: the server gives the SOA of NAME (dag writes "timed out" and the like to its standard output too, in lines that begin with a semicolon)
+answers() { ./dag @127.0.0.1 -p "$1" +norec +short +time=1 +tries=1 "$2" SOA 2>/dev/null | grep -v '^;' | grep -q '[0-9]'; }
 # start_srv CONF PORT NAME: karidns with the configuration; NAME A answers when it runs
 start_srv() {
     "$KARIDNS" -c "$1" -f > "$1.log" 2>&1 &
     PIDS="$PIDS $!"
-    i=0; while kari_poll i 100 && ! ./dag @127.0.0.1 -p "$2" +norec +short +time=1 +tries=1 "$3" SOA 2>/dev/null | grep -q '[0-9]'; do sleep 0.1; i=$((i + 1)); done
-    ./dag @127.0.0.1 -p "$2" +norec +short +time=2 "$3" SOA 2>/dev/null | grep -q '[0-9]' || { fail "the server does not answer"; tail -20 "$1.log"; }
+    i=0; while kari_poll i 100 && ! answers "$2" "$3"; do sleep 0.1; i=$((i + 1)); done
+    answers "$2" "$3" || { fail "the server does not answer"; tail -20 "$1.log"; }
 }
 # q ARGS: the answer to one question in one line, "status flags | sections": "NOERROR aa opt de | 1 only.u.test. DELEG x; 2 ..."; without TTL and RDATA
 q() { $C ask "$A" "$@" | awk 'NR == 1 { $1 = $1; s = $0; next } { k = $2 " " $4; if ($4 == "RRSIG") k = k "(" $5 ")"; a[$1] = a[$1] " " k ";" } END { print s " |" a[0] " |" a[1] " |" a[2] }'; }
@@ -227,6 +229,8 @@ else
     stops "a DELEGPARAM name without records" "no DELEGPARAM records of 'nothing.par'" www.gone. A +deflag
     stops "a chain of DELEGPARAM names without end" "more than 12 DELEGPARAM names" www.deep. A +deflag
     stops "malformed DelegInfos of a DELEGPARAM" "" www.mal. A +deflag
+    g=$(trc www.many. A +deflag); n=$(echo "$g" | grep -c "couldn't get address for 'h")
+    case $g in *"more than 16 server-names, the others are not looked up"*) [ "$n" = 16 ] && pass "+trace: 16 of 60 server-names are looked up" || fail "+trace: $n server-names are looked up" ;; *) fail "+trace: many server-names"; echo "$g" ;; esac
 fi
 stop_all
 A=127.0.0.1:$PORT
@@ -276,7 +280,7 @@ A=127.0.0.1:$PORT
 
 echo "== 3: parent and child on one server"
 $C zone upd.test. > "$T/upd.zone"; chmod 644 "$T/upd.zone"
-mk() { printf '$TTL 300\n@ SOA ns1.example. h.example. 7 3600 600 86400 60\n@ NS ns1.example.\n@ TXT "child"\nwww A 192.0.2.99\n' > "$T/child.zone"; chmod 644 "$T/child.zone"; }
+mk() { printf '$TTL 300\n@ SOA ns1.example. h.example. 7 3600 600 86400 60\n@ NS ns1.example.\n@ TXT "child"\nwww A 192.0.2.99\nself CNAME @\n' > "$T/child.zone"; chmod 644 "$T/child.zone"; }
 mk
 stop_all
 conf x "$PORT" "rfc10029-mqtype yes; udp-bufsize 4096; additional-from-auth yes;" > "$T/pc.conf"
@@ -303,6 +307,30 @@ want "... DE=0: the parent's DELEG" "NOERROR aa opt | c.out.test. CNAME; only.n.
 want "... DE=0, NS and DELEG in the parent: a chain that ends in its referral" "NOERROR aa opt | b.out.test. CNAME; | both.n.test. NS; | ns1.both.n.test. A;" b.out.test. DELEG 0 0
 want "... DE=0, NS alone in the parent: the child" "NOERROR aa opt | d.out.test. CNAME; | ns.n.test. SOA; |" d.out.test. DELEG 0 0
 want "... an ordinary type: the child" "NOERROR aa opt de | c.out.test. CNAME; only.n.test. TXT; | |" c.out.test. TXT 1 0
+want "a CNAME in the child to its own apex, DE=1, DELEG: the parent" "NOERROR aa opt de | only.n.test. DELEG; only.n.test. DELEG; self.only.n.test. CNAME; | |" self.only.n.test. DELEG 1 0
+# (an answer for DE=0 is never given to a client with DE: these types are not in the response cache)
+for r in 1 2 3; do want "... NS alone in the parent, DE=0, question $r: the child, no data" "NOERROR aa opt | self.ns.n.test. CNAME; | ns.n.test. SOA; |" self.ns.n.test. DELEG 0 0; done
+want "... then DE=1: the parent, no data" "NOERROR aa opt de | self.ns.n.test. CNAME; | n.test. SOA; |" self.ns.n.test. DELEG 1 0
+want "... DE=0 again" "NOERROR aa opt | self.ns.n.test. CNAME; | ns.n.test. SOA; |" self.ns.n.test. DELEG 0 0
+for t in "1 0:opt de" "0 0:opt" "1 1:opt do de"; do
+    g=$($C ask "$A" only.n.test. TYPE252 ${t%%:*} tcp | head -1); [ "$g" = "  NOERROR aa ${t##*:}" ] && pass "a transfer copies the flags of the OPT: ${t##*:}" || fail "the OPT of a transfer: '$g', not '${t##*:}'"
+done
+
+echo "== 3b: the parent comes later"
+reconf() { g=$(./karictl -c "$T/karictl.conf" reconfig 2>&1); case $g in OK*) ;; *) fail "reconfig: $g" ;; esac; }
+cp "$T/pc.conf" "$T/pc.all"
+grep -v '^zone "n.test"' "$T/pc.all" > "$T/pc.conf"; reconf
+for r in 1 2 3; do want "no parent here, question $r: the child, no data" "NOERROR aa opt de | self.only.n.test. CNAME; | only.n.test. SOA; |" self.only.n.test. DELEG 1 0; done
+want "... DE=0" "NOERROR aa opt | self.only.n.test. CNAME; | only.n.test. SOA; |" self.only.n.test. DELEG 0 0
+cp "$T/pc.all" "$T/pc.conf"; reconf
+want "the parent is there: its DELEG" "NOERROR aa opt de | only.n.test. DELEG; only.n.test. DELEG; self.only.n.test. CNAME; | |" self.only.n.test. DELEG 1 0
+want "... DE=0" "NOERROR aa opt | only.n.test. DELEG; only.n.test. DELEG; self.only.n.test. CNAME; | |" self.only.n.test. DELEG 0 0
+# additional-from-auth no: a chain stays in its zone, also at the apex, as for DS
+sed 's/additional-from-auth yes/additional-from-auth no/' "$T/pc.all" > "$T/pc.conf"; reconf
+for t in "DS 1:opt de" "DELEG 1:opt de" "DELEG 0:opt"; do
+    want "additional-from-auth no, ${t%%:*}: the child, no data" "NOERROR aa ${t##*:} | self.only.n.test. CNAME; | only.n.test. SOA; |" self.only.n.test. ${t%%:*} 0
+done
+cp "$T/pc.all" "$T/pc.conf"; reconf
 
 echo "== 4: cache, MQTYPE, UPDATE, OPT, sizes"
 for r in 1 2 3; do
@@ -338,7 +366,7 @@ start_srv "$T/k.conf" "$PORT" u.test
 conf x "$PORT2" "send-extended-errors no; udp-bufsize 4096;" > "$T/sec.conf"
 for z in u n h o; do echo "zone \"$z.test\" { type slave; masters { 127.0.0.1 port $PORT; }; };" >> "$T/sec.conf"; done
 start_srv "$T/sec.conf" "$PORT2" u.test
-for z in u n h o; do i=0; while kari_poll i 100 && ! ./dag @127.0.0.1 -p "$PORT2" +norec +short $z.test SOA 2>/dev/null | grep -q '[0-9]'; do sleep 0.1; i=$((i + 1)); done; done
+for z in u n h o; do i=0; while kari_poll i 100 && ! answers "$PORT2" "$z.test"; do sleep 0.1; i=$((i + 1)); done; done
 $C questions n.test. > "$T/q"; $C questions o.test. >> "$T/q"; $C questions u.test. >> "$T/q"
 $C dump "127.0.0.1:$PORT" < "$T/q" | sed 's/ ede 34//' > "$T/d1"; $C dump "127.0.0.1:$PORT2" < "$T/q" > "$T/d2"
 grep -q ' ede ' "$T/d2" && fail "send-extended-errors no: an EDE" || pass "send-extended-errors no: no EDE 34"
@@ -370,7 +398,7 @@ par.u.test DELEGPARAM server-ipv4=192.0.2.22'
     start_srv "$T/db.conf" "$PORT" u.test
     for z in "u unsigned" "n nsec" "h nsec3" "o optout"; do
         set -- $z
-        i=0; while kari_poll i 100 && ! ./dag @127.0.0.1 -p "$PORT" +norec +short "$1.test" SOA 2>/dev/null | grep -q '[0-9]'; do sleep 0.1; i=$((i + 1)); done
+        i=0; while kari_poll i 100 && ! answers "$PORT" "$1.test"; do sleep 0.1; i=$((i + 1)); done
         r=$($C check "$A" "$1.test." "$2") && pass "from the database: $1.test ($2): $r" || { fail "from the database: $1.test ($2)"; echo "$r"; }
     done
     kz import nons.test "$T/nons.zone" > "$T/imp" 2>&1 && fail "a zone without NS at its apex was imported" || pass "import refuses a zone without NS at its apex, as karicheck and named-checkzone do"

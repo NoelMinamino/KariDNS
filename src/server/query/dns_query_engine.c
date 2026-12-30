@@ -594,7 +594,7 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
   // 3. Fallback: Search sibling authoritative zones in view dynamically if policy == ADDITIONAL_AUTH_YES
   if (policy == ADDITIONAL_AUTH_YES && sib_ctx && sib_ctx->view) {
     zref_t sib_pel;
-    zone_db_entry_t *sib_entry = find_zone_for_query_zref(sib_ctx->view, target, 0, &sib_pel);
+    zone_db_entry_t *sib_entry = find_zone_for_query_zref(sib_ctx->view, sib_ctx->cfg, target, 0, &sib_pel);
     if (!sib_entry && zref_present(&sib_pel)) {
       /* a sibling zone that is in the directory and not in memory (D1a): no glue from it now, the answer is not stored, the zone is asked for in the background */
       t_resolve_sibling_glue = true;
@@ -2062,15 +2062,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       zref_t new_pel;
       zref_clear(&new_pel);
       const uint16_t route_type = dns_type_for_route(qtypes[0], de);
-      zone_db_entry_t *new_db_entry = view ? find_zone_for_query_zref(view, current_qname, route_type, &new_pel) : find_zone_for_query(view, current_qname, route_type);
+      zone_db_entry_t *new_db_entry = view ? find_zone_for_query_zref(view, cfg, current_qname, route_type, &new_pel) : find_zone_for_query(view, current_qname, route_type);
       if (!view && domain_name_is_at_or_below(current_qname, db_entry->domain) &&
           !(parent_side && domain_names_match_ci(current_qname, db_entry->domain)))
         new_db_entry = db_entry; // ビューの無い呼び出し (応答キャッシュの構築など) はこのゾーンだけで続ける
       if (chain_in_zone && new_db_entry != db_entry) {
         /* additional-from-auth no / in-domain: the chain ends where it leaves the zone of the question, as BIND's does with recursion no (lib/ns/query.c, the check of
          * client->query.authdb), and nothing of the other zone is looked at: not its data, its allow-query nor its expiry (RFC 1034 §4.3.2 step 3a: the resolver goes on itself).
-         * DS at the apex: the zone above, which would be asked first, is another one, so this zone answers (NODATA), again as BIND */
-        if (route_type != 43 || !domain_names_match_ci(current_qname, db_entry->domain)) {
+         * DS and DELEG at the apex: the zone above, which would be asked first, is another one, so this zone answers (NODATA), again as BIND */
+        if ((route_type != 43 && route_type != DNS_TYPE_DELEG) || !domain_names_match_ci(current_qname, db_entry->domain)) {
           /* (a target inside the zone, in a zone of its own there: rcache_chain_same() would take it for one that this zone answered) */
           if (domain_name_is_at_or_below(current_qname, db_entry->domain)) t_resolve_crossed_zone = true;
           WC_PROOFS_AT_STOP();
@@ -3839,7 +3839,7 @@ static bool rcache_chain_same(server_config_t *cfg, view_snapshot_t *view, const
       if (qtype != 43 && domain_names_match_ci(target, entry->domain)) { p += rdlen; continue; }   /* (the apex: no longer apex can hold it; DS: find_zone_for_query_zref() asks the parent) */
       zref_t pel;
       zref_clear(&pel);
-      const zone_db_entry_t *e = find_zone_for_query_zref(view, target, qtype, &pel);
+      const zone_db_entry_t *e = find_zone_for_query_zref(view, cfg, target, qtype, &pel);
       const bool inside = domain_name_is_at_or_below(target, entry->domain);
       if ((inside ? e != entry : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel)) &&
           !((!inside || domain_names_match_ci(target, entry->domain)) && chain_stays_in_zone(cfg, entry)))
@@ -4250,7 +4250,7 @@ static int build_apex_soa_answer(const uint8_t *req, size_t req_len, uint8_t *re
       const bool in_zone = domain_name_is_at_or_below(nm, elem->name);
       if (policy == ADDITIONAL_AUTH_IN_DOMAIN && !in_zone) continue;
       zref_t pz;
-      zone_db_entry_t *ze = find_zone_for_query_zref(view, nm, 1, &pz);
+      zone_db_entry_t *ze = find_zone_for_query_zref(view, NULL, nm, 1, &pz);
       if (ze != NULL || (zref_present(&pz) && pz.el != elem) || (in_zone && pz.el != elem)) return -1;
     }
   }
@@ -4430,7 +4430,7 @@ static void qe_own_route(zone_db_snapshot_t *snap, server_config_t *cfg, const u
     bool done = false;
     route->view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, false, tsig, &done);
     zref_clear(pel);
-    route->entry = route->view ? find_zone_for_query_zref(route->view, qname, ((req[2] >> 3) & 0x0F) == 0 ? dns_route_type(req, req_len, qtype) : 0, pel) : NULL;
+    route->entry = route->view ? find_zone_for_query_zref(route->view, cfg, qname, ((req[2] >> 3) & 0x0F) == 0 ? dns_route_type(req, req_len, qtype) : 0, pel) : NULL;
     /* D1a: a zone that is in the directory and not in memory (TLS, DoH and the other callers that do not park): "not ready", not REFUSED.  A zone of the store is asked for in the background (the
      * next query finds it in memory) */
     if (!route->entry && zref_present(pel) && !*not_ready_zone) {

@@ -1061,9 +1061,9 @@ zone_db_entry_t *find_zone_in_view(view_snapshot_t *view, const char *qname) {
   return zref_find_suffix(view, qname, &z) ? z.entry : NULL;
 }
 
-/* Does the zone hold a DELEG RRset at qname?  (Not for a zone that is not in memory.) */
-static bool parent_has_deleg(const zone_db_entry_t *p, const char *qname) {
-  const zone_version_t *v = atomic_load_explicit(&p->rcu.active, memory_order_acquire);
+/* Does the zone hold a DELEG RRset at qname, in the version that a request judged by cfg gets?  (Not for a zone that is not in memory.) */
+static bool parent_has_deleg(const zone_db_entry_t *p, const server_config_t *cfg, const char *qname) {
+  const zone_version_t *v = zone_version_for(p, cfg);
   const zone_image_t *img = v ? v->image : NULL;
   if (!img || !(img->flags & ZONE_IMAGE_F_DELEG)) return false;
   const uint32_t id = zone_image_find_name(img, qname);
@@ -1075,9 +1075,9 @@ static bool parent_has_deleg(const zone_db_entry_t *p, const char *qname) {
  * ルート) で探し直し、あればそのゾーンから答える (DS、または親の SOA と NSEC/NSEC3 による NODATA。親がさらに
  * 上で委任していれば参照応答)。親を持たないとき、または親が forward ゾーン (権威データを持たない) のときは
  * 子の頂点から権威のある NODATA を返す (§3.1.4.1 がこの場合に定める応答)。QUERY 以外は qtype に 0 を渡す。
- * QTYPE DELEG of a client without DE (with it the callers pass 43, dns_type_for_route()): the zone above answers when it delegates the name with DELEG (draft-ietf-deleg-13 §5.2.2.2: its rules
+ * QTYPE DELEG of a client without DE (with it the callers pass 43, dns_route_type()): the zone above answers when it delegates the name with DELEG (draft-ietf-deleg-13 §5.2.2.2: its rules
  * apply also to a server that serves both the parent and the child zone), else the child does, as for any type it does not know. */
-zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qname, uint16_t qtype, zref_t *out) {
+zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *out) {
   zref_t own;
   zref_t *z = out ? out : &own;
   (void)zref_find_suffix(view, qname, z);
@@ -1096,7 +1096,7 @@ zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qna
     return NULL;
   }
   if (!p || p == entry || p->kind == ZONE_KIND_FORWARD) return entry;
-  if (qtype == DNS_TYPE_DELEG && !parent_has_deleg(p, qname)) return entry;
+  if (qtype == DNS_TYPE_DELEG && !parent_has_deleg(p, cfg, qname)) return entry;
   *z = par;
   return p;
 }
@@ -1104,7 +1104,7 @@ zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qna
 /* the heap element of the lookup, for the callers that know the directory only (an attached store zone's registry element is returned too; a store zone that is not in memory has none) */
 zone_db_entry_t *find_zone_for_query_ex(view_snapshot_t *view, const char *qname, uint16_t qtype, zdir_elem_t **elem_out) {
   zref_t z;
-  zone_db_entry_t *e = find_zone_for_query_zref(view, qname, qtype, &z);
+  zone_db_entry_t *e = find_zone_for_query_zref(view, NULL, qname, qtype, &z);
   if (elem_out) *elem_out = z.el;
   return e;
 }

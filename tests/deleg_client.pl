@@ -201,7 +201,7 @@ if ($mode eq 'mock') {
     my $i = sub { my ($k, $v) = @_; pack('nn/a*', $k, $v) };
     my $loop = pack('H*', '0' x 31 . '1');
     my %deleg = (v6 => [$i->(2, $loop)], name => [$i->(3, $w->('b.root'))], inc => [$i->(4, $w->('p1.par'))], below => [$i->(3, $w->('ns.below'))], unk => [$i->(0, pack('n', 65000)) . $i->(2, $loop) . $i->(65000, 'x')],
-        miss => [$i->(0, pack('n', 1)) . $i->(2, $loop)], comb => [$i->(2, $loop) . $i->(3, $w->('b.root'))], gone => [$i->(4, $w->('nothing.par'))], deep => [$i->(4, $w->('d0.par'))], mal => [$i->(4, $w->('mal.par'))]);
+        miss => [$i->(0, pack('n', 1)) . $i->(2, $loop)], comb => [$i->(2, $loop) . $i->(3, $w->('b.root'))], gone => [$i->(4, $w->('nothing.par'))], deep => [$i->(4, $w->('d0.par'))], mal => [$i->(4, $w->('mal.par'))], many => [map { my $k = $_; $i->(3, join '', map { $w->("h$k-$_.none") } 1 .. 20) } 1 .. 3]);
     my %param = ('p1.par' => [$i->(4, $w->('p2.par') . $w->('p1.par'))], 'p2.par' => ['p3.par', $i->(2, $loop)], 'mal.par' => ["\0\1\0\1\0"]);
     $param{"d$_.par"} = [$i->(4, $w->('d' . ($_ + 1) . '.par'))] for 0 .. 40;
     my $rr = sub { my ($n, $t, $rd) = @_; $w->($n) . pack('nnNn/a*', $t, 1, 60, $rd) };

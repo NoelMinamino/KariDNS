@@ -148,6 +148,8 @@ grep -E '\((zone\.load\.[a-z]+|db\.zone\.rejected|start\.config|store\.damaged|x
 - `zonestatus`: the same serial at the primary and the secondaries. `serial=0` means that the zone is **not** loaded.
 - `zone.load.parse`, `zone.load.failed`, `db.zone.rejected`: data that 0.8 refuses. A zone of the database that is served from the store logs nothing at the
   start: `karicheck db` of (b) is what finds it.
+- `store.damaged` at the first start for a zone with records of type 61440 to 61567 (`DELEG`): the stored copy of 0.7 does not say where such a zone is delegated. Nothing to do: the zone
+  is read from the database or transferred again.
 - `store.damaged` at a secondary: its stored copy cannot be used and is kept. The zone is answered again when the primary sends data that 0.8 takes: repair it
   there.
 - **The zones with a record twice** that are served from a zone store keep both copies. At the primary, for each zone of the database:
@@ -360,13 +362,15 @@ tar -xf /var/backups/karidns-db-0.7.2.pkg -C /usr/local/karidns-0.7.2
 3. **Take out what 0.7.2 does not know**, or it does not start: `tls` after `listen-on` and `listen-on-v6`, and in `primaries` and `also-notify`;
    `tls-clients`, `tls-handshake-share`, `tls-idle-timeout`, `tls-proxy-path`, `port` and `transport` in `allow-transfer`, `remote-control`,
    `program-zone-mode`, `program-max-waiting`, `restart-on-crash`, and BIND options that only 0.8 takes (`karicheck` names them). In `karidns-signer.conf`:
-   `zonemd`, `karidns-signzone`. In `karidns-webadmin.conf`: `mode`, `webhook-allow`, `webhook-allow-http`, `webhook-queue`, `seal-key-file`, `karidns-ctrl`,
+   `zonemd`, `karidns-signzone`, `adt`. In `karidns-webadmin.conf`: `mode`, `webhook-allow`, `webhook-allow-http`, `webhook-queue`, `seal-key-file`, `karidns-ctrl`,
    `ctrl-state-dir`.
 4. **If a primary had `port` or `transport` in an `allow-transfer`:** after you took it out, raise the serial, so that its secondaries get the new settings.
 5. **Data that only 0.8 takes.** 0.7.2 does not load a zone with: NSEC3 or NSEC3PARAM of more than 150 iterations; a TLSA or SMIMEA hash of another size; an
    `ohttp` (`key8`) or `tls-supported-groups` (`key9`) value against the rules of its name; an SVCB or HTTPS `key65535`; a DSYNC type written as a number; a
    GPOS value that is not a number; nor a catalog zone made from type `PRODUCER`. A secondary of 0.7.2 also rejects the first three of these from a primary of
-   0.8.
+   0.8. Nor does it read `DELEG` and `DELEGPARAM` by name, in a file or the database: write them as `TYPE61440 \# ...` and `TYPE54 \# ...` first
+   (`dag +unknownformat` prints them so). It serves them as data of an unknown type, and logs `store.damaged` once for the stored copy of 0.8 of a zone with
+   type 61440 to 61567, which it reads or transfers again.
 6. **Look again at what changes its meaning back:** `transfers-out 0;` refuses every transfer; `none`, `!none` and `{ }` mean what they did; database zones take
    the lists of `options` again.
 7. `pkg add -f /var/backups/karidns-db-0.7.2.pkg` (and the 0.7.2 packages of the signer and the WebAdmin), `karicheck conf`, `service karidns restart`.
