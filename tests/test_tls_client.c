@@ -758,7 +758,7 @@ static void test_ends(cli_t *c) {
   CHECK(WAIT_FOR(atomic_load(&k.kept) == 40, 5000) && WAIT_FOR(ended(&k, 0, 8) == 8, 1000));      /* the oldest ones gave way */
   const unsigned others = ended(&k, 8, 40);
   CHECK(others == 0 || dns_mono_ms() - t0 >= 2000);
-  CHECK(atomic_load(&c->shm->active) == 0);
+  CHECK(WAIT_FOR(atomic_load(&c->shm->active) == 0, 1500));      /* (its thread counts a moment after we have given the place back; before the 2 s of the sockets are over) */
   CHECK(WAIT_FOR(ended(&k, 0, 40) == 40, 15000));      /* the time of the others is over after 2 s, and nothing else happens meanwhile */
   prim_stop(&k);
   for (unsigned i = 0; i < atomic_load(&k.kept); i++) close(k.fd[i]);

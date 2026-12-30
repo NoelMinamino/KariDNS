@@ -10782,6 +10782,37 @@ static void test_b9a_alias_lua_queries(void) {
         free(dbc.database.alias_resolver);
     }
 
+    {
+        /* 0.8: a scan reads the resolvers in the configuration that the zones belong to, not in the one that has come into force meanwhile (which has none) */
+        static server_config_t next;
+        server_config_t *const active = atomic_load(&g_config_db.active);
+        zone_db_snapshot_t *const snap = atomic_load(&g_zone_db_active);
+        alias_test_reset();
+        z.snap.cfg = &cfg;
+        atomic_store(&g_zone_db_active, &z.snap);
+        atomic_store(&g_config_db.active, &next);
+        alias_test_scan();
+        assert(alias_test_job_count() == 4);                 /* (two targets, A and AAAA) */
+        /* ... and the data: a version that belongs to a later configuration is not looked at (there was none before it) */
+        zone_x_t *const x = calloc(1, sizeof(*x)), *const had = atomic_load(&z.entry.ext);
+        assert(x);
+        atomic_store(&x->gate_gen, 1);
+        atomic_store(&z.entry.ext, x);
+        atomic_store(&z.entry.gated, true);
+        alias_test_reset();
+        alias_test_scan();
+        assert(alias_test_job_count() == 0);
+        atomic_store(&z.entry.gated, false);
+        atomic_store(&z.entry.ext, had);
+        free(x);
+        z.snap.cfg = &next;
+        atomic_store(&g_config_db.active, &cfg);
+        alias_test_reset();
+        alias_test_scan();
+        assert(alias_test_job_count() == 0);
+        atomic_store(&g_config_db.active, active);
+        atomic_store(&g_zone_db_active, snap);
+    }
     alias_test_reset();
     g_alias_now_hook = NULL;
     g_alias_resolve_hook = NULL;

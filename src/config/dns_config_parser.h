@@ -1138,6 +1138,9 @@ typedef struct server_config_s {
    * failed parse).  The key of the zone { } an entry remembers (zone_entry_config()): every parse makes new zone_config_t blocks, also into the struct of the double buffer
    * that held an earlier configuration, so a pointer remembered with another token is never used. */
   uint64_t zcfg_token;
+  /* 0.8: what parse_named_conf_ext() read, as a number (the text of the file and of every include), and the count of the configurations in force that had another text than the one before (the control
+   * thread counts it up at a reload).  Two configurations with the same rules_gen say the same about every zone (zone_version_for()) */
+  uint64_t text_hash, rules_gen;
   additional_from_auth_t additional_from_auth;
   uint32_t query_log_max_qps;
   uint32_t query_log_buffer_size;
@@ -1337,6 +1340,7 @@ typedef struct {
 typedef struct {
   config_file_frame_t stack[MAX_INCLUDE_DEPTH];
   int depth;            // 現在のスタック深さ (0 = トップレベル)
+  uint64_t text_hash;   // of the text of every file read so far (server_config_t.text_hash)
   bool error_occurred;  // 循環/不存在等のエラーフラグ
   bool no_include;      // B7a: 'include' is an error (settings text of a DB zone is hostile and must not open files)
   bool restricted;      // B7a: zone statements are limited to what a DB zone may set (db_settings_parse)

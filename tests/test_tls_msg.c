@@ -385,6 +385,7 @@ static void server_start(void) {
   zone_db_snapshot_t *const s = acquire_retained_zone_snapshot();
   g_el = zdir_find_exact(snapshot_find_view(s, "default"), "park.test.");
   const zdir_elem_t *const ms = zdir_find_exact(snapshot_find_view(s, "default"), "ms.test.");
+  s->cfg = NULL;                             /* (the tests below put configurations in force without making the zones again: the one in force counts, snapshot_config()) */
   release_zone_snapshot(s);
   if (!g_el || !ms) DIE();
   g_ms = zdir_entry(ms);

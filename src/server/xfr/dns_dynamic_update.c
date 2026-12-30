@@ -133,6 +133,20 @@ void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int
  * design, not of this function.  Dynamic Update is transient in KariDNS (lost on reload), meant for small, infrequent changes. */
 static _Thread_local update_who_t t_update_who;
 static _Thread_local bool t_update_passed;
+static _Thread_local uint64_t t_update_rules;          /* 0.8: rules_gen of the configuration that allowed the update (0: not known) */
+static _Thread_local update_again_t t_update_again;
+void update_judged_by(const server_config_t *cfg) {
+  t_update_rules = cfg ? cfg->rules_gen : 0;
+  t_update_again = UPDATE_DONE;
+}
+/* 0.8: a reload has the zone, for seconds when its files are big: the updates of other zones do not wait for that (dns_update_queue.c) */
+bool update_zone_is_held(const zone_db_entry_t *entry) { return atomic_load_explicit(&zone_xr(entry)->read_hold, memory_order_relaxed); }
+update_again_t update_again(void) {
+  const update_again_t again = t_update_again;
+  t_update_again = UPDATE_DONE;
+  t_update_rules = 0;
+  return again;
+}
 void update_who(update_who_t who) { t_update_who = who; }
 bool update_is_not_here(void) { return t_update_who != UPDATE_HERE; }
 bool update_is_handed_over(void) { return t_update_who == UPDATE_HANDED_OVER; }
@@ -175,7 +189,20 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
     t_update_passed = true;
     return 2;                              /* SERVFAIL: nothing was changed */
   }
+  if (t_update_rules && update_zone_is_held(entry)) {
+    t_update_again = UPDATE_ASIDE;
+    return 2; // SERVFAIL
+  }
   pthread_mutex_lock(&entry->writer_lock);
+  if (t_update_rules) {
+    /* 0.8: a reload came while the update waited for the zone: it was allowed for the zone and by the rules of before.  Nothing is done, and it is judged again (process_dns_update_again()) */
+    const server_config_t *const now = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
+    if (now && now->rules_gen != t_update_rules) {
+      pthread_mutex_unlock(&entry->writer_lock);
+      t_update_again = UPDATE_AGAIN;
+      return 2; // SERVFAIL
+    }
+  }
   if (entry->evicted) {
     /* D1a: the zone was taken out of memory between the lookup of the query and now (the cache manager takes it under this lock): this entry is
      * going to the garbage and a change made to it would be lost while the client was told NOERROR.  Until a later step pins an updated zone, the
@@ -312,6 +339,9 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
   /* 公開する直前に記録する (索引の構築に失敗して公開しなかった UPDATE のシリアルを残さない) */
   atomic_store_explicit(&entry->serial, new_serial, memory_order_release);
 
+  /* (the settings of a version that is still being installed are in force: this one is of before, too) */
+  if (atomic_load_explicit(&entry->data_follows, memory_order_acquire))
+    atomic_store_explicit(&z_next->rules_before, atomic_load_explicit(&z_active->rules_before, memory_order_relaxed), memory_order_release);
   zone_publish(entry, z_next);
   if (entry->source == ZONE_SRC_DB) atomic_store_explicit(&entry->updated, true, memory_order_release);      /* D1a: the cache manager does not take the zone out of memory: the UPDATE lives only there */
   pthread_mutex_unlock(&entry->writer_lock);

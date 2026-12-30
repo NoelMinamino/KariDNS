@@ -40,7 +40,16 @@
 #include "zone_image_walk.h"
 #include "zone_twins.h"
 #include "colliding_names.h"
-#include "dns_long_work.h"
+#include "dns_config_parser.h"
+#include "long_work_probe.h"
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#define T_ASAN 1
+#else
+#define T_ASAN 0
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 
@@ -3480,6 +3489,152 @@ static void run_long_work_give_way(void) {
     }
 }
 
+/* 0.8: ... and so for every source of a zone and every check of an image: each pauses, and the zone is the same with and without */
+static int lw_parse(int kind, char *buf, size_t len, zone_arena_t *a) {
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "ex.test.", .is_standalone_mode = true, .err_out = &err };
+    zone_arena_init(a);
+    return kind == 2 ? parse_tinydns_data(buf, len, a, &ctx) : parse_zone_fast(buf, len, a, &ctx);
+}
+static void run_long_work_paths(void) {
+    enum { N = 100000 };
+    static const char *const what[3] = { "a zone file", "$GENERATE", "a tinydns data file" };
+    zone_image_t *img = NULL;
+    for (int kind = 0; kind < 3; kind++) {
+        char *const txt = malloc(N * 48 + 300);
+        CHECK(txt != NULL);
+        if (!txt) return;
+        size_t o = kind == 2 ? (size_t)sprintf(txt, "Zex.test:ns1.ex.test:h.ex.test:1:3600:600:86400:60:300\n&ex.test:192.0.2.1:ns1.ex.test:300\n")
+                             : (size_t)sprintf(txt, "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+        if (kind == 1) o += (size_t)sprintf(txt + o, "$GENERATE 1-%d h$ A 10.0.0.1\n", N);
+        for (int i = 0; kind != 1 && i < N; i++) o += (size_t)sprintf(txt + o, kind ? "+h%d.ex.test:10.%d.%d.%d:300\n" : "h%d IN A 10.%d.%d.%d\n", (int)((unsigned)i * 7919u % N), i >> 16, i >> 8 & 255, i & 255);
+        zone_image_t *v[2] = { NULL, NULL };
+        for (int k = 0; k < 2; k++) {
+            char *const buf = malloc(o + 1);      /* (the parser writes into it) */
+            CHECK(buf != NULL);
+            if (!buf) break;
+            memcpy(buf, txt, o + 1);
+            zone_arena_t a;
+            if (k) lwp_begin(NULL);
+            const int rc = lw_parse(kind, buf, o, &a);
+            if (k) CHECK(lwp_end(what[kind]));
+            CHECK(rc >= 0 && a.count >= N && build_zone_index(&a, true) == 0);
+            v[k] = zone_image_freeze(&a, "ex.test.");
+            zone_arena_destroy(&a);
+            free(buf);
+        }
+        CHECK(v[0] && v[1] && v[0]->total_size == v[1]->total_size && memcmp(v[0], v[1], v[0]->total_size) == 0);
+        zone_image_free(v[1]);
+        if (kind == 0) img = v[0];
+        else zone_image_free(v[0]);
+        free(txt);
+    }
+    if (!img) return;
+    char why[200] = "";
+    const zone_limits_t lim = { .max_records = 10 * N, .max_per_type = 100, .max_types_per_name = 100 };
+    lwp_begin(NULL);
+    for (int i = 0; i < 12; i++) CHECK(zone_image_validate(img, img->total_size, why, sizeof(why)) == 0);
+    CHECK(lwp_end("the check of an image"));
+    lwp_begin(NULL);
+    for (int i = 0; i < 500; i++) CHECK(zone_image_check_limits(img, &lim, why, sizeof(why)) == 0);
+    CHECK(lwp_end("the limits of an image"));
+    zone_image_free(img);
+
+    /* a file is read in pieces */
+    char path[] = "/tmp/long_work.XXXXXX";
+    const int fd = mkstemp(path);
+    char *const part = malloc(1 << 20);
+    CHECK(fd >= 0 && part);
+    for (int i = 0; part && i < 64; i++) CHECK(write(fd, memset(part, 'a' + i % 26, 1 << 20), 1 << 20) == 1 << 20);
+    free(part);
+    struct stat st;
+    lwp_begin(NULL);
+    char *const all = read_entire_file_stat(path, &st);
+    bool right = true;
+    for (int i = 0; all && i < 64; i++) right = right && all[(size_t)i << 20] == 'a' + i % 26 && all[((size_t)i << 20) + (1 << 20) - 1] == 'a' + i % 26;
+    CHECK(right);
+    CHECK(all && st.st_size == 64 << 20 && strlen(all) == 64 << 20);
+    t_long_work = NULL;
+    printf("  a file of 64 MB: %.1f ms of CPU, asked %u times\n", (double)(lwp_cpu() - g_lwp.begun) / 1000, g_lwp.asked);
+    CHECK(g_lwp.asked >= 1);
+    free(all);
+    unlink(path);
+    if (fd >= 0) close(fd);
+}
+
+/* the helpers of the steps: all of it is copied, and the array of the records grows with the new ones zero, in steps or not; without memory the old one stays */
+static void run_long_work_helpers(void) {
+    static const size_t len[] = { 0, 1, LONG_WORK_COPY - 1, LONG_WORK_COPY, LONG_WORK_COPY + 1, 3 * LONG_WORK_COPY + 5 };
+    uint8_t *const a = malloc(4 * LONG_WORK_COPY), *const b = malloc(4 * LONG_WORK_COPY);
+    CHECK(a && b);
+    for (size_t i = 0; a && i < 4 * LONG_WORK_COPY; i++) a[i] = (uint8_t)(i * 31 + (i >> 11));
+    for (int k = 0; a && b && k < 2; k++)
+        for (size_t i = 0; i < sizeof(len) / sizeof(len[0]); i++) {
+            memset(b, 0x5a, len[i] + 1);
+            if (k) lwp_begin(NULL);
+            long_work_copy(b, a, len[i]);
+            t_long_work = NULL;
+            CHECK(memcmp(a, b, len[i]) == 0 && b[len[i]] == 0x5a);
+        }
+    free(a);
+    free(b);
+    for (int k = 0; k < 2; k++) {
+        if (k) lwp_begin(NULL);
+        size_t cap = 0;
+        dns_record_t *r = NULL;
+        bool same = true;
+        for (size_t to = 16; to <= 65536; to *= 4) {
+            r = dns_records_grow(r, cap, to);
+            CHECK(r != NULL);
+            if (!r) break;
+            for (size_t i = 0; i < to * sizeof(*r); i++)
+                if (((uint8_t *)r)[i] != (i < cap * sizeof(*r) ? 0xa7 : 0)) same = false;
+            cap = to;
+            memset(r, 0xa7, cap * sizeof(*r));
+        }
+        CHECK(same);
+        CHECK(dns_records_grow(r, cap, SIZE_MAX / sizeof(*r) + 1) == NULL);
+#if !T_ASAN                                                        /* (AddressSanitizer ends the program for such a size, it does not say that there is no memory) */
+        CHECK(dns_records_grow(r, cap, SIZE_MAX / 4 / sizeof(*r)) == NULL && ((uint8_t *)r)[cap * sizeof(*r) - 1] == 0xa7);
+#endif
+        free(r);
+        t_long_work = NULL;
+    }
+}
+
+/* 0.8: after a pause, as long as all the workers have more to do than they have taken, another one; so many at most as there are for the CPUs, so that the work ends */
+static unsigned g_busy_asked, g_busy_for;
+static bool all_busy_for(void) { return ++g_busy_asked <= g_busy_for; }
+static bool lw_yes(long_work_t *w) { return w != NULL; }
+static bool lw_no(long_work_t *w) { return w == NULL; }
+static void run_long_work_all_busy(void) {
+    /* 8 ms with one CPU, 4 with two, 2 with more */
+    static const int sleeps[][2] = { { 0, 8 }, { 1, 8 }, { 2, 4 }, { 3, 2 }, { 4, 2 }, { 8, 2 }, { 256, 2 } };
+    for (size_t i = 0; i < sizeof(sleeps) / sizeof(sleeps[0]); i++) CHECK(long_work_sleeps(sleeps[i][0]) == sleeps[i][1]);
+    for (unsigned n = 0; n < 11 + 7 + 5; n++) {
+        const unsigned most = n < 11 ? 8 : n < 18 ? 4 : 2, busy = n < 11 ? n : n < 18 ? n - 11 : n - 18;
+        long_work_t w = { .give_way = lw_yes, .all_busy = all_busy_for, .sleeps_max = (int)most };
+        long_work_look(&w);
+        const double t0 = m6_cpu();
+        while (m6_cpu() - t0 < 1.5e-6 * LONG_WORK_US) { }
+        g_busy_asked = 0;
+        g_busy_for = busy;
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        long_work_look(&w);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const unsigned pauses = busy < most ? busy + 1 : most;
+        CHECK((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000 >= (int64_t)pauses * LONG_WORK_SLEEP_US);
+        CHECK(g_busy_asked == (busy < most ? busy + 1 : most - 1) - (busy == most - 1));
+        w.give_way = lw_no;                  /* nobody needs the CPU: not asked at all */
+        const double t1 = m6_cpu();
+        while (m6_cpu() - t1 < 1.5e-6 * LONG_WORK_US) { }
+        g_busy_asked = 0;
+        long_work_look(&w);
+        CHECK(g_busy_asked == 0);
+    }
+}
+
 /* (the last one: there is no way back) when the server stops the thread does not pause any more */
 static void run_long_work_hurry(void) {
     long slept;
@@ -3808,6 +3963,9 @@ int main(void) {
     run_long_work_waited();
     run_long_work_give_way();
     run_long_work();
+    run_long_work_paths();
+    run_long_work_helpers();
+    run_long_work_all_busy();
     run_m3_step1();
     printf("[TEST] review of M3: NSEC3 iterations, ALIAS / singleton rules, hash load, owner text, reassembly\n");
     m3_review_rules();

@@ -108,8 +108,7 @@ static bool update_rr_encodable(const dns_record_t *rr) {
 static int update_append_record(zone_arena_t *standby, const dns_record_t *rec) {
     if (standby->count >= standby->records_cap) {
         size_t new_cap = standby->records_cap == 0 ? 256 : standby->records_cap * 2;
-        if (new_cap > SIZE_MAX / sizeof(dns_record_t)) return -1;
-        dns_record_t *new_arr = realloc(standby->records, new_cap * sizeof(dns_record_t));
+        dns_record_t *new_arr = dns_records_grow(standby->records, standby->records_cap, new_cap);
         if (!new_arr) return -1;
         standby->records = new_arr;
         standby->records_cap = new_cap;

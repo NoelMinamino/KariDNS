@@ -5,6 +5,7 @@
 #include "dns_zone_parser.h"
 #include "dns_config_parser.h"
 #include "dns_diag.h"
+#include "dns_long_work.h"
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_kq_retry.h"
@@ -394,6 +395,21 @@ static bool previous_readers_left(uint64_t retire_epoch, int wait_ms) {
   }
 }
 
+/* The new configuration comes into force with its zones (rebuild_zone_db_in_force()), under the lock of the registry */
+static void config_in_force(server_config_t *config, bool published) {
+  if (!published) {
+    const server_config_t *const before = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
+    db_store_views_change(before, config);      /* (before a query can see a view that is back) */
+    /* 0.8 A3: the manager opens the certificates of the tls statements again.  Before the configuration is in force: from then on a client certificate counts only when it was checked with the ca-file
+     * that this configuration names.  Not before the zones are read: karidns-tls would have the new statements long before the primaries and NOTIFY targets here do (dns_peer.c) */
+    tls_ca_since(config, before, tls_reload_request());
+    return;
+  }
+  g_config_db.retire_epoch = rcu_writer_publish(&g_config_db.active, config);
+  g_config_db.standby_pending = true; /* 退いた設定 (旧 active) は猶予期間の後で config_standby_reap() が解放する */
+  g_last_configured_time = time(NULL);
+}
+
 static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, int readers_wait_ms) {
   config_reload_result_t res;
   memset(&res, 0, sizeof(res));
@@ -482,24 +498,31 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   klog_hold_end(true);
   /* 応答キャッシュの鍵に入る: 設定が変われば以前の応答 (minimal-responses 等に依存) は引かれない */
   standby->generation = (active ? active->generation : 0) + 1;
-  db_store_views_change(active, standby);               /* (before a query can see a view that is back) */
-  /* 0.8 A3: the manager opens the certificates of the tls statements again.  Before the configuration is in force: from then on a client certificate counts only when it was checked with the ca-file
-   * that this configuration names */
-  tls_ca_since(standby, active, tls_reload_request());
-  g_config_db.retire_epoch = rcu_writer_publish(&g_config_db.active, standby);
-  g_config_db.standby_pending = true; /* 退いた設定 (旧 active) は猶予期間の後で config_standby_reap() が解放する */
-  g_last_configured_time = time(NULL);
-  // dnstap の接続先は起動時のみだが、出力するメッセージ種別はリロードで反映できる
-  if (standby->dnstap.enabled) {
-    dnstap_set_message_types(standby->dnstap.log_auth_query, standby->dnstap.log_auth_response);
-  }
-  logev_post(LOGC_GENERAL, 1, NULL, 0, "[Config] %s: configuration generation %llu published; logging %s; the zones are rebuilt now (%s)",
+  const bool rules_change = !active || active->text_hash != standby->text_hash;
+  standby->rules_gen = (active ? active->rules_gen : 0) + rules_change;
+  logev_post(LOGC_GENERAL, 1, NULL, 0, "[Config] %s: configuration generation %llu; logging %s; the zones are rebuilt now (%s)",
              skip_unchanged ? "reconfig" : "reload", (unsigned long long)standby->generation,
              strstr(res.restart_needed, "logging") ? "unchanged until a restart" : "taken from the new configuration",
              skip_unchanged ? "zone files whose mtime and size are unchanged are not read" : "every zone file is read");
   struct timespec rz0, rz1;
   clock_gettime(CLOCK_MONOTONIC, &rz0);
-  res.zones_failed = rebuild_zone_db_from_config_ext(standby, skip_unchanged, res.detail, sizeof(res.detail));
+  res.zones_failed = rebuild_zone_db_in_force(standby, skip_unchanged, res.detail, sizeof(res.detail), config_in_force, rules_change);
+  if (res.zones_failed < 0) {
+    /* nothing was published: the zones and the rules are those of before, and so is the logging */
+    log_status = LOGRT_RESTART;
+    new_rt = active ? log_runtime_build(&active->logging, true, &log_status) : NULL;
+    if (new_rt && log_runtime_install(new_rt)) auxlog_changed();
+    else if (new_rt) log_runtime_free(new_rt);
+    free_server_config_fields(standby);
+    res.zones_failed = 0;
+    res.status = CONFIG_RELOAD_REJECTED;
+    snprintf(res.detail, sizeof(res.detail), "out of memory building the zones");
+    return res;
+  }
+  // dnstap の接続先は起動時のみだが、出力するメッセージ種別はリロードで反映できる
+  if (standby->dnstap.enabled) {
+    dnstap_set_message_types(standby->dnstap.log_auth_query, standby->dnstap.log_auth_response);
+  }
   if (none_changed) atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);      /* (the next tick looks at the members of the catalogs again) */
   clock_gettime(CLOCK_MONOTONIC, &rz1);
   logev_post(LOGC_GENERAL, 1, NULL, 0, "[Config] %s: zones rebuilt in %lld ms, %d failed to load", skip_unchanged ? "reconfig" : "reload",
@@ -508,11 +531,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * with a walk of the registry (reeval_settings()) under the rebuild lock, which the rebuild would otherwise wait for. */
   db_ingest_config_changed();
   notify_tcp_reload();
-  if (res.zones_failed < 0) {
-    res.zones_failed = 0;
-    snprintf(res.detail, sizeof(res.detail), "zone database could not be rebuilt (out of memory)");
-    res.status = CONFIG_RELOAD_ZONE_ERRORS;
-  } else if (res.zones_failed > 0) {
+  if (res.zones_failed > 0) {
     res.status = CONFIG_RELOAD_ZONE_ERRORS;
   }
   /* 0.6.2: the plugins follow the new configuration (the manager starts and stops them, dns_plugin_sup.c): a new program zone gets one,
@@ -1507,6 +1526,7 @@ void *control_thread_func(void *arg) {
   while (!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire))
     usleep(1000);
 
+  long_work_thread();              /* 0.8: a reload builds zones, beside the queries (dns_long_work.h) */
   struct kevent ev_list[4];
   bool plug_watched = true;            /* (the plugin control socket: until the manager's end of it closed) */
   int kq_fails = 0;                    /* (0.7: failed waits in a row: control_kq_rebuild()) */

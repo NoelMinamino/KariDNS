@@ -846,15 +846,7 @@ dns_record_t *arena_alloc_record(zone_arena_t *arena, parse_context_t *ctx, cons
     }
     if (arena->count >= arena->records_cap) {
         size_t new_cap = arena->records_cap == 0 ? 16 : arena->records_cap * 2;
-        if (new_cap > SIZE_MAX / sizeof(dns_record_t)) {
-            if (ctx && ctx->err_out) {
-                ctx->err_out->error_message = "Out of memory / Integer overflow";
-                ctx->err_out->error_offset = (size_t)(err_pos - buf);
-                ctx->err_out->token_length = 1;
-            }
-            return NULL;
-        }
-        dns_record_t *new_records = realloc(arena->records, new_cap * sizeof(dns_record_t));
+        dns_record_t *new_records = dns_records_grow(arena->records, arena->records_cap, new_cap);
         if (!new_records) {
             if (ctx && ctx->err_out) {
                 ctx->err_out->error_message = "Out of memory";
@@ -863,7 +855,6 @@ dns_record_t *arena_alloc_record(zone_arena_t *arena, parse_context_t *ctx, cons
             }
             return NULL;
         }
-        memset(new_records + arena->records_cap, 0, (new_cap - arena->records_cap) * sizeof(dns_record_t));
         arena->records = new_records;
         arena->records_cap = new_cap;
     }
@@ -1726,6 +1717,7 @@ static int parse_zone_buffer_run(char *buf, size_t size, zone_arena_t *arena, pa
 STATE_START_LINE:
   if (p >= end)
     goto DONE;
+  long_work_step();
   rec_line = line_no;
   if (ctx && !ctx->in_generate) ctx->cur_line = rec_line;   /* (the line of the record being read: an error says it, parse_zone_buffer()) */
   field_idx = 0;
@@ -3009,6 +3001,7 @@ PROCESS_RECORD:
 DONE:
   if (finalize) {
     for (size_t i = 0; i < arena->count; i++) {
+      long_work_step();
       dns_record_preparse_cache(arena, &arena->records[i]);
     }
   }
@@ -3028,6 +3021,21 @@ void zone_arena_init(zone_arena_t *arena) {
   if (!arena) return;
   memset(arena, 0, sizeof(*arena));
 }
+/* `cap` records become `new_cap`, the new ones zero.  NULL: no memory, the old ones stay.  Some hundred megabytes for a big zone, mostly pages that are touched for the first time: in steps */
+dns_record_t *dns_records_grow(dns_record_t *old, size_t cap, size_t new_cap) {
+  if (new_cap > SIZE_MAX / sizeof(*old)) return NULL;
+  const size_t have = cap * sizeof(*old), size = new_cap * sizeof(*old);
+  const bool steps = t_long_work && size > LONG_WORK_COPY;
+  uint8_t *const p = steps ? malloc(size) : realloc(old, size);
+  if (!p) return NULL;
+  if (steps) {
+    long_work_copy(p, old, have);
+    free(old);
+  }
+  long_work_fill(p + have, 0, size - have);
+  return (dns_record_t *)(void *)p;
+}
+
 int zone_arena_add_file(zone_arena_t *arena, char *buf, char *display, char *path) {
   if (arena->file_buf_count >= ZONE_ARENA_MAX_FILES) return -1;
   if (arena->file_buf_count >= arena->file_buf_cap) {
@@ -3109,11 +3117,14 @@ fail:
 
 void zone_arena_free_builder(zone_arena_t *arena) {
   free(arena->records);
+  long_work_big_step();
   arena->records = NULL;
   arena->count = 0;
   arena->records_cap = 0;
-  for (int i = 0; i < arena->data_pool_count; i++)
+  for (int i = 0; i < arena->data_pool_count; i++) {
+    long_work_big_step();
     free(arena->data_pools[i]);
+  }
   free(arena->data_pools);
   arena->data_pools = NULL;
   arena->data_pool_count = 0;
@@ -3389,14 +3400,17 @@ static int nsec3_index_entry_init(zone_arena_t *arena, dns_record_t *rec, nsec3_
 static int build_nsec3_index(zone_arena_t *arena) {
   size_t n = 0;
   nsec3_index_entry_t tmp;
-  for (size_t i = 0; i < arena->count; i++)
+  for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     if (nsec3_index_entry_init(NULL, &arena->records[i], &tmp) > 0) n++;
+  }
   if (n == 0) return 0;
 
   nsec3_index_entry_t *entries = malloc(sizeof(*entries) * n);
   if (!entries) return -1;
   size_t k = 0;
   for (size_t i = 0; i < arena->count && k < n; i++) {
+    long_work_step();
     int r = nsec3_index_entry_init(arena, &arena->records[i], &entries[k]);
     if (r < 0) { free(entries); return -1; }
     if (r > 0) k++;
@@ -3514,6 +3528,7 @@ static void select_nsec3_params(zone_arena_t *arena) {
   size_t seen = 0, usable = 0;
   int best_rank = 0; // 3 = complete chain, 2 = indexed chain, 1 = usable without NSEC3 RRs
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *rec = &arena->records[i];
     if (rec->type_code != 51 || !rec->name || !domain_names_match_ci(rec->name, apex)) continue;
     seen++;
@@ -3620,8 +3635,7 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
 
   /* Phase 1: Non-RRSIG records - group by owner+type+visibility, normalize to min TTL */
   size_t nrrsig = 0;
-  for (size_t i = 0; i < tab_size; i++)
-    tab[i] = -1;
+  long_work_fill(tab, 0xff, tab_size * sizeof(*tab));      /* (-1) */
   for (size_t i = 0; i < arena->count; i++) {
     long_work_step();
     dns_record_t *ri = &arena->records[i];
@@ -3635,6 +3649,7 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
     if ((size_t)g == i || ri->ttl_value < gmin[g]) gmin[g] = ri->ttl_value;
   }
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     if (rep[i] < 0) continue;
     dns_record_t *ri = &arena->records[i];
     uint32_t min_ttl = gmin[rep[i]];
@@ -3653,10 +3668,12 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
   for (size_t i = 0; nrrsig && i < tab_size; i++)
     tab[i] = -1;
   for (size_t i = 0; nrrsig && i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *ri = &arena->records[i];
     if (ri->name) (void)ttl_group_probe(tab, tab_mask, arena, ri->name, ri->type_code, NULL, (int)i);
   }
   for (size_t i = 0; nrrsig && i < arena->count; i++) {
+    long_work_step();
     dns_record_t *ri = &arena->records[i];
     if (!ri->name || ri->type_code != 46) continue;
 
@@ -3685,6 +3702,7 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
 
   /* Sync the string ttl field to ttl_value for tools that re-export zone text */
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     dns_record_t *rec = &arena->records[i];
     if (!rec->name) continue;
     char buf[16];
@@ -3709,8 +3727,37 @@ void zone_arena_shrink_records(zone_arena_t *arena) {
 
 _Thread_local long_work_t *t_long_work;
 
+static void (*_Atomic g_long_work_watch)(long_work_t *);
+void long_work_watch_set(void (*watch)(long_work_t *)) { atomic_store_explicit(&g_long_work_watch, watch, memory_order_release); }
+void long_work_thread(void) {
+  static _Thread_local long_work_t own;
+  void (*const watch)(long_work_t *) = atomic_load_explicit(&g_long_work_watch, memory_order_acquire);
+  if (!watch) return;
+  watch(&own);
+  t_long_work = &own;
+}
+
 static _Atomic bool g_long_work_hurry;
 void long_work_hurry(void) { atomic_store_explicit(&g_long_work_hurry, true, memory_order_relaxed); }
+
+void long_work_fill(void *p, int byte, size_t n) {
+  for (size_t o = 0; o < n; o += LONG_WORK_COPY) {
+    memset((uint8_t *)p + o, byte, n - o < LONG_WORK_COPY ? n - o : LONG_WORK_COPY);
+    long_work_big_step();
+  }
+}
+void *long_work_calloc(size_t n, size_t size) {
+  if (!t_long_work || size == 0 || n <= LONG_WORK_COPY / size || n > SIZE_MAX / size) return calloc(n, size);
+  void *const p = malloc(n * size);
+  if (p) long_work_fill(p, 0, n * size);
+  return p;
+}
+void long_work_copy(void *dst, const void *src, size_t n) {
+  for (size_t o = 0; o < n; o += LONG_WORK_COPY) {
+    memcpy((uint8_t *)dst + o, (const uint8_t *)src + o, n - o < LONG_WORK_COPY ? n - o : LONG_WORK_COPY);
+    long_work_big_step();
+  }
+}
 
 void long_work_look(long_work_t *w) {
   w->steps = 0;
@@ -3722,8 +3769,11 @@ void long_work_look(long_work_t *w) {
   } else if (cpu - w->cpu_us >= LONG_WORK_US) {
     w->cpu_us = cpu;
     if (atomic_load_explicit(&g_long_work_hurry, memory_order_relaxed) || (w->give_way && !w->give_way(w))) return;
-    t = (struct timespec){0, LONG_WORK_SLEEP_US * 1000};
-    nanosleep(&t, NULL);
+    for (int i = 1;; i++) {
+      t = (struct timespec){0, LONG_WORK_SLEEP_US * 1000};
+      nanosleep(&t, NULL);
+      if (i >= w->sleeps_max || !w->all_busy || !w->all_busy()) break;
+    }
   }
 }
 
@@ -3762,13 +3812,17 @@ static void index_names(zone_arena_t *a, char **known, size_t n_known) {
     }
     if (name) known[k++] = name;
   }
-  for (size_t i = 0; i < a->count; i++)
+  for (size_t i = 0; i < a->count; i++) {
+    long_work_step();
     n_fresh += a->records[i].name && !bit_of(has, i);
+  }
   if (k > 0 && n_fresh > 0 && !(fresh = malloc(n_fresh * sizeof(*fresh)))) goto out;
   if (!fresh) fresh = names;                   /* (nothing to merge) */
   size_t f = 0;
-  for (size_t i = 0; f < n_fresh; i++)
+  for (size_t i = 0; f < n_fresh; i++) {
+    long_work_step();
     if (a->records[i].name && !bit_of(has, i)) fresh[f++] = a->records[i].name;
+  }
   n_fresh = names_sort(fresh, n_fresh);
   if (fresh == names) n = n_fresh;
   for (size_t j = 0; fresh != names && j < n_fresh; j++) {
@@ -3817,8 +3871,7 @@ static int build_index(zone_arena_t *arena, bool harmonize_ttls, char **known, s
     syslog(LOG_ERR, "[Zone] build_zone_index: OOM during hash_table allocation");
     return -1;
   }
-  for (size_t i = 0; i < arena->hash_size; i++)
-    arena->hash_table[i] = -1;
+  long_work_fill(arena->hash_table, 0xff, arena->hash_size * sizeof(int));      /* (-1) */
 
   size_t nsec_cnt = 0;
   for (size_t i = arena->count; i-- > 0; ) {
@@ -3883,6 +3936,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
   if (!arena || !arena->hash_table) return 0;
   size_t ndname = 0;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     if (arena->records[i].name && arena->records[i].type_code == 39) ndname++;
   }
   if (ndname == 0) return 0;
@@ -3901,6 +3955,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
   for (size_t i = 0; i < set_size; i++)
     set[i] = -1;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *rec = &arena->records[i];
     if (!rec->name || rec->type_code != 39) continue;
     size_t s = zone_build_hash(rec->name, 0) & set_mask;
@@ -3911,6 +3966,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
 
   int rc = 0;
   for (size_t i = 0; i < arena->count && rc == 0; i++) {
+    long_work_step();
     dns_record_t *rec = &arena->records[i];
     if (!rec->name) continue;
     const char *parent = rec->name;
@@ -3990,6 +4046,7 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
    * once and compared once (the pairwise comparison this replaces took n(n-1)/2 comparisons of two canonical RDATAs for the n RRs of an owner, and
    * an inbound transfer can bring any number of them, H5-1). */
   for (size_t i = 0; i < arena->count && rc == 0; i++) {
+    long_work_step();
     const dns_record_t *a = &arena->records[i];
     if ((a->type_code != 261 && a->type_code != 5 && a->type_code != 39) || !a->name) continue;
     if (!ba) {
@@ -4047,6 +4104,7 @@ int validate_zone_rdata(const zone_arena_t *arena, parse_error_t *err, char *det
     goto fail;
   }
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     dns_rdata_fault_t kind;
     const char *why;
@@ -4080,6 +4138,7 @@ static bool zone_apex_nsec3param_unsupported(const zone_arena_t *arena, char *de
   size_t n = 0;
   int first_alg = -1;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if (r->type_code != 51 || !r->name || !domain_names_match_ci(r->name, apex)) continue;
     uint8_t alg;
@@ -4108,6 +4167,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
    * not looked at (the owner of an NSEC3PARAM is the apex, RFC 5155 s4), nor is the hash algorithm of an NSEC3 RR (BIND loads any). */
   if (zone_apex_nsec3param_unsupported(arena, detail, detail_cap)) goto fail;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if (r->class_val != 1 && r->class_val != 0) continue;
     if (r->type_code == DNS_TYPE_PDNS_ALIAS || r->type_code == DNS_TYPE_PDNS_LUA) {
@@ -4139,6 +4199,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
     goto fail;
   }
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if (r->type_code != DNS_TYPE_PDNS_ALIAS || (r->class_val != 1 && r->class_val != 0) || !r->name) continue;
     size_t h = zone_build_hash(r->name, 0) & (cap - 1);
@@ -4147,6 +4208,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
   }
   const char *bad = NULL;
   for (size_t i = 0; i < arena->count && !bad; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if ((r->type_code != 1 && r->type_code != 28) || (r->class_val != 1 && r->class_val != 0) || !r->name) continue;
     size_t h = zone_build_hash(r->name, 0) & (cap - 1);
@@ -4174,6 +4236,7 @@ fail:
 int validate_zone_name_lengths(zone_arena_t *arena, parse_error_t *err) {
   if (!arena || !arena->hash_table) return 0;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     dns_record_t *rec = &arena->records[i];
     
     // Check owner name
@@ -4216,6 +4279,7 @@ size_t zone_arena_drop_out_of_zone(zone_arena_t *arena, const char *apex,
   if (!arena || !apex || !arena->records) return 0;
   size_t kept = 0, dropped = 0;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     dns_record_t *r = &arena->records[i];
     if (r->name && !domain_name_is_at_or_below(r->name, apex)) {
       if (report) report(r, ud);
@@ -4239,6 +4303,7 @@ size_t zone_arena_drop_unencodable(zone_arena_t *arena, void (*report)(const dns
   if (!buf) return 0;
   size_t kept = 0, dropped = 0;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     dns_record_t *r = &arena->records[i];
     if (dns_record_canonical_rdata(r, buf, 65535) < 0) {
       if (report) report(r, ud);
@@ -4276,6 +4341,7 @@ const dns_record_t *zone_arena_reference_soa(const zone_arena_t *arena, const ch
   const dns_record_t *first = NULL;
   if (!arena || !arena->records || !zone) return NULL;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if (r->type_code != 6 || r->rdata_count < 7 || !r->name || !domain_names_match_ci(r->name, zone)) continue;
     if (!dns_record_is_restricted(r)) return r;
@@ -4297,6 +4363,7 @@ static bool zone_arena_count_rrs(const zone_arena_t *arena, size_t *out) {
   uint64_t *tab = arena->count < UINT32_MAX ? calloc(size, sizeof(*tab)) : NULL;      /* the upper half of the hash << 32 | record + 1; 0 = empty */
   bool ok = tab != NULL;
   for (size_t i = 0; ok && i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     uint64_t h;
     if (!r->name) continue;
@@ -4333,6 +4400,7 @@ int zone_arena_check_limits(const zone_arena_t *arena, const zone_limits_t *lim,
   }
   if (lim->max_zone_ttl) {
     for (size_t i = 0; i < arena->count; i++) {
+      long_work_step();
       const dns_record_t *r = &arena->records[i];
       if (r->ttl_value > lim->max_zone_ttl) {
         snprintf(err, errlen, "'%.200s' %.16s has TTL %u, which exceeds the configured max-zone-ttl %u", r->name ? r->name : "?",
@@ -4346,6 +4414,7 @@ int zone_arena_check_limits(const zone_arena_t *arena, const zone_limits_t *lim,
   size_t types_cap = 0;
   int rc = 0;
   for (size_t i = 0; i < arena->count && rc == 0; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if (!r->name) continue;
     size_t n = 0;
@@ -4395,6 +4464,7 @@ int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *
   uint32_t serial = 0;
   const dns_record_t *first = NULL;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if (r->type_code == 46 || r->type_code == 48 || r->type_code == 47 || r->type_code == 50) signed_zone = true;
     if (r->type_code != 6 || !r->name || !domain_names_match_ci(r->name, zone)) continue;
@@ -4429,6 +4499,7 @@ int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *
   if (!arena || !arena->records || !zone) return 0;
   bool any = false;
   for (size_t i = 0; i < arena->count && !any; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     any = (r->type_code == 59 || r->type_code == 60) && r->name && domain_names_match_ci(r->name, zone);
   }
@@ -4443,6 +4514,7 @@ int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *
   unsigned dep = 0;
   static const uint8_t cds_delete[5] = { 0, 0, 0, 0, 0 }, cdnskey_delete[5] = { 0, 0, 3, 0, 0 };
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     const dns_record_t *r = &arena->records[i];
     if ((r->type_code != 48 && r->type_code != 59 && r->type_code != 60) || !r->name || !domain_names_match_ci(r->name, zone)) continue;
     long n = dns_record_canonical_rdata(r, buf, 65535);

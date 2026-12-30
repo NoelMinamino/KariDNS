@@ -48,6 +48,7 @@
 #include "dns_dynamic_update.h"
 #include "dns_utils.h"
 #include "db/xfr_mocks.h"
+#include "long_work_probe.h"
 
 int hot_cand_cmp(const void *a, const void *b);         /* (dns_snapshot_rcu.c, STATIC_TEST: the order of the hot list) */
 
@@ -1231,12 +1232,32 @@ static void test_zcfg_cache(void) {
     /* received settings are read only when the entry has some (rx_present); a database zone has its own block and remembers nothing */
     zone_x_t *x = zone_x(e1);
     CHECK(x != NULL);
-    zone_config_t *rx = db_zone_config_new("z1.test.", NULL);
-    CHECK(rx != NULL);
-    atomic_store(&x->rxcfg, rx);
+    rx_config_t *const rxs = rx_config_new(db_zone_config_new("z1.test.", NULL));
+    CHECK(rxs != NULL && rxs->gen == 0 && !rxs->before && !rxs->none && rx_config_new(NULL) == NULL);
+    const zone_config_t *const rx = &rxs->c;
+    rx_slot_set(&x->rxcfg, rxs);
     CHECK(zone_entry_config(c1, e1) == w3);                                     /* (rx_present false: the zone's own) */
     atomic_store(&e1->rx_present, true);
-    CHECK(zone_entry_config(c1, e1) == rx);
+    CHECK(zone_entry_config(c1, e1) == rx && zone_rx_on(e1));
+    /* 0.8: those of a reload are for its configuration; who reads by the one before has those of before, or none */
+    server_config_t *const old = calloc(1, sizeof(*old)), *const new = calloc(1, sizeof(*new));
+    old->generation = 7;
+    new->generation = 8;
+    rxs->gen = 8;
+    CHECK(zone_entry_config(new, e1) == rx && zone_entry_config(NULL, e1) == rx && zone_entry_config(old, e1) == NULL);
+    static rx_config_t before;
+    rxs->before = &before;
+    CHECK(zone_entry_config(new, e1) == rx && zone_entry_config(old, e1) == &before.c);
+    before.none = true;
+    CHECK(zone_entry_config(old, e1) == NULL);
+    before.none = false;
+    rxs->none = true;
+    CHECK(zone_entry_config(new, e1) == NULL && zone_entry_config(old, e1) == &before.c && !zone_rx_on(e1));
+    rxs->none = false;
+    rxs->before = NULL;
+    rxs->gen = 0;
+    free(old);
+    free(new);
     zone_db_entry_t *d = new_entry("a", "z1.test.");
     CHECK(zone_entry_config(c1, d) == atomic_load(&d->dbcfg) && atomic_load(&d->zcfg_token) == 0);
     free_zone_db_entry(d);
@@ -1323,6 +1344,46 @@ static zone_ext_shared_t *mk_shared(const char *profile, const char *text) {
     s->hash = db_settings_hash(key, s->key_len);
     snprintf(s->profile, sizeof(s->profile), "%s", profile);
     return db_settings_intern(s);                 /* a new reference for the caller */
+}
+
+/* 0.8: the settings of a zone come into force before the data that they came with is installed.  A difference has the records of before: with other rules for the transfers none is kept */
+static void settings_are(zone_db_entry_t *e, const char *text) {
+    zone_ext_shared_t *const s = mk_shared("", text);
+    db_entry_set_config(e, db_zone_config_new(e->domain, s));
+    zone_ext_shared_unref(s);
+}
+static void test_transfer_rules_with_data(void) {
+    printf("[TEST] DB settings: other rules for the transfers of a zone together with its data: no difference for IXFR...\n");
+    db_settings_reset();
+    dbreg_reset();
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    zone_db_entry_t *const e = add_zone("default", "rules.test.", 1, 1, 501);
+    CHECK(snapshot_apply_db_delta() == 1);
+    /* the first change ever of a zone that nobody has transferred: the version from the start on is compared */
+    settings_are(e, "allow-transfer { 192.0.2.1; };");
+    CHECK(add_zone("default", "rules.test.", 2, 2, 501) == e && e->ixfr_history.count == 0);
+    CHECK(atomic_load(&atomic_load(&e->rcu.active)->rules_before) == 0);
+    /* no other settings; another one, which has nothing to do with transfers */
+    CHECK(add_zone("default", "rules.test.", 3, 1, 501) == e && e->ixfr_history.count == 1);
+    settings_are(e, "allow-transfer { 192.0.2.1; }; zone-udp-bufsize 1400;");
+    CHECK(add_zone("default", "rules.test.", 4, 2, 501) == e && e->ixfr_history.count == 2);
+    /* the data was refused, and the settings of before are back */
+    uint64_t ep, ep2;
+    zone_ext_shared_t *const s = mk_shared("", "allow-transfer { any; };");
+    zone_config_t *const other = db_zone_config_new("rules.test.", s);
+    const zone_config_t *const was = db_entry_swap_config(e, other, &ep);
+    CHECK(db_entry_swap_config(e, was, &ep2) == other);
+    db_entry_retire_config(e, other, ep2);
+    zone_ext_shared_unref(s);
+    CHECK(add_zone("default", "rules.test.", 5, 1, 501) == e && e->ixfr_history.count == 3);
+    /* two changes of the settings for one version: nobody was served under the first one */
+    settings_are(e, "allow-transfer { any; };");
+    settings_are(e, "allow-transfer { any; }; zone-udp-bufsize 1400;");
+    CHECK(add_zone("default", "rules.test.", 6, 2, 501) == e && e->ixfr_history.count == 0);
+    CHECK(add_zone("default", "rules.test.", 7, 1, 501) == e && e->ixfr_history.count == 1);
+    zone_retire_process(true);
+    dbreg_reset();
+    db_settings_reset();
 }
 
 static void test_settings_interning(void) {
@@ -3988,6 +4049,7 @@ static void test_entry_core_ext(void) {
     /* the size: the core and a name of 31 characters fit a slot of 256 octets (it was 584 octets of entry in a block of the 640 class) */
     CHECK(sizeof(zone_db_entry_t) <= 224);
     CHECK(sizeof(zone_db_entry_t) + 32 <= 256);
+    CHECK_MSG(sizeof(zone_version_t) <= 64 && sizeof(zone_x_t) <= 512, "a version has %zu octets, an extension %zu: there is one version for each zone in memory", sizeof(zone_version_t), sizeof(zone_x_t));
     CHECK(sizeof(zone_x_t) > sizeof(zone_db_entry_t) / 2);                    /* (what moved out is a good part of the old entry) */
 
     zone_entry_pool_stats_t p0, p1, p2;
@@ -4176,6 +4238,7 @@ static void test_glue_thread(void) {
     printf("[the glue thread]\n");
     uint64_t w0, t0, z0, w1, t1, z1;
     zone_glue_stats(&w0, &t0, &z0);
+    long_work_watch_set(lwp_watch);
     CHECK(zone_glue_thread_start() && zone_glue_thread_start());                      /* (a second start is the same thread) */
     zone_glue_note_arrival("default", "glue-thread.test.");
     t1 = t0;
@@ -4185,6 +4248,8 @@ static void test_glue_thread(void) {
         zone_glue_stats(&w1, &t1, &z1);
     }
     CHECK(t1 > t0 || w1 > w0);
+    long_work_watch_set(NULL);
+    CHECK(atomic_load(&g_lwp_threads) == 1);                                          /* (0.8: it walks beside the queries) */
 }
 
 /* an install over a limit of the configuration (max-records of options, batch 7) is refused with its reason, and the zone keeps what it had */
@@ -4245,6 +4310,7 @@ int main(void) {
     test_zcfg_cache();
     test_zcfg_cache_reload();
     test_settings_interning();
+    test_transfer_rules_with_data();
     test_secondary_entries();
     test_reuse_fast_path();
     test_glue_dirty_on_delete();
