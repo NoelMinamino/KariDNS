@@ -2463,9 +2463,14 @@ of the server where the zones begin, and this server counts on from there. So
 when the primary is gone, every server on the way lets the zones expire at the
 same time, not one after the other, and a server that has lost the primary
 cannot keep them alive by asking others that have lost it too. A new list, a
-zone that arrives, and a restart make no zone younger. The time after which a
-zone expires is its SOA EXPIRE, held to the limits of this server as for a
-secondary zone: it is at least REFRESH + RETRY as they are used here
+zone that arrives, and a restart make no zone younger. There is one exception,
+in a feed with secondary zones (\fBsecondaries yes;\fR): the server that has a
+zone by AXFR counts it as a healthy one until a refresh has failed or is a
+minute late, also when many refreshes wait for their turn. So behind it a zone
+can live longer than there: \fBat most one REFRESH and 60 s after the last
+confirmation of that first secondary, once for the whole chain\fR. The time
+after which a zone expires is its SOA EXPIRE, held to the limits of this server
+as for a secondary zone: it is at least REFRESH + RETRY as they are used here
 (\fBmin\-refresh\-time\fR, \fBmin\-retry\-time\fR), so with the defaults \fBno
 zone expires before 800 s\fR, whatever its EXPIRE says. \fBkarictl zonestatus\fR
 has the times (\fBLast\-refresh\fR, \fBExpires\fR).
