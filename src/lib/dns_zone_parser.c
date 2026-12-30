@@ -860,6 +860,8 @@ dns_record_t *arena_alloc_record(zone_arena_t *arena, parse_context_t *ctx, cons
     }
     dns_record_t *rec = &arena->records[arena->count++];
     memset(rec, 0, sizeof(dns_record_t));
+    rec->line = arena->read_line <= UINT32_MAX ? (uint32_t)arena->read_line : 0;
+    rec->file_no = arena->read_file;
     return rec;
 }
 
@@ -2008,6 +2010,7 @@ PROCESS_RECORD:
     goto DONE;
   }
   if (ctx && !ctx->in_generate) ctx->cur_line = rec_line;
+  arena->read_line = ctx ? ctx->cur_line : rec_line;
   /* A directive takes a fixed number of fields: "$TTL 60 x", "$ORIGIN a. x", "$INCLUDE f a. x" are refused by BIND ("extra input text",
    * lib/dns/master.c); the rest was dropped here.  (A comment after them is no field.  $GENERATE: process_generate().)  The KariDNS
    * directives $LOCATION and $ECS-SUBNET take one tag the same way. */
@@ -3012,7 +3015,14 @@ DONE:
  * parsed it first; the lines of a $GENERATE statement: the statement's).  parse_error_t.error_offset stays. */
 static int parse_zone_buffer(char *buf, size_t size, zone_arena_t *arena, parse_context_t *ctx,
                              const zone_parse_state_t *st, bool finalize) {
+  const uint16_t outer = arena ? arena->read_file : 0;
+  for (int f = 0; arena && f < arena->file_buf_count; f++)
+    if (arena->file_bufs[f] == buf) arena->read_file = (uint16_t)f;      /* (the lines a $GENERATE makes are of the file of the statement) */
   const int rc = parse_zone_buffer_run(buf, size, arena, ctx, st, finalize);
+  if (arena) {
+    arena->read_file = outer;
+    arena->read_line = 0;
+  }
   if (rc < 0 && ctx && ctx->err_out && ctx->err_out->error_message && ctx->err_out->error_line == 0) ctx->err_out->error_line = ctx->cur_line;
   return rc;
 }
@@ -4081,6 +4091,182 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
   free(bb);
   free(done);
   return rc;
+}
+
+/* 0.8: a CNAME stands alone at its owner (RFC 1034 section 3.6.2, RFC 2181 section 10.1), but for the RRSIG and NSEC records of a signed zone (RFC 4035 section 2.5) and for NSEC3, whose owners are no names of the
+ * zone: BIND 9.20.32 (dns_rdatatype_atcname()) keeps them in a tree of their own.  The one list: the zones the server loads from any source, karicheck, the import, UPDATE. */
+bool dns_type_beside_cname(uint16_t type) { return type == 46 || type == 47 || type == 50; }
+
+/* Can one client see both, at one time?  A client has one tinydns location, one $LOCATION tag and one $ECS-SUBNET tag (the first definition that matches it), and sees the records without any beside its own; a
+ * tinydns time stamp is the begin of a record, or its end (the countdown). */
+bool dns_rr_vis_meet(const dns_rr_vis_t *a, const dns_rr_vis_t *b) {
+  if ((a->loc[0] || a->loc[1]) && (b->loc[0] || b->loc[1]) && (a->loc[0] != b->loc[0] || a->loc[1] != b->loc[1])) return false;
+  for (int t = 0; t < 2; t++)
+    if (a->tag[t] && b->tag[t] && strcasecmp(a->tag[t], b->tag[t]) != 0) return false;
+  if (a->ttd && b->ttd && a->countdown != b->countdown) return a->countdown ? a->ttd > b->ttd : b->ttd > a->ttd;
+  return true;
+}
+
+/* what a record restricts: bit 0 the tinydns location, bit 1 and 2 the tags */
+static unsigned vis_dims(const dns_rr_vis_t *v) { return (v->loc[0] || v->loc[1] ? 1u : 0u) | (v->tag[0] ? 2u : 0u) | (v->tag[1] ? 4u : 0u); }
+static uint64_t vis_hash(const dns_rr_vis_t *v, unsigned dims, unsigned mask) {                    /* (zone_build_hash() has a key of the process: whoever sends the zone cannot choose tags that share a slot) */
+  uint64_t h = mask << 4 | dims;
+  const char loc[2] = { dims & 1u ? v->loc[0] : 0, dims & 1u ? v->loc[1] : 0 };
+  h = zone_build_hash_data(loc, 2, h);
+  for (int t = 0; t < 2; t++) h = zone_build_hash(dims & (2u << t) ? v->tag[t] : "", h ^ (uint64_t)(t + 1));
+  return h;
+}
+static bool vis_same(const dns_rr_vis_t *a, unsigned da, const dns_rr_vis_t *b, unsigned db) {
+  if (da != db) return false;
+  if ((da & 1u) && (a->loc[0] != b->loc[0] || a->loc[1] != b->loc[1])) return false;
+  for (int t = 0; t < 2; t++)
+    if ((da & (2u << t)) && strcasecmp(a->tag[t], b->tag[t]) != 0) return false;
+  return true;
+}
+typedef struct { size_t c; int64_t start, end; uint8_t mask, dims; bool used, open_start, open_end; } vis_slot_t;
+
+/* The first of the no records `o` that a client sees together with one of the nc CNAME records `c` of the same owner: 1 (*oi), 0 none, -1 out of memory.  Not pair by pair: a transfer can bring any number of both.  The
+ * CNAMEs are entered under what they restrict, once for each combination of restrictions that the others have (at most 8); a record then asks for the CNAMEs that restrict the same thing or nothing there. */
+int dns_cname_conflict(const dns_rr_vis_t *c, size_t nc, const dns_rr_vis_t *o, size_t no, size_t *oi) {
+  if (nc == 0 || no == 0) return 0;
+  if (nc == 1 || no == 1 || nc * no <= 64) {
+    for (size_t k = 0; k < no; k++)
+      for (size_t i = 0; i < nc; i++)
+        if (dns_rr_vis_meet(&c[i], &o[k])) {
+          *oi = k;
+          return 1;
+        }
+    return 0;
+  }
+  const size_t size = (size_t)next_pow2(nc * 16);
+  vis_slot_t *tab = calloc(size, sizeof(*tab));
+  if (!tab) return -1;
+  unsigned masks = 0;
+  for (size_t k = 0; k < no; k++) masks |= 1u << vis_dims(&o[k]);
+  for (unsigned m = 0; m < 8; m++) {
+    if (!(masks & (1u << m))) continue;
+    for (size_t i = 0; i < nc; i++) {
+      const unsigned d = vis_dims(&c[i]) & m;                /* (what the others do not restrict does not keep the two apart) */
+      size_t s = (size_t)vis_hash(&c[i], d, m) & (size - 1);
+      while (tab[s].used && !(tab[s].mask == m && vis_same(&c[tab[s].c], tab[s].dims, &c[i], d))) s = (s + 1) & (size - 1);
+      vis_slot_t *const t = &tab[s];
+      if (!t->used) *t = (vis_slot_t){ .c = i, .start = INT64_MAX, .end = INT64_MIN, .mask = (uint8_t)m, .dims = (uint8_t)d, .used = true };
+      /* the times at which some CNAME of the slot is seen: from `start` on, until `end` */
+      if (c[i].ttd == 0) t->open_start = t->open_end = true;
+      else if (c[i].countdown) {
+        t->open_start = true;
+        if (c[i].ttd > t->end) t->end = c[i].ttd;
+      } else {
+        t->open_end = true;
+        if (c[i].ttd < t->start) t->start = c[i].ttd;
+      }
+    }
+  }
+  int rc = 0;
+  for (size_t k = 0; k < no && rc == 0; k++) {
+    const unsigned m = vis_dims(&o[k]);
+    for (unsigned d = m;; d = (d - 1) & m) {                 /* every part of what it restricts */
+      size_t s = (size_t)vis_hash(&o[k], d, m) & (size - 1);
+      while (tab[s].used && !(tab[s].mask == m && vis_same(&c[tab[s].c], tab[s].dims, &o[k], d))) s = (s + 1) & (size - 1);
+      const vis_slot_t *const t = &tab[s];
+      if (t->used && (o[k].ttd == 0 || (o[k].countdown ? t->open_start || t->start < o[k].ttd : t->open_end || t->end > o[k].ttd))) {
+        *oi = k;
+        rc = 1;
+        break;
+      }
+      if (d == 0) break;
+    }
+  }
+  free(tab);
+  return rc;
+}
+
+static dns_rr_vis_t record_vis(const dns_record_t *r) {
+  return (dns_rr_vis_t){ { r->tinydns_loc[0], r->tinydns_loc[1] }, { r->bind_location_tag, r->ecs_subnet_tag }, (int64_t)r->tinydns_ttd, r->tinydns_ttl_countdown };
+}
+
+/* The next owner, from record *i on, that has a CNAME and a record that may not stand beside it: 1, *i the CNAME, *other the record; 0 none, -1 out of memory.  *done (NULL at first, the caller frees it) has the CNAMEs
+ * whose owner was looked at.  The index must exist (build_zone_index()).  A zone without a CNAME costs one look at each record. */
+static bool record_over(const dns_record_t *r, int64_t now) { return dns_rr_vis_over((int64_t)r->tinydns_ttd, r->tinydns_ttl_countdown, now); }
+int zone_cname_conflict_next(const zone_arena_t *arena, uint8_t **done, size_t *i, size_t *other) {
+  if (!arena || !arena->hash_table) return 0;
+  const int64_t now = (int64_t)time(NULL);
+  for (; *i < arena->count; (*i)++) {
+    const dns_record_t *r = &arena->records[*i];
+    if (r->type_code != 5 || !r->name || record_over(r, now)) continue;
+    if (*done && ((*done)[*i >> 3] & (1u << (*i & 7)))) continue;
+    size_t nc = 0, no = 0, first = 0;
+    bool plain_c = false, plain_o = false;
+    for (int j = *zone_arena_slot(arena, r->name); j != -1; j = arena->records[j].next_record) {
+      const dns_record_t *b = &arena->records[j];
+      if (!b->name || (b->type_code != 5 && dns_type_beside_cname(b->type_code)) || !domain_names_match_ci(r->name, b->name)) continue;
+      if (record_over(b, now)) continue;
+      const bool plain = !dns_record_is_restricted(b);
+      if (b->type_code == 5) {
+        nc++;
+        plain_c = plain_c || plain;
+        if ((size_t)j != *i) {
+          if (!*done && !(*done = calloc(arena->count / 8 + 1, 1))) return -1;
+          (*done)[(size_t)j >> 3] |= (uint8_t)(1u << ((size_t)j & 7));
+        }
+      } else {
+        if (no == 0 || (plain && !plain_o)) first = (size_t)j;
+        no++;
+        plain_o = plain_o || plain;
+      }
+    }
+    if (no == 0) continue;
+    if (plain_c || plain_o) {                                /* (one that every client sees at any time) */
+      *other = first;
+      return 1;
+    }
+    dns_rr_vis_t *v = malloc((nc + no) * sizeof(*v));
+    size_t *at = malloc(no * sizeof(*at)), c = 0, o = 0, hit = 0;
+    int rc = v && at ? 0 : -1;
+    for (int j = *zone_arena_slot(arena, r->name); rc == 0 && j != -1; j = arena->records[j].next_record) {
+      const dns_record_t *b = &arena->records[j];
+      if (!b->name || (b->type_code != 5 && dns_type_beside_cname(b->type_code)) || !domain_names_match_ci(r->name, b->name)) continue;
+      if (record_over(b, now)) continue;
+      if (b->type_code == 5) v[c++] = record_vis(b);
+      else {
+        at[o] = (size_t)j;
+        v[nc + o++] = record_vis(b);
+      }
+    }
+    if (rc == 0 && (rc = dns_cname_conflict(v, nc, v + nc, no, &hit)) == 1) *other = at[hit];
+    free(v);
+    free(at);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+/* 0.8: no name of the zone has a CNAME beside other data.  0, or -1 with `detail` (and err: where the other record is) */
+int validate_zone_cname(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap) {
+  uint8_t *done = NULL;
+  size_t i = 0, other = 0;
+  const int rc = zone_cname_conflict_next(arena, &done, &i, &other);
+  free(done);
+  if (rc == 0) return 0;
+  if (err) memset(err, 0, sizeof(*err));
+  if (rc < 0) {
+    snprintf(detail, detail_cap, "out of memory checking the CNAME records");
+  } else {
+    const dns_record_t *const o = &arena->records[other];
+    char tn[16];
+    snprintf(tn, sizeof(tn), "TYPE%u", (unsigned)o->type_code);
+    const dns_record_t *const at = arena->records[i].line > o->line || o->file_no != arena->records[i].file_no ? &arena->records[i] : o;      /* (the later of the two, as named-checkzone says it) */
+    char where[320] = "";
+    if (at->line && at->file_no < arena->file_buf_count && arena->file_paths[at->file_no])
+      snprintf(where, sizeof(where), " at %.280s:%u", arena->file_paths[at->file_no], (unsigned)at->line);
+    snprintf(detail, detail_cap, "CNAME and other data%s: '%.255s' has a CNAME and a record of type %.20s (RFC 1034 section 3.6.2)", where, o->name, o->type ? o->type : tn);
+    if (err) {
+      err->error_line = at->line;
+      err->file_path = at->line && at->file_no > 0 && at->file_no < arena->file_buf_count ? arena->file_paths[at->file_no] : NULL;
+    }
+  }
+  if (err) err->error_message = detail;
+  return -1;
 }
 
 bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dns_rdata_fault_t *kind, const char **why) {

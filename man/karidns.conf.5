@@ -8307,7 +8307,13 @@ in during a 60 s hold, \fBtests/run_db_memlimit_reader_test.sh\fR);
 \fBlong_reader=1\fR in the \fBcache:\fR line of \fBkarictl dbstatus\fR shows
 such a reader (sampled every second); the cache manager does not count them and
 does not take zones out or leave a batch's zones out for them, and a version a
-stalled outbound zone transfer pins is counted the same way.
+stalled outbound zone transfer pins is counted the same way. \fBThe resident
+size of the Backend is more than that\fR (the fixed part apart): on FreeBSD it
+also counts memory that was given back and that the kernel has not taken yet,
+because nobody needed it (\fBmadvise(2)\fR, \fBMADV_FREE\fR), and it counts the
+pages of the files of the zone store that were read (about 0.2 KB for each zone
+of the store, also in \fBcopy\fR mode); the kernel takes both when memory is
+short.
 .IP \(bu 2
 \fBOver the hard line: room on demand.\fR The 110% line that keeps the overshoot
 bounded (above) never turns a query away. A query for a zone that is out of
@@ -9911,8 +9917,19 @@ directory away (with its copies) starts \fBsettings.dat\fR anew.
 leaves its catalog loses its copy (the copies of a catalog's members are kept
 until every catalog zone of the view has refreshed once after a start, so that a
 catalog whose own copy could not be used does not take them with it). A change
-of ownership of a member with the same unique-id (RFC 9432 \[u00A7]5.5) keeps
-it.
+of ownership of a member (\fBcoo\fR) with the same unique-id (RFC 9432
+\[u00A7]4.3.1) keeps it; another unique-id, in the same catalog or in the new
+one, makes a new zone of the member (\[u00A7]5.4), as with BIND 9.20. The copy
+of a \fBmember that leaves its catalog\fR, and of a database secondary whose row
+is deleted, goes before the zone does (0.8), or right after it for a member
+whose catalog zone was deleted from the database or whose name a zone of the
+database took: a zone that is back a moment later is a new one and answers when
+its transfer has ended. The copy of a \fBzone\fR block that is taken out goes a
+moment afterwards: a block that a reconfiguration puts back soon enough starts
+from it. One limit: a copy that the store cannot delete (a full disk, an I/O
+error, a first fill that is being written) is not used by the running server and
+is deleted later; when the server is killed before that, the next start can
+answer from it until the zone has refreshed.
 .IP \(bu 2
 \fBDatabase secondaries.\fR Their copies are kept like the others, with the id
 of the zone's settings (\fBsettings.dat\fR in the store directory) and the

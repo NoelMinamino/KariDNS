@@ -27,6 +27,8 @@
 #         repeat       a primary that holds and sends RRs twice (RFC 2181 section 5 knows them once), any zone, its serial from DIR/serial as in hold.  AXFR: twice
 #                      www A 192.0.2.80, twice the MX of the apex (the letter case of its name differs), other A 192.0.2.9.  IXFR to an even serial: adds www A 192.0.2.80, which is
 #                      there, and twice new A 192.0.2.81; to an odd one: deletes www A 192.0.2.80 twice
+#         cname        any zone, its serial from DIR/serial as in hold: www A 192.0.2.80, and from serial 11 on also www CNAME good, which the secondary must refuse (RFC 1034 3.6.2); an
+#                      IXFR from serial 10 adds the CNAME; at 12 and above the CNAME stands alone (an IXFR to it is answered with the whole zone)
 #       Logs "REQ qtype=<n>" per request.
 #   xfr-rdata  --port P [--log FILE]
 #       Primary on 127.0.0.1:P, UDP and TCP, for any zone <case>.<rest>: an SOA query is answered with the SOA (UDP or TCP, the refresh of a
@@ -264,6 +266,30 @@ if ($cmd eq 'notify-sink') {
                 }
                 send_tcp_msg($c, pack('n6', $id, 0x8400, 1, $an, 0, 0) . $question . $body);
                 logline("SENT zone=$z qtype=$qtype serial=$serial");
+                next;
+            }
+            if ($m eq 'cname') {
+                open my $sf, '<', "$o{state}/serial" or die "$o{state}/serial: $!";
+                chomp($serial = <$sf>);
+                close $sf;
+                (my $z = $qn) =~ s/\.$//;
+                my $cn = do { my $rd = enc_name("good.$z"); enc_name("www.$z") . pack('nnNn', 5, 1, 300, length $rd) . $rd };
+                my $ns = do { my $rd = enc_name("good.$z"); enc_name($z) . pack('nnNn', 2, 1, 300, length $rd) . $rd };
+                my @rr = (soa_rr($z, $serial));
+                my $theirs = 0;
+                if ($qtype == 251) {
+                    my ($sn, $se) = dec_name($q, $qe + 4);
+                    (undef, $se) = dec_name($q, $se + 10);
+                    (undef, $se) = dec_name($q, $se);
+                    $theirs = unpack 'N', substr($q, $se, 4);
+                }
+                if ($theirs == 10 && $serial == 11) {
+                    push @rr, soa_rr($z, 10), soa_rr($z, 11), $cn, $rr[0];
+                } elsif (!$theirs || $theirs < $serial) {
+                    push @rr, $ns, a_rr("good.$z", '192.0.2.9'), $serial < 12 ? a_rr("www.$z", '192.0.2.80') : (), $serial > 10 ? $cn : (), $rr[0];
+                }
+                send_tcp_msg($c, pack('n6', $id, 0x8400, 1, scalar @rr, 0, 0) . $question . join('', @rr));
+                logline("SENT zone=$z qtype=$qtype serial=$serial" . ($theirs == 10 && $serial == 11 ? ' incremental' : ''));
                 next;
             }
             if ($m eq 'repeat') {

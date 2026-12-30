@@ -201,6 +201,7 @@ typedef struct pdns_zone_s {
     size_t n_warnings;
     size_t warnings_dropped;
     bool failed;
+    bool cname_beside;              /* 0.8: ... and the only fault of the zone is a CNAME beside other data (pdns_zone_finish_rows()) */
     int64_t error_row_id;           /* valid if error_has_row */
     bool error_has_row;
     char error[PDNS_ERR_LEN];       /* "zone 'x.test.' records.id 12: reason" */
@@ -250,6 +251,8 @@ int pdns_zone_add_tinydns(pdns_zone_t *z, const db_tinydns_row_t *row);
 int pdns_zone_add_tagdef(pdns_zone_t *z, const db_tagdef_row_t *row);
 /* Parse, check and index.  0 = ok (result fields valid); -1 = failed.  Call once. */
 int pdns_zone_finish(pdns_zone_t *z);
+/* The same for one who reads the records of a zone that need not be one the server loads (a check that names every such owner, the RRsets of a change): 0 also when a CNAME beside other data is all that is wrong */
+int pdns_zone_finish_rows(pdns_zone_t *z);
 
 /* ------------------------------------------------------------------ helpers */
 /* Third field of an SOA content: strict decimal digits only, <= 2^32 - 1.  Fields are separated by blanks; the

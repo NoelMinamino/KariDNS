@@ -605,7 +605,7 @@ wait_serial cat.test 1 15 || fail "12: the catalog was not transferred"
 wait_xfr_ge xfr.restored 3 15 || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | grep -v "store -k" | tail -25; fail "12: the members were not restored from their kept copies when the catalog arrived"; }
 [ "$(xfr xfr.restore_identity)" = 0 ] || fail "12: identity mismatch of a member"
 pass "12: the catalog's copy unusable at the restart: the members' copies are kept and restored when the catalog arrives"
-# a change of ownership with the same unique-id (RFC 9432 §5.5), then a restart: the copy is kept
+# a change of ownership with the same unique-id (RFC 9432 §4.3.1), then a restart: the copy is kept
 catalog 2 u2 "coo.u1.zones IN PTR cat2.test."
 cat >> "$W/p/cat2.test.zone" <<EOF
 u1.zones IN PTR m1.test.
@@ -627,7 +627,7 @@ catalog 3 u2new "coo.u1.zones IN PTR cat2.test."
 start_primary
 start_secondary
 wait_serial cat.test 3 15 || fail "12: catalog serial 3"
-wait_xfr_ge xfr.restore_identity 1 15 || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | tail -25; fail "12: the member with a new unique-id kept the old copy"; }
+wait_xfr_ge xfr.gc_deleted 1 15 || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | tail -25; fail "12: the member with a new unique-id kept the old copy"; }      # (0.8: the old member leaves its catalog: its copy goes then, not when the new one looks for a copy)
 wait_serial m2.test 1 15 || fail "12: the reset member did not transfer"
 pass "12: a unique-id change while stopped resets that member (its old copy is deleted)"
 stop_secondary

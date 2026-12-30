@@ -39,6 +39,7 @@
 #include <stdbool.h>
 #include <syslog.h>
 #include <sys/types.h>
+#include <malloc_np.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -4344,7 +4345,14 @@ static uint32_t g_hot_xzid;
 static _Atomic int g_hot_nseen;
 static int g_hot_delay_us;
 static _Atomic int g_hot_limit_at;                       /* the number of zones after which the hook puts the memory-limit on (0: never) */
+extern bool db_store_test_att_arena(unsigned arena);
+static _Atomic int g_hot_ownar;                          /* the zones that a thread of the list made in an arena that no attach thread has */
 static void hot_order_hook(uint32_t zid) {
+#if defined(__FreeBSD__)
+    unsigned ar = 0;
+    size_t arl = sizeof(ar);
+    if (mallctl("thread.arena", &ar, &arl, NULL, 0) == 0 && !db_store_test_att_arena(ar)) atomic_fetch_add(&g_hot_ownar, 1);
+#endif
     int i = atomic_fetch_add(&g_hot_nseen, 1);
     if (i < 8192) g_hot_seen[i] = zid;
     if (atomic_load(&g_hot_limit_at) && i + 1 == atomic_load(&g_hot_limit_at)) dbreg_cache_set_limit(1);      /* (every zone is above the high mark of a limit of one byte) */
@@ -4488,6 +4496,7 @@ static int run_hot(const char *dir, int phase) {
         printf("  hot: state %llu, attached %llu, skipped %llu of %zu zones by %llu thread(s), %llu zones a second, in memory %zu\n", (unsigned long long)c.hot_state, (unsigned long long)c.hot_attached,
                (unsigned long long)c.hot_skipped, nwant, (unsigned long long)c.hot_threads, (unsigned long long)c.hot_per_s, dbdir()->attach_count());
         const int nseen = atomic_load(&g_hot_nseen);
+        CHECK_MSG(atomic_load(&g_hot_ownar) == 0, "%d of %d zones were made in an arena of the list's own (0.8: their memory is not used again after them)", atomic_load(&g_hot_ownar), nseen);
         /* the batches were taken in the order of the list: the j-th batch that was seen first is the j-th, give or take the threads that took one and were not scheduled yet */
         {
             bool first_ok = true;
@@ -15342,6 +15351,7 @@ static void kv_quiet(bool gone) {
     const int64_t so = kc_new(xar, 1);
     CHECK(kc_scan_over(10000));
     db_ingest_test_fill_max = F;
+    pace_hold(true);                                                     /* (the first zones of B are asked for now, and nobody answers for A before the loop below: on a busy host these 80 zones took longer than the 4 s of a silence, and B was away at once) */
     for (int i = 0; i < N; i++) {                                        /* (by turns: the scan finds them in this order) */
         snprintf(zn[i], sizeof(zn[i]), "xb%c%02d.test.", gone ? 'g' : 'q', i);
         snprintf(an[i], sizeof(an[i]), "xa%c%02d.test.", gone ? 'g' : 'q', i);
@@ -15352,6 +15362,7 @@ static void kv_quiet(bool gone) {
         as[i] = ++g_ksid;
         kc_pri(an[i], as[i], 1);
     }
+    pace_hold(false);
     log_count("the database of view 'other' cannot be read");
     const int64_t was_gone = g_ing_fetch_gone_ms;
     g_ing_fetch_timeout_ms = 1000;
@@ -15426,6 +15437,7 @@ static void kv_back(void) {
     kv_view(0);
     CHECK(kc_scan_over(10000));
     db_ingest_test_fill_max = F;
+    pace_hold(true);                                                     /* (as in kv_quiet(); here B was near its 20 s, or past them, when the loop below began: 210 zones) */
     for (int i = 0; i < NB + NA; i++) {                                  /* in the order of the scan: B0 zones of B, A1 of A, B1 of B, A2 of A */
         const bool b = i < B0 || (i >= B0 + A1 && i < B0 + A1 + B1);
         char *const n = b ? bn[nb] : an[na];
@@ -15441,6 +15453,7 @@ static void kv_back(void) {
     kv_view(0);
     kc_send_pri(first, as[0], 1);
     db_ingest_test_fill_max = F;
+    pace_hold(false);
     g_ing_fetch_timeout_ms = 1000;
     const int64_t t0 = mono_ms();
     int64_t tb = 0;
@@ -15506,10 +15519,12 @@ static void kv_anew(void) {
     CHECK_MSG(left == 0 && kc_scan_over(10000), "%d zones are not stored, or the scan did not end", left);
     db_ingest_test_fill_max = F;
     g_ing_fetch_timeout_ms = 1500;                                       /* (B is quiet after 6 s, away after 30 s) */
+    pace_hold(true);                                                     /* (as in kv_quiet()) */
     for (int i = E; i < NB + NA; i++) {
         kv_view(i < NB);
         kc_pri(zn[i], s[i], ser[i] = 2);
     }
+    pace_hold(false);
     for (int i = 0; i < E; i++) e0[i] = kc_count(zn[i]);
     const int64_t t0 = mono_ms();
     int64_t t1 = 0, tb = 0, te = 0;
@@ -16892,6 +16907,7 @@ static void ts_feed(const char *want, const char *why) {
     CHECK_MSG(r == 0 && strcmp(got, want) == 0, "the zones for the feeds: %s (want %s), the walk ended with %d", got, want, r);
     CHECK_MSG(why ? is && strstr(is, why) : !is, "the list: %s (want %s)", is ? is : "whole", why ? why : "whole");
 }
+#define SBAD "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss." "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss." "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss.sbad.test"
 static void ts_feed_body(void) {                                         /* the data of a stored zone, read without an attach */
     store_img_t im;
     store_zone_t z;
@@ -16899,6 +16915,31 @@ static void ts_feed_body(void) {                                         /* the 
     CHECK(zone_image_find_name(im.data, "so0.test.") == ((const zone_image_t *)im.data)->apex_name && kc_rec("so0.test.", &z) && im.len == z.img_len);
     db_store_feed_release(&im);
     CHECK(db_store_feed_body("default", "so1.test.", &im) < 0 && db_store_feed_body("default", "nosuch.test.", &im) == -ENOENT && !db_store_feed_one("default", "nosuch.test.", &(db_store_feed_t){ 0 }));
+    /* an image that an older version stored and that this one refuses: a CNAME beside other data (here the NS record of the apex becomes one).  An attach refuses it, and so nobody gets it by a feed */
+    store_t *const st = db_store_handle();
+    const uint16_t vid = (uint16_t)store_view_id(st, "default");
+    for (int k = 0; k < 2; k++) {
+        zone_image_t *const img = zone_img(SBAD ".", 5);
+        zone_image_rr_t *const rr = (zone_image_rr_t *)(void *)((uint8_t *)img + img->off_rrs);
+        unsigned n = 0;
+        for (uint32_t i = 0; i < img->n_rrs; i++) if (rr[i].type == 2 && k) { rr[i].type = 5; n++; }
+        char why[96] = "";
+        CHECK_MSG(n == (unsigned)k && zone_image_validate(img, img->total_size, why, sizeof(why)) == 0, "%u NS records, %s", n, why);
+        const store_meta_t m = { .serial = 5 };
+        CHECK(store_put(st, vid, SBAD, sizeof(SBAD) - 1, &m, img, img->total_size, NULL) == 0);
+        const int r = db_store_feed_body("default", SBAD ".", &im);
+        CHECK_MSG(r == (k ? -EBADMSG : 0), "an image with %s: %d", k ? "a CNAME beside a SOA" : "nothing wrong", r);
+        if (r == 0) db_store_feed_release(&im);
+        if (k) {                                             /* (an attach says why, to the end: a long name too) */
+            park_key_t key;
+            log_count("' has a CNAME and a record of type SOA (RFC 1034 section 3.6.2)");
+            CHECK(attach_by_worker(SBAD ".", &key) == 0);
+            CHECK_MSG(atomic_load(&g_log_lines) == 1, "the reason was said to its end %d time(s)", atomic_load(&g_log_lines));
+            log_count(NULL);
+        }
+        CHECK(store_delete_name(st, vid, SBAD, sizeof(SBAD) - 1) == 0);
+        free(img);
+    }
     CHECK(db_store_feed_next("nosuch", &(uint32_t){ 0 }, &(db_store_feed_t){ 0 }) == 0 && strstr(db_store_list_state("nosuch"), "takes no zones"));
 }
 #define TS_WANT(got, want, what) do { const char *const g_ = (got); CHECK_MSG(strcmp(g_, want) == 0, "%s, %s: %s (want %s)", unst ? "serials" : "stamps", what, g_, want); } while (0)

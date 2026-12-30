@@ -654,12 +654,7 @@ static bool lint_is_cname(const dns_record_t *r, const void *ctx) { (void)ctx; r
 static bool lint_is_cut(const dns_record_t *r, const void *ctx) { (void)ctx; return zone_cut_makes(r->type_code, r->name && r->name[0] == '*' && r->name[1] == '.'); }
 static bool lint_is_ptr(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 12; }
 static bool lint_is_address(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 1 || r->type_code == 28; }
-/* a type that may not share its owner with a CNAME, as BIND 9.20.32: all but CNAME, RRSIG and NSEC (RFC 4035 2.5; SIG and KEY were let through before), and
- * NSEC3, which BIND keeps apart from the names of the zone */
-static bool lint_not_beside_cname(const dns_record_t *r, const void *ctx) {
-    (void)ctx;
-    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
-}
+
 /* R3-Z1 (review of 2026-12-11): lint_first_at() of a name with a predicate and no skip, remembered per name.  A check that asks it for each of N records
  * (N TXT at one owner and "is there an NS here", N MX with one target and "is that a CNAME") walks the owner's chain N times, M records long each:
  * N x M.  The answer depends on the name only, so it is asked once.  A table that cannot grow (no memory) just does not remember. */
@@ -712,12 +707,6 @@ static long lint_memo_first(lint_memo_t *m, const zone_arena_t *a, const char *n
     m->val[hs] = r;
     m->n++;
     return r;
-}
-
-/* a type that a CNAME at the same owner is reported beside by the RFC 1912 check: not CNAME, RRSIG, NSEC, NSEC3 */
-static bool lint_not_cname_dnssec(const dns_record_t *r, const void *ctx) {
-    (void)ctx;
-    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
 }
 
 /* lint_checkzone_integrity() examines the targets of this type (NS, MX, SRV) */
@@ -796,19 +785,18 @@ static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, 
 
 static void lint_cname_coexistence(const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     (void)domain;
-    lint_memo_t memo = {0};      /* (the predicate never takes a CNAME, so the record itself, which is skipped, could not be the answer: it depends on the name only) */
-    for (size_t i = 0; i < arena->count; i++) {
-        const dns_record_t *r1 = &arena->records[i];
-        if (r1->type_code != 5) continue; // CNAME
-        // Exceptions: RRSIG (46), NSEC (47), NSEC3 (50)
-        long j = lint_memo_first(&memo, arena, r1->name, lint_not_beside_cname);
-        if (j >= 0) {
-            const dns_record_t *r2 = &arena->records[j];
-            kc_error(t, DC_ZONE_CNAME_COEXISTS, "CNAME record at '%s' coexists with other record type '%s'\n",
-                    r1->name, r2->type ? r2->type : "<unknown>");
-        }
+    /* what the server refuses (validate_zone_cname(): dns_type_beside_cname(), and only what one client can see together), each owner once */
+    uint8_t *done = NULL;
+    size_t i = 0, other = 0;
+    int rc;
+    while ((rc = zone_cname_conflict_next(arena, &done, &i, &other)) == 1) {
+        const dns_record_t *r2 = &arena->records[other];
+        kc_error(t, DC_ZONE_CNAME_COEXISTS, "CNAME record at '%s' coexists with other record type '%s'\n",
+                arena->records[i].name, r2->type ? r2->type : "<unknown>");
+        i++;
     }
-    lint_memo_free(&memo);
+    free(done);
+    if (rc < 0) kc_error(t, DC_INTERNAL_OOM, "out of memory checking the CNAME records of zone '%s'\n", domain);
 }
 
 /* (NS record, occluded record): one warning each, in the order of the old scan (NS record first, then the record) */
@@ -2384,7 +2372,10 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     const ecs_tag_def_t *active_loc_tags = (arena->bind_location_tags && arena->bind_location_tag_count > 0) ? arena->bind_location_tags : in->loc_tags;
     int active_loc_tag_count = (arena->bind_location_tags && arena->bind_location_tag_count > 0) ? arena->bind_location_tag_count : in->loc_tag_count;
 
-    lint_memo_t cname_other_memo = {0};
+    /* the RFC 1912 warning is about what a client can see together, as the error (lint_cname_coexistence()): record cn_i, with cn_other beside it */
+    uint8_t *cn_done = NULL;
+    size_t cn_i = 0, cn_other = 0;
+    bool cn_more = zone_cname_conflict_next(arena, &cn_done, &cn_i, &cn_other) == 1;
     lint_memo_t soa_cname_memo = {0};
     soa_cname_memo.via_is_cname = true;      /* (is_cname() of the MNAME, asked once per name: R3-Z1) */
     for (size_t i = 0; i < arena->count; i++) {
@@ -2431,13 +2422,10 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         if (tcode == 2 && domain_names_match_ci(arena->records[i].name, domain)) {
             has_apex_ns = true;
         }
-        if (tcode == 5) { // CNAME
-            if (arena->hash_table && arena->hash_size > 0) {
-                /* the first record of the owner that is not a CNAME or a DNSSEC record (one answer for the name: asked once per owner, R3-Z1) */
-                long j = lint_memo_first(&cname_other_memo, arena, arena->records[i].name, lint_not_cname_dnssec);
-                if (j >= 0)
-                    kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, arena->records[j].type_code);
-            }
+        if (cn_more && i == cn_i) {
+            kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, arena->records[cn_other].type_code);
+            cn_i++;
+            cn_more = zone_cname_conflict_next(arena, &cn_done, &cn_i, &cn_other) == 1;
         }
 
         /* The checks of the text fields.  A record in the RFC 3597 generic form ("\# <length> <hex>", a tinydns ':' line) has its RDATA
@@ -2818,7 +2806,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 arena->records[i].name, arena->records[i].type ? arena->records[i].type : "?", i);
         }
     }
-    lint_memo_free(&cname_other_memo);
+    free(cn_done);
     lint_memo_free(&soa_cname_memo);
 
     if (!has_soa) {

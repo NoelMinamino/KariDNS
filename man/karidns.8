@@ -1663,6 +1663,29 @@ BIND answers \fBSERVFAIL\fR from 12 links on
 (\fBmax\-query\-restarts\fR). \fBrate\-limit\fR counts a loop as an answer, not
 as an error (\fBresponses\-per\-second\fR).
 .IP \(bu 2
+\fBA CNAME stands alone\fR (RFC 1034 \[u00A7]3.6.2, RFC 2181 \[u00A7]10.1; 0.8):
+a zone in which a name has a CNAME and a record of another type is refused, as
+by BIND 9.20 (\fBCNAME and other data\fR), from every source: a zone file (the
+log names the file and the line), tinydns data, a database, a transfer, a feed
+of another server (\fBreplicate\fR), the copies in the zone store. The version
+before stays in service. Without one a zone file is answered SERVFAIL, a
+secondary and a database zone in the zone store as \fBnot\-ready\-answer\fR
+says, and a database zone without the store is not there (REFUSED). RRSIG and
+NSEC may stand beside a CNAME (RFC 4035 \[u00A7]2.5). Records that no client
+sees together are no error: another tinydns location, another \fB$LOCATION\fR or
+\fB$ECS\-SUBNET\fR tag, a tinydns record that ends before the other begins, or
+whose end is over (a line left behind when an address was changed at a
+time). The end is compared with the clock when the zone is loaded, so a zone
+that was refused for a record that ends later is good from then on, but the
+server does not wait for that moment: \fBkarictl reload <zone>\fR takes a zone
+file or a database zone (a restart takes a zone file too; with the zone store it
+keeps the refusal of a database zone, unless that has no version at all: then
+the next query for it has it read again); a secondary asks its primary again at
+its next refresh; a zone of a feed (\fBreplicate\fR) comes when it changes or
+with the next reload of the configuration. A record without a location or tag is
+seen by every client, so it may not stand beside a CNAME that has
+one. \fBkaricheck\fR says \fBzone.cname.coexists\fR.
+.IP \(bu 2
 \fBSingleton types\fR: \fBRESINFO\fR (RFC 9606 \[u00A7]3; BIND marks it
 \fBDNS_RDATATYPEATTR_SINGLETON\fR) may have only one record at a name. Two
 records with different RDATA at one name refuse the zone (BIND: \fBmultiple RRs

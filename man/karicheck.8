@@ -2490,12 +2490,14 @@ was not checked (\-i full, full-sibling)
 \fBzone.cname.coexists\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a CNAME shares its name with other record types
+\fIMeaning:\fR a CNAME shares its name with other record types that one client
+can see with it (the server does not load the zone)
 .TP 8
 \fBzone.cname.coexists\-other\fR
 \fISeverity:\fR warning
 .br
-\fIMeaning:\fR a CNAME co-exists with other records (RFC 1912)
+\fIMeaning:\fR a CNAME co-exists with other records that one client can see with
+it (RFC 1912)
 .TP 8
 \fBzone.record.occluded\fR
 \fISeverity:\fR warning

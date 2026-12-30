@@ -1911,7 +1911,12 @@ static void run_zone_files(const char *dir) {
         /* the apex is the owner of the first SOA, like the server's zone name */
         const char *apex = origin;
         for (size_t i = 0; i < z.a.count; i++) if (z.a.records[i].type_code == 6 && z.a.records[i].name) { apex = z.a.records[i].name; break; }
-        check_zone(de->d_name, &z, apex);
+        if (strcmp(de->d_name, "test_lint_cname_coexist.zone") == 0) {      /* (0.8: a CNAME beside a TXT: karicheck's error, and no zone of the server) */
+            char why[400];
+            CHECK(zone_image_freeze_why(&z.a, apex, why, sizeof(why)) == NULL && strstr(why, "CNAME and other data"));
+        } else {
+            check_zone(de->d_name, &z, apex);
+        }
         free_zone(&z);
         n++;
     }
@@ -2949,7 +2954,7 @@ static void m3_review_rules(void) {
     CHECK(img != NULL);
     if (img) {
         zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
-        for (int what = 0; what < 6; what++) {
+        for (int what = 0; what < 7; what++) {
             uint8_t *m = m3_copy(img);
             CHECK(m != NULL);
             if (!m) continue;
@@ -2961,8 +2966,8 @@ static void m3_review_rules(void) {
             CHECK(id != ZONE_IMAGE_NONE);
             if (id == ZONE_IMAGE_NONE) { free(m); continue; }
             const uint32_t first = N[id].first_rr, last = first + (N[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK);
-            uint16_t to = what <= 3 ? 65401 : what == 4 ? 5 : 39;                 /* the TXT RRs of the owner become ALIAS, CNAME or DNAME */
-            for (uint32_t k = first; k < last; k++) if (R[k].type == 16) R[k].type = to;
+            uint16_t to = what <= 3 ? 65401 : what == 4 || what == 6 ? 5 : 39;    /* the TXT RRs of the owner become ALIAS, CNAME or DNAME */
+            for (uint32_t k = first; k < last; k++) if (R[k].type == 16 && !(what == 6 && k > first)) R[k].type = to;
             if (to == 65401) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_ALIAS; H->flags |= ZONE_IMAGE_F_ALIAS; }
             if (to == 39) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_DNAME; H->flags |= ZONE_IMAGE_F_DNAME; }
             if (what == 3) {                                                          /* a DNSKEY RR in the zone (the AAAA of www takes the type: its RDATA is raw, 16 octets: flags, protocol, algorithm 184 and a key) */
@@ -2973,13 +2978,35 @@ static void m3_review_rules(void) {
             if (what == 1) M3_POS(m, img->total_size, &p);                                      /* al: an ALIAS alone, with a whole name for its RDATA */
             if (what == 2) M3_NEG(m, img->total_size, &p, "malformed RDATA");                   /* 01 78 is no whole name */
             if (what == 3) M3_NEG(m, img->total_size, &p, "DNSSEC records");
-            if (what >= 4) M3_NEG(m, img->total_size, &p, "singleton");
+            if (what == 4 || what == 5) M3_NEG(m, img->total_size, &p, "singleton");
+            if (what == 6) M3_NEG(m, img->total_size, &p, "CNAME and other data: 'c.rv.test.' has a CNAME and a record of type TXT");      /* (0.8) one of the two is a CNAME */
             free(m);
         }
         zone_image_free(img);
     }
 
-    /* 21. the hash table: a load of more than three quarters (the freeze makes tables of at most that load) is refused; the old rule allowed one empty slot */
+    /* 15b. (0.8) a CNAME beside a record whose end is over: nobody sees both (dns_rr_vis_over()); beside one that has not ended, a client does */
+    img = m3_image_of("Zrv.test:ns1.rv.test:host.rv.test:7\n&rv.test::ns1.rv.test:300\nCc.rv.test:ns1.rv.test:300\n+c.rv.test:192.0.2.5:0:4000000065000000\n", "rv.test.", true, false);
+    CHECK(img != NULL);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        p.tinydns = (img->flags & ZONE_IMAGE_F_TINYDNS) != 0;
+        M3_POS(img, img->total_size, &p);
+        uint8_t *m = m3_copy(img);
+        CHECK(m != NULL && img->n_ext > 0);
+        if (m) {
+            zone_image_ext_t *const x = (zone_image_ext_t *)(void *)(m + img->off_ext);
+            unsigned n = 0;
+            for (uint32_t k = 0; k < img->n_ext; k++) if (x[k].flags & ZONE_IMAGE_EXT_COUNTDOWN) { x[k].ttd = (int64_t)time(NULL) + 3600; n++; }
+            CHECK(n == 1);
+            M3_NEG(m, img->total_size, &p, "CNAME and other data: 'c.rv.test.' has a CNAME and a record of type A");
+            free(m);
+        }
+        zone_image_free(img);
+    }
+
+    /* 21. the hash table: a load of more than three quarters
+ (the freeze makes tables of at most that load) is refused; the old rule allowed one empty slot */
     snprintf(text, sizeof(text), "%sa A 192.0.2.2\nb A 192.0.2.3\nc A 192.0.2.4\nd A 192.0.2.5\ne A 192.0.2.6\n", HDR);
     img = m3_image_of(text, "rv.test.", false, false);
     CHECK(img != NULL && img->n_names == 7 && img->hash_size == 16);

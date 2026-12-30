@@ -731,27 +731,34 @@ static void rules(void) {
 
 /* A zone that no server may have, whoever brings it: it is refused as the configuration refuses one, and not asked for again.  (No upstream can be made to give one here, so an octet of its stream is changed) */
 static void bad_zone(void) {
+    static const struct { const char *extra, *good; size_t len; unsigned at; uint8_t to; const char *said; } B[] = {
+        { "@ TYPE51 \\# 7 0100000702abcd\n", "\1\0\0\7\2\xab\xcd", 7, 0, 2, "no NSEC3PARAM at 'a.test.' has a supported hash algorithm" },      /* a hash algorithm that is not defined */
+        { "$LOCATION-TAG xy 10.0.0.0/8\n$LOCATION-TAG xz 192.0.2.0/24\n$LOCATION xz\ngo CNAME ns1\n$LOCATION xy\ngo A 192.0.2.8\n$LOCATION none\n", "xz", 2, 1, 'y',      /* the two are for the same clients now */
+          "CNAME and other data: 'go.a.test.' has a CNAME and a record of type A " },
+    };
     csub_t *const s = sub_named("one");
-    static const uint8_t GOOD[] = { 1, 0, 0, 7, 2, 0xab, 0xcd };
-    g_extra = "@ TYPE51 \\# 7 0100000702abcd\n";
-    uz_t *const z = has(&U[0], "a.test.", 103, 1, NULL);
-    g_extra = "";
-    uint8_t *const at = memmem(z->s.p, z->s.n, GOOD, sizeof(GOOD));
-    CHECK(at);
-    at[0] = 2;                                   /* NSEC3PARAM with a hash algorithm that is not defined */
-    EVP_MD_CTX *const c = EVP_MD_CTX_new();
-    CHECK(c && EVP_DigestInit_ex(c, EVP_sha384(), NULL) == 1 && EVP_DigestUpdate(c, "KRS1 content", 12) == 1 && EVP_DigestUpdate(c, z->s.p, z->s.n) == 1 && EVP_DigestFinal_ex(c, z->id, NULL) == 1);
-    EVP_MD_CTX_free(c);
-    manifest(&U[0]);
-    const unsigned refused = D.done[CTL_KCA_REFUSED], later = D.done[CTL_KCA_LATER];
-    root(s);
-    UNTIL(in_force(s) && logged("no NSEC3PARAM at 'a.test.' has a supported hash algorithm") == 1);
-    go(300);
-    CHECK(D.done[CTL_KCA_REFUSED] == refused + 1 && D.done[CTL_KCA_LATER] == later && served("a.test.", 102));
-    has(&U[0], "a.test.", 104, 1, NULL);
-    manifest(&U[0]);
-    root(s);
-    UNTIL(served("a.test.", 104));
+    for (uint32_t k = 0; k < 2; k++) {
+        g_extra = B[k].extra;
+        uz_t *const z = has(&U[0], "a.test.", 103 + 2 * k, 1, NULL);
+        g_extra = "";
+        uint8_t *at = NULL;                      /* the last one: that of the record */
+        for (uint8_t *p = z->s.p; (p = memmem(p, z->s.n - (size_t)(p - z->s.p), B[k].good, B[k].len)); p++) at = p;
+        CHECK(at);
+        at[B[k].at] = B[k].to;
+        EVP_MD_CTX *const c = EVP_MD_CTX_new();
+        CHECK(c && EVP_DigestInit_ex(c, EVP_sha384(), NULL) == 1 && EVP_DigestUpdate(c, "KRS1 content", 12) == 1 && EVP_DigestUpdate(c, z->s.p, z->s.n) == 1 && EVP_DigestFinal_ex(c, z->id, NULL) == 1);
+        EVP_MD_CTX_free(c);
+        manifest(&U[0]);
+        const unsigned refused = D.done[CTL_KCA_REFUSED], later = D.done[CTL_KCA_LATER];
+        root(s);
+        UNTIL(in_force(s) && logged(B[k].said) == 1);
+        go(300);
+        CHECK(D.done[CTL_KCA_REFUSED] == refused + 1 && D.done[CTL_KCA_LATER] == later && served("a.test.", 102 + 2 * k));
+        has(&U[0], "a.test.", 104 + 2 * k, 1, NULL);
+        manifest(&U[0]);
+        root(s);
+        UNTIL(served("a.test.", 104 + 2 * k));
+    }
 }
 
 static unsigned replicas(const char *view) {     /* that are served */

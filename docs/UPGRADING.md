@@ -178,6 +178,12 @@ Text that 0.7.2 took, in a zone file and in a database row. The data on the wire
 
 Data that 0.7.2 took and 0.8 refuses from **every** source (zone file, database, transfer, UPDATE), so a secondary rejects it from a primary of 0.7.2:
 
+- **A CNAME beside other data** at one name (RFC 1034 section 3.6.2), as BIND: only RRSIG and NSEC may stand there. 0.7.2 loaded such a zone, although its
+  `karicheck` called it an error. **The whole zone is not served after the upgrade**, also one that is in the zone store and also a secondary's stored copy,
+  until the data is corrected. The `karicheck zones` and `karicheck db` commands of (b) name every such name
+  (`coexists with other record type`, `zone.cname.coexists`); for a secondary ask its primary, or check the zone with
+  `dag @primary example.com AXFR +noall +answer > file` and `karicheck zone example.com file`.
+  Remove the CNAME or the other records (in a database: SQL, or `karidns-zone apply` with a line `delete www.example.com. A`). Records that a tinydns location, a `$LOCATION` or a `$ECS-SUBNET` tag keeps apart for every client stay allowed, and so does a tinydns record whose end is over.
 - NSEC3 with an owner that is not a base32hex hash, or with a SHA-1 next hash that is not 20 octets; an apex NSEC3PARAM set without hash algorithm 1.
   Sign the zone again.
 - An NSEC, NSEC3 or CSYNC type bit map with a window that ends in a zero octet; an empty NSEC type bit map.

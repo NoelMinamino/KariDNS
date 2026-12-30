@@ -288,6 +288,17 @@ printf 'rr www.example.test. 60 CNAME q.example.test.\nrr q.example.test. 60 CNA
 aexp "a change the checks of the zone as written refuse (a CNAME beside an A record)" 1 --changes "$CH" example.test
 errhas "...by the read-back" "coexists"
 same "...rolled back" "$(q "SELECT count(*) FROM records WHERE name = 'q.example.test' AND type = 'A'")" 2
+# 0.8: a zone of before with a CNAME beside other data can be repaired by a change of both RRsets (the diff of the change has both)
+q "INSERT INTO domains (name, type) VALUES ('beside.test', 'NATIVE'); INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'SOA', 'ns1.beside.test h.beside.test 1 3600 600 86400 300', 300 FROM domains WHERE name = 'beside.test';
+   INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'NS', 'ns1.beside.test', 300 FROM domains WHERE name = 'beside.test'; INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 'ns1.beside.test', 'A', '192.0.2.1', 300 FROM domains WHERE name = 'beside.test';
+   INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 'w.beside.test', 'CNAME', 'ns1.beside.test', 300 FROM domains WHERE name = 'beside.test'; INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 'w.beside.test', 'A', '192.0.2.2', 300 FROM domains WHERE name = 'beside.test'"
+printf 'rr x.beside.test. 60 A 192.0.2.3\n' > "$CH"
+aexp "a zone with a CNAME beside an A: a change that leaves it so is refused" 1 --changes "$CH" beside.test
+errhas "...with the name" "CNAME record at 'w.beside.test.' coexists"
+printf 'delete w.beside.test. CNAME\nrr w.beside.test. 60 A 192.0.2.4\n' > "$CH"
+aexp "...one that replaces both RRsets repairs it" 0 --changes "$CH" beside.test
+same "...the rows" "$(q "SELECT type || ' ' || content FROM records WHERE name = 'w.beside.test'")" "A 192.0.2.4"
+q "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'beside.test'); DELETE FROM domains WHERE name = 'beside.test'"
 
 echo "-- hostile change files"
 n0=$(q "SELECT count(*) FROM records"); v0=$(q "SELECT count(*) FROM karidns_zone_versions")

@@ -24,9 +24,10 @@ static bool update_type_is_meta(uint16_t type) {
     return type == 0 || type == 41 || (type >= 128 && type <= 255);
 }
 
-/* RFC 4035 §2.5: CNAME と同じ名前に置けるのは RRSIG と NSEC だけ (BIND 9.20.32。KEY は含まない)。*/
+/* RFC 4035 §2.5: CNAME と同じ名前に置けるのは RRSIG と NSEC だけ (BIND 9.20.32。KEY は含まない)。一覧は dns_type_beside_cname() (NSEC3 は
+ * ゾーンの名前ではないので、そこでは別に扱う。UPDATE は CNAME の名前に NSEC3 を足さない)。*/
 static bool type_may_coexist_with_cname(uint16_t type) {
-    return type == 46 || type == 47;
+    return type != 50 && dns_type_beside_cname(type);
 }
 
 static int update_bucket_head(const zone_arena_t *arena, const char *name) {

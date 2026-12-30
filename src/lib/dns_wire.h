@@ -259,8 +259,10 @@ typedef struct {
     char *ttl;
     char *class_str;
     uint16_t class_val;
+    uint32_t line;              /* the line of the zone text the record starts on, in the file file_bufs[file_no] of the arena (0: not from a text); it lies in what was padding */
     char *type;
     uint16_t type_code;
+    uint16_t file_no;
     uint32_t ttl_value;
     char **rdata;               /* rdata_count 個 (S5: 保存済みレコードは arena に必要な分だけ持つ。
                                    rdata_count == 0 のとき NULL 可。rdata_count 以降は読まない)。
