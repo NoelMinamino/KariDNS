@@ -1894,10 +1894,11 @@ static void clock_look(void) {
 
 /* How old what a feed has here is.  With a manifest in force that of the manifest, else of the stored copies */
 static uint32_t sub_age(const sub_t *s) { return ctl_age(dns_mono_ms(), s->when); }
-/* ... and what STATE says, which karidns-ctrl compares other lists with: a manifest or a zone can have come with a step that nothing has confirmed yet, and an older list would take it back */
+/* ... and what STATE says, which karidns-ctrl compares other lists with: a manifest can have come with a step that nothing has confirmed yet, and an older list would take it back.  No zone comes with a later
+ * time than its manifest; one that came over from another feed can have one, and says nothing of this feed.  Without a manifest there are only the zones */
 static uint32_t sub_newest(const sub_t *s) {
   ctl_when_t t = ctl_when_later(s->when, s->reach);
-  for (const zone_t *z = s->zones; z; z = z->next) t = ctl_when_later(t, z->k.when);
+  for (const zone_t *z = s->now ? NULL : s->zones; z; z = z->next) t = ctl_when_later(t, z->k.when);
   return ctl_age(dns_mono_ms(), t);
 }
 

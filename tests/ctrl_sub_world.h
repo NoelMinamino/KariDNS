@@ -488,8 +488,10 @@ typedef struct {
     uint64_t retry, turn;                        /* turn: the next manifest does not come into force before that */
     /* how old they are: when each version was known to be the present one, for all that it was told; and the marks of the last list */
     ctl_when_t known, when[W_ZONES], zwhen;      /* zwhen: of the zone that comes, or of the manifest */
-    ctl_when_t comes, reach;                     /* the time of the manifest that is under way; the latest one of those that were in force: STATE has it, or that of the newest zone */
+    ctl_when_t comes, reach;                     /* the time of the manifest that is under way; the latest one of those that were in force: STATE has it, and without a manifest that of the newest zone */
     bool marked[W_ZONES], zmarked;
+    unsigned over;                               /* while the next list comes this zone comes over from another feed, which a STATE says; 0: none */
+    unsigned came;                               /* ... it did: that list is not for it, and FRESH goes past it until the next one */
     int64_t begun;                               /* when the object began: the ages in a list count from there */
     unsigned lists;
     /* the object that comes */
@@ -570,7 +572,7 @@ static void b_list(void) {
 static void b_state(const bsub_t *x) {
     uint8_t b[128];
     ctl_when_t t = ctl_when_later(x->known, x->reach);
-    for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z]) t = ctl_when_later(t, x->when[z]);
+    for (unsigned z = 0; z < W_ZONES && !x->have; z++) if (x->held[z]) t = ctl_when_later(t, x->when[z]);
     b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t)));
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
@@ -774,6 +776,8 @@ static void b_whole(bsub_t *x) {
             if (x->held[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], w);
         }
         ages_free(&a);
+        if (x->came) x->marked[x->came] = true;
+        x->came = 0;
         return b_done(x, memcmp(x->oid, x->id, 48) == 0 ? CTL_KCA_TAKEN : CTL_KCA_LATER);
     }
     if (x->object == CTL_KCA_ROOT) {
@@ -879,7 +883,12 @@ static void b_frame(const ctl_kca_t *f) {
             x->begun = w_ms();
             x->zwhen = ctl_when(w_ms(), f->age);
             x->zmarked = f->listed;
-            if (f->object == CTL_KCA_TIMES) return;
+            if (f->object == CTL_KCA_TIMES) {
+                if (x->over) b_state(x);
+                x->came = x->over;
+                x->over = 0;
+                return;
+            }
             if (f->object == CTL_KCA_ROOT || f->object == CTL_KCA_CHANGES) {
                 x->roots++;
                 if (B.at_begin == 0) return;

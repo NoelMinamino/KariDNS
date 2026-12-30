@@ -3,7 +3,8 @@
 # 4000 zones, M takes them and gives them on, L takes them from O first and from M second.
 #   1  karidns-ctrl of L stands still while 3000 zones change, and goes on; O is killed (-9) when L has some of them.  M has them all, and has heard of O before L did for the last time: L gets the rest there
 #   2  O is back, and the same once more; now L is killed too, and starts from its copies
-# SKIP (exit 0, with the reason) without FreeBSD, root, perl or an OpenSSL with ML-KEM.  About 300 s.
+#   3  1500 zones are taken out at O by five reloads and come back by one.  M has not heard of the way back when O dies, but of what came after it: L goes on at M, and answers for every zone all the time
+# SKIP (exit 0, with the reason) without FreeBSD, root, perl or an OpenSSL with ML-KEM.  About 420 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
@@ -57,8 +58,11 @@ count() {
 # until server $1 has $5 of the first $3 zones with the serial $4, and answers all; at most $2 seconds
 comes() { _until=$(($(date +%s) + $2)); while :; do _is=$(count "$1" "$3" "$4"); [ "$_is" = "$5 0" ] && return 0; [ "$(date +%s)" -lt $_until ] || { echo "  ($1: $_is)"; return 1; }; sleep 1; done; }
 
-files 0 $((N - 1)) 1
-at O true; { common none; echo 'publish-feed "all" { peers { "m"; "l"; }; };'; "$PERL" -e 'printf "zone \"z%04d.%s\" { type master; file \"%s/z%04d.zone\"; };\n", $_, $ARGV[2], $ARGV[1], $_ for 0 .. $ARGV[0] - 1' "$N" "$W" "$NAME"; } > "$W/s.conf"
+# O has the zones $1 to $2
+zones() {
+    at O true; { common none; echo 'publish-feed "all" { peers { "m"; "l"; }; };'; "$PERL" -e 'printf "zone \"z%04d.%s\" { type master; file \"%s/z%04d.zone\"; };\n", $_, $ARGV[2], $ARGV[3], $_ for $ARGV[0] .. $ARGV[1]' "$1" "$2" "$NAME" "$W"; } > "$W/s.conf"
+}
+files 0 $N 1; zones 0 $((N - 1))
 at M true; { common "\"$W/store\""; echo "replicate \"all\" { upstreams { \"o\" 127.0.0.1 port $CP_O; }; };"; echo 'publish-feed "all" { peers { "l"; }; replicated "all"; };'; } > "$W/s.conf"
 at L true; { common "\"$W/store\""; echo "replicate \"all\" { upstreams { \"o\" 127.0.0.1 port $CP_O; \"m\" 127.0.0.1 port $CP_M; }; };"; } > "$W/s.conf"
 start O; start M
@@ -99,4 +103,27 @@ comes L 200 1 3 1 && comes M 60 1 3 1 && pass "changes of O come again" || fail 
 dies 4
 kill9 L; start L
 comes L 150 $CHANGED 4 $CHANGED && pass "L has all of them from M, after a start from its copies" || fail "L stays behind: $(status L)"
+
+echo "== 3: zones go and come back at O, and M has seen only the one half of that"
+start O; files 0 0 5; at O kc reload > /dev/null
+comes L 200 1 5 1 && comes M 60 1 5 1 || fail "O is back, and L or M has nothing from it: $(status L) / $(status M)"
+sleep 35
+for g in 300 600 900 1200 1500; do zones $g $((N - 1)); at O kc reconfig > /dev/null || fail "O does not take its configuration"; sleep 2; done
+gone() { _until=$(($(date +%s) + $2)); while [ "$(count "$1" 1500 4)" != "$3" ]; do [ "$(date +%s)" -lt $_until ] || { echo "  ($1: $(count "$1" 1500 4))"; return 1; }; sleep 1; done; }
+gone M 60 "0 1500" && gone L 60 "0 1500" || fail "the zones that O has no more are still there"
+MC=$(at M ctrl_pid karidns-ctrl); kill -STOP "$MC"
+zones 0 $((N - 1)); at O kc reconfig > /dev/null
+gone L 60 "1499 0" && [ "$(count M 1500 4)" = "0 1500" ] && pass "1500 zones have gone, and are back at L and not at M" || fail "they are not back, or M has heard of it"
+sleep 8
+LC=$(at L ctrl_pid karidns-ctrl); kill -STOP "$LC"
+zones 0 $N; at O kc reconfig > /dev/null; sleep 3; kill -CONT "$MC"
+gone M 90 "1499 0" || fail "M does not go on: $(status M)"
+kill9 O; kill -CONT "$LC"
+LEAST=1500; _until=$(($(date +%s) + 120)); NEW=no
+while [ "$(date +%s)" -lt $_until ]; do
+    _is=$(count L 1500 4); _is=$((1500 - ${_is#* })); [ $_is -ge $LEAST ] || LEAST=$_is
+    [ $NEW = no ] && [ "$(at L kc zonestatus "z$N.$NAME" | grep -c "^Feed:")" = 1 ] && NEW=yes && _until=$(($(date +%s) + 10))
+done
+[ $NEW = yes ] && pass "L goes on at M: it has the zone that came last" || fail "L does not go on at M: $(status L)"
+[ $LEAST = 1500 ] && pass "and it has answered for every zone all the time" || fail "L answered only for $LEAST of 1500 zones in between"
 [ $FAILS = 0 ]
