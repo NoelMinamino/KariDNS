@@ -744,6 +744,7 @@ static void own_age(void) {
 
 /* The word on a manifest is one on the versions that this manifest names, and only when the upstream has said it of just this one.  (The server there does not say how old a zone is) */
 static void relay(wup_t *u, ctl_when_t when);
+static void hear(const bsub_t *x, unsigned who, unsigned seconds);
 static bool between_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     (void)body;
     (void)len;
@@ -762,7 +763,32 @@ static bool between_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *
     }
     return false;
 }
+/* A zone comes over from another feed while a list is on its way: that is not for it, and the list comes again.  With names in it, and without: then the one before had some */
+static void comes_over(void) {
+    for (int empty = 0; empty < 2; empty++) {
+        bsub_t *const x = simple(1, 100, 300);
+        wfeed_t *const f = &U[0].f[0];
+        relay(&U[0], w_ms());
+        f->z[9].old = true;
+        f->z[9].when = w_ms() - 60000;
+        u_old(&U[0], 0, 9);
+        u_age(&U[0], 0);
+        CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+        hear(x, 1, 100);
+        const unsigned lists = x->lists;
+        CHECK(lists > 0 && x->when[5] > w_ms() - 40000);
+        x->over = 5;
+        if (empty) f->z[9].old = false;
+        else f->z[9].when += 1000;
+        u_old(&U[0], 0, 9);
+        hear(x, 1, 200);
+        if (x->when[5] <= w_ms() - 40000) printf("%d: %u lists more, and the zone was confirmed %.0f s ago\n", empty, x->lists - lists, (double)(w_ms() - x->when[5]) / 1e3);
+        CHECK(x->over == 0 && x->when[5] > w_ms() - 40000 && x->lists - lists == 2);
+        world_end();
+    }
+}
 static void whose_age(void) {
+    comes_over();
     /* a zone is on its way for one manifest, and waits because the ages for that do not come; when it can go on there is another manifest, which names another version */
     bsub_t *x = simple(1, 20, 300);
     wfeed_t *f = &U[0].f[0];

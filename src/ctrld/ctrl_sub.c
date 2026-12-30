@@ -139,6 +139,7 @@ typedef struct {
     uint8_t kind;                                /* of a zone: CTL_KCA_WHOLE, CTL_KCA_KRD1 */
     bool ended;                                  /* it is all here, and the BEGIN was not written yet */
     bool left;                                   /* it came from an upstream that is not the one in use any more: what the server says of it is no word on this one */
+    bool stated;                                 /* a STATE has come since its BEGIN */
     int result;                                  /* the DONE that came before the END; -1: none */
     need_t *need;                                /* NULL: a manifest */
     const small_t *src;                          /* NULL: a zone of the batch, or a list of ages */
@@ -617,12 +618,13 @@ static void given(sub_t *x, uint64_t mono) {
     in_use(x, mono);
 }
 
-/* The last word on a list of times */
+/* The last word on a list of times.  After every STATE the list comes again, also after one that has crossed it: the server has said that because it has a zone now that this list was not for.  That can be a
+ * list without any name too */
 static void times_over(ctrl_subs_t *s, sub_t *x, int result) {
     ages_free(&x->times);
     if (result == CTL_KCA_TAKEN) {
-        x->marks = x->times_no != 0;
-        x->told = !x->out.left && x->times_no == x->old_no && memcmp(x->out.id, x->in_force, CTL_KCA_ID) == 0;
+        x->marks = x->times_no != 0 || x->out.stated;
+        x->told = !x->out.left && !x->out.stated && x->times_no == x->old_no && memcmp(x->out.id, x->in_force, CTL_KCA_ID) == 0;
         x->times_pause = 0;
     } else {
         x->times_pause = x->times_pause == 0 ? ROOT_MIN : x->times_pause * 2 < PAUSE_MAX ? x->times_pause * 2 : PAUSE_MAX;
@@ -1942,6 +1944,7 @@ static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t ag
     x->sure = y && !y->step;
     x->when = x->sure ? y->when : CTL_WHEN_NEVER;
     if (y) x->reach = ctl_when_later(x->reach, y->when);
+    if (x->out.state > O_BEGIN) x->out.stated = true;
     x->told = x->confirmed = x->fresh = false;   /* another manifest: the marks of its zones, and the word that they are the present ones, once more */
     x->times_at = x->times_pause = 0;
     if (memcmp(x->base, id, CTL_KCA_ID) == 0) return;
