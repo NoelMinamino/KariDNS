@@ -1269,7 +1269,7 @@ static void steps_of(void) {
     for (int k = 0; k < 2; k++) {
         since_then(0, 0, id[k]);
         CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[k + 1], 48) == 0 && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 1 + 12 + 48));
-        CHECK(ctl_get32(got(0, CTL_T_LEFT, NULL)) == 500u * (unsigned)(2 - k) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 13 && !got(0, CTL_T_TIMES, NULL));
+        CHECK(ctl_get32(got(0, CTL_T_LEFT, NULL)) == 500u * (unsigned)(2 - k) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 11u + (unsigned)k && !got(0, CTL_T_TIMES, NULL));       /* (its own age, and not that of the present one) */
     }
     g_mono += 7 * CTL_SEC;
     since_then(0, 0, id[2]);
@@ -1283,6 +1283,25 @@ static void steps_of(void) {
     turn();
     since_then(0, 0, id[2]);
     CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[3], 48) == 0 && !got(0, CTL_T_LEFT, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 20);
+    stop();
+    /* the zones begin here: a step is as old as the first change after it, also when the set is not whole before long after that */
+    start();
+    feed(0, "one", 0, 1);
+    feeds(1);
+    for (int k = 0; k < 4; k++) {
+        zone(0, 0, 1 + (unsigned)k, 100);
+        turn();
+        g_mono += 30 * CTL_SEC;
+        for (unsigned i = 1; i < 500; i++) zone(0, i, 1 + (unsigned)k, 100);
+        complete(0);
+        memcpy(id[k], R->feed[0].id, 48);
+        g_mono += 100 * CTL_SEC;
+    }
+    for (int k = 0; k < 3; k++) {                /* (the last one is the present one, and has no age) */
+        since_then(0, 0, id[k]);
+        CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[k + 1], 48) == 0 && !got(0, CTL_T_LEFT, NULL) == (k == 2));
+        CHECK(k == 2 ? !got(0, CTL_T_AGE, NULL) : ctl_get32(got(0, CTL_T_AGE, NULL)) == 130u * (unsigned)(2 - k));
+    }
     stop();
 }
 

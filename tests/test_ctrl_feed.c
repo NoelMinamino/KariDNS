@@ -146,11 +146,12 @@ static bool whole(const set_t *s, const char *peer) {
 static bool follow(set_t *old, size_t cap) {
     static uint8_t out[70000];
     uint32_t left, before = 0;
+    ctl_when_t until;
     while (memcmp(old->id, F.id, sizeof(old->id)) != 0) {
         size_t n = 0;
         uint32_t c = 0;
         uint8_t to[KRM_ID_LEN];
-        if (!feed_changes(&F, "one", old->id, out, cap, &n, to, &left)) return false;
+        if (!feed_changes(&F, "one", old->id, out, cap, &n, to, &left, &until)) return false;
         CHECK(n > 0 && n <= cap && memcmp(to, old->id, sizeof(to)) != 0 && (left == 0) == (memcmp(to, F.id, sizeof(to)) == 0));
         for (size_t at = 0, l; at < n; at += l, c++) {
             krm_entry_t e;
@@ -179,9 +180,10 @@ static void sets(void) {
     size_t n = 1;
     uint8_t to[KRM_ID_LEN], out[2000];
     uint32_t left;
+    ctl_when_t until;
     memset(&now, 0, sizeof(now));
     CHECK(feed_start(&F, "f", 1, &G) && !F.have && with_peers(1));
-    CHECK(!feed_find(&F, w, name(5, w), &e) && !feed_changes(&F, "one", now.id, out, sizeof(out), &n, to, &left));
+    CHECK(!feed_find(&F, w, name(5, w), &e) && !feed_changes(&F, "one", now.id, out, sizeof(out), &n, to, &left, &until));
     make(true);                                  /* a feed without a zone has a manifest too */
     same_as(&now);
     CHECK(make(false) == 1);                     /* nothing was said: the same one */
@@ -190,7 +192,7 @@ static void sets(void) {
     CHECK(make(true) > 1);
     same_as(&now);
     CHECK(feed_find(&F, w, name(4, w), &e) && e.serial == now.z[4].serial && !feed_find(&F, w, name(5, w), &e));
-    CHECK(feed_changes(&F, "one", now.id, out, sizeof(out), &n, to, &left) && n == 0 && memcmp(to, now.id, sizeof(to)) == 0);
+    CHECK(feed_changes(&F, "one", now.id, out, sizeof(out), &n, to, &left, &until) && n == 0 && memcmp(to, now.id, sizeof(to)) == 0);
     /* a zone said again as it was, and one that comes and goes between two manifests, are no change */
     const is_t *const z = &now.z[4];
     CHECK(feed_say(&F, w, name(4, w), KRM_PRESENT, z->serial, z->size, z->id));
@@ -405,6 +407,7 @@ static void zone_goes(void *arg, uint32_t feed, const uint8_t *n, size_t len) {
 static void back_again(void) {
     uint8_t first[KRM_ID_LEN], middle[KRM_ID_LEN], to[KRM_ID_LEN], out[4000], w[64];
     uint32_t left;
+    ctl_when_t until;
     size_t n;
     memset(&now, 0, sizeof(now));
     g_left = 0;
@@ -414,7 +417,7 @@ static void back_again(void) {
     say(2, KRM_PRESENT);
     make(true);
     memcpy(first, F.id, sizeof(first));
-    CHECK(feed_changes(&F, "two", first, out, sizeof(out), &n, to, &left) && n == 0 && !feed_changes(&F, "three", first, out, sizeof(out), &n, to, &left));
+    CHECK(feed_changes(&F, "two", first, out, sizeof(out), &n, to, &left, &until) && n == 0 && !feed_changes(&F, "three", first, out, sizeof(out), &n, to, &left, &until));
     CHECK(with_peers(1));
     say(3, KRM_PRESENT);                         /* two does not hear of 3, neither while it is there nor when it is gone */
     make(true);
@@ -428,12 +431,12 @@ static void back_again(void) {
     make(true);
     CHECK(g_left == 1 && memcmp(g_left_name, w, name(3, w)) == 0);
     CHECK(feed_serves(&F, "two") && !feed_served(&F, "two", before) && feed_served(&F, "two", G.clock + 1) && feed_served(&F, "one", before));
-    CHECK(!feed_changes(&F, "two", first, out, sizeof(out), &n, to, &left) && !feed_changes(&F, "two", middle, out, sizeof(out), &n, to, &left));
-    CHECK(feed_changes(&F, "one", first, out, sizeof(out), &n, to, &left) && n > 0 && memcmp(to, F.id, sizeof(to)) == 0);
+    CHECK(!feed_changes(&F, "two", first, out, sizeof(out), &n, to, &left, &until) && !feed_changes(&F, "two", middle, out, sizeof(out), &n, to, &left, &until));
+    CHECK(feed_changes(&F, "one", first, out, sizeof(out), &n, to, &left, &until) && n > 0 && memcmp(to, F.id, sizeof(to)) == 0);
     memcpy(middle, F.id, sizeof(middle));
     say(1, KRM_UNAVAILABLE);
     make(true);
-    CHECK(feed_changes(&F, "two", middle, out, sizeof(out), &n, to, &left) && n == name(1, w) + 1u && g_left == 1);
+    CHECK(feed_changes(&F, "two", middle, out, sizeof(out), &n, to, &left, &until) && n == name(1, w) + 1u && g_left == 1);
     G.left = NULL;
     feed_free(&F);
 }

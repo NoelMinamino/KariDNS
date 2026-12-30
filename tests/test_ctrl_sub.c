@@ -742,6 +742,84 @@ static void own_age(void) {
     }
 }
 
+/* The word on a manifest is one on the versions that this manifest names, and only when the upstream has said it of just this one.  (The server there does not say how old a zone is) */
+static void relay(wup_t *u, ctl_when_t when);
+static bool between_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    (void)body;
+    (void)len;
+    if (k->op->op != CTL_OP_REPL_CHANGES || !Y.times) return false;
+    Y.times = 0;                                 /* after REPL_HEAD, which has said that there is no older zone: one comes, and then more changes than an answer holds */
+    u_set(u, 0, 7, 2, 60);
+    u->f[0].z[7].old = true;
+    u->f[0].z[7].when = w_ms() - 3600000;
+    u_old(u, 0, 7);
+    u_told(u);
+    for (int i = 0; i < 200; i++) ctrl_repl_read(u->rp), (void)ctrl_repl_turn(u->rp, now);
+    for (unsigned set = 0; set < 9; set++) {     /* (so there is no REPL_HEAD for some seconds) */
+        for (unsigned i = 0; i < 400; i++) u_set(u, 0, 100 + (set * 190 + i) % 1800, 2 + set, 60);
+        u_told(u);
+        for (int i = 0; i < 200; i++) ctrl_repl_read(u->rp), (void)ctrl_repl_turn(u->rp, now);
+    }
+    return false;
+}
+static void whose_age(void) {
+    /* a zone is on its way for one manifest, and waits because the ages for that do not come; when it can go on there is another manifest, which names another version */
+    bsub_t *x = simple(1, 20, 300);
+    wfeed_t *f = &U[0].f[0];
+    g_changes = U[0].secret = true;
+    f->z[9].old = true;
+    f->z[9].when = w_ms() - 60000;
+    u_old(&U[0], 0, 9);
+    relay(&U[0], w_ms());
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+    run(100 * CTL_SEC);
+    Y.op = CTL_OP_REPL_EXPIRE;
+    Y.how = 0;
+    Y.times = 1;
+    U[0].exec = y_exec;
+    u_set(&U[0], 0, 5, 2, 300);
+    f->z[9].when += 5000;
+    u_old(&U[0], 0, 9);
+    const ctl_when_t first = f->when = w_ms();
+    u_told(&U[0]);
+    UNTIL(x->zone_open[5], 5);
+    run(10 * CTL_SEC);
+    CHECK(Y.times == 0 && memcmp(x->id_of[5], x->want[5], 48) != 0);
+    uint8_t second[48];
+    memcpy(second, f->z[5].id, 48);
+    U[0].holds = true;                           /* (the batch is made; the next version does not come at once) */
+    u_set(&U[0], 0, 5, 3, 300);
+    f->z[9].when += 5000;
+    u_old(&U[0], 0, 9);
+    f->when = w_ms();
+    u_told(&U[0]);
+    for (unsigned i = 0; i < 600; i++) {
+        run(100 * CTL_MSEC);
+        CHECK(memcmp(x->id_of[5], second, 48) != 0 || x->when[5] <= first);
+        if (i == 400) U[0].holds = false;
+    }
+    CHECK(until_same(x, &U[0], 0, 30 * CTL_SEC));
+    world_end();
+    /* a step behind the manifest that REPL_HEAD has named */
+    x = simple(1, 1900, 60);
+    f = &U[0].f[0];
+    g_changes = U[0].secret = B.slow = true;
+    relay(&U[0], w_ms());
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC));
+    run(40 * CTL_SEC);
+    Y.times = 1;
+    U[0].exec = between_exec;
+    u_set(&U[0], 0, 3, 2, 60);
+    f->when = w_ms();
+    u_told(&U[0]);
+    for (unsigned i = 0; i < 600; i++) {
+        run(50 * CTL_MSEC);
+        CHECK(memcmp(x->id_of[7], f->z[7].id, 48) != 0 || !f->z[7].old || x->when[7] <= f->z[7].when);
+    }
+    CHECK(Y.times == 0 && until_same(x, &U[0], 0, 60 * CTL_SEC) && x->when[7] <= f->z[7].when);
+    world_end();
+}
+
 /* A list that comes in drops, one zone in 13 s: it is no list */
 static struct { ctl_call_t *k; uint64_t at; unsigned n; } Q;
 static bool q_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
@@ -1242,6 +1320,357 @@ static void steps_gone(void) {
         u_told(&U[1]);
         hear(x, 2, 100);
         CHECK(x->link_up == 1 && x->link_state == 1 && x->held[1960] && !x->listed[z]);
+        world_end();
+    }
+}
+static unsigned as_at(const bsub_t *x, const wup_t *u) {                 /* zones that are here as they are there */
+    unsigned n = 0;
+    for (unsigned i = 0; i < W_ZONES; i++) n += u->f[0].z[i].there ? x->held[i] && memcmp(x->id_of[i], u->f[0].z[i].id, 48) == 0 : !x->held[i];
+    return n;
+}
+static void both(unsigned z, unsigned version) { for (int i = 0; i < 2; i++) u_set(&U[i], 0, z, version, 60); }
+static void both_told(void) {                    /* the second one is a relay of the first, and hears of it at once */
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_told(&U[i]);
+}
+/* The origin dies while this server catches up by steps; its relay has everything, and has heard of it at most `lag` before that.  `anew`: the relay was started again, and has no changes to lead from
+ * what is here: its age alone has to do */
+/* near: the relay is confirmed at that many ms after the step, and not lag seconds ago */
+#define NOT_NEAR INT_MIN
+static void dead_in_steps(unsigned step, unsigned lag, bool anew, int near) {
+    world(2);
+    g_changes = B.slow = true;
+    g_delay = 100000;
+    for (int i = 0; i < 2; i++) u_feed(&U[i], 0, "all", 1900, 60);
+    U[1].f[0].aged = true;
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_start(&U[i]);
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(40 * CTL_SEC);
+    U[0].cut = U[1].cut = true;
+    for (unsigned k = 0; k < 1800; k++) {
+        both(k, 2);
+        if (k % 300 < 299) continue;
+        both_told();
+        run(CTL_SEC);
+    }
+    if (anew) u_stop(&U[1]), u_start(&U[1]);
+    run(20 * CTL_SEC);
+    const unsigned diffs = x->diffs;
+    U[0].cut = U[1].cut = false;
+    UNTIL(x->diffs == diffs + step, 100);
+    run(200 * CTL_MSEC);
+    U[1].f[0].when = near == NOT_NEAR ? w_ms() - lag * 1000 : x->reach + near;
+    u_age(&U[1], 0);
+    u_stop(&U[0]);
+    CHECK(as_at(x, &U[1]) < W_ZONES - 500);
+    run(120 * CTL_SEC);
+    if (as_at(x, &U[1]) != W_ZONES) printf("step %u, %u s, %d, %d: %u zones as at the relay; %s\n", step, lag, anew, near, as_at(x, &U[1]), x->link_text);
+    CHECK(as_at(x, &U[1]) == W_ZONES && x->link_up == 1 && x->link_state == 1 && x->deleted == 0);
+    for (unsigned i = 0; i < W_ZONES; i++) CHECK(!x->held[i] || x->when[i] <= U[1].f[0].when);
+    /* it stays there, although what it says is older than what the origin has said */
+    U[1].f[0].when = w_ms();
+    u_set(&U[1], 0, 7, 3, 60);
+    u_told(&U[1]);
+    CHECK(until_same(x, &U[1], 0, 35 * CTL_SEC) && x->link_state == 1);
+    world_end();
+}
+/* It was in step, and has just missed the last change of the origin.  The relay has that, and its time is as good as the same: its changes say that it is the later one.
+ * how 0: so it is; 4: so it is, and its time seems to be 1 s older; 1: the relay was started again and has no changes, 2: it is the one before, 3: another feed altogether: nobody knows, or knows better, and what is here stays */
+static void just_missed(int how) {
+    world(2);
+    g_changes = true;
+    for (int i = 0; i < 2; i++) u_feed(&U[i], 0, "all", 100, 60);
+    U[1].f[0].aged = true;
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_start(&U[i]);
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    run(40 * CTL_SEC);
+    if (how == 2) {                              /* the relay misses it, and not this server */
+        u_set(&U[0], 0, 5, 2, 60);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    } else {
+        both(3, 2);                              /* (one that confirms what is here, now) */
+        both_told();
+        CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+        U[0].cut = true;
+        if (how == 3) u_set(&U[1], 0, 3, 9, 60), u_told(&U[1]), u_stop(&U[1]), u_start(&U[1]);
+        both(5, 2);
+        for (unsigned z = 10; z < 20; z++) both(z, 0);
+        both_told();
+        if (how == 1) u_stop(&U[1]), u_start(&U[1]);
+    }
+    U[1].f[0].when = w_ms() - 1000;
+    u_age(&U[1], 0);
+    run(200 * CTL_MSEC);
+    u_stop(&U[0]);
+    U[1].f[0].when = x->known + (how == 4 ? -1000 : 1500);
+    u_age(&U[1], 0);
+    const ctl_when_t known = x->known;
+    run(200 * CTL_SEC);
+    if (how == 0 || how == 4) CHECK(as_at(x, &U[1]) == W_ZONES && x->deleted == 10 && x->link_up == 1);
+    else CHECK(x->deleted == 0 && x->held[15] && memcmp(x->id_of[5], how == 2 ? U[0].f[0].z[5].id : U[1].f[0].z[6].id, 48) != (how == 2) && x->known == known && x->link_state == 0);
+    const unsigned moves = x->moves;
+    for (unsigned i = 0; i < 3600; i++) {
+        run(CTL_SEC);
+        CHECK((how != 0 && how != 4) || (x->moves == moves && !strstr(x->link_text, "older state")));
+    }
+    world_end();
+}
+/* A relay is used again with the same manifest, although it has heard of the origin a little earlier than this server (13.5).  Then it has another one, and has not heard of the origin again: a zone was missing
+ * there and has come.  It has not gone back, and stays in use */
+/* REPL_HEAD had named the first of many changes, and the first step leads past that */
+static void named_early(void) {
+    world(2);
+    g_changes = B.slow = true;
+    g_delay = 100000;
+    for (int i = 0; i < 2; i++) u_feed(&U[i], 0, "all", 1900, 60);
+    U[1].f[0].aged = true;
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_start(&U[i]);
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(40 * CTL_SEC);
+    const unsigned diffs = x->diffs;
+    both(1850, 2);
+    both_told();
+    for (unsigned k = 0; k < 1800; k++) {
+        both(k, 2);
+        if (k % 300 < 299) continue;
+        run(20 * CTL_MSEC);
+        both_told();
+    }
+    u_stop(&U[1]);
+    u_start(&U[1]);
+    UNTIL(x->diffs == diffs + 1, 100);
+    run(500 * CTL_MSEC);
+    U[1].f[0].when = x->reach + 500;
+    u_age(&U[1], 0);
+    u_stop(&U[0]);
+    CHECK(as_at(x, &U[1]) < W_ZONES - 500);
+    run(120 * CTL_SEC);
+    CHECK(as_at(x, &U[1]) == W_ZONES && x->link_up == 1 && x->link_state == 1);
+    world_end();
+}
+/* The changes have led past the manifest that REPL_HEAD had named, and the relay has just that one */
+static void led_past(void) {
+    bsub_t *const x = simple(2, 1900, 60);
+    g_changes = B.slow = true;
+    g_delay = 100000;
+    relay(&U[1], w_ms());
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(40 * CTL_SEC);
+    Y.times = 1;
+    U[0].exec = between_exec;
+    const unsigned diffs = x->diffs;
+    both(3, 2);
+    U[1].f[0].when = w_ms();
+    both_told();
+    UNTIL(x->diffs == diffs + 1, 20);
+    u_stop(&U[0]);
+    CHECK(Y.times == 0 && memcmp(x->want[7], U[0].f[0].z[7].id, 48) == 0);
+    run(300 * CTL_SEC);
+    CHECK(memcmp(x->want[7], U[0].f[0].z[7].id, 48) == 0 && x->link_state == 0);
+    world_end();
+}
+/* ... and past the one that it has named after the first step */
+static bool past_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    (void)body;
+    (void)len;
+    if (k->op->op != CTL_OP_REPL_CHANGES || !Y.times || --Y.times) return false;
+    for (unsigned i = 0; i < 1800; i++) {
+        u_set(u, 0, i, 3, 60);
+        if (i % 100 < 99) continue;
+        u_told(u);
+        for (int n = 0; n < 200; n++) ctrl_repl_read(u->rp), (void)ctrl_repl_turn(u->rp, now);
+    }
+    return false;
+}
+static void led_past_again(void) {
+    bsub_t *const x = simple(2, 1900, 60);
+    g_changes = B.slow = true;
+    g_delay = 100000;
+    relay(&U[1], w_ms());
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(40 * CTL_SEC);
+    U[0].exec = past_exec;
+    Y.times = 2;
+    const unsigned diffs = x->diffs;
+    for (unsigned k = 0; k < 900; k++) {
+        both(k, 2);
+        if (k % 100 < 99) continue;
+        both_told();
+        run(CTL_MSEC);
+    }
+    UNTIL(x->diffs == diffs + 2, 20);
+    u_stop(&U[0]);
+    run(CTL_SEC);                                /* (what was on its way) */
+    unsigned n = 0, now = 0;
+    for (unsigned i = 0; i < W_ZONES; i++) n += memcmp(x->want[i], U[1].f[0].z[i].id, 48) != 0;
+    if (Y.times || n < 100) printf("    %u differ, %u, %u steps, %s\n", n, (unsigned)Y.times, x->diffs - diffs, x->link_text);
+    CHECK(Y.times == 0 && n >= 100);
+    run(300 * CTL_SEC);
+    for (unsigned i = 0; i < W_ZONES; i++) now += memcmp(x->want[i], U[1].f[0].z[i].id, 48) != 0;
+    if (now != n) printf("    %u differ now, %u did, upstream %u, %s\n", now, n, x->link_up, x->link_text);
+    CHECK(now == n && x->link_state == 0);
+    world_end();
+}
+static void own_words(void) {
+    bsub_t *const x = simple(2, 50, 300);
+    relay(&U[0], w_ms());
+    CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
+    hear(x, 1, 60);
+    U[0].cut = true;
+    hear(x, 0, 100);
+    CHECK(x->link_up == 1 && x->link_state == 1);
+    relay(&U[0], w_ms() - 40000);
+    U[0].cut = false;
+    UNTIL(x->link_up == 0 && x->link_state == 1, 100);
+    u_set(&U[0], 0, 9, 2, 300);
+    u_told(&U[0]);
+    run(20 * CTL_SEC);
+    CHECK(same(x, &U[0], 0) && x->link_up == 0 && x->link_state == 1);
+    world_end();
+}
+/* A feed that is again as it was before, E F E: the relay has seen E and F, and not the second E.  Its changes lead on from what is here, to what is older: its time says that */
+static void as_before(void) {
+    world(2);
+    g_changes = true;
+    for (int i = 0; i < 2; i++) u_feed(&U[i], 0, "all", 100, 60);
+    U[1].f[0].aged = true;
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_start(&U[i]);
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+    run(5 * CTL_SEC);
+    both(100, 1);
+    both(5, 2);
+    both_told();
+    run(5 * CTL_SEC);
+    u_set(&U[0], 0, 100, 0, 0);
+    u_set(&U[0], 0, 5, 1, 60);
+    u_told(&U[0]);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC) && !x->held[100]);
+    run(10 * CTL_SEC);
+    u_stop(&U[0]);
+    run(600 * CTL_SEC);
+    CHECK(!x->held[100] && x->when[7] > U[1].f[0].when && x->link_state == 0);
+    world_end();
+}
+/* Three relays that have all lost the origin, with three lists of its last seconds, and each is as sure of its time as the others.  The changes lead to the last list, and there it ends */
+static void last_seconds(void) {
+    static const int LAST[][3] = { { 0, 1, 2 }, { 2, 1, 0 }, { 1, 2, 0 }, { 2, 0, 1 } };             /* so many changes has each of them */
+    for (unsigned c = 0; c < 4; c++) {
+        world(3);
+        g_changes = true;
+        for (int i = 0; i < 3; i++) u_feed(&U[i], 0, "all", 100, 60), U[i].f[0].aged = true, U[i].f[0].when = w_ms(), u_start(&U[i]);
+        bsub_t *const x = b_take(0, "all", THREE);
+        b_begin();
+        CHECK(until_same(x, &U[0], 0, 20 * CTL_SEC));
+        hear(x, 7, 40);
+        const ctl_when_t end = w_ms();
+        for (int k = 1; k <= 2; k++) for (int i = 0; i < 3; i++) if (LAST[c][i] >= k) u_set(&U[i], 0, (unsigned)k, 2, 60), U[i].f[0].when = end + 300 * k, u_told(&U[i]);
+        const int best = LAST[c][0] == 2 ? 0 : LAST[c][1] == 2 ? 1 : 2;
+        g_moves = g_last_up = 0;
+        hear(x, 0, 900);
+        if (as_at(x, &U[best]) != W_ZONES) printf("case %u: %u as at the best; upstream %d, %u moves\n", c, as_at(x, &U[best]), x->link_up, x->moves);
+        CHECK(as_at(x, &U[best]) == W_ZONES);
+        const unsigned moves = x->moves, roots = x->roots;
+        CHECK(moves <= 3);
+        hear(x, 0, 3600);
+        CHECK(x->moves == moves && x->roots == roots && x->when[50] <= end + 600);
+        world_end();
+    }
+}
+/* karidns-ctrl alone starts again after steps that have only taken zones away, and the upstream is gone just then: another one that has them still is older, and STATE says so.
+ * how 0: directly after they came into force; 1: a second later; 2: the list of ages for the new manifest is still on its way */
+static void only_gone(int how) {
+    const unsigned n = how == 2 ? 500 : 100;
+    world(2);
+    g_changes = true;
+    if (how == 2) g_delay = 100000;
+    for (int i = 0; i < 2; i++) {
+        u_feed(&U[i], 0, "all", n, 60);
+        U[i].f[0].aged = true;
+        U[i].f[0].when = w_ms();
+        for (unsigned z = 100; z < n; z++) U[i].f[0].z[z].old = true, U[i].f[0].z[z].when = w_ms() - 60000;
+        u_start(&U[i]);
+    }
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(95 * CTL_SEC);
+    relay(&U[1], w_ms());                        /* the other one has heard of the origin before they went */
+    run(6 * CTL_SEC);
+    for (unsigned z = 0; z < 10; z++) u_set(&U[0], 0, z, 0, 0);
+    for (unsigned z = 100; z < n; z++) U[0].f[0].z[z].when = w_ms() - 50000, u_old(&U[0], 0, z);
+    U[0].f[0].when = w_ms();
+    u_told(&U[0]);
+    UNTIL(x->deleted == 10, 20);
+    run(how * 500 * CTL_MSEC / (how == 2 ? 3 : 1));
+    if (how == 1) run(500 * CTL_MSEC);
+    if (how == 2) CHECK(memcmp(x->fresh_id, x->id, 48) != 0);
+    r_stop();
+    r_start();
+    for (int k = 0; k < 2; k++) m_socket(&U[k], true);
+    b_begin();
+    U[0].cut = true;
+    run(400 * CTL_SEC);
+    for (unsigned z = 0; z < 10; z++) CHECK(!x->held[z]);
+    CHECK(x->have && x->link_state == 0);
+    relay(&U[1], w_ms());                        /* (it hears of it again, and has them still: that is the later word) */
+    run(100 * CTL_SEC);
+    CHECK(x->held[3] && x->link_up == 1);
+    world_end();
+}
+static void origin_gone(void) {
+    dead_in_steps(1, 5, false, NOT_NEAR);
+    dead_in_steps(2, 14, false, NOT_NEAR);
+    dead_in_steps(1, 5, true, NOT_NEAR);
+    /* the relay does not know the manifest of the step, but it has the one to which the steps led */
+    dead_in_steps(1, 0, true, 2100);
+    dead_in_steps(1, 0, true, -900);
+    for (int how = 0; how < 5; how++) just_missed(how);
+    named_early();
+    led_past();
+    led_past_again();
+    own_words();
+    as_before();
+    last_seconds();
+    for (int how = 0; how < 3; how++) only_gone(how);
+}
+
+/* The server has taken a step, and does not bring it into force: it is asked on all the same, and the upstream is not blamed */
+static void held_back(void) {
+    for (unsigned n = 1; n <= 2; n++) {
+        bsub_t *const x = simple(n, 1900, 60);
+        g_changes = true;
+        g_delay = 50000;
+        CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+        run(40 * CTL_SEC);
+        for (unsigned i = 0; i < n; i++) U[i].cut = true;
+        for (unsigned k = 0; k < 1500; k++) for (unsigned i = 0; i < n; i++) {
+            u_set(&U[i], 0, k, 2, 60);
+            if (k % 300 == 299) u_told(&U[i]), run(CTL_SEC);
+        }
+        x->turn = g_now.mono + 86400 * CTL_SEC;
+        B.slow = true;
+        for (unsigned i = 0; i < n; i++) U[i].cut = false;
+        run(150 * CTL_SEC);
+        const uint64_t rpcs = U[0].rpcs;
+        const unsigned moves = x->moves;
+        for (unsigned i = 0; i < n; i++) u_set(&U[i], 0, 5, 9, 60), u_told(&U[i]);
+        run(1800 * CTL_SEC);
+        CHECK(U[0].rpcs - rpcs >= 25 && U[0].rpcs - rpcs < 200 && x->link_state == 1 && x->moves == moves);
+        x->turn = 0;
+        CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
         world_end();
     }
 }
@@ -3398,7 +3827,7 @@ static void storms(void) { for (uint64_t i = 1; i <= 4; i++) storm(i, 300); }
 /* test_ctrl_sub [NAME ...]: these tests only; `storm FROM TO STEPS`: more of that one, the numbers begin its random sequence */
 int main(int argc, char **argv) {
 #define T(f) { #f, f }
-    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(changes), T(diffs), T(ages), T(own_age), T(long_wait), T(no_list), T(busy_list), T(slow_list), T(endless_list), T(long_list), T(steps), T(older), T(lost_origin), T(goes_back), T(back_between), T(overtaken), T(truths), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
+    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(changes), T(diffs), T(ages), T(own_age), T(whose_age), T(long_wait), T(no_list), T(busy_list), T(slow_list), T(endless_list), T(long_list), T(steps), T(origin_gone), T(held_back), T(older), T(lost_origin), T(goes_back), T(back_between), T(overtaken), T(truths), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(many_buckets), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
         T(beside_rotate), T(lacking), T(wrong_zones), T(unreadable), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");

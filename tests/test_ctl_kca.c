@@ -146,6 +146,9 @@ static void fetcher(void) {
         whole();
         CHECK(f.object == UNASKED[i] && f.need == 0 && !f.zone);
         BAD(15, 1); BAD(16, CTL_KCA_BUCKET); BAD(16, CTL_KCA_ZONE); BAD(17, 1); BAD(18, 1);
+        n = ctl_kca_put_begin(b, 9, 3, 0, UNASKED[i], &(ctl_kca_zone_t){ .age = 77 }, g_id, NULL, 0);         /* how old a manifest is; a list has no age */
+        if (UNASKED[i] == CTL_KCA_TIMES) CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
+        else CHECK(ctl_kca_next(b, n, from, false, &f) == (int)n && f.age == 77);
     }
     n = ctl_kca_put_data(b, 5, CTL_KCA_DATA_MAX);
     CHECK(n == CTL_KCA_MAX);

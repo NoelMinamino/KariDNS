@@ -259,6 +259,7 @@ typedef struct {
   uint64_t spoke;                          /* the last time when the feed has said which zones it has, by a FRESH or by a manifest that came into force (moment()) */
   ctl_when_t when;                         /* when the zones of the manifest in force were last known to be the present ones.  Until its first FRESH: the time of what was here before, because a newer one
                                             * takes the place of an older one only */
+  ctl_when_t comes, reach;                 /* when the manifest that is under way was last known to be the present one, and the latest one of those that came into force: only to compare others with (STATE) */
   bool heard;                              /* ... the manifest in force has had a FRESH */
   bool unsaid;                             /* ... and none of it is in `said` yet */
   uint32_t marks;                          /* zones with this mark or a later one are named by the last TIMES: they are older than the feed, and FRESH goes past them */
@@ -1204,6 +1205,7 @@ static void manifest_newer(sub_t *s, repl_pending_t *p, repl_manifest_t *m) {
   repl_manifest_free(s->cand);
   s->pend = p;
   s->cand = m;
+  s->comes = s->o.when;
   s->bucket_at = s->apply_at = s->state_at = 0;
   s->bucket_tries = s->apply_tries = 0;
   if (!p) s->pend_since = 0;
@@ -1888,9 +1890,9 @@ static void clock_look(void) {
 
 /* How old what a feed has here is.  With a manifest in force that of the manifest, else of the stored copies */
 static uint32_t sub_age(const sub_t *s) { return ctl_age(dns_mono_ms(), s->when); }
-/* ... and what STATE says, which karidns-ctrl compares other lists with: a zone can have come with a step that nothing has confirmed yet, and an older list would take it back */
+/* ... and what STATE says, which karidns-ctrl compares other lists with: a manifest or a zone can have come with a step that nothing has confirmed yet, and an older list would take it back */
 static uint32_t sub_newest(const sub_t *s) {
-  ctl_when_t t = s->when;
+  ctl_when_t t = ctl_when_later(s->when, s->reach);
   for (const zone_t *z = s->zones; z; z = z->next) t = ctl_when_later(t, z->k.when);
   return ctl_age(dns_mono_ms(), t);
 }
@@ -1923,6 +1925,7 @@ static void sub_apply(sub_t *s, int64_t now) {
   }
   if (rc != LOOK_OK) return;
   hurdle_over(s);
+  s->reach = ctl_when_later(s->reach, s->comes);
   repl_manifest_free(old);
   s->cand = NULL;
   s->applied = now;
@@ -2149,7 +2152,7 @@ static void sub_set(unsigned p, const char *view, const replicate_t *r) {
   ctl_kca_up_t up[CTL_KCA_UPSTREAMS];
   if (!s->num) {
     s->num = ++T.last;                     /* (2^32 reloads that each bring a new feed do not come) */
-    s->when = s->shown = CTL_WHEN_NEVER;
+    s->when = s->shown = s->comes = s->reach = CTL_WHEN_NEVER;
     s->marks = T.marks + 1;                /* (no list has come) */
     s->view = view;
     s->state = true;

@@ -112,7 +112,7 @@ typedef struct wup {
     ctl_resp_t *r;
     ctrl_repl_t *rp;
     ctrl_bulk_reg_t g;
-    int to, from;
+    int to, from, ends[2];                       /* ends: what the process itself has of the two pipes */
     uint8_t in[4096];
     size_t nin;
     bool greeted;
@@ -339,6 +339,8 @@ static void u_start(wup_t *u) {
     }
     u->to = a[1];
     u->from = b[0];
+    u->ends[0] = a[0];
+    u->ends[1] = b[1];
     u->nin = 0;
     u->greeted = false;
     CHECK(ctl_resp_new(&u->r, C, &cb, u->name, u->seed, NULL, 1000000000, CTL_MSEC, g_now) == CTL_OK);
@@ -366,6 +368,8 @@ static void u_stop(wup_t *u) {
     ctrl_repl_free(u->rp);
     close(u->to);
     close(u->from);
+    close(u->ends[0]);
+    close(u->ends[1]);
     u->up = u->cut = false;
 }
 
@@ -470,6 +474,7 @@ typedef struct {
     unsigned nup;
     ctl_kca_up_t up[4];
     /* manifests */
+    bool heard;                                  /* the one in force had a FRESH */
     bool have, pending;                          /* one is in force; one is being fetched */
     uint8_t id[48], pend_id[48];
     krm_root_t root, pend;
@@ -484,7 +489,8 @@ typedef struct {
     uint8_t kind;                                /* of the zone that comes */
     uint64_t retry, turn;                        /* turn: the next manifest does not come into force before that */
     /* how old they are: when each version was known to be the present one, for all that it was told; and the marks of the last list */
-    ctl_when_t known, when[W_ZONES], zwhen;      /* zwhen: of the zone that comes */
+    ctl_when_t known, when[W_ZONES], zwhen;      /* zwhen: of the zone that comes, or of the manifest */
+    ctl_when_t comes, reach;                     /* the time of the manifest that is under way; the latest one of those that were in force: STATE has it, or that of the newest zone */
     bool marked[W_ZONES], zmarked;
     int64_t begun;                               /* when the object began: the ages in a list count from there */
     unsigned lists;
@@ -565,7 +571,9 @@ static void b_list(void) {
 }
 static void b_state(const bsub_t *x) {
     uint8_t b[128];
-    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), x->known)));
+    ctl_when_t t = ctl_when_later(x->known, x->reach);
+    for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z]) t = ctl_when_later(t, x->when[z]);
+    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t)));
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
@@ -575,7 +583,7 @@ static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
     x->on = true;
     x->number = ++B.subs;
     x->link_state = -1;
-    x->known = CTL_WHEN_NEVER;
+    x->known = x->comes = x->reach = CTL_WHEN_NEVER;
     snprintf(x->feed, sizeof(x->feed), "%s", feed);
     for (; ups[x->nup] >= 0; x->nup++) {
         snprintf(x->up[x->nup].name, sizeof(x->up[0].name), "%s", U[ups[x->nup]].name);
@@ -628,6 +636,8 @@ static void b_in_force(bsub_t *x) {
     memcpy(x->id, x->pend_id, 48);
     x->have = true;
     x->pending = false;
+    x->reach = ctl_when_later(x->reach, x->comes);
+    x->heard = false;
     memset(x->listed, 0, sizeof(x->listed));
     for (unsigned i = 0; i < KRM_BUCKETS; i++) {
         krm_bucket_t b;
@@ -747,6 +757,7 @@ static void b_whole(bsub_t *x) {
             return b_done(x, CTL_KCA_WRONG);
         }
         memcpy(x->pend_id, x->oid, 48);
+        x->comes = x->zwhen;
         x->retry = 0;
         x->diffs++;
         return b_done(x, CTL_KCA_TAKEN);
@@ -778,6 +789,7 @@ static void b_whole(bsub_t *x) {
         }
         CHECK(krm_root_decode(&x->pend, x->mem, x->len, &why));
         memcpy(x->pend_id, id, 48);
+        x->comes = x->zwhen;
         x->pending = true;
         for (unsigned i = 0; i < KRM_BUCKETS; i++) {
             free(x->pend_bucket[i]);
@@ -923,8 +935,9 @@ static void b_frame(const ctl_kca_t *f) {
             x->fresh_at = g_now.mono;
             memcpy(x->fresh_id, f->id, 48);
             if (!x->have || memcmp(x->id, f->id, 48) != 0) return;
-            x->known = ctl_when_later(x->known, ctl_when(w_ms(), f->age));
-            for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && x->listed[z] && !x->marked[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], ctl_when(w_ms(), f->age));
+            x->known = x->heard ? ctl_when_later(x->known, ctl_when(w_ms(), f->age)) : ctl_when(w_ms(), f->age);         /* (a manifest that is new here can have been confirmed earlier) */
+            x->heard = true;
+            for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && x->listed[z] && !x->marked[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], x->known);
             return;
         default:
             x->links++;
