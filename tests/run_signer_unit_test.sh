@@ -16,7 +16,7 @@ trap 'exit 129' HUP
 RC=$?
 grep -E '^(not ok|# (tests|pass|fail))|^ℹ (tests|pass|fail)|✖' "$OUT" | head -40
 sed -n '/start of coverage report/,/end of coverage report/p' "$OUT"
-if [ $RC -ne 0 ]; then echo "=== run_signer_unit_test: the unit tests FAILED ==="; exit 1; fi
+if [ $RC -ne 0 ]; then echo "=== run_signer_unit_test: the unit tests FAILED ==="; grep -B2 -A12 '^✖\|not ok' "$OUT" | head -80; exit 1; fi
 ALL=$(grep -E 'all files' "$OUT" | head -1)
 LINES=$(printf '%s' "$ALL" | awk -F'|' '{ gsub(/[^0-9.]/, "", $2); print $2 }')
 FUNCS=$(printf '%s' "$ALL" | awk -F'|' '{ gsub(/[^0-9.]/, "", $4); print $4 }')
