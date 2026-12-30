@@ -25,6 +25,7 @@ use POSIX qw(WNOHANG);
 use Socket qw(SOL_SOCKET SO_RCVBUF MSG_DONTWAIT);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 use lib dirname(__FILE__);
+use T3Groups;
 use T3Model;
 
 # file: primary zones of files; db: of an SQLite3 database, with a zone store; named: a primary of BIND; replica: takes a feed; relay: ... and gives it on; secondary: by AXFR and a catalog zone, and
@@ -38,6 +39,9 @@ my %SET = (
     axfr => { servers => [ [ 'P', 'file' ], [ 'S', 'secondary', 'P' ], [ 'L', 'replica', 'S' ] ], expire => 110 },
     xfr => { servers => [ [ 'P', 'file' ], [ 'S', 'secondary', 'P' ] ], expire => 60 },          # (the first half of axfr by itself: no feed)
     named => { servers => [ [ 'P', 'named' ], [ 'S', 'secondary', 'P' ], [ 'L', 'replica', 'S' ] ], expire => 110 },
+    # two feeds: a server that takes both and gives both on, and one that takes both from that one.  The zones with an odd number are of b
+    two => { servers => [ [ 'P1', 'file' ], [ 'P2', 'file' ], [ 'S1', 'secondary', 'P1' ], [ 'S2', 'secondary', 'P2' ], [ 'R', 'relay', 'S1', 'S2' ], [ 'L', 'replica', 'R' ] ], expire => 290,
+        feeds => { a => [qw(P1 S1 R L)], b => [qw(P2 S2 R L)] } },
 );
 my ($mode, $setup, $world) = @ARGV;
 my $set = $SET{ $setup // '' } or die "set-ups: @{[ sort keys %SET ]}\n";
@@ -75,7 +79,14 @@ for (@{ $set->{servers} }) { my ($n, $kind, @up) = @$_; @{ $S{$n} }{qw(kind up)}
 my @origins = grep { !@{ $S{$_}{up} } } @names;
 my @takers = grep { @{ $S{$_}{up} } } @names;
 my %bin = map { $_ => $ENV{$_} } qw(KARIDNS KARICTL DAG);
-my $m = T3Model->new(servers => [ map { [ $_, @{ $S{$_}{up} }, $S{$_}{kind} eq 'secondary' ? 'lazy' : () ] } @names ]);
+# with two feeds each zone is of one of them; else there is one, "all"
+sub feed_of { return !$set->{feeds} ? 'all' : $_[0] =~ /^\w*?[a-z]\d*[13579]\./ ? 'b' : 'a' }
+my %FEEDS = $set->{feeds} ? %{ $set->{feeds} } : (all => \@names);
+sub feeds_of { my ($n) = @_; return grep { grep { $_ eq $n } @{ $FEEDS{$_} } } sort keys %FEEDS }
+sub in_feed { my ($f, @l) = @_; my %h = map { $_ => 1 } @{ $FEEDS{$f} }; return grep { $h{$_} } @l }
+sub has_zone { my ($s, $z) = @_; return scalar in_feed(feed_of($z), $s) }
+sub model { my ($f) = @_; return [ map { [ $_, in_feed($f, @{ $S{$_}{up} }), $S{$_}{kind} eq 'secondary' ? 'lazy' : () ] } in_feed($f, @names) ] }
+my $m = $set->{feeds} ? T3Groups->new(group => \&feed_of, servers => { map { $_ => model($_) } keys %FEEDS }) : T3Model->new(servers => model('all'));
 
 # ---- programs that run beside the loop
 my %child;                                    # pid => what is done when it ends
@@ -122,9 +133,12 @@ my @busy = map { "b$_.test" } 0 .. 7;
 my @guests = map { "g$_.test" } 0 .. 5;
 my @frail = map { "c$_.test" } 0 .. 1;
 my @many = map { "m$_.test" } 0 .. 199;
+# with two feeds, while no origin runs: so many with long names that the list of those that are older than their feed has several frames for each feed, and the frames of the two mix.  (They are looked at less
+# often than the others: a secondary begins 100 refreshes in a second, and a zone x that has to wait for its turn counts as healthy for up to a minute)
+my @long = $set->{feeds} ? map { "l$_." . join('.', ('o' x 60) x 3) . '.test' } 0 .. 1199 : ();
 sub made { my ($z) = @_; return $Z{$z} ||= { name => $z, serial => 1, there => 0, rec => $z =~ /^big/ ? [ (0) x 3000 ] : [], expire => $z =~ /^x/ ? $set->{expire} : 86400, open => 1 } }
 sub filler { my ($i, $n) = @_; my $x = ($i * 40503 + $n * 7919 + 1) % 4294967291; my $t = ''; for (1 .. 6) { $x = ($x * 1664525 + 1013904223) % 4294967291; $t .= sprintf '%08x', $x } return $t }
-sub soa { my ($z) = @_; return "e$z->{n}.ns.$z->{name}. h.$z->{name}. $z->{serial} 5 2 $z->{expire} 60" }        # (an EXPIRE below refresh + retry would not be used)
+sub soa { my ($z) = @_; return "e$z->{n}.ns.$z->{name}. h.$z->{name}. $z->{serial} " . ($z->{name} =~ /^l/ ? '20 15' : '5 2') . " $z->{expire} 60" }        # (an EXPIRE below refresh + retry would not be used)
 sub text {
     my ($z) = @_;
     my $t = "\$ORIGIN $z->{name}.\n\$TTL 300\n\@ SOA " . soa($z) . "\n\@ NS ns1\nns1 A 192.0.2.1\nwww A 192.0.2." . (1 + $z->{n} % 250) . "\nv TXT \"$z->{n}\"\n";
@@ -133,11 +147,13 @@ sub text {
 }
 my $cat_serial = 0;
 my $cat_broken = 0;
+# the catalog zone of an origin and its secondary: each feed has one of its own, because a server that takes both would refuse a name that comes from two of them
+sub cat_of { my ($s) = @_; return (feeds_of($s))[0] eq 'b' ? 'catb.test' : 'cat.test' }
 sub catalog {
-    my ($version, @members) = @_;
+    my ($name, $version, @members) = @_;
     $cat_serial++;
-    my $t = "\$ORIGIN cat.test.\n\$TTL 60\n\@ SOA invalid. invalid. $cat_serial 5 2 $set->{expire} 60\n\@ NS invalid.\nversion TXT \"$version\"\n";
-    for (@members) { my $l = $_; $l =~ s/\W/-/g; $t .= "$l.zones PTR $_.\n" }
+    my $t = "\$ORIGIN $name.\n\$TTL 60\n\@ SOA invalid. invalid. $cat_serial 5 2 $set->{expire} 60\n\@ NS invalid.\nversion TXT \"$version\"\n";
+    for (@members) { my $l = $_; $l =~ s/\W/-/g; $l = substr($l, 0, 63); $t .= "$l.zones PTR $_.\n" }
     return $t;
 }
 sub sql_zone {                                # the zone as it is now, whatever was there; only the record $one when it is given
@@ -164,6 +180,13 @@ sub put_file { my ($f, $t) = @_; open my $h, '>', "$f.new" or die "$f.new: $!\n"
 # @do: [ zone, what, one ]: 'data' (one: the only record that changes), 'gone', 'broken' (a file that cannot be read; the zone stays as it is)
 sub edit {
     my ($text, $wait, @do) = @_;
+    $cat_broken = 0;
+    for my $f (sort keys %FEEDS) { my @l = grep { feed_of($_->[0]) eq $f } @do; edit_feed($f, $text, $wait, @l) if @l }
+    $count{edits} += @do;
+    talk("edit: $text: @{[ map { $_->[0] } @do > 6 ? @do[0 .. 5] : @do ]}" . (@do > 6 ? " ..." : ""));
+}
+sub edit_feed {
+    my ($f, $text, $wait, @do) = @_;
     my (@begin, %file, %has, $catalog);
     my $sql = "BEGIN;\n";
     for (@do) {
@@ -179,16 +202,13 @@ sub edit {
         $file{$name} = text($z);
         $sql .= sql_zone($z, $one);
     }
-    $cat_broken = 0;
-    $catalog = catalog(2, sort grep { $Z{$_}{there} } keys %Z) if $by_axfr;
+    $catalog = catalog(cat_of((in_feed($f, @origins))[0]), 2, sort grep { $Z{$_}{there} && feed_of($_) eq $f } keys %Z) if $by_axfr;
     my $k = 0;
-    push @{ $S{$_}{queue} }, { at => now() + ($k++ ? $wait : 0), begin => \@begin, file => \%file, has => \%has, sql => "${sql}COMMIT;\n", catalog => $catalog } for @origins;
-    $count{edits} += @do;
-    talk("edit: $text: @{[ map { $_->[0] } @do > 6 ? @do[0 .. 5] : @do ]}" . (@do > 6 ? " ..." : ""));
+    push @{ $S{$_}{queue} }, { at => now() + ($k++ ? $wait : 0), begin => \@begin, file => \%file, has => \%has, sql => "${sql}COMMIT;\n", catalog => $catalog } for in_feed($f, @origins);
 }
 # a version of the catalog zone that nobody can use, and without members: those that there are have to stay (RFC 9432 section 5.1), until the next edit brings a good one
 sub break_catalog {
-    push @{ $S{$_}{queue} }, { at => now(), begin => [], file => {}, has => {}, catalog => catalog(77) } for @origins;
+    push @{ $S{$_}{queue} }, { at => now(), begin => [], file => {}, has => {}, catalog => catalog(cat_of($_), 77) } for @origins;
     $cat_broken = 1;
     $m->note(now(), 'the catalog zone is broken');
     talk('edit: a broken catalog zone');
@@ -210,7 +230,7 @@ sub work_queue {
             last;
         }
         put_file("$o->{dir}/zones/$_", $e->{file}{$_}) for keys %{ $e->{file} };
-        put_file("$o->{dir}/zones/cat.test", $e->{catalog}) if $e->{catalog};
+        put_file("$o->{dir}/zones/" . cat_of($o->{name}), $e->{catalog}) if $e->{catalog};
         for (keys %{ $e->{has} }) { if (defined $e->{has}{$_}) { $o->{has}{$_} = $e->{has}{$_} } else { delete $o->{has}{$_} } }
         conf($o) if %{ $e->{has} };
         $o->{dirty} = 1;
@@ -235,28 +255,31 @@ sub conf {
     my $o = "pid-file \"none\"; user \"nobody\"; group \"nobody\"; port $s->{port}; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; worker-threads 2; min-refresh-time 1; min-retry-time 1; serve-stale no;";
     my @to = grep { grep { $_ eq $s->{name} } @{ $S{$_}{up} } } @names;           # who takes from it
     my $peers = join ' ', map { "\"$_\";" } @to;
-    my $ways = join ' ', map { "\"$_\" 127.0.0.1 port $W{\"$s->{name}_$_\"}{port};" } @{ $s->{up} };
     my $rest = '';
-    $o .= $by_axfr && !@{ $s->{up} } ? " notify explicit; also-notify { 127.0.0.1 port $S{S}{port}; };" : " notify no;";
+    $o .= $by_axfr && !@{ $s->{up} } ? " notify explicit; also-notify { 127.0.0.1 port $S{ (grep { ($S{$_}{up}[0] // '') eq $s->{name} } @names)[0] }{port}; };" : " notify no;";
     # (some 230 zones with a refresh of 5 s, of which 200 can be new at a time: with the default quotas, for zones that are looked at once an hour, a secondary would be minutes behind)
     $o .= " transfers-in 100; transfers-out 100; transfers-per-ns 100; serial-query-rate 1000;" if $by_axfr;
     if ($s->{kind} eq 'file') {
         $o .= " zone-store none;";
-        $rest = $by_axfr ? "zone \"cat.test\" { type primary; file \"$d/zones/cat.test\"; allow-transfer { 127.0.0.1; }; };\n" : "publish-feed \"all\" { peers { $peers }; };\n";
+        my $cat = cat_of($s->{name});
+        $rest = $by_axfr ? "zone \"$cat\" { type primary; file \"$d/zones/$cat\"; allow-transfer { 127.0.0.1; }; };\n" : "publish-feed \"all\" { peers { $peers }; };\n";
         $rest .= "zone \"$_\" { type primary; file \"$d/zones/$_\";" . " allow-transfer { " . ($s->{has}{$_} ? "127.0.0.1" : "none") . "; };" . " };\n" for @zones;
     } elsif ($s->{kind} eq 'db') {
         $o .= " database { driver sqlite3; database-file \"$d/db/z.db\"; loader-user \"nobody\"; loader-path \"$d/karidns-dbloader\"; store \"$d/store\"; acl-ceiling { 127.0.0.1; }; poll-interval 1; coalesce 100; auto-reload yes; };";
         $rest = "publish-feed \"all\" { peers { $peers }; };\n";
     } elsif ($s->{kind} eq 'secondary') {
-        my $p = "127.0.0.1 port $W{\"$s->{name}_$s->{up}[0]\"}{port}";
-        $o .= " zone-store \"$d/store\"; allow-transfer { 127.0.0.1; }; catalog-zones { zone \"cat.test\" default-primaries { $p; } min-update-interval 1s; };";
-        $rest = (@to ? "publish-feed \"all\" { peers { $peers }; secondaries yes; };\n" : '') . "zone \"cat.test\" { type secondary; primaries { $p; }; };\n";
+        my ($p, $cat) = ("127.0.0.1 port $W{\"$s->{name}_$s->{up}[0]\"}{port}", cat_of($s->{name}));
+        $o .= " zone-store \"$d/store\"; allow-transfer { 127.0.0.1; }; catalog-zones { zone \"$cat\" default-primaries { $p; } min-update-interval 1s; };";
+        $rest = (@to ? "publish-feed \"@{[ feeds_of($s->{name}) ]}\" { peers { $peers }; secondaries yes; };\n" : '') . "zone \"$cat\" { type secondary; primaries { $p; }; };\n";
     } else {
         $o .= " zone-store \"$d/store\";";
         # (BIND sends no settings with a zone, and an allow-transfer of `options` at S is that of S alone)
         my $who = $set->{servers}[0][1] eq 'named' ? ' allow-transfer { 127.0.0.1; };' : '';
-        $rest = "replicate \"all\" { upstreams { $ways };$who };\n";
-        $rest .= "publish-feed \"all\" { replicated \"all\"; peers { $peers }; };\n" if @to;
+        for my $f (feeds_of($s->{name})) {
+            my $from = join ' ', map { "\"$_\" 127.0.0.1 port $W{\"$s->{name}_$_\"}{port};" } in_feed($f, @{ $s->{up} });
+            $rest .= "replicate \"$f\" { upstreams { $from };$who };\n";
+            $rest .= "publish-feed \"$f\" { replicated \"$f\"; peers { $peers }; };\n" if @to;
+        }
     }
     $s->{rc} = !($by_axfr && !@{ $s->{up} });
     $o .= "\n  remote-control {\n    listen-on port $s->{cp} { 127.0.0.1; }; permissions-ceiling { read; bulk-get; }; user \"$s->{cu}\"; tx-user \"$s->{tu}\";\n    state-dir \"$d/state\"; admin-socket \"$d/run/adm.sock\"; " .
@@ -312,7 +335,7 @@ sub ask_some {                                # so many questions to each server
     for my $s (@S{@names}) {
         next unless $s->{alive};
         for (1 .. $k) {
-            if (!@{ $s->{turn} }) { $s->{turn} = [ $m->zones ]; $s->{sweep}++ }
+            if (!@{ $s->{turn} }) { $s->{turn} = [ $set->{feeds} ? $m->zones($s->{name}) : $m->zones ]; $s->{sweep}++ }
             my $z = shift @{ $s->{turn} } // last;
             ask($s, $z, ($s->{sweep} + @{ $s->{turn} }) % 2);
         }
@@ -459,6 +482,16 @@ sub kill_part {     # one that the server starts again
     $m->disturb($s->{name}, now(), "$s->{name}: kill -9 $name");
     return 1;
 }
+sub halt {          # its Backend stands still for so long, as on a busy host: what comes for it waits in the pipes
+    my ($s, $for) = @_;
+    return 0 unless $s->{alive};
+    my ($p) = grep { $_->[1] eq 'Backend' } family($s) or return 0;
+    kill 'STOP', $p->[0];
+    @$s{qw(answers since)} = (0, now());
+    delete $s->{asked};
+    later($for, sub { kill 'CONT', $p->[0] });
+    return 1;
+}
 sub stop { my ($s, $pause) = @_; return 0 unless $s->{alive} && $s->{pid}; down($s, 'stopped'); kill 'TERM', $s->{pid}; @$s{qw(ending pause)} = (now() + 20, $pause); return 1 }
 sub mend { my ($w) = @_; my $x = $W{$w}; return unless $x->{ill}; $x->{ill} = 0; $m->way($x->{from}, $x->{to}, 1, now()); way($w, open => 1, loss => 0, dup => 0, late => 0, delay => 0) }
 sub cut { my ($w, $s) = @_; my $x = $W{$w}; return 0 if $x->{ill}; $x->{ill} = 1; way($w, open => 0); $m->way($x->{from}, $x->{to}, 0, now()); later($s, sub { mend($w) }); return 1 }
@@ -530,7 +563,7 @@ sub fault {
         [ 14, 'server', 'kill -9 of a server', sub { kill9($s, 'all', $pause) } ], [ 9, 'backend', 'kill -9 of a Backend', sub { kill9($s, 'Backend', $pause, 0) } ],
         [ 5, 'router', 'kill -9 of a router or the connect broker', sub { kill9($s, 'router', $pause, $r[4]) } ], [ 6, 'stop', 'a stop', sub { stop($s, $pause) } ],
         [ 12, 'ctrl', 'kill -9 of karidns-ctrl', sub { kill_part($s, 'karidns-ctrl') } ], [ 6, 'tx', 'kill -9 of karidns-ctrl-tx', sub { kill_part($s, 'karidns-ctrl-tx') } ],
-        [ 8, 'loader', 'kill -9 of a loader', sub { $d && kill_part($d, 'karidns-dbloader') } ], [ 8, 'away', 'a database that is away', sub { $d && !$m->{S}{ $d->{name} }{empty} && away($d, 3 + $r[3] * 15) } ],
+        [ 8, 'loader', 'kill -9 of a loader', sub { $d && kill_part($d, 'karidns-dbloader') } ], [ 8, 'away', 'a database that is away', sub { $d && !$m->is_empty($d->{name}) && away($d, 3 + $r[3] * 15) } ],
         [ 12, 'disk', 'a new disk', sub { $d && new_disk($d, $pause, $r[4] < 0.6) } ], [ 14, 'cut', 'a way that is cut', sub { cut($w, $long || 1 + $r[3] * 25) } ],
         [ 14, 'bad', 'a bad way', sub { poor($w, 5 + $r[3] * 30, loss => int(1 + $r[4] * 12), delay => int($r[5] * 120), dup => int($r[6] * 5), late => int($r[7] * 8)) } ],
         [ 8, 'full', 'a full disk', sub { fill($s, $r[4] < 0.6 ? 'state' : 'store', 5 + $r[3] * 25) } ],
@@ -565,14 +598,14 @@ sub chaos {
 sub busy_origins { return grep { $_->{busy} || $_->{loading} || $_->{dirty} || ($_->{queue} && @{ $_->{queue} }) } @S{@origins} }
 sub rest {
     my ($limit, $why) = @_;
-    my $empty = grep { $_->{empty} } values %{ $m->{S} };
+    my $empty = grep { $m->is_empty($_) } @names;
     $_->[1]->() for splice @later;
     if ($empty) { $m->empty($_, 1) for grep { $S{$_}{kind} eq 'db' } @origins; later(30, sub { $m->empty($_, 0) for @origins }) }
     mend($_) for keys %W;
     for my $s (@S{@names}) { empty($s); back($s); $s->{pause} = 0 if $s->{ending}; $s->{restart} = now() if defined $s->{restart} }
     my @ill = grep { made($_)->{broken} } @frail;
     edit('the file is repaired', 0, map { [ $_, 'data' ] } @ill) if @ill;
-    edit('the catalog zone is repaired', 0, [ 'b0.test', 'data' ]) if $cat_broken && ++made('b0.test')->{serial};
+    if ($cat_broken) { my @l = $set->{feeds} ? qw(b0.test b1.test) : 'b0.test'; made($_)->{serial}++ for @l; edit('the catalog zone is repaired', 0, map { [ $_, 'data' ] } @l) }
     my @not;
     turns(90, sub { @not = grep { !$_->{alive} || !$_->{ready} } @S{@names}; return !@not && !busy_origins() })
         or fail('not everything runs: ' . join(', ', (map { "$_->{name}: " . tail($_, 2) } @not), map { "$_->{name} still has edits: " . slurp("$_->{dir}/karictl.out") } busy_origins()));
@@ -609,10 +642,10 @@ sub quick {
 # feed, and not with AXFR
 sub contents {
     my @z = grep { $Z{$_}{there} } sort keys %Z;
-    my @m = grep { /^m/ } @z;
-    @z = ((grep { !/^m/ } @z), @m[ grep { $_ < @m } 0 .. 9 ]);
+    my @m = grep { /^[lm]/ } @z;
+    @z = ((grep { !/^[lm]/ } @z), @m[ grep { $_ < @m } 0 .. 9 ]);
     my (%is, @todo);
-    for my $z (@z) { push @todo, [ $_, $z ] for @names }
+    for my $z (@z) { push @todo, [ $_, $z ] for grep { has_zone($_, $z) } @names }
     my $running = 0;
     turns(120, sub {
         while ($running < 6 && @todo) {
@@ -624,12 +657,12 @@ sub contents {
         }
         return !$running && !@todo;
     }) or fail('the transfers of the zones do not end');
-    my $first = $origins[0];
     my @not;
     for my $z (@z) {
+        my ($first) = in_feed(feed_of($z), @origins);
         next if !$Z{$z}{open} && $by_axfr;
         my $want = $Z{$z}{open} ? 6 + @{ $Z{$z}{rec} } : 0;
-        for (@names) {
+        for (grep { has_zone($_, $z) } @names) {
             my $has = $is{$_}{$z} || [];
             if (!!@$has != !!$want || @$has < $want) { push @not, "$_ gives " . @$has . " records of $z, not $want" }
             else {
@@ -648,7 +681,7 @@ sub copies {
     quick();
     my @z = grep { $Z{$_}{there} } sort keys %Z;
     for my $s (@S{@takers}) {
-        my ($t, $busy, %left) = (now(), 0, map { $_ => 1 } @z);
+        my ($t, $busy, %left) = (now(), 0, map { $_ => 1 } grep { has_zone($s->{name}, $_) } @z);
         turns(100, sub {
             return 1 if !%left;
             return 0 if $busy || now() < $t;
@@ -660,9 +693,10 @@ sub copies {
     }
 }
 # the origins end: every zone of a replica goes on until its own EXPIRE, and not longer; a replica that starts meanwhile has all the others from its first answer on
-sub gives { my ($s, $z) = @_; my $o = $m->{S}{$s}{obs}{$z}; return $o ? $o->[-1][2] : '' }
+sub gives { my ($s, $z) = @_; my $o = $m->obs($s, $z); return $o ? $o->[-1][2] : '' }
 sub outage {
-    my $limit = $set->{expire} + $m->{tol} + 5;
+    my $limit = $set->{expire} + $m->longest + 5;
+    if (@long) { made($_)->{serial}++ for @long; edit('zones with long names come', 0, map { [ $_, 'data' ] } @long); rest(150, 'the zones with long names') or return 0 }
     said("no origin runs; the zones x expire after $set->{expire} s");
     my $t = now();
     $_->{hold} = 1 for @S{@origins};
@@ -670,16 +704,28 @@ sub outage {
     turns(3);
     my $before = rand() < 0.5 || @takers > 1;       # one replica starts again before its zones expire, or after that; another one, if there is one, runs all the time
     kill9($S{ $takers[-1] }, 'all', 1, 0) if $before;
-    turns($limit, sub { for my $s (@takers) { for (@short) { return 0 if gives($s, $_) ne 'expired' } } return 1 })
+    # with two feeds: karidns-ctrl of L starts again, so it fetches the lists of the zones that are older than their feed for both at once.  Its way is closed until the Backend has said what it has, and then
+    # the Backend reads nothing until both lists are there: the pipe has room for the beginning of one, and what follows is a frame of each in turn.  Several times, because a wrong word counts only when
+    # it comes later than `queue` allows.  Not before all zones are in both lists of the relay: each server gives out another list once a minute at most
+    my ($again, $k) = (now() + 130, 0);
+    turns($limit, sub {
+        if ($set->{feeds} && $k < 10 && now() >= $again) { $again = now() + 14; $k++; cut('L_R', 3); kill_part($S{L}, 'karidns-ctrl'); later(2.5, sub { halt($S{L}, 7) }) }
+        for my $s (@takers) { for (grep { has_zone($s, $_) } @short) { return 0 if gives($s, $_) ne 'expired' } }
+        return 1;
+    })
         ? pass(sprintf('they have expired at every replica after %.0f s', now() - $t))
-        : fail('they have not all expired: ' . join(', ', map { my $s = $_; map { "$s $_: " . gives($s, $_) } @short } @takers));
+        : fail('they have not all expired: ' . join(', ', map { my $s = $_; map { "$s $_: " . gives($s, $_) } grep { has_zone($s, $_) } @short } @takers));
     if (!$before) { kill9($S{ $takers[-1] }, 'all', 1, 0); turns(8) }
     for (@S{@origins}) { $_->{hold} = 0; $_->{restart} //= now() unless $_->{ending} }
-    return rest(300, 'the origins are back');
+    return rest(300, 'the origins are back') unless @long;
+    rest(300, 'the origins are back');
+    edit('the zones with long names go', 0, map { [ $_, 'gone' ] } @long);
+    return rest(150, 'the zones with long names have gone');
 }
 # the way to the first upstream of a server is cut, and stays so: after a minute it has everything from the next one.  If that has its zones from files, it has started without being able to read one of
 # them: its list says so, and nobody loses the zone for it
 sub elsewhere {
+    return 1 if $set->{feeds};                    # (each of its upstreams has another feed)
     my ($s) = grep { @{ $_->{up} } > 1 } reverse @S{@names} or return 1;
     my $w = "$s->{name}_$s->{up}[0]";
     my $next = $S{ $s->{up}[1] };
@@ -720,7 +766,7 @@ sub sizes {
 sub everywhere {
     my ($limit, @z) = @_;
     my $t = now();
-    my %left = map { my $s = $_; $s => { map { $_ => 0 } @z } } @names;
+    my %left = map { my $s = $_; $s => { map { $_ => 0 } grep { has_zone($s, $_) } @z } } @names;
     while (now() - $t < $limit) {
         for my $s (@names) {
             my $l = $left{$s};
@@ -737,7 +783,7 @@ sub everywhere {
         for my $s (@names) {
             my $l = $left{$s};
             for my $z (keys %$l) {
-                my ($o, $v) = ($m->{S}{$s}{obs}{$z}, $m->last_of($z));
+                my ($o, $v) = ($m->obs($s, $z), $m->last_of($z));
                 delete $l->{$z} if $o && $o->[-1][3] >= $t && $o->[-1][2] eq ($v->{what} eq 'gone' ? 'gone' : "n$v->{n}");
             }
         }
@@ -811,9 +857,9 @@ for my $r (1 .. $rounds) {
 }
 
 # nothing happens for longer than the EXPIRE of the zones x: they stay, because their origin is heard of
-if (!$without{expire}) {
+if (!$without{expire} && !$set->{feeds}) {        # (with two feeds that would be five minutes for what the other set-ups see)
     turns($set->{expire} + 8);
-    my @not = map { my $s = $_; map { "$s $_: " . gives($s, $_) } grep { gives($s, $_) !~ /^n/ } @short } @takers;
+    my @not = map { my $s = $_; map { "$s $_: " . gives($s, $_) } grep { has_zone($s, $_) && gives($s, $_) !~ /^n/ } @short } @takers;
     @not ? fail('expired while nothing happens and every origin runs: ' . join(', ', @not)) : pass('nothing expires while the origins run');
 }
 

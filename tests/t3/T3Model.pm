@@ -24,6 +24,8 @@ sub new {
     my ($class, %o) = @_;
     my $m = bless {
         tol => 12,        # seconds that a zone may live beyond the EXPIRE: rounding, and what was on the way when the origin ended
+        queue => 65,      # ... and so many more behind a secondary (its REFRESH of 5 s, and 60 s): until a refresh has failed or is a minute late, a feed says that the zone is a healthy one.  Once for all
+                          # the servers behind it (docs/kdctl1-spec.md 13.5), and not for the secondary itself
         lag => 15,        # so far behind may the state be that another origin gives out
         copy => 80,       # the copies on the disk are not older than this
         settle => 100,    # an open way for so long: the server has heard of its upstream (30 s for a question, 60 s between two tries)
@@ -47,6 +49,7 @@ sub new {
             push @todo, @up;
         }
         $s->{origins} = [ sort @o ];
+        $s->{over} = $m->{tol} + ((grep { $_ ne $s->{name} && $m->{S}{$_}{lazy} } keys %had) ? $m->{queue} : 0);
         $s->{way} = { map { $_ => { open => 1, since => -1e18 } } @{ $s->{up} } };
     }
     return $m;
@@ -125,6 +128,7 @@ sub ill { my ($m, $s, $z) = @_; $m->{S}{$s}{ill}{$z} = $#{ $m->{H}{$z}{v} } }
 
 # an origin that starts with an empty store has its zones when it has read them; is: until then
 sub empty { my ($m, $s, $is) = @_; $m->{S}{$s}{empty} = $is }
+sub is_empty { my ($m, $s) = @_; return $m->{S}{$s}{empty} }
 
 # To be called often: moves the last word of the origins on over all ways that are open
 sub tick {
@@ -250,7 +254,7 @@ sub see {
             $x->{heard} = $made if $x->{alive} && $made > ($x->{heard} // -1e18);
             $m->tick($t1) if $x->{conf} < $t0 - 1;
             my $over = $t0 - $x->{conf} - $v->[$i]{expire};
-            return sprintf("late: answered %.0f s after the last word of its origin; EXPIRE is %d s", $t0 - $x->{conf}, $v->[$i]{expire}) if $over > $m->{tol};
+            return sprintf("late: answered %.0f s after the last word of its origin; EXPIRE is %d s", $t0 - $x->{conf}, $v->[$i]{expire}) if $over > $x->{over};
         }
     }
     my $r = $x->{seen}{$z} ||= [];
@@ -258,8 +262,13 @@ sub see {
     return undef;
 }
 
+# how much longer than the EXPIRE a zone may live at any server
+sub longest { my ($m) = @_; my ($n) = sort { $b <=> $a } map { $_->{over} } values %{ $m->{S} }; return $n }
+
 # ---- when all is quiet
 
+# what $s has said of $z: [ since, until, what, the last question ], one behind the other
+sub obs { my ($m, $s, $z) = @_; return $m->{S}{$s}{obs}{$z} }
 sub last_of { my ($m, $z) = @_; return $m->{H}{$z}{v}[-1] }
 sub zones { my ($m) = @_; return sort keys %{ $m->{H} } }
 # [server, zone, what it has, what it should have] of every zone that was not seen in its last version in an answer to a question asked after $t

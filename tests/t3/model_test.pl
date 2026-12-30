@@ -78,6 +78,22 @@ sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5)
     $m->alive('O', 300); run_to($m, 300, 302);
     is_kind($m->see('L', 'x', 301, 301.1, 'data', $a), 'right', "the origin is back, and so is the zone");
 }
+# behind a secondary the bound is another one: that of the secondary itself is not, and it does not grow with the way
+{
+    my $m = T3Model->new(servers => [ ['P'], [ 'S', 'P', 'lazy' ], [ 'R', 'S' ], [ 'L', 'R' ] ]);
+    $m->alive($_, 0) for qw(P S R L);
+    my $a = $m->edit('x', 'data', 45);
+    $m->begun('P', 'x', $a, 1);
+    run_to($m, 0, 200);
+    $m->ended('P', 200, 'kill -9');
+    run_to($m, 200, 400);
+    is_kind($m->see('S', 'x', 250, 250.1, 'data', $a), 'right', "at the secondary after 50 s (EXPIRE 45)");
+    is_kind($m->see('S', 'x', 260, 260.1, 'data', $a), 'late', "at the secondary after 60 s");
+    for (qw(R L)) {
+        is_kind($m->see($_, 'x', 320, 320.1, 'data', $a), 'right', "$_, behind a secondary, after 120 s");
+        is_kind($m->see($_, 'x', 325, 325.1, 'data', $a), 'late', "$_, behind a secondary, after 125 s");
+    }
+}
 {
     # a restart: the copies are those of a minute before, until an upstream was heard
     my $m = two();

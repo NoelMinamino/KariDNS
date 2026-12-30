@@ -104,7 +104,7 @@ t3_main() {
     trap t3_end EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
     for _set in "$@"; do
         _need=""
-        case $_set in chain | cross) _need="ages relay" ;; axfr) _need="ages secondaries" ;; named) _need="ages secondaries"; [ -n "$NAMED" ] || { echo "SKIP: $_set: named is not installed"; continue; } ;; esac
+        case $_set in chain | cross) _need="ages relay" ;; two) _need="ages relay secondaries" ;; axfr) _need="ages secondaries" ;; named) _need="ages secondaries"; [ -n "$NAMED" ] || { echo "SKIP: $_set: named is not installed"; continue; } ;; esac
         for _p in $_need; do t3_has "$_p" || { echo "SKIP: $_set: this server does not have it yet: $_p"; continue 2; }; done
         case $_set in
             db | cross)
