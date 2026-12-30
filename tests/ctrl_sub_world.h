@@ -680,10 +680,18 @@ static int by_name(const void *a, const void *b) {
     return c ? c : (int)x->name_len - (int)y->name_len;
 }
 static bool b_changes(bsub_t *x, const uint8_t *p, size_t len) {
-    static krm_entry_t e[W_ZONES + 1];
+    static krm_entry_t e[W_ZONES + 1], ch[8192];
+    static int of[8192];                         /* the bucket of each change */
+    unsigned nch = 0;
     static uint8_t root[KRM_ROOT_MAX], b[KRM_BUCKET_MAX];
     const char *why;
     uint8_t id[48];
+    for (size_t at = 0, l; at < len; at += l) {
+        CHECK(nch < 8192);
+        if ((l = feed_change_get(p + at, len - at, &ch[nch])) == 0) return false;
+        of[nch] = krm_bucket_of(ch[nch].name, ch[nch].name_len);
+        nch++;
+    }
     x->pend = x->root;
     for (unsigned i = 0; i < KRM_BUCKETS; i++) {
         krm_bucket_t k;
@@ -691,11 +699,10 @@ static bool b_changes(bsub_t *x, const uint8_t *p, size_t len) {
         bool touched = false;
         CHECK(!krm_root_has(&x->root, i) || krm_bucket_open(&k, i, x->bucket[i], x->bucket_len[i], &why));
         while (krm_root_has(&x->root, i) && krm_bucket_next(&k, &e[n])) n++;
-        for (size_t at = 0, l; at < len; at += l) {
-            krm_entry_t c;
+        for (unsigned h = 0; h < nch; h++) {
+            const krm_entry_t c = ch[h];
             unsigned j = 0;
-            if ((l = feed_change_get(p + at, len - at, &c)) == 0) return false;
-            if (krm_bucket_of(c.name, c.name_len) != (int)i) continue;
+            if (of[h] != (int)i) continue;
             touched = true;
             while (j < n && by_name(&e[j], &c) != 0) j++;
             if (c.state != FEED_GONE) e[j] = c, n += j == n;

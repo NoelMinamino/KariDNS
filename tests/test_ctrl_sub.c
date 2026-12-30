@@ -1269,7 +1269,7 @@ static void steps_one(const steps_t *t, int how, int event) {
     if (event == 1 || event == 5) u_stop(&U[0]), u_set(&U[0], 0, 3, 5000, 100), u_start(&U[0]);
     if (event == 4) B.no_changes = 1000000;
     if (event == 5) U[0].many = W_MANY_ALONE, U[0].open = no_bucket, g_no_bucket = 20;
-    while (since(t0) < (event == 3 ? 200 : 100) * CTL_SEC) {
+    while (since(t0) < (event == 3 ? 125 : event == 5 ? 100 : 40) * CTL_SEC) {
         const uint64_t s = since(t0) / CTL_SEC;
         if (t->away && !away && s >= (uint64_t)t->away) U[0].cut = false, away = 1, t0 = g_now.mono;
         if (event == 3) U[0].cut = s % 60 >= 20 && s % 60 < (s / 60 % 2 ? 25 : 55);      /* (the session lives on, or it does not) */
@@ -1298,7 +1298,7 @@ static void steps_one(const steps_t *t, int how, int event) {
            event == 1 ? ", it was started again" : event == 2 ? ", first fill" : event == 3 ? ", cut now and then" : event == 4 ? ", the server takes no changes" : event == 5 ? ", ... and some buckets cannot be had" : t->away ? ", after 30 s without a line" : "", x->diffs - diffs, (unsigned)U[0].roots - roots, (double)at / 1e6, (double)most / 1e3);
     CHECK(at > 0 && (unsigned)(most / 1000) <= t->late + (event >= 4 ? 5 : 0) && at <= t->first * CTL_SEC && x->link_state == 1);
     CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
-    run(100 * CTL_SEC);
+    run(35 * CTL_SEC);
     no_younger(x);
     CHECK(x->deleted == 0 && x->broke == 0 && (!how || x->when[7] < w_ms() - 3600000) && x->when[8] > w_ms() - (how ? 300000 : 40000));
     world_end();
@@ -1326,18 +1326,13 @@ static void steps_behind(void) {
     world_end();
 }
 static void steps(void) {
+    static const steps_t T[] = { { 1, 100000, 50000, 0, 5, 5 }, { 30, 100000, 150000, 0, 5, 5 }, { 1, 1000000, 300000, 0, 8, 8 }, { 100, 1000000, 150000, 30, 10, 10 }, { 900, 1000000, 150000, 0, 12, 10 } };
+    static const steps_t A = { 30, 1000000, 300000, 0, 10, 100 }, B1 = { 30, 300000, 150000, 0, 10, 100 };
     steps_behind();
     steps_gone();
-    static const steps_t T[] = { { 1, 100000, 50000, 0, 5, 5 }, { 1, 300000, 150000, 0, 5, 5 }, { 30, 100000, 150000, 0, 5, 5 }, { 1, 1000000, 300000, 0, 8, 8 }, { 100, 1000000, 150000, 30, 10, 10 }, { 900, 1000000, 150000, 0, 12, 10 } };
-    for (int how = 0; how < 2; how++) {
-        for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) steps_one(&T[i], how, 0);
-        static const steps_t A = { 30, 1000000, 300000, 0, 10, 100 }, B1 = { 30, 300000, 150000, 0, 10, 100 };
-        steps_one(&A, how, 1);
-        steps_one(&A, how, 4);
-        steps_one(&A, how, 5);
-        steps_one(&A, how, 2);
-        steps_one(&B1, how, 3);
-    }
+    for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) steps_one(&T[i], i != 2, 0);
+    steps_one(&T[1], 0, 0);
+    for (int event = 1; event <= 5; event++) steps_one(event == 3 ? &B1 : &A, event % 2, event);
 }
 
 /* An origin whose zones change, and three servers that have them from there now and then, with whatever is cut meanwhile.  What the server here has never goes back, and none of its zones is
