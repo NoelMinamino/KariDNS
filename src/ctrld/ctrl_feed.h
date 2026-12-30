@@ -9,6 +9,9 @@
  *
  * A small feed is in memory.  Of a larger one the buckets, and what is said of their zones meanwhile, are in files of the spool, one of them open at a time (a manifest of 1,000,000 zones
  * has 92 MB).  When there is no room for a file it stays in memory: a full disk takes no zone out of a feed.
+ *
+ * A peer that cannot go on by changes fetches a manifest whole, and by the time it has the last bucket the feed can have had many others.  So what is replaced of that one is kept for it: until it
+ * has not asked for anything for a while, or can go on by changes.  While all of them do that nothing is kept.
  */
 
 #include "ctl_keys.h"
@@ -20,6 +23,9 @@
 #define FEED_CHANGE_MAX KRM_ENTRY_MAX
 #define FEED_MEM (256u << 10)                    /* octets of a feed that stay in memory */
 #define FEED_PIECE 1024                          /* of a bucket, and with more than FEED_MEM of all: they go to its file */
+#define FEED_KEEP (64u << 20)                    /* octets that are kept in memory for those who fetch, of all feeds */
+#define FEED_BEGIN (10 * CTL_SEC)                /* a peer has heard of a manifest that it can only fetch whole: so long until it begins ... */
+#define FEED_NEXT (60 * CTL_SEC)                 /* ... and so long from one question to the next */
 
 /* the files of the feeds */
 typedef struct {
@@ -30,6 +36,7 @@ typedef struct {
     uint64_t clock;                              /* one more each time somebody writes down when something was: what came first */
     uint64_t octets;                             /* in the files of all feeds */
     uint32_t feeds;                              /* that there were: a part of the names of the files */
+    size_t kept;                                 /* octets in memory for those who fetch */
 } feed_files_t;
 
 typedef struct {
@@ -37,7 +44,18 @@ typedef struct {
     uint32_t len, nlen, ncap;
     uint32_t nfile;                              /* so many octets of what was said are in a file, in front of news */
     bool again;                                  /* it is made again even when nothing was said */
+    uint64_t born;                               /* the first manifest that has it (ctrl_feed_t.made) */
 } feed_bucket_t;
+
+/* a root or a bucket that is not in the present manifest any more */
+typedef struct feed_kept {
+    struct feed_kept *next;
+    bool root;
+    uint8_t id[KRM_ID_LEN];
+    uint8_t *b;                                  /* NULL: it is in the file with this number */
+    uint32_t len, file;
+    uint64_t born, gone;                         /* the first manifest that had it, and the first one that had not */
+} feed_kept_t;
 
 /* a version of a zone that no batch can hold */
 typedef struct {
@@ -61,6 +79,7 @@ typedef struct {
     /* for the administrator: when it has asked REPL_HEAD the last time, 0: never; which manifest it had then; when it had the present one the last time, 0: never */
     uint64_t asked, right;
     uint8_t has[KRM_ID_LEN];
+    uint64_t fills, until;                       /* the manifest that it fetches whole (ctrl_feed_t.made), 0: none; and until when that holds */
 } feed_peer_t;
 
 typedef struct {
@@ -84,6 +103,10 @@ typedef struct {
     feed_files_t *files;
     uint32_t number;                             /* in the names of its files; no other feed has it, as long as karidns-ctrl lives */
     size_t held;                                 /* octets of the buckets, and of what was said, that are in memory */
+    uint64_t made;                               /* how many manifests there were */
+    feed_kept_t *kept;
+    bool look;                                   /* somebody may need less of it than before */
+    uint32_t kepts;                              /* how many there ever were: a part of the names of the files */
     uint8_t *cache;                              /* the bucket that was read last from a file ... */
     unsigned cached;                             /* ... this one, + 1; 0: none */
     feed_large_t *large;
@@ -119,13 +142,21 @@ void feed_redo(ctrl_feed_t *f);
 /* The zone in the manifest; e is good until the next call with this feed.  1: it is there; 0: it is not; CTL_ERR_BUSY: that cannot be read now (no memory, no descriptor; or f->making: some
  * buckets are those of the next manifest already); CTL_ERR: the file is damaged */
 int feed_find(ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e);
-/* the octets of the bucket with this id, as long; NULL: there is none (*rc: 0), or as with feed_find() */
-const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc);
-/* the same in two steps: its number, -1: there is none (f->bucket[number].len says how long it is, without reading it); and its octets */
-int feed_bucket_no(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]);
-const uint8_t *feed_bucket_at(ctrl_feed_t *f, unsigned no, int *rc);
-/* The changes from the manifest `from` to a later one, *to, as many as fit cap.  false: they are not known any more, or `from` is older than what this peer may see */
-bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
+/* The octets of the bucket with this id, as long: of the present manifest, or of the one that this peer fetches.  NULL: there is none (*rc: 0), or as with feed_find() */
+const uint8_t *feed_bucket(ctrl_feed_t *f, const char *peer, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc);
+/* ... and how long it is, without reading it; 0: there is none.  Not while f->making */
+uint32_t feed_bucket_len(const ctrl_feed_t *f, const char *peer, const uint8_t id[KRM_ID_LEN]);
+/* the same of a root */
+const uint8_t *feed_root(const ctrl_feed_t *f, const char *peer, const uint8_t id[KRM_ID_LEN], uint32_t *len);
+/* This peer has heard of the present manifest.  whole: it cannot go on by changes; else what was kept for it goes */
+void feed_named(ctrl_feed_t *f, const char *peer, bool whole, uint64_t mono);
+/* It gets a root or a bucket.  With the present root it begins to fetch that manifest, also when there was a way by changes: its server can have refused them */
+void feed_fetches(ctrl_feed_t *f, const char *peer, bool root, uint64_t mono);
+/* What nobody needs any more goes.  When there is something to do again; UINT64_MAX: never */
+uint64_t feed_look(ctrl_feed_t *f, uint64_t mono);
+/* The changes from the manifest `from` to a later one, *to, as many as fit cap; *left: how many there are from that one to the present one.  false: they are not known any more, or `from` is older
+ * than what this peer may see, or those to the next manifest alone do not fit */
+bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left);
 /* A change, as KRM1 has an entry: name, state, and unless it is gone or unavailable serial (4), size (8), id (48).  Its octets; e->state can be FEED_GONE */
 size_t feed_change_put(uint8_t out[FEED_CHANGE_MAX], const krm_entry_t *e);
 /* 0: malformed, or longer than avail */

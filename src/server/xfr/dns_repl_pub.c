@@ -633,7 +633,7 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
     const zone_config_t *const own = zone_entry_config(cfg, e);
     p->query = own && zext(own)->acl.query;
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
-    zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    zone_version_t *const v = zone_version_for(e, cfg);
     if (v && img_set(p, v->image)) rc = settings_take(p, cfg, own, zone_vname(e), v->image);
     if (rc == PIN_OK) {
       xfr_entry_hold(e);
@@ -784,7 +784,7 @@ static bool want_serve(void) {
     L.sent = 0;
     L.slow = 0;
     status = CTL_KCR_FAILED;
-    if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
+    if (put(b, ctl_kcr_put_begin(b, L.token, CTL_KCR_WHOLE, CTL_AGE_NONE)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
     L.serving = false;
     pin_drop(&p);
   }

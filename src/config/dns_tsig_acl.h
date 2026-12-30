@@ -169,6 +169,9 @@ bool zone_update_acl_allows(const server_config_t *cfg, const zone_config_t *zcf
 /* The same with the statements of the view and of options taken into account (BIND 9.20 ARM: a zone's allow-transfer / allow-update overrides the
  * view's, which overrides options').  Written in a configuration file with no transfer-acl-match / update-acl-match, the list is evaluated in BIND's
  * way (first match decides, `key` is "signed with that key", ! negates); with the statement written, as the flat lists above say. */
+/* 0.8: all that decides who may transfer the zone, as a number (never 0): another one, and somebody may be let in who was not.  The zone's own statements, those of the view and of options, the lists and the
+ * secrets of the keys they name, and who comes to the views the zone is seen in.  Only compared, within one process */
+uint64_t zone_transfer_rules(const server_config_t *cfg, const zone_config_t *zcfg, const char *domain, const char *owner_view);
 bool zone_transfer_acl_allows_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
                                       const char *key_name, const xfr_via_t *via);
 bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,

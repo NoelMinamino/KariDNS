@@ -135,7 +135,12 @@ static size_t server_says(uint8_t s, uint8_t *b) {
         }
         case 3: case 4: return ctl_kcr_put_zone(b, x >> 7, z, zn, x, x & 0x40 ? 2000000 : 100, x & 0x20 ? NULL : id);
         case 5: return ctl_kcr_put_gone(b, x >> 7, z, zn);
-        case 6: return s & 0x40 ? ctl_kcr_put_age(b, x >> 7, x * 1000u) : s & 0x20 ? ctl_kcr_put_old(b, x >> 7, z, zn, x & 0x40 ? CTL_AGE_NONE : x * 1000u) : ctl_kcr_put_diff(b, x >> 7, z, zn, id, id2, x + 1u);
+        case 6: {
+            const uint8_t v = next();
+            if (v % 4 == 0) return ctl_kcr_put_age(b, x >> 7, v & 0x10 ? CTL_AGE_NONE : x * 1000u);
+            if (v % 4 == 3) return ctl_kcr_put_diff(b, x >> 7, z, zn, id, id2, v & 0x10 ? 0 : x + 1u);
+            return ctl_kcr_put_old(b, x >> 7, z, zn, x & 0x40 ? CTL_AGE_NONE : x * 1000u);
+        }
         default: return ctl_kcr_put_complete(b, x >> 7);
     }
 }
@@ -145,7 +150,7 @@ static size_t answer(uint8_t s, uint8_t *b) {
     const uint64_t token = g_want.token + (x == 255);
     size_t n = 0;
     uint8_t id[48];
-    if (s & 0x10) return ctl_kcr_put_begin(b, token, CTL_KCR_WHOLE);
+    if (s & 0x10) return ctl_kcr_put_begin(b, token, CTL_KCR_WHOLE, x == 254 ? CTL_AGE_NONE : x);
     if (s & 0x20) {
         n = (size_t)(x + 1) * (s & 0x40 ? 200 : 1);
         for (size_t i = 0; i < n; i++) b[CTL_KCR_HDR + 8 + i] = (uint8_t)(i * x);
@@ -197,7 +202,9 @@ static void ask(uint8_t s, uint64_t mono) {
         const uint8_t y = next();
         size_t zn;
         const uint8_t *const z = zone_of(next(), &zn);
-        ctl_put64(t, y & 0x80 ? y : R->age[x % 3].list[y & 3].number);
+        const struct old_list *o = R->age[x % 3].old;
+        for (int k = y & 3; o && k > 1; k--) o = o->next;
+        ctl_put64(t, y & 0x80 ? y : y & 3 && o ? o->number : R->age[x % 3].number);
         MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_TIMES, t, 8) == CTL_OK);
         if (y & 0x10) MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_CURSOR, z, zn - (y >> 5 & 1)) == CTL_OK);
     }
@@ -214,22 +221,34 @@ static void ask(uint8_t s, uint64_t mono) {
 static void fetch(ctrl_bulk_reg_t *G) {
     static uint8_t b[70000];
     const uint8_t x = next();
-    const unsigned type = x % 3, peer = x >> 2 & 3;
+    unsigned type = x % 3;
+    const unsigned peer = x >> 2 & 3;
     const uint8_t *id = NULL;
     ctl_bulk_desc_t d = { .chunk_size = x & 0x80 ? 1u << 20 : 16384 }, is;
     ctl_bulk_io_t io;
     void *o = NULL;
     const ctrl_feed_t *const f = &R->feed[x >> 4 & 1];
     if (!f->used || !f->have) return;
-    if (type == 0) id = f->id;
+    const feed_kept_t *const k = type < 2 && x & 0x20 ? f->kept : NULL;      /* one that is not in the present manifest any more */
+    if (k) id = k->id, type = !k->root;
+    else if (type == 0) id = f->id;
     else if (type == 1) for (unsigned k = 0; k < KRM_BUCKETS && !id; k++) id = krm_root_has(f->work, k) ? f->work->id[k] : NULL;
     else for (unsigned k = 0; k < REPL_BATCHES && !id; k++) id = R->batch[k].number ? R->batch[k].d.object_id : NULL;
     if (!id) return;
     const int rc = G->type[type]->get_open(G->type[type]->arg, P->peer[peer].name, id, &d, &io, &o);
     if (rc != CTL_OK) return;
-    bool may = false;
-    for (unsigned i = 0; i < R->nfeeds; i++) may = may || feed_serves(&R->feed[i], P->peer[peer].name);
-    MUST(may);
+    /* a feed that it has, and in which it is now (a zone can be again as it was before); or it fetches a manifest that had it */
+    bool may = false, now = false, had = false;
+    for (unsigned i = 0; i < R->nfeeds; i++) {
+        const ctrl_feed_t *const s = &R->feed[i];
+        if (!feed_serves(s, P->peer[peer].name)) continue;
+        may = true;
+        now = now || (type == 0 && memcmp(s->id, id, 48) == 0);
+        for (unsigned n = 0; type == 1 && n < KRM_BUCKETS; n++) now = now || (krm_root_has(s->work, n) && memcmp(s->work->id[n], id, 48) == 0);
+        for (const feed_kept_t *q = s->kept; q; q = q->next) for (unsigned n = 0; n < s->npeers; n++)
+            had = had || (q->root == !type && memcmp(q->id, id, 48) == 0 && strcmp(s->peers[n].name, P->peer[peer].name) == 0 && s->peers[n].fills && q->born <= s->peers[n].fills && s->peers[n].fills < q->gone);
+    }
+    MUST(may && (type == 2 || now || had));
     is = (ctl_bulk_desc_t){ .chunk_size = d.chunk_size, .total_len = d.total_len };
     MUST(ctl_bulk_describe(C, &io, &is) == CTL_OK && memcmp(is.object_hash, d.object_hash, 48) == 0 && memcmp(is.chunk_root, d.chunk_root, 48) == 0);
     MUST(io.read(io.arg, 0, b, OBJ_HDR) == CTL_OK && memcmp(b, "KRO1", 4) == 0 && ctl_get16(b + 4) == type + 1 && b[6] <= 1 && b[7] == 0);
@@ -239,7 +258,7 @@ static void fetch(ctrl_bulk_reg_t *G) {
         krm_entry_t e;
         size_t zn;
         if (R->feed[i].number != g->born || R->feed[i].making) continue;
-        for (size_t at = 0; at < g->batch->zones_len; at += zn + CTL_HASH_LEN) {
+        for (size_t at = 0; at < g->batch->zones_len; at += zn + ANSWER_FIX) {
             zn = name_end(g->batch->zones + at);
             MUST(feed_find(&R->feed[i], g->batch->zones + at, zn, &e) != 0);
         }

@@ -163,6 +163,9 @@ typedef struct {
   /* R11: the outbound transfers (AXFR / IXFR) that send this version.  A transfer takes it inside a read section and gives  \
    * it back when the stream is over; the retire stack does not free a version while it is above 0 (zone_retire_process()) */ \
   _Atomic int xfr_refs;                                                                                \
+  /* 0.8: settings of the zone have come into force while this version was served, maybe those that belong to the next one: the rules for its transfers until then (zone_transfer_rules(), as rules_mark() \
+   * makes them short: there is one of these for each zone in memory); 0: none have.  Set once, under the writer lock or by the one thread that installs the zone (zone_rules_note()) */ \
+  _Atomic uint32_t rules_before;                                                                       \
   /* 0.7 (store S2): an image that is not a malloc block of this version (it points into a mapped store segment, or is the copy the store \
    * read): image_free(image_ref) gives it back instead of free(image) (zone_version_new_ext()).  NULL: the image is a malloc block */ \
   void (*image_free)(void *ref);                                                                       \
@@ -240,6 +243,7 @@ bool zone_text_has_nul(const char *buf, size_t len, parse_context_t *ctx);
 int parse_zone_fast(char *buf, size_t len, zone_arena_t *arena, parse_context_t *ctx);
 int parse_tinydns_data(char *buf, size_t len, zone_arena_t *arena, parse_context_t *ctx);
 dns_record_t *arena_alloc_record(zone_arena_t *arena, parse_context_t *ctx, const char *err_pos, const char *buf);
+dns_record_t *dns_records_grow(dns_record_t *old, size_t cap, size_t new_cap);
 /* S5: rec->rdata[] を n 個ぶん arena に取る (rdata[i] への代入より前に呼ぶ)。失敗は false。rdata[] は 0 で埋める。rdata_count は呼び出し側が設定する */
 bool arena_record_alloc_rdata(zone_arena_t *arena, dns_record_t *rec, int n);
 void zone_arena_init(zone_arena_t *arena);

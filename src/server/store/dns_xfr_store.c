@@ -24,6 +24,7 @@
 #include "dns_said_once.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_long_work.h"
 #include "dns_utils.h"
 #include "dns_zone_image.h"
 #include "dns_zone_parser.h"
@@ -489,7 +490,7 @@ static bool rx_in_force(const zone_db_entry_t *e) {
   const zone_x_t *x = zone_x(e);
   /* (xfr_axfr_once: the settings of this copy are still lost, as the restore found it, until the whole transfer it asks for has come: a state write meanwhile keeps the bit.  Not when the
    * AXFR is asked for because the zone was a primary (xfr_take_any_serial, P1-B): no settings were received, XFR_SF_ANY_SERIAL asks for the AXFR after a restart) */
-  return x && (atomic_load_explicit(&x->rxcfg, memory_order_acquire) != NULL ||
+  return x && (zone_rx_on(e) ||
                (atomic_load_explicit(&x->xfr_axfr_once, memory_order_relaxed) && !atomic_load_explicit(&x->xfr_take_any_serial, memory_order_relaxed)));
 }
 
@@ -1003,14 +1004,17 @@ static int restore_do(zone_db_entry_t *e, bool own) {
    * D7 case: a retransfer to a lower serial) it would put a reversed difference into the history.  The first IXFR a downstream secondary asks of this serial gets the whole zone.
    * (No NOTIFY: the downstream secondaries have this serial, or ask for it at their refresh.)
    * The settings of the primary are in force before the data is installed, as a transfer puts them (handle_axfr_event(): the glue and the response cache of the version read them). */
+  if (rxsh) atomic_store_explicit(&e->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get that of the `file`) */
   zone_ext_shared_t *rxold = rxsh ? zone_rx_settings_apply_locked(e, rxsh) : NULL;
-  if (feed && !atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_relaxed)) {      /* (no memory: never without its settings, who may transfer it is in them) */
+  if (feed && !rx_slot_get(&zone_xr(e)->rxcfg)) {      /* (no memory: never without its settings, who may transfer it is in them) */
     zone_ext_shared_unref(zone_rx_settings_apply_locked(e, rxold));
+    atomic_store_explicit(&e->data_follows, false, memory_order_release);
     pthread_mutex_unlock(&e->writer_lock);
     zone_version_free(ver);
     return RS_MEMORY;
   }
   zone_install_version(e, ver, NULL, false);
+  atomic_store_explicit(&e->data_follows, false, memory_order_release);
   const time_t deadline = zone_expire_deadline(e);
   atomic_store_explicit(&e->next_check, xfr_restore_next_check(&s, rt, deadline, now), memory_order_release);
   pthread_mutex_unlock(&e->writer_lock);
@@ -1515,6 +1519,7 @@ static void db_start_scan(store_t *st, uint16_t vid, bool first);
 static void repl_sweep(store_t *st, uint16_t vid);
 static void *restore_thread(void *arg) {
   dns_thread_name("kd-xfrrestore");
+  long_work_thread();                    /* 0.8: a big copy is checked beside the queries (dns_long_work.h) */
   (void)arg;
   rcu_aux_thread_pin();
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);

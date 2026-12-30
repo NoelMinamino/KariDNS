@@ -440,11 +440,25 @@ sleep 1
 PC reload ix.test > /dev/null
 sleep 0.5
 OUT=$(perl "$PROBE" 127.0.0.1 $PORT1 $SRC_IN ix.test 3 IXFR 10)
-expect "P: an IXFR of a plain zone carries the settings right after the opening SOA" "$OUT" "ext=3" "seq=S,65408,S"
+expect "P: with another allow-transfer the changes of before are not given, but the whole zone, with the settings" "$OUT" "ext=3" "seq=S,65408,r"
 PC notify ix.test > /dev/null
 if wait_zone ix.test 11; then ok "S refreshed ix.test"; else bad "S did not refresh ix.test" "$(SC zonestatus ix.test)" "$(tail -8 "$TMP_DIR/s.log")"; fi
 OUT=$(perl "$PROBE" 127.0.0.1 $PORT2 $SRC_IN ix.test 3)
 expect "ix.test on S: the settings were replaced" "$OUT" "settings=allow-transfer \\{ 127.0.0.1; 127.0.0.2; 127.0.0.3; \\};"
+# (a statement that does not say who may transfer the zone: the changes are given)
+mk_ix 12; chmod 644 "$TMP_DIR/ix.zone"
+for f in p.conf pc.conf; do
+    sed '/^zone "ix.test"/s/ also-notify/ ecs-trusted-resolvers { 127.0.0.9; }; also-notify/' "$TMP_DIR/$f" > "$TMP_DIR/conf.new" && cat "$TMP_DIR/conf.new" > "$TMP_DIR/$f"
+done
+sleep 1; touch "$TMP_DIR/ix.zone"
+PC reload > /dev/null
+sleep 1
+OUT=$(perl "$PROBE" 127.0.0.1 $PORT1 $SRC_IN ix.test 3 IXFR 11)
+expect "P: an IXFR of a plain zone carries the settings right after the opening SOA" "$OUT" "ext=3" "seq=S,65408,S" "ecs-trusted-resolvers \\{ 127.0.0.9; \\};"
+PC notify ix.test > /dev/null
+if wait_zone ix.test 12; then ok "S refreshed ix.test with an IXFR"; else bad "S did not refresh ix.test" "$(SC zonestatus ix.test)" "$(tail -8 "$TMP_DIR/s.log")"; fi
+OUT=$(perl "$PROBE" 127.0.0.1 $PORT2 $SRC_IN ix.test 3)
+expect "ix.test on S: the IXFR replaced the settings" "$OUT" "ecs-trusted-resolvers \\{ 127.0.0.9; \\};"
 
 echo "=== 8. a primary that does not know version 3 (standard AXFR): the zone is transferred, no settings ==="
 OUT=$("$DAG" host.legacy.test A @127.0.0.1 -p $PORT2 +short 2>&1)

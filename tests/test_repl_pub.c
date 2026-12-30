@@ -558,6 +558,23 @@ static void news(void) {
     reload_zone("__default__", "lost.test.");
     whole(0, 5);
     CHECK(right(0, "__default__", "lost.test."));
+    /* a reload has the new version in place, and the configuration that it belongs to is not in force yet: the feeds have the version before (zone_version_for()) */
+    zone_db_entry_t *const e = entry_of("__default__", "lost.test.");
+    zone_version_t *const before = atomic_load(&e->rcu.active);
+    atomic_fetch_add(&before->xfr_refs, 1);
+    atomic_store(&zone_x(e)->gate_old, before);
+    atomic_store(&zone_x(e)->gate_gen, acquire_config_snapshot()->rules_gen + 1);
+    atomic_store(&e->gated, true);
+    zone_file("lost", "lost.test.", 10, 2);
+    reload_zone("__default__", "lost.test.");
+    whole(0, 6);
+    CHECK(known(0, "lost.test.")->serial == 9);
+    atomic_store(&e->gated, false);
+    atomic_fetch_sub(&before->xfr_refs, 1);
+    zone_file("lost", "lost.test.", 9, 1);
+    reload_zone("__default__", "lost.test.");
+    whole(0, 7);
+    CHECK(right(0, "__default__", "lost.test."));
 }
 
 static void wants(void) {

@@ -7670,7 +7670,7 @@ static int run_s5(const char *mode) {
     static server_config_t cfg;
     char conf[2048];
     snprintf(conf, sizeof(conf),
-             "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; store-threads 2; }; };\n"
+             "options { rollback-window 0; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; store-threads 2; }; };\n"
              "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n", sdir, mode);
     CHECK(parse_named_conf(conf, &cfg) == 0);
     atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
@@ -8061,6 +8061,26 @@ static int run_s5(const char *mode) {
         batch_end(a[0], &e, &mainc, 3, 1, 0);
         CHECK(zref_of(nm[20], &z2) && z2.el && zdir_serial(z2.el) == 3 && !(z2.el->flags & ZDIR_F_PIN));
         store_test_write_fault = NULL;
+    }
+    /* -- the entry of a zone that changes in memory stays the core alone (rollback-window 0): with other data, with other settings beside them, and with the same settings again.  A million of them had 1.7 GB of
+     *    extensions for one number */
+    {
+        zref_t zr;
+        if (!in_memory(nm[30])) db_store_attach_zone("default", nm[30]);
+        CHECK(zref_of(nm[30], &zr) && zr.entry && zr.entry->light && zone_x(zr.entry) == NULL);
+        for (uint32_t v = 2; v <= 5; v++) {
+            const char *const set = v < 3 ? NULL : v < 5 ? "allow-transfer { 192.0.2.77; };" : "allow-transfer { any; };";
+            zone_image_t *const img = zone_img(nm[30], v);
+            batch_begin(a[0], &e, 2 + v, KDB_BATCH_DIFF);
+            zi_zone_msgs(&e, 0, nm[30], 5030, v, img, 0, set, NULL, 0, (int)v);
+            zone_image_free(img);
+            ch_send(a[0], &e);
+            batch_end(a[0], &e, &mainc, 2 + v, 1, 0);
+            CHECK(zref_of(nm[30], &zr) && zr.entry && atomic_load(&zr.entry->serial) == v);
+            CHECK_MSG(zr.entry && zone_x(zr.entry) == NULL && !atomic_load(&zr.entry->data_follows), "version %u: the entry has an extension", v);
+            const zone_config_t *const c = zr.entry ? atomic_load(&zr.entry->dbcfg) : NULL;
+            CHECK(c && zext(c)->allow_transfer_count == (set ? 1 : 0));
+        }
     }
     gc_snapshot_wait_idle();
     printf("%d checks, %d failed\n", g_checks, g_failed);
@@ -13283,6 +13303,7 @@ typedef struct { _Atomic bool stop; _Atomic unsigned came; pthread_t th; } rl_t;
 static void *rl_load(void *arg) {
     rl_t *const l = arg;
     for (unsigned k = 0; !atomic_load(&l->stop); k++) {
+        notify_ring_empty();                                             /* (as the control thread: a zone whose NOTIFY waits stays in memory, and here nobody else sends it) */
         zone_retire_process(true);
         (void)dbreg_test_evict("default", "rl.test.");
         const bool out = !in_memory("rl.test.");
