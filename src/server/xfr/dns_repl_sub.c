@@ -482,10 +482,11 @@ static ctl_when_t entry_stored(const zone_db_entry_t *e) {
   return e ? ctl_when_stored(dns_mono_ms(), atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire), time(NULL)) : CTL_WHEN_NEVER;
 }
 /* The entry has the time by the clock of the wall */
+static void entry_confirmed(zone_db_entry_t *e, ctl_when_t when) { atomic_store_explicit(&zone_x(e)->replica_confirmed, when ? when : 1, memory_order_release); }      /* (0: not known) */
 static void entry_when(zone_db_entry_t *e, ctl_when_t when) {
   atomic_store_explicit(&e->last_successful_transfer, ctl_when_wall(dns_mono_ms(), when, time(NULL)), memory_order_release);
   atomic_store_explicit(&e->expire_at, 0, memory_order_release);
-  atomic_store_explicit(&zone_x(e)->replica_confirmed, when ? when : 1, memory_order_release);      /* (0: not known) */
+  entry_confirmed(e, when);
 }
 /* Is it in the list of the zones that are older than their feed? */
 static bool marked(const zone_t *z, const know_t *k) { return k->mark && z->owner != NOBODY && k->mark >= S[z->owner].marks; }
@@ -528,6 +529,7 @@ static void zone_link(zone_t *z, unsigned owner) {
   k.ok = false;
   know_put(z, k);
   if (e) entry_is(e, s->now ? REPLICA_IS_OLD : REPLICA_IS_UNKNOWN);      /* (sub_match() follows a manifest) */
+  if (e) entry_confirmed(e, k.when);       /* (of a copy of the start too: kd-repl goes by that and by sub_t.turn, and a FRESH that is later for all zones alike is no turn) */
   if (e && owner != NOBODY) replica_entry_feed(e, s->feed);
   else if (e && !atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_relaxed)) replica_entry_feed(e, NULL);
   rcu_aux_read_unlock();
@@ -887,7 +889,7 @@ static void zone_id(zone_t *z) {
   const bool copy = xfr_store_replica_look(e, &c) && c.image && c.mine, lost = x && atomic_exchange(&x->xfr_axfr_once, false);
   know_t k = know(z, e);
   k.stored = v && copy && c.serial == atomic_load_explicit(&e->serial, memory_order_relaxed);
-  if (z->k.unread && v) k.when = entry_stored(e);      /* (the copy was read later than the others) */
+  if (z->k.unread && v) entry_confirmed(e, k.when = entry_stored(e));      /* (the copy was read later than the others) */
   k.unread = !v && copy && !c.useless;
   sub_t *const s = &S[z->owner];
   if (copy && z->owner != NOBODY && !s->now) {      /* (the feed is as new here as the newest of its copies: they are written at once, and the time in its record is an older one after a crash, or with a full disk) */

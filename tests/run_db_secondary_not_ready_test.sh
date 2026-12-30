@@ -191,7 +191,7 @@ echo "== 6. a view that takes no zones at the start, or for a while, takes them 
 cp "$T/s.conf" "$T/both"
 stop_pid "$SRV" "$T/s.conf"; SRV=""
 sqlite3 "$T/db/b.db" "UPDATE domains SET master = '127.0.0.1:$PM' WHERE name = 's.par.test'"
-p1_up() { ./dag @127.0.0.1 -p "$PM" s.par.test SOA +short +time=1 +tries=1 2>/dev/null | grep -q .; }
+p1_up() { ./dag @127.0.0.1 -p "$PM" s.par.test SOA +short +time=1 +tries=1 2>/dev/null | grep -q '^[^;]'; }
 start_p1() {
     "$KARIDNS" -c "$T/p1.conf" -f >> "$T/p1.log" 2>&1 &
     P1=$!

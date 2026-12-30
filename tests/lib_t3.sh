@@ -4,7 +4,7 @@
 # T3_SECONDS, T3_FAULTS, ...  see tests/t3/t3_run.pl.  Without T3_FAULTS the form for the suite: 40 s of faults, and one of the two phases that take a minute and more (the origins end; the first upstream is away)
 # T3_PARTS            the parts of B3 that are there: a set-up that needs another one is left out, and says so.  T3_KEEP=1: the directories stay after a failure
 
-T3_PARTS="${T3_PARTS:-}"                       # to come: ages relay secondaries
+T3_PARTS="${T3_PARTS:-ages relay secondaries}"
 
 ROOT="$(cd "$DIR/.." && pwd)"
 KARIDNS="${KARIDNS:-$ROOT/karidns}"; KARICTL="${KARICTL:-$ROOT/karictl}"; KARICHECK="${KARICHECK:-$ROOT/karicheck}"; DAG="${DAG:-$ROOT/dag}"; LOADER="${LOADER:-$ROOT/karidns-dbloader}"

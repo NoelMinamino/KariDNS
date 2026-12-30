@@ -2791,10 +2791,19 @@ static void life_first(void) {                   /* three zones come, are stored
     UNTIL(!zone_is(VIEW, "c.test.").in);
     UNTIL(records('r') == 2 && atomic_load(&xfr_store_test_del_fail) == 0);
 }
+static ctl_when_t confirmed_at(const char *zone) {
+    rcu_aux_read_lock();
+    const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    const ctl_when_t t = e ? atomic_load(&zone_xr(e)->replica_confirmed) : 0;
+    rcu_aux_read_unlock();
+    return t;
+}
 static void life_second(void) {                  /* without an upstream: what was stored answers, the old b with its own time, a with that of the feed.  Then the upstream is back: only b is fetched */
     life(RS ONE);
     CHECK(served("a.test.", 5) && served("b.test.", 1) && !zone_is(VIEW, "c.test.").in);
     CHECK(zone_is(VIEW, "b.test.").ok == 5000 && zone_is(VIEW, "a.test.").ok == sub_time("one") && zone_is(VIEW, "a.test.").none);
+    UNTIL(confirmed_at("a.test.") != 0 && confirmed_at("b.test.") != 0);      /* (a relay gives them on with their times, before anything new has come) */
+    CHECK(ctl_when_after(confirmed_at("a.test."), confirmed_at("b.test."), 0));
     csub_t *const s = upstream();
     *uz(&U[0], "b.test.") = *uz(&U[1], "b.test.");
     has_not(&U[0], "c.test.");
