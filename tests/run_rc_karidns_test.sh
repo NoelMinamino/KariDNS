@@ -120,6 +120,8 @@ pre "root bind karidns" "$T/block.conf" "$T/new"
 grep -qx "install -d -o bind -g bind -m 0755 $T/new" "$T/log" && ok "...bind:bind for a configuration that names bind (an earlier version's)" || bad "missing directory, bind" "$(cat "$T/log")"
 pre "root karidns" "$T/inc/rel.conf" "$T/new"
 grep -qx "install -d -o karidns -g karidns -m 0755 $T/new" "$T/log" && ok "...the user of an included options block" || bad "missing directory, include" "$(cat "$T/log" "$T/pre.out")"
+out=$(FAKE_USERS="root bind karidns" karidns_config=$T/block.conf karidns_log_dir=$T/new karidns_log_owner="" RC_LOG=$T/log sh "$T/karidns" '_user=; _group=; karidns_prestart > /dev/null; echo "[$_user][$_group]"' 2>&1)
+same "...and _user and _group of rc.subr stay as they were (set, rc.subr starts the server as that user: the first start failed)" "$out" "[][]"
 pre "root karidns" "$T/bare.conf" "$T/new"
 grep -qx "install -d -o karidns -g karidns-g -m 0755 $T/new" "$T/log" && ok "...no group: the user's primary group" || bad "missing directory, primary group" "$(cat "$T/log")"
 pre "root bind karidns" "$T/block.conf" "$T/new" karidns
