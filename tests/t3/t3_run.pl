@@ -146,12 +146,13 @@ sub text {
     return $t;
 }
 my $cat_serial = 0;
-my $cat_broken = 0;
+my (%cat_good, %cat_broken);                  # the serials of those that can be used; the feeds whose last one cannot
 # the catalog zone of an origin and its secondary: each feed has one of its own, because a server that takes both would refuse a name that comes from two of them
 sub cat_of { my ($s) = @_; return (feeds_of($s))[0] eq 'b' ? 'catb.test' : 'cat.test' }
 sub catalog {
     my ($name, $version, @members) = @_;
     $cat_serial++;
+    $cat_good{$cat_serial} = 1 if $version == 2;
     my $t = "\$ORIGIN $name.\n\$TTL 60\n\@ SOA invalid. invalid. $cat_serial 5 2 $set->{expire} 60\n\@ NS invalid.\nversion TXT \"$version\"\n";
     for (@members) { my $l = $_; $l =~ s/\W/-/g; $l = substr($l, 0, 63); $t .= "$l.zones PTR $_.\n" }
     return $t;
@@ -180,7 +181,6 @@ sub put_file { my ($f, $t) = @_; open my $h, '>', "$f.new" or die "$f.new: $!\n"
 # @do: [ zone, what, one ]: 'data' (one: the only record that changes), 'gone', 'broken' (a file that cannot be read; the zone stays as it is)
 sub edit {
     my ($text, $wait, @do) = @_;
-    $cat_broken = 0;
     for my $f (sort keys %FEEDS) { my @l = grep { feed_of($_->[0]) eq $f } @do; edit_feed($f, $text, $wait, @l) if @l }
     $count{edits} += @do;
     talk("edit: $text: @{[ map { $_->[0] } @do > 6 ? @do[0 .. 5] : @do ]}" . (@do > 6 ? " ..." : ""));
@@ -203,13 +203,14 @@ sub edit_feed {
         $sql .= sql_zone($z, $one);
     }
     $catalog = catalog(cat_of((in_feed($f, @origins))[0]), 2, sort grep { $Z{$_}{there} && feed_of($_) eq $f } keys %Z) if $by_axfr;
+    delete $cat_broken{$f};
     my $k = 0;
     push @{ $S{$_}{queue} }, { at => now() + ($k++ ? $wait : 0), begin => \@begin, file => \%file, has => \%has, sql => "${sql}COMMIT;\n", catalog => $catalog } for in_feed($f, @origins);
 }
 # a version of the catalog zone that nobody can use, and without members: those that there are have to stay (RFC 9432 section 5.1), until the next edit brings a good one
 sub break_catalog {
     push @{ $S{$_}{queue} }, { at => now(), begin => [], file => {}, has => {}, catalog => catalog(cat_of($_), 77) } for @origins;
-    $cat_broken = 1;
+    $cat_broken{$_} = 1 for keys %FEEDS;
     $m->note(now(), 'the catalog zone is broken');
     talk('edit: a broken catalog zone');
 }
@@ -552,6 +553,14 @@ sub change {
         if ($Z{$z}{broken} && $r[4] < 0.6 && !$without{server}) { later($wait + 1 + 3 * $r[5], sub { for (@S{@origins}) { $did{'kill -9 of a server'}++ if $_->{kind} eq 'file' && kill9($_, 'all', $r[6], 0) } }) }
     }
 }
+# A secondary that starts with a copy of a catalog zone that it cannot use does not know its members, and has none of them until it has got a good one.  That is so without any feed, and no fault that this
+# test looks for: such a server is not ended.
+sub can_end {
+    my ($s) = @_;
+    return 1 if $s->{kind} ne 'secondary';
+    my ($n) = `$bin{DAG} \@127.0.0.1 -p $s->{port} @{[ cat_of($s->{name}) ]} SOA +short +time=1 +tries=1 2>/dev/null` =~ /^\S+ \S+ (\d+) /m;
+    return defined $n && $cat_good{$n};
+}
 sub fault {
     my ($what, @r) = @_;
     my $s = $S{ pick($r[0], @names) };
@@ -560,8 +569,8 @@ sub fault {
     my $long = $r[2] < 0.15 ? 40 + 80 * $r[3] : 0;                                # now and then long enough for another upstream, and for the end of the zones x
     my $pause = $long || $r[3] * 8;
     my @k = (
-        [ 14, 'server', 'kill -9 of a server', sub { kill9($s, 'all', $pause) } ], [ 9, 'backend', 'kill -9 of a Backend', sub { kill9($s, 'Backend', $pause, 0) } ],
-        [ 5, 'router', 'kill -9 of a router or the connect broker', sub { kill9($s, 'router', $pause, $r[4]) } ], [ 6, 'stop', 'a stop', sub { stop($s, $pause) } ],
+        [ 14, 'server', 'kill -9 of a server', sub { can_end($s) && kill9($s, 'all', $pause) } ], [ 9, 'backend', 'kill -9 of a Backend', sub { can_end($s) && kill9($s, 'Backend', $pause, 0) } ],
+        [ 5, 'router', 'kill -9 of a router or the connect broker', sub { can_end($s) && kill9($s, 'router', $pause, $r[4]) } ], [ 6, 'stop', 'a stop', sub { can_end($s) && stop($s, $pause) } ],
         [ 12, 'ctrl', 'kill -9 of karidns-ctrl', sub { kill_part($s, 'karidns-ctrl') } ], [ 6, 'tx', 'kill -9 of karidns-ctrl-tx', sub { kill_part($s, 'karidns-ctrl-tx') } ],
         [ 8, 'loader', 'kill -9 of a loader', sub { $d && kill_part($d, 'karidns-dbloader') } ], [ 8, 'away', 'a database that is away', sub { $d && !$m->is_empty($d->{name}) && away($d, 3 + $r[3] * 15) } ],
         [ 12, 'disk', 'a new disk', sub { $d && new_disk($d, $pause, $r[4] < 0.6) } ], [ 14, 'cut', 'a way that is cut', sub { cut($w, $long || 1 + $r[3] * 25) } ],
@@ -605,7 +614,7 @@ sub rest {
     for my $s (@S{@names}) { empty($s); back($s); $s->{pause} = 0 if $s->{ending}; $s->{restart} = now() if defined $s->{restart} }
     my @ill = grep { made($_)->{broken} } @frail;
     edit('the file is repaired', 0, map { [ $_, 'data' ] } @ill) if @ill;
-    if ($cat_broken) { my @l = $set->{feeds} ? qw(b0.test b1.test) : 'b0.test'; made($_)->{serial}++ for @l; edit('the catalog zone is repaired', 0, map { [ $_, 'data' ] } @l) }
+    if (my @l = grep { $cat_broken{ feed_of($_) } } $set->{feeds} ? qw(b0.test b1.test) : 'b0.test') { made($_)->{serial}++ for @l; edit('the catalog zone is repaired', 0, map { [ $_, 'data' ] } @l) }
     my @not;
     turns(90, sub { @not = grep { !$_->{alive} || !$_->{ready} } @S{@names}; return !@not && !busy_origins() })
         or fail('not everything runs: ' . join(', ', (map { "$_->{name}: " . tail($_, 2) } @not), map { "$_->{name} still has edits: " . slurp("$_->{dir}/karictl.out") } busy_origins()));
