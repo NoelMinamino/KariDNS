@@ -105,7 +105,7 @@ static bool body_get(const uint8_t *p, size_t n, ctl_kca_t *f) {
             f->id = p + 20;
             f->age = ctl_get32(p + 20 + CTL_KCA_ID);
             return f->sub != 0 && f->object >= CTL_KCA_ROOT && f->object <= CTL_KCA_TIMES && (f->need != 0) == (f->object == CTL_KCA_BUCKET || f->object == CTL_KCA_ZONE) &&
-                   (f->object == CTL_KCA_ZONE ? p[17] <= CTL_KCA_KRD1 && p[18] <= 1 && f->age != CTL_AGE_NONE : ctl_is_zero(p + 17, 2) && f->age == CTL_AGE_NONE) && p[19] == 0 &&
+                   (f->object == CTL_KCA_ZONE ? p[17] <= CTL_KCA_KRD1 && p[18] <= 1 && f->age != CTL_AGE_NONE : ctl_is_zero(p + 17, 2) && (f->age == CTL_AGE_NONE || f->object == CTL_KCA_ROOT || f->object == CTL_KCA_CHANGES)) && p[19] == 0 &&
                    ctl_is_zero(p + 24 + CTL_KCA_ID, 4) && name_get(p, n, BEGIN_FIX, f);
         case CTL_KCA_DATA:
             f->data = p + 8;

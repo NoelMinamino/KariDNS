@@ -345,11 +345,12 @@ static void ended(void) {
     while ((r = frame(20000)) == 1) { }
     CHECK(r == -1);
 }
+static ctl_kca_zone_t g_manifest = { .age = CTL_AGE_NONE };                  /* ... and that of a manifest */
 static ctl_kca_zone_t g_zone;                    /* what the BEGIN of a zone says: its age, and whether it is in the list */
 static void begin(csub_t *s, const want_t *w, uint8_t object, const uint8_t *id) {
     s->token = ++D.token;
     s->object = object;
-    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, object == CTL_KCA_ZONE ? &g_zone : NULL, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
+    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, object == CTL_KCA_ZONE ? &g_zone : object == CTL_KCA_ROOT || object == CTL_KCA_CHANGES ? &g_manifest : NULL, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
 }
 static size_t g_piece = CTL_KCA_DATA_MAX;
 static void data(uint64_t token, const uint8_t *p, size_t n) {
@@ -3313,6 +3314,27 @@ static void life_gone(void) {
     fresh_age(s, 100);
     UNTIL(about(time(NULL) - sub_time("one"), 100));
 }
+/* A step that only takes a zone away, and karidns-ctrl starts again: no zone says how far that step was, but what came with the manifest does.  It is no confirmation */
+static void life_step(void) {
+    life(RS ONE);
+    csub_t *s = upstream();
+    U[0].n = 0;
+    has(&U[0], "n1.test.", 1, 1, NULL);
+    has(&U[0], "n2.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    g_age = g_zone.age = 1000;
+    root(s);
+    UNTIL(in_force(s) && served("n1.test.", 1) && served("n2.test.", 1) && about(time(NULL) - sub_time("one"), 1000));
+    has_not(&U[0], "n2.test.");
+    manifest(&U[0]);
+    g_age = CTL_AGE_NONE;
+    g_manifest.age = 100;
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "n2.test.").in);
+    s = upstream();
+    UNTIL(s->states);
+    CHECK(in_force(s) && about(s->first_age, 100) && about(time(NULL) - sub_time("one"), 1000) && about(time(NULL) - zone_is(VIEW, "n1.test.").ok, 1000));
+}
 static void life_none(void) {                    /* no feed is taken any more: nothing of them stays in the store */
     life(RS "zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n");
     UNTIL(records('r') == 0 && records('s') == 0);
@@ -3323,7 +3345,7 @@ static void stores(void) {
                                                                               { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
                                                                               { "none", life_none }, { "listed", life_listed }, { "listed, after that", life_listed_after }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
                                                                               { "after that", life_replaced_after }, { "useless and gone", life_useless_goes }, { "none", life_none }, { "ahead of its record", life_ahead }, { "after that", life_ahead_never }, { "ahead of an older one", life_ahead }, { "after that", life_ahead_older },
-                                                                              { "none", life_none }, { "gone", life_gone } };
+                                                                              { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step } };
     t_template(t_dir, sizeof(t_dir), "repl_sub_store");
     CHECK(mkdtemp(t_dir));
     zone_file();

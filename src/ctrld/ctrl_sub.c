@@ -123,7 +123,7 @@ typedef struct {
 /* what an answer to REPL_HEAD says of the feed */
 typedef struct {
     bool any;                                    /* there was one with a manifest, from this upstream */
-    bool step;                                   /* it is not the present one, but a step on the way there, and not newer than `when`: that confirms nothing */
+    bool step;                                   /* it is not the present one, but a step on the way there, and `when` is the last moment when it was that: this confirms nothing */
     uint8_t id[CTL_KCA_ID];
     uint32_t age;
     int64_t at;                                  /* it was so old at this moment, or a little later */
@@ -142,7 +142,7 @@ typedef struct {
     int result;                                  /* the DONE that came before the END; -1: none */
     need_t *need;                                /* NULL: a manifest */
     const small_t *src;                          /* NULL: a zone of the batch, or a list of ages */
-    ctl_when_t when;                             /* of a zone: how old it is, and whether it is in the list */
+    ctl_when_t when;                             /* of a zone: how old it is, and whether it is in the list; of a manifest: when it was last known to be the present one */
     bool listed;
     size_t at;                                   /* so much of src was written */
     uint8_t id[CTL_KCA_ID];
@@ -183,6 +183,13 @@ typedef struct {
     ctl_when_t have;                             /* what the server has: of the last STATE, or a FRESH since then */
     ctl_when_t reach;                            /* ... and how far the manifest in force goes, which can be further than what was confirmed: only to compare with what others have */
     ctl_when_t said;                             /* the latest `when` of the upstream in use, with whatever answer */
+    bool leads;                                  /* REPL_CHANGES is asked for one thing only: do the changes of this upstream lead on from the manifest in force?  By its age alone it is not to be used */
+    says_t leads_to;                             /* ... and this is what it has said */
+    /* the last step that did not lead to the end, and the last manifest that REPL_HEAD has named; both stay when there is another upstream.  With a step whose end is not known REPL_HEAD is asked beside
+     * the steps, for nothing else */
+    says_t part, named;
+    ask_t goal;
+    bool goal_later;                             /* `named` is of an answer to that, for the last step: it was asked when the step was here already, and is later */
     bool takes;                                  /* what the upstream in use has may take the place of that: before, nothing is asked of it but its manifest */
     says_t says, led;                            /* the last answer of the upstream in use; the one that has led to the last root */
     bool confirmed;                              /* the server has had a FRESH for `says` */
@@ -208,6 +215,7 @@ typedef struct {
     unsigned front;                              /* the one that is asked */
     uint64_t front_at;
     ask_t front_ask;
+    bool front_leads;                            /* it is REPL_CHANGES, and only to know whether they lead on from the manifest in force (as `leads`) */
     small_t front_root;
     /* needs */
     need_t need[CTL_KCA_NEEDS];
@@ -700,10 +708,11 @@ static size_t out_frame(ctrl_subs_t *s, sub_t *x, uint8_t *b) {
     if (o->state == O_BEGIN) {
         o->state = o->ended ? O_END : O_OPEN;
         o->token = ++s->token;
+        const bool list = o->object == CTL_KCA_ROOT || o->object == CTL_KCA_CHANGES;
         ctl_kca_zone_t z = { .kind = o->kind, .listed = o->listed, .age = ctl_age(ages_ms(s->now.mono), o->when) };
-        if (z.age == CTL_AGE_NONE) z.age = CTL_AGE_MAX;          /* (zone_begin() has seen to it that it is known) */
+        if (z.age == CTL_AGE_NONE && !list) z.age = CTL_AGE_MAX;          /* (zone_begin() has seen to it that it is known) */
         x->times_ms = ages_ms(s->now.mono);
-        return ctl_kca_put_begin(b, o->token, x->number, d ? d->number : 0, o->object, o->object == CTL_KCA_ZONE ? &z : NULL, o->id, o->object == CTL_KCA_ZONE ? d->zone : NULL, d ? d->zone_len : 0);
+        return ctl_kca_put_begin(b, o->token, x->number, d ? d->number : 0, o->object, list || o->object == CTL_KCA_ZONE ? &z : NULL, o->id, o->object == CTL_KCA_ZONE ? d->zone : NULL, d ? d->zone_len : 0);
     }
     if (o->state == O_OPEN && o->src) {
         const size_t left = o->src->len - o->at;
@@ -885,6 +894,9 @@ static void batch_end(ctrl_subs_t *s, sub_t *x) {
     plan_end(s, x, x->batch_gave);
 }
 
+/* No manifest from before this moment may take the place of what is here */
+static ctl_when_t here(const sub_t *x) { return ctl_when_later(x->have, x->reach); }
+
 /* It is known how old each zone of the manifest in force is */
 static bool ages_ready(const sub_t *x) { return x->sure && x->when != CTL_WHEN_NEVER && x->old_no == x->says.times; }
 
@@ -901,8 +913,9 @@ static bool zone_begin(ctrl_subs_t *s, sub_t *x, const uint8_t *zone, size_t len
     ctl_when_t when = x->when;
     const bool old = ages_find(&x->old, zone, len, &when);
     if (!ages_ready(x) || memcmp(d->want, x->planned_id[i], CTL_KCA_ID) != 0 || memcmp(d->of, x->in_force, CTL_KCA_ID) != 0) when = CTL_WHEN_NEVER;
-    /* (a zone can be known to be younger than its feed.  It is not said to be: the server takes no manifest from before the newest of its zones after a start, and that would be every one of a relay) */
-    when = ctl_when_later(when, x->says.any && x->says.age == 0 ? x->planned_when[i] : ctl_when_most(x->planned_when[i], x->said));
+    /* (a zone can be known to be younger than the manifest here.  It is not said to be: after a start the server takes no manifest from before the newest of its zones, and that could be every one that
+     * there still is.  The next FRESH says how young it is) */
+    when = ctl_when_later(when, ctl_when_most(x->planned_when[i], here(x)));
     if (when == CTL_WHEN_NEVER) {
         need_is(x, d, N_NOT_THERE);
         x->planned[i] = NULL;
@@ -1082,18 +1095,22 @@ static void head_vain(ctrl_subs_t *s, sub_t *x) {
     x->head_at = s->now.mono + x->head_pause;
 }
 
+/* REPL_CHANGES from the manifest in force */
+static bool changes_send(ctrl_subs_t *s, ask_t *a, peer_t *p, const sub_t *x) {
+    uint8_t t[2 * CTL_TLV_HDR + CTL_NAME_LEN + CTL_KCA_ID];
+    size_t n = 0;
+    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
+    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, x->in_force, CTL_KCA_ID);
+    return ask(s, a, p, CTL_OP_REPL_CHANGES, t, n, ANSWER_US);
+}
 /* What has changed since the manifest that is in force here: that is much less than a root and its buckets, as a rule.  id: the one that the upstream has named; NULL: none, it is the next step.
  * false: there is none in force, or it cannot be asked */
 static bool changes_ask(ctrl_subs_t *s, sub_t *x, const uint8_t *id) {
-    uint8_t t[2 * CTL_TLV_HDR + CTL_NAME_LEN + CTL_KCA_ID];
-    size_t n = 0;
     if (x->no_way || ctl_is_zero(x->in_force, CTL_KCA_ID)) return false;
-    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_FEED, x->feed, strlen(x->feed));
-    (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, x->in_force, CTL_KCA_ID);
     if (id) memcpy(x->root_id, id, CTL_KCA_ID);
     else memset(x->root_id, 0, CTL_KCA_ID);
     memcpy(x->root_from, x->in_force, CTL_KCA_ID);
-    if (!ask(s, &x->changes, x->up[x->cur], CTL_OP_REPL_CHANGES, t, n, ANSWER_US)) return false;
+    if (!changes_send(s, &x->changes, x->up[x->cur], x)) return false;
     x->root_is = R_ASKED;
     return true;
 }
@@ -1165,13 +1182,22 @@ static bool head_says(const ctl_env_t *e, const uint8_t *body, uint64_t asked, u
     return y->any = y->age != CTL_AGE_NONE;
 }
 
-/* No manifest from before this moment may take the place of what is here */
-static ctl_when_t here(const sub_t *x) { return ctl_when_later(x->have, x->reach); }
+/* Is the manifest that REPL_HEAD has named later than the last step?  When it was asked before that, the step can have led past it: then the moments say it */
+static bool goal_known(const sub_t *x) { return x->named.any && (x->goal_later || ctl_when_after(x->named.when, x->part.when, CTL_WHEN_SLACK)); }
 
-/* May this manifest take the place of what is here (13.5)?  using: it is that of the upstream in use */
+/* May this manifest take the place of what is here (13.5)?  using: it is that of the upstream in use, which is only not to go back: what it said before can be a little older than what is here.
+ * What is here can be a step on the way to a manifest that is known.  Whoever has that one has what is missing, whenever it was confirmed, and also when it has never had the one of the step: a relay
+ * takes several changes of the origin at once */
 static bool head_takes(const sub_t *x, const says_t *y, bool using) {
     const bool bare = ctl_is_zero(x->in_force, CTL_KCA_ID);
-    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare || using, here(x));
+    if (y->any && x->part.any && memcmp(x->part.id, x->in_force, CTL_KCA_ID) == 0 && goal_known(x) && memcmp(y->id, x->named.id, CTL_KCA_ID) == 0) return true;
+    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare || using, using ? ctl_when_most(here(x), x->said) : here(x));
+}
+
+/* The moments of two servers can seem to be 3 s apart and be the same, or the other way round.  In that room the changes say which of two manifests is the later one: when those of this upstream lead
+ * from the one in force to another one, it had that too, and has gone on.  Further back than that they are not asked: a feed can be again as it was before */
+static bool head_may_lead(const sub_t *x, const says_t *y) {
+    return y->any && !ctl_is_zero(x->in_force, CTL_KCA_ID) && memcmp(y->id, x->in_force, CTL_KCA_ID) != 0 && ctl_when_takes(y->at, y->age, false, true, here(x));
 }
 
 /* ... of one of the others, while there is one in use.  Its other manifest only by that rule.  The same one, which can bring nothing back: when it was not confirmed much earlier than here, or its
@@ -1365,6 +1391,21 @@ static void behind_look(const ctrl_subs_t *s, sub_t *x) {
     snprintf(x->slow, sizeof(x->slow), "in use, and behind: %u changes are still to come", (unsigned)x->behind);
 }
 
+/* The end of the steps, when it was not known: when this upstream is gone, any other one that has it can be used */
+static void goal_go_on(ctrl_subs_t *s, sub_t *x) {
+    ctl_env_t e;
+    const uint8_t *body;
+    says_t y;
+    if (!x->goal.at) return;
+    const uint64_t since = x->goal.since;
+    if (answer(s, &x->goal, &e, &body) <= 0) return;
+    if (head_says(&e, body, since, s->now.mono, &y)) {
+        x->named = y;
+        x->goal_later = true;
+    }
+    answer_done(&x->goal, &e);
+}
+
 /* What has changed since the manifest in force: a step to a later one, whether that is the one that was named, one before it or one behind it, and it goes to the server as one object.  Of a step in
  * the changes of one server nothing is older than before, so no age is compared for it, and it confirms nothing.  But an answer that ends at the present manifest says so, and how old that is, as one
  * to REPL_HEAD does.  With everything else there is no way by changes: the present manifest comes itself */
@@ -1381,6 +1422,16 @@ static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
     const uint32_t behind = any && ctl_tlv_find(body, e.body_len, CTL_T_LEFT, &left) ? ctl_get32(left.val) : 0;
     const bool aged = any && head_says(&e, body, since, s->now.mono, &y), end = aged && !behind, stays = any && memcmp(to.val, x->root_from, CTL_KCA_ID) == 0;
     x->root_is = R_NONE;
+    if (x->leads) {
+        x->leads = false;
+        if (!any || stays || zones.len == 0) {
+            if (r > 0) answer_done(&x->changes, &e);
+            return head_older(s, x);
+        }
+        x->takes = true;                         /* it is used, with what it has said before the question: the changes are the first step */
+        x->said = x->leads_to.when;
+        still_look(s, x, &x->leads_to, true);
+    }
     if (end && !head_takes(x, &y, true)) {
         answer_done(&x->changes, &e);
         return head_older(s, x);
@@ -1408,7 +1459,10 @@ static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
         still_look(s, x, &y, false);
     } else if (mem && aged) {
         y.step = true;
-        x->led = y;
+        x->led = x->part = y;
+        x->goal_later = false;
+        ask_drop(&x->goal);
+        if (!goal_known(x)) (void)head_ask(s, &x->goal, x->up[x->cur], x, x->in_force, 0);       /* (little beside a step, which has 64 KiB) */
     }
     if (mem || end) in_use(x, s->now.mono);
     if (r > 0) answer_done(&x->changes, &e);
@@ -1438,11 +1492,14 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
         trouble(x, head_no(e.status));
     } else if (!head_takes(x, &y, x->takes)) {
         answer_done(&x->head, &e);
-        return head_older(s, x);
+        if (x->takes || !head_may_lead(x, &y) || !changes_ask(s, x, y.id)) return head_older(s, x);
+        x->leads = true;
+        x->leads_to = y;
+        return;
     } else {
         news = memcmp(y.id, x->head_id, CTL_KCA_ID) != 0;
         x->takes = true;
-        x->says = y;
+        x->says = x->named = y;
         x->said = ctl_when_later(x->said, y.when);
         x->confirmed = false;
         if (!news && !x->owed && memcmp(y.id, x->in_force, CTL_KCA_ID) == 0) x->late[0] = '\0';
@@ -1463,6 +1520,7 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
 }
 
 static void root_go_on(ctrl_subs_t *s, sub_t *x) {
+    goal_go_on(s, x);
     changes_go_on(s, x);
     /* the next step, as soon as the last one is in force */
     if (x->behind && x->root_is == R_NONE && x->takes && conn_of(x->up[x->cur]) && memcmp(x->base, x->in_force, CTL_KCA_ID) == 0 && !answer_open(x) && !changes_ask(s, x, NULL)) x->behind = 0;
@@ -1486,6 +1544,7 @@ static void root_go_on(ctrl_subs_t *s, sub_t *x) {
     if (x->root_is != R_READY || x->out.state != O_NONE) return;
     x->root_is = R_OUT;
     out_start(s, x, x->root_diff ? CTL_KCA_CHANGES : CTL_KCA_ROOT, x->root.f.id, NULL, &x->root);
+    x->out.when = x->led.any && memcmp(x->led.id, x->root.f.id, CTL_KCA_ID) == 0 ? x->led.when : CTL_WHEN_NEVER;
 }
 
 /* === which upstream =================================================================================================================================================================== */
@@ -1495,7 +1554,7 @@ static void peers_match(ctrl_subs_t *s);
 static void front_end(sub_t *x) {
     ask_drop(&x->front_ask);
     small_drop(&x->front_root);
-    x->fronting = false;
+    x->fronting = x->front_leads = false;
 }
 
 /* Everything that is under way at the upstream in use ends, but what the server has the last word on */
@@ -1504,8 +1563,9 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     x->out.left = true;
     ask_drop(&x->head);
     ask_drop(&x->changes);
+    ask_drop(&x->goal);
     ages_drop(x);
-    x->takes = x->told = x->still = x->sure = false;             /* (another upstream can have another list with the same manifest) */
+    x->takes = x->told = x->still = x->sure = x->leads = false;  /* (another upstream can have another list with the same manifest) */
     x->said = CTL_WHEN_NEVER;
     x->says = x->led = (says_t){ .any = false };
     fetch_drop(&x->root.f);
@@ -1601,11 +1661,23 @@ static void front_go_on(ctrl_subs_t *s, sub_t *x) {
             }
             const int r = answer(s, &x->front_ask, &e, &body);
             if (r == 0) return;
+            if (x->front_leads) {                /* its age says nothing, and its changes do: then it is asked as the one in use, and this once more */
+                ctl_tlv_t zones;
+                x->front_leads = false;
+                const bool leads = r > 0 && e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && zones.len > 0;
+                if (r > 0) answer_done(&x->front_ask, &e);
+                if (leads) return use(s, x, x->front);
+                continue;
+            }
             if (r < 0) continue;
-            const bool some = head_says(&e, body, x->front_ask.since, s->now.mono, &x->front_says) && other_takes(x, x->front, &x->front_says), same = some && memcmp(x->front_says.id, x->in_force, CTL_KCA_ID) == 0;
+            const bool any = head_says(&e, body, x->front_ask.since, s->now.mono, &x->front_says), some = any && other_takes(x, x->front, &x->front_says), same = some && memcmp(x->front_says.id, x->in_force, CTL_KCA_ID) == 0;
             if (some && !same) small_start(s, &x->front_root, p, REPL_OBJ_ROOT, x->front_says.id);
             answer_done(&x->front_ask, &e);
             if (same) return front_use(s, x);
+            if (any && !some && head_may_lead(x, &x->front_says) && changes_send(s, &x->front_ask, p, x)) {
+                x->front_leads = true;
+                return;
+            }
             if (!some) continue;
         }
         const int r = small_go_on(s, &x->front_root);
@@ -2055,11 +2127,16 @@ static void session_over(void *arg, ctrl_up_t *u) {
         sub_t *const x = s->sub[i];
         fetch_t *const f[] = { &x->root.f, &x->front_root.f, &x->bucket[0].f, &x->bucket[1].f, &x->batch };
         for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); k++) if (f[k]->at == p) fetch_stop(f[k]);
-        if (x->front_ask.at == p) ask_drop(&x->front_ask);
+        if (x->front_ask.at == p) {
+            ask_drop(&x->front_ask);
+            x->front_leads = false;
+        }
         if (x->head.at == p) ask_drop(&x->head);
+        if (x->goal.at == p) ask_drop(&x->goal);
         if (x->expire.at == p) ask_drop(&x->expire);                     /* (it goes on behind the last page) */
         if (x->changes.at == p) {
             ask_drop(&x->changes);
+            x->leads = false;
             x->root_is = R_NONE;                 /* (when there is a session again it goes on from the manifest in force) */
             x->head_at = 0;
         }
@@ -2096,7 +2173,7 @@ static bool wants(ctrl_subs_t *s, sub_t *x, const peer_t *p, int kind) {
     if (x->gone) return false;
     if (kind == P_ROOT || kind == P_FETCH) return wants_fetch(s, x, p, kind) != NULL;
     if (x->up[x->cur] != p) return false;
-    if (kind == P_HEAD) return x->stated && !x->head.at && !x->behind && !answer_open(x) && (x->root_is == R_NONE || x->root_is == R_AGAIN) && due(s, x->head_at) && !parts_come(s, x);
+    if (kind == P_HEAD) return x->stated && !x->head.at && !(x->behind && memcmp(x->base, x->in_force, CTL_KCA_ID) == 0) && !answer_open(x) && (x->root_is == R_NONE || x->root_is == R_AGAIN) && due(s, x->head_at) && !parts_come(s, x);
     if (kind == P_BUCKETS) {
         int i = 0;
         while (i < FETCHES && (x->many[i].ask.at || x->many[i].mem)) i++;

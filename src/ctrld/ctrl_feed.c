@@ -127,6 +127,7 @@ bool feed_start(ctrl_feed_t *f, const char *name, uint64_t def, feed_files_t *fi
     f->work = calloc(1, sizeof(*f->work));
     f->log = calloc(FEED_LOG, sizeof(*f->log));
     f->used = true;
+    f->until = CTL_WHEN_NEVER;
     snprintf(f->name, sizeof(f->name), "%s", name);
     if (f->bucket && f->work && f->log) return true;
     feed_free(f);
@@ -289,7 +290,7 @@ static bool log_put(ctrl_feed_t *f, const uint8_t *p, size_t n, bool mark) {
     memcpy(e, p, n);
     feed_log_t *const l = &f->log[f->log_at];
     free(l->e);
-    *l = (feed_log_t){ .e = e, .len = (uint16_t)n, .mark = mark };
+    *l = (feed_log_t){ .e = e, .len = (uint16_t)n, .mark = mark, .until = mark ? f->until : CTL_WHEN_NEVER };
     f->log_at = (f->log_at + 1) % FEED_LOG;
     if (f->log_n < FEED_LOG) f->log_n++;
     f->logged++;
@@ -298,7 +299,7 @@ static bool log_put(ctrl_feed_t *f, const uint8_t *p, size_t n, bool mark) {
 
 static const feed_log_t *log_back(const ctrl_feed_t *f, unsigned back) { return &f->log[(f->log_at + FEED_LOG - 1 - back) % FEED_LOG]; }
 
-bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left) {
+bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left, ctl_when_t *until) {
     const feed_peer_t *const p = peer_of(f, peer);
     unsigned back = 0;
     uint32_t behind = 0;                         /* changes since `to` */
@@ -307,6 +308,7 @@ bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM
     while (back < f->log_n && !(log_back(f, back)->mark && memcmp(log_back(f, back)->e, from, KRM_ID_LEN) == 0)) back++;
     if (back == f->log_n || !p || f->logged - back < p->logged) return false;      /* (one that was taken out and is back knows ids of before, and does not hear what there was meanwhile) */
     *len = *left = 0;
+    *until = CTL_WHEN_NEVER;
     memcpy(to, from, KRM_ID_LEN);
     while (back-- > 0) {
         const feed_log_t *const l = log_back(f, back);
@@ -315,6 +317,7 @@ bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM
             memcpy(to, l->e, KRM_ID_LEN);
             behind = 0;
         } else if (l->mark) {
+            if (!*left) *until = l->until;       /* (the manifest that came after `to`) */
             *left = behind;                      /* (what comes behind the last mark is of a manifest that is being made) */
         } else {
             behind++;
@@ -552,6 +555,7 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
     } else {
         free(root);
     }
+    f->until = CTL_WHEN_NEVER;
     for (unsigned i = 0; f->admit && i < f->npeers; i++) {
         feed_peer_t *const p = &f->peers[i];
         if (!p->fresh) continue;

@@ -14,7 +14,8 @@
  *              stored copies, without a manifest; CTL_AGE_NONE: it has nothing
  *   NEED       Backend: need (4), sub (4), object (1), reserved (3), id wanted (48), the one that is held or 0 (48), name
  *   BEGIN      karidns-ctrl: token (8), sub (4), need (4), object (1), kind (1), listed (1), reserved (1), id (48), age (4), reserved (4), name.  Kind 1: the zone comes as KRD1, the difference
- *              from the version that is held.  The age is that of this version of a zone, listed 1: it is in the list of the last TIMES; for everything else CTL_AGE_NONE and 0
+ *              from the version that is held.  The age is that of this version of a zone, listed 1: it is in the list of the last TIMES.  For ROOT and CHANGES how long
+ *              ago the manifest was last known to be the present one, CTL_AGE_NONE: not known; it confirms nothing.  For everything else CTL_AGE_NONE and 0
  *   DATA       karidns-ctrl: token (8), 1 to 65,536 octets, unpacked
  *   END        karidns-ctrl: token (8), status (1), reserved (3)
  *   DONE       Backend: token (8), result (1), reserved (3)

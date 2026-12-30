@@ -31,7 +31,8 @@ void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]) { memcpy(id, r->fee
 bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
 bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]) {
     uint32_t left;
-    return feed_changes(&r->feed[0], "me", from, out, cap, len, to, &left);
+    ctl_when_t until;
+    return feed_changes(&r->feed[0], "me", from, out, cap, len, to, &left, &until);
 }
 
 static int w_fstatfs(int fd, struct statfs *b) {

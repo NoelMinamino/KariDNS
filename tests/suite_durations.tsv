@@ -431,6 +431,7 @@ tests/run_tinydns_soa_location_test.sh	6
 tests/run_tinydns_timestamp_test.sh	1
 tests/run_trap_cleanup_status_test.sh	2
 tests/run_replicate_relay_age_test.sh	200
+tests/run_replicate_dead_origin_test.sh	300
 tests/run_t3_axfr_test.sh	300
 tests/run_t3_db_test.sh	140
 tests/run_t3_files_test.sh	140

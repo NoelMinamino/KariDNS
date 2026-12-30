@@ -67,6 +67,7 @@ typedef struct {
     uint8_t *e;                                  /* a change; or the id of the manifest that all those before it lead to */
     uint16_t len;
     bool mark;
+    ctl_when_t until;                            /* mark: when the manifest before this one was last known to be the present one */
 } feed_log_t;
 
 /* fresh: it was not among the peers before.  The manifest that is in force then can have zones that have left the feed with the same reload, so this peer hears of none before the next whole
@@ -104,6 +105,7 @@ typedef struct {
     uint32_t number;                             /* in the names of its files; no other feed has it, as long as karidns-ctrl lives */
     size_t held;                                 /* octets of the buckets, and of what was said, that are in memory */
     uint64_t made;                               /* how many manifests there were */
+    ctl_when_t until;                            /* the caller says it before feed_make(), as soon as another one is to come: feed_log_t.until of that; CTL_WHEN_NEVER: not yet, and so after each one */
     feed_kept_t *kept;
     bool look;                                   /* somebody may need less of it than before */
     uint32_t kepts;                              /* how many there ever were: a part of the names of the files */
@@ -155,8 +157,9 @@ void feed_fetches(ctrl_feed_t *f, const char *peer, bool root, uint64_t mono);
 /* What nobody needs any more goes.  When there is something to do again; UINT64_MAX: never */
 uint64_t feed_look(ctrl_feed_t *f, uint64_t mono);
 /* The changes from the manifest `from` to a later one, *to, as many as fit cap; *left: how many there are from that one to the present one.  false: they are not known any more, or `from` is older
- * than what this peer may see, or those to the next manifest alone do not fit */
-bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left);
+ * than what this peer may see, or those to the next manifest alone do not fit.
+ * *until: with *left, when *to was last known to be the present one; else CTL_WHEN_NEVER */
+bool feed_changes(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left, ctl_when_t *until);
 /* A change, as KRM1 has an entry: name, state, and unless it is gone or unavailable serial (4), size (8), id (48).  Its octets; e->state can be FEED_GONE */
 size_t feed_change_put(uint8_t out[FEED_CHANGE_MAX], const krm_entry_t *e);
 /* 0: malformed, or longer than avail */

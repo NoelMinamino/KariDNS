@@ -808,8 +808,8 @@ static void age_put(const ctrl_repl_t *r, const ctrl_feed_t *f, uint64_t mono, b
 /* What has changed in the feed since this manifest, as many steps as an answer holds, at out.  false: this peer cannot go on by changes */
 #define CHANGES_FRONT (CTL_TLV_HDR + KRM_ID_LEN + CTL_TLV_HDR)
 #define CHANGES_ROOM (CTL_RPC_REQ_MAX - CTL_ENV_LEN - CHANGES_FRONT - NOW_ROOM)
-static bool steps(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left) {
-    return feed_serves(f, peer) && feed_changes(f, peer, from, out, CHANGES_ROOM, len, to, left);
+static bool steps(const ctrl_feed_t *f, const char *peer, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t *len, uint8_t to[KRM_ID_LEN], uint32_t *left, ctl_when_t *until) {
+    return feed_serves(f, peer) && feed_changes(f, peer, from, out, CHANGES_ROOM, len, to, left, until);
 }
 
 static void head_answer(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f) {
@@ -822,7 +822,8 @@ static void head_answer(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_
         uint8_t to[KRM_ID_LEN];
         size_t wn;
         uint32_t left;
-        feed_named(f, r->resp->peer[k->peer].name, memcmp(has, f->id, KRM_ID_LEN) != 0 && !steps(f, r->resp->peer[k->peer].name, has, way, &wn, to, &left), mono);
+        ctl_when_t until;
+        feed_named(f, r->resp->peer[k->peer].name, memcmp(has, f->id, KRM_ID_LEN) != 0 && !steps(f, r->resp->peer[k->peer].name, has, way, &wn, to, &left, &until), mono);
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, f->id, KRM_ID_LEN);
         if (waited >= CTL_MSEC) (void)ctl_tlv_put_u32(t, sizeof(t), &n, CTL_T_WAIT, (uint32_t)(waited / CTL_MSEC));       /* (REPL_WAIT_MAX and a turn at most) */
         age_put(r, f, mono, true, t, sizeof(t), &n);
@@ -856,25 +857,27 @@ static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, ctrl_feed_t *f, c
     w->kind = W_HEAD;
 }
 
-/* As many steps as fit.  An answer that ends at the present manifest says of it what REPL_HEAD does, and so confirms it; one that ends before says how much is left, and how old the present one is:
- * what it leads to is not newer than that */
+/* As many steps as fit.  An answer that ends at the present manifest says of it what REPL_HEAD does, and so confirms it; one that ends before says how much is left, and
+ * when the manifest to which it leads was last the present one, or known to be: that is how new it is, and no word on the present one */
 static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, const uint8_t *body, size_t len) {
     static uint8_t t[CTL_RPC_REQ_MAX];           /* (as resp_max of the operation) */
     const size_t front = CHANGES_FRONT;
     const char *const peer = r->resp->peer[k->peer].name;
     uint8_t to[KRM_ID_LEN];
     uint32_t left;
+    ctl_when_t until;
     size_t n, o = 0;
     ctl_tlv_t from;
     if (!ctl_tlv_find(body, len, CTL_T_MANIFEST, &from)) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
     feed_heard(f, peer, from.val, mono);
-    if (!steps(f, peer, from.val, t + front, &n, to, &left)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
+    if (!steps(f, peer, from.val, t + front, &n, to, &left, &until)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
     (void)ctl_tlv_put(t, sizeof(t), &o, CTL_T_MANIFEST, to, sizeof(to));
     ctl_put16(t + o, CTL_T_ZONES);
     ctl_put32(t + o + 2, (uint32_t)n);
     o = front + n;
     const bool end = memcmp(to, f->id, KRM_ID_LEN) == 0;
-    age_put(r, f, mono, end, t, sizeof(t), &o);
+    if (end || until == CTL_WHEN_NEVER) age_put(r, f, mono, end, t, sizeof(t), &o);
+    else (void)ctl_tlv_put_u32(t, sizeof(t), &o, CTL_T_AGE, ctl_age(ages_ms(mono), until));
     if (!end) (void)ctl_tlv_put_u32(t, sizeof(t), &o, CTL_T_LEFT, left ? left : 1);      /* (0 would say that this is the end) */
     finish(r, k, mono, CTL_ST_OK, t, o);
 }
@@ -1345,6 +1348,13 @@ static int batch_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN
 
 /* === the pipe ======================================================================================================================================================= */
 
+/* Something is said for the next manifest: until now the present one was that, or it was as long as this server knows */
+static void feed_until(ctrl_repl_t *r, unsigned i, uint64_t mono) {
+    ctrl_feed_t *const f = &r->feed[i];
+    const age_t *const now = &r->age[i].now;
+    if (f->until == CTL_WHEN_NEVER) f->until = now->aged ? ctl_when_most(now->when, ages_ms(mono)) : ages_ms(mono);
+}
+
 static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t len, uint64_t mono) {
     feed_age_t *const a = f->feed < CTL_KCR_FEEDS ? &r->age[f->feed] : NULL;           /* (only for the types that have a feed) */
     switch (f->type) {
@@ -1356,6 +1366,7 @@ static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t l
         case CTL_KCR_FEEDS_ARE: feeds_take(r, f->feed); break;
         case CTL_KCR_ZONE:
         case CTL_KCR_GONE:
+            if (f->feed < r->nfeeds) feed_until(r, f->feed, mono);
             if (f->feed >= r->nfeeds) broken(r, "a zone of a feed that is not there");
             else if (!feed_say(&r->feed[f->feed], f->zone, f->zone_len, f->type == CTL_KCR_GONE ? FEED_GONE : f->state, f->serial, f->size, f->id)) broken(r, "no memory");
             else diff_drop(r, f->feed, f->zone, f->zone_len);
@@ -1415,6 +1426,7 @@ static bool work(ctrl_repl_t *r, uint64_t mono) {
         if (mono < r->later) return false;
         if (!ages_make(r, i, true)) return true;
         if (r->over) return false;
+        feed_until(r, i, mono);
         const int rc = feed_make(m, &changed);
         r->later = rc == CTL_ERR_BUSY ? mono + REPL_AGAIN : 0;
         if (rc != CTL_OK && rc != CTL_ERR_BUSY) broken(r, "no manifest can be made of its zones, a file in the spool is damaged, or there is no memory");
