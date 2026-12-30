@@ -38,6 +38,9 @@ static ctl_crypto_t *C;
 static ctl_now_t g_now;
 static char g_top[200];
 
+/* The clock is that of the test, and so must be the disk: the client writes its last timestamp before each handshake, there are thousands of them here, and an fsync() takes seconds on a host with other work */
+int fsync(int fd) { return fd < 0 ? -1 : 0; }
+
 ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and ctrl_repl.c (tests/ctrl_up_clock.c, ctrl_repl_clock.c) */
 ctl_now_t w_now(void) { return g_now; }
 extern const ctrl_repl_t *w_full;                /* the one whose file system has less than 10 % left (ctrl_repl_clock.c) */
