@@ -215,6 +215,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 2) return 0;
     memset(&g_mem->place[1], 0, 4096);
     if (data[0] & 1) backend(data, size);
-    else karidns_tls(data, size);
+    else {
+        atomic_store(&g_mem->place[0].use.v, 0);      /* (what backend() left: a message with a flipped bit that names place 0 would be a right one) */
+        karidns_tls(data, size);
+    }
     return 0;
 }
