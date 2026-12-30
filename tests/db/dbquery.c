@@ -9,6 +9,8 @@
  *   p   plain query (no EDNS: the 512 byte limit applies)
  *   e   EDNS0, UDP size 1232, DO = 0
  *   d   EDNS0, UDP size 1232, DO = 1
+ *   x   EDNS0, UDP size 1232, DO = 0, DE = 1 (the flag of a client that knows DELEG, draft-ietf-dnsop-delext-14 2.3)
+ *   y   EDNS0, UDP size 1232, DO = 1, DE = 1
  * ECS (modes e and d only): "a.b.c.d/N" or "x:y::/N" adds an EDNS Client Subnet option (RFC 7871 section 6: FAMILY, SOURCE
  * PREFIX-LENGTH N, SCOPE PREFIX-LENGTH 0, ADDRESS truncated to N bits).  -b SRC binds the source address of the queries (the
  * 127.0.0.x aliases of the per-client comparisons of tags and tinydns locations, B8).
@@ -44,7 +46,7 @@ static const struct { const char *name; uint16_t code; } k_types[] = {
     { "TXT", 16 }, { "AAAA", 28 }, { "LOC", 29 }, { "SRV", 33 }, { "NAPTR", 35 }, { "DNAME", 39 }, { "DS", 43 },
     { "SSHFP", 44 }, { "RRSIG", 46 }, { "NSEC", 47 }, { "DNSKEY", 48 }, { "NSEC3", 50 }, { "NSEC3PARAM", 51 },
     { "TLSA", 52 }, { "CDS", 59 }, { "CDNSKEY", 60 }, { "ZONEMD", 63 }, { "SVCB", 64 }, { "HTTPS", 65 },
-    { "URI", 256 }, { "CAA", 257 }, { "ANY", 255 }, { "AXFR", 252 },
+    { "URI", 256 }, { "CAA", 257 }, { "ANY", 255 }, { "AXFR", 252 }, { "DELEG", 61440 }, { "DELEGPARAM", 54 },
 };
 
 static int parse_type(const char *s, uint16_t *out) {
@@ -291,13 +293,13 @@ int main(int argc, char **argv) {
         }
         n += nl;
         q[n++] = (uint8_t)(qt >> 8); q[n++] = (uint8_t)qt; q[n++] = 0; q[n++] = 1;
-        if (mode[0] == 'e' || mode[0] == 'd') {
+        if (mode[0] && strchr("edxy", mode[0])) {
             q[11] = 1;
             q[n++] = 0;                                  /* root */
             q[n++] = 0; q[n++] = 41;                     /* OPT */
             q[n++] = 0x04; q[n++] = 0xD0;                /* UDP size 1232 */
             q[n++] = 0; q[n++] = 0;                      /* extended rcode, version */
-            q[n++] = mode[0] == 'd' ? 0x80 : 0;          /* DO */
+            q[n++] = (uint8_t)((mode[0] == 'd' || mode[0] == 'y' ? 0x80 : 0) | (mode[0] == 'x' || mode[0] == 'y' ? 0x20 : 0));   /* DO, DE */
             q[n++] = 0;
             size_t rdl_at = n;
             q[n++] = 0; q[n++] = 0;                      /* RDLEN */

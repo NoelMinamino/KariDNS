@@ -64,6 +64,7 @@ cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     echo "[*] Stopping KariDNS (PID $SERVER_PID)..."
     kari_kill_tree "${SERVER_PID:-}"
+    [ -n "${NAMED_PID:-}" ] && kari_kill_tree "$NAMED_PID"
     cd /
     rm -rf "$TMP_DIR"
 }
@@ -266,6 +267,53 @@ $DAG test.dynupdate.test. CNAME @127.0.0.1 -p $PORT +short +nohexdump > res.txt
 [ ! -s res.txt ] || { echo "[FAIL] R-11 b: CNAME added next to TXT"; cat res.txt; exit 1; }
 $DAG r11b.dynupdate.test. A @127.0.0.1 -p $PORT +short +nohexdump > res.txt
 grep -qx "192.0.2.21" res.txt || { echo "[FAIL] R-11 b: the update RR after the ignored CNAME was not applied"; exit 1; }
+# only RRSIG and NSEC may share the owner of a CNAME (BIND 9.20.32): a KEY is other data, each is ignored next to the other
+cname_key_updates() { # port
+    for u in 'ky.dynupdate.test 300 IN KEY 256 3 8 AwEAAcbJ' 'ky.dynupdate.test 300 IN CNAME ns1.dynupdate.test' \
+             'cn.dynupdate.test 300 IN CNAME ns1.dynupdate.test' 'cn.dynupdate.test 300 IN KEY 256 3 8 AwEAAcbJ'; do
+        $DAG dynupdate.test a @127.0.0.1 -p "$1" +nohexdump -y "$TK" --update-add "$u" > out.txt 2>&1 || true
+        grep -q "opcode: UPDATE, status: NOERROR" out.txt || { echo "[FAIL] UPDATE $u (port $1)"; cat out.txt; return 1; }
+    done
+}
+cname_key_data() { # port
+    for n in ky cn; do
+        for t in CNAME KEY; do
+            echo "$n $t: $($DAG $n.dynupdate.test. $t @127.0.0.1 -p "$1" +short +nohexdump | tr '\n' ' ')"
+        done
+    done
+}
+cname_key_updates $PORT
+cname_key_data $PORT > res.txt
+printf '%s\n' 'ky CNAME: ' 'ky KEY: 256 3 8 AwEAAcbJ ' 'cn CNAME: ns1.dynupdate.test. ' 'cn KEY: ns1.dynupdate.test. ' > want.txt
+cmp -s res.txt want.txt || { echo "[FAIL] KEY beside CNAME:"; diff want.txt res.txt || true; exit 1; }
+# the same updates to named (the rule is that of BIND 9.20.32)
+NAMED=${NAMED:-named}
+if command -v "$NAMED" >/dev/null 2>&1 && "$NAMED" -v 2>/dev/null | perl -ne 'exit(/^BIND 9\.20\.(\d+)/ && $1 >= 32 ? 0 : 1)'; then
+    NPORT=$(kari_port 1 $((PORT + 1)))
+    mkdir "$TMP_DIR/named"
+    cp "$DIR/zones/dynupdate.test.zone" "$TMP_DIR/named/zone"
+    cat > "$TMP_DIR/named.conf" <<EOF
+options { directory "$TMP_DIR/named"; listen-on port $NPORT { 127.0.0.1; }; listen-on-v6 { none; }; pid-file none;
+          session-keyfile "$TMP_DIR/named/session.key"; recursion no; notify no; dnssec-validation no; };
+controls { };
+key "test-key" { algorithm hmac-sha256; secret "C+Cxy/p+lR2oHn+o8K2ZlJ2C/lH1X4Q+N/k/mN9mN2Y="; };
+zone "dynupdate.test" { type primary; file "zone"; allow-update { key "test-key"; }; };
+EOF
+    NAMED_USER=""
+    [ "$(id -u)" = "0" ] && { chown -R nobody "$TMP_DIR/named"; NAMED_USER="-u nobody"; }
+    # shellcheck disable=SC2086
+    "$NAMED" -g $NAMED_USER -c "$TMP_DIR/named.conf" > named.log 2>&1 &
+    NAMED_PID=$!
+    kari_wait_answer "$DAG" "$NPORT" dynupdate.test. || { echo "[FAIL] named did not start"; tail -20 named.log; exit 1; }
+    cname_key_updates "$NPORT"
+    cname_key_data "$NPORT" > named.txt
+    cmp -s res.txt named.txt || { echo "[FAIL] KEY beside CNAME, named differs:"; diff named.txt res.txt || true; exit 1; }
+    kari_kill_tree "$NAMED_PID"
+    NAMED_PID=""
+    echo "[+] KEY beside CNAME: as named."
+else
+    echo "[SKIP] KEY beside CNAME against named: BIND 9.20.32 is not installed"
+fi
 # R-11 c: deleting the apex NS RRset is ignored
 upd NOERROR dynupdate.test --update-del 'dynupdate.test NS'
 $DAG dynupdate.test. NS @127.0.0.1 -p $PORT +short +nohexdump > res.txt

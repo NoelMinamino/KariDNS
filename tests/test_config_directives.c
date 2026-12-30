@@ -6627,7 +6627,10 @@ static void test_bind_920_options(void) {
         { O | V | Z, "update-check-ksk", "yes", " (BIND 9.20 calls it obsolete)" }, { O | V | Z, "dnssec-dnskey-kskonly", "yes", " (BIND 9.20 calls it obsolete)" },
         { O | V | Z, "dnssec-secure-to-insecure", "no", " (BIND 9.20 calls it obsolete)" }, { O | V | Z, "dnssec-update-mode", "maintain", " (BIND 9.20 calls it obsolete)" },
         { O, "keep-response-order", "{ none; }", " (BIND 9.20 calls it obsolete)" }, { O, "tkey-domain", "\"t.test\"", " (BIND 9.20 calls it obsolete)" },
-        { O | V, "allow-proxy", "{ any; }", " (BIND 9.20 calls it experimental)" }, { O | V, "allow-proxy-on", "{ any; }", " (BIND 9.20 calls it experimental)" },
+        { O | V, "allow-proxy", "{ any; }", " (BIND 9.20 calls it experimental)" }, { O | V, "allow-proxy-on", "{ any; }", " (BIND 9.20 calls it deprecated)" },
+        /* what the next 9.20 deprecates */
+        { O | V, "allow-recursion-on", "{ any; }", " (BIND 9.20 calls it deprecated)" }, { O | V, "allow-query-cache-on", "{ any; }", " (BIND 9.20 calls it deprecated)" },
+        { V | Z, "inline-signing", "yes", " (BIND 9.20 calls it deprecated)" },
         { O, "sig0checks-quota", "1", " (BIND 9.20 calls it experimental)" }, { O, "sig0checks-quota-exempt", "{ none; }", " (BIND 9.20 calls it experimental)" },
     };
     static const struct { int places; const char *key, *rest; } quiet[] = {
@@ -6653,6 +6656,10 @@ static void test_bind_920_options(void) {
             expect_debug(quiet[i].key, txt, want);
         }
     }
+    /* allow-query-on is read and applied; the next BIND 9.20 calls it deprecated, in every place */
+    expect_bind_warning("options { allow-query-on { any; }; };", "line 1: options: option 'allow-query-on' is deprecated");
+    expect_bind_warning("view \"v\" { match-clients { any; }; allow-query-on { any; }; };", "line 1: view 'v': option 'allow-query-on' is deprecated");
+    expect_bind_warning("zone \"z.test\" { type primary; file \"z\"; allow-query-on { any; }; };", "line 1: zone 'z.test.': option 'allow-query-on' is deprecated");
     /* at the top level too, as BIND */
     expect_bind_warning("managed-keys { . initial-key 257 3 8 \"AwEAAQ==\"; };", "line 1: configuration: 'managed-keys' is for a resolver that validates; it is ignored (BIND 9.20 calls it deprecated)");
     expect_bind_warning("trusted-keys { . 257 3 8 \"AwEAAQ==\"; };", "line 1: configuration: 'trusted-keys' is for a resolver that validates; it is ignored (BIND 9.20 calls it deprecated)");

@@ -148,6 +148,8 @@ grep -E '\((zone\.load\.[a-z]+|db\.zone\.rejected|start\.config|store\.damaged|x
 - `zonestatus`: the same serial at the primary and the secondaries. `serial=0` means that the zone is **not** loaded.
 - `zone.load.parse`, `zone.load.failed`, `db.zone.rejected`: data that 0.8 refuses. A zone of the database that is served from the store logs nothing at the
   start: `karicheck db` of (b) is what finds it.
+- `store.damaged` at the first start for a zone with records of type 61440 to 61567 (`DELEG`): the stored copy of 0.7 does not say where such a zone is delegated. Nothing to do: the zone
+  is read from the database or transferred again.
 - `store.damaged` at a secondary: its stored copy cannot be used and is kept. The zone is answered again when the primary sends data that 0.8 takes: repair it
   there.
 - **The zones with a record twice** that are served from a zone store keep both copies. At the primary, for each zone of the database:
@@ -176,6 +178,12 @@ Text that 0.7.2 took, in a zone file and in a database row. The data on the wire
 
 Data that 0.7.2 took and 0.8 refuses from **every** source (zone file, database, transfer, UPDATE), so a secondary rejects it from a primary of 0.7.2:
 
+- **A CNAME beside other data** at one name (RFC 1034 section 3.6.2), as BIND: only RRSIG and NSEC may stand there. 0.7.2 loaded such a zone, although its
+  `karicheck` called it an error. **The whole zone is not served after the upgrade**, also one that is in the zone store and also a secondary's stored copy,
+  until the data is corrected. The `karicheck zones` and `karicheck db` commands of (b) name every such name
+  (`coexists with other record type`, `zone.cname.coexists`); for a secondary ask its primary, or check the zone with
+  `dag @primary example.com AXFR +noall +answer > file` and `karicheck zone example.com file`.
+  Remove the CNAME or the other records (in a database: SQL, or `karidns-zone apply` with a line `delete www.example.com. A`). Records that a tinydns location, a `$LOCATION` or a `$ECS-SUBNET` tag keeps apart for every client stay allowed, and so does a tinydns record whose end is over.
 - NSEC3 with an owner that is not a base32hex hash, or with a SHA-1 next hash that is not 20 octets; an apex NSEC3PARAM set without hash algorithm 1.
   Sign the zone again.
 - An NSEC, NSEC3 or CSYNC type bit map with a window that ends in a zero octet; an empty NSEC type bit map.
@@ -234,6 +242,12 @@ grep -rnE 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /
 - A dynamic update that `update-policy` denies is REFUSED, whatever its prerequisites say.
 - With `store none;`, a name that no zone covers is not answered while the database is starting (0.7: REFUSED).
 - `blackhole` also closes TCP connections that are open already.
+- **`DELEG` records are delegations** ([karidns(8)](karidns.md) "DELEG: extensible delegations"). This concerns you only when a zone has records of type 61440 to 61951 (0.7 wrote them
+  `TYPE61440` and served them as data of an unknown type):
+  - a zone that has `DELEG` without `NS` at a name now hides what is below the name, and a client that knows DELEG gets a referral;
+  - upgrade **all** servers of the zone before you publish such records, and sign the zone again with the tools of 0.8: the NSEC chain of an older signer still has the hidden names;
+  - the stored copy of such a zone of 0.7 is not used: a database zone is read again, a secondary transfers it again. `karidns-dbloader` has to be the one of 0.8 too;
+  - a type 61440 or 54 whose data are no DelegInfos is refused from every source.
 - Program zones: at most `program-max-waiting` (default 4) queries wait for one plugin; more are dropped, also in `free` mode.
 
 ### Access lists
@@ -312,6 +326,10 @@ grep -rnE 'none|\{ *\}|! *key|transfers-out|additional-from-auth|update-quota' /
 - **ZONEMD is not written through the API** (WebAdmin, any zone, signed or not): a change set, an import, a new zone or a template with a ZONEMD (also `TYPE63`) is
   refused, and no policy lists it. Applying `db/karidns_ext.pgsql.sql` / `db/karidns_auth.sqlite3.sql` of 0.8 takes ZONEMD out of the policies that list it (the
   policy `all-types` of `karidns-webadmin --create-admin` does). A ZONEMD comes from `karidns-signer` (`zonemd`) or from a zone file (`karidns-zone import`).
+- **A record policy without `allow_delegation` also refuses `DELEG`** below the apex, and `TYPE61440` to `TYPE61951`, as it refuses `NS`; 0.7.2 took them as any other type that
+  `allowed_types` lists. The WebAdmin does so when it is upgraded. On PostgreSQL the database decides too: **apply `db/karidns_ext.pgsql.sql` again** ((c) above), or a session that
+  writes to the tables past the API is still held to the rule of 0.7.2. SQLite3 has the rule in the WebAdmin alone. Policies are not changed: who shall write `DELEG` needs a
+  policy with `DELEG` in `allowed_types` and with `allow_delegation`.
 - **The WebAdmin** has three new tables (webhooks): apply `db/karidns_ext.pgsql.sql` and `db/karidns_api_role.pgsql.sql`, or `db/karidns_auth.sqlite3.sql` on the auth file,
   before the new version starts; `karidns-webadmin --check` names a missing table. PostgreSQL: the file also makes the index `audit_log_xid_idx` on
   `karidns_auth.audit_log`, and while it is made, writes to that table wait, and with them every audited change of a zone: a moment, but longer with an audit log of
@@ -350,13 +368,15 @@ tar -xf /var/backups/karidns-db-0.7.2.pkg -C /usr/local/karidns-0.7.2
 3. **Take out what 0.7.2 does not know**, or it does not start: `tls` after `listen-on` and `listen-on-v6`, and in `primaries` and `also-notify`;
    `tls-clients`, `tls-handshake-share`, `tls-idle-timeout`, `tls-proxy-path`, `port` and `transport` in `allow-transfer`, `remote-control`,
    `program-zone-mode`, `program-max-waiting`, `restart-on-crash`, and BIND options that only 0.8 takes (`karicheck` names them). In `karidns-signer.conf`:
-   `zonemd`, `karidns-signzone`. In `karidns-webadmin.conf`: `mode`, `webhook-allow`, `webhook-allow-http`, `webhook-queue`, `seal-key-file`, `karidns-ctrl`,
+   `zonemd`, `karidns-signzone`, `adt`. In `karidns-webadmin.conf`: `mode`, `webhook-allow`, `webhook-allow-http`, `webhook-queue`, `seal-key-file`, `karidns-ctrl`,
    `ctrl-state-dir`.
 4. **If a primary had `port` or `transport` in an `allow-transfer`:** after you took it out, raise the serial, so that its secondaries get the new settings.
 5. **Data that only 0.8 takes.** 0.7.2 does not load a zone with: NSEC3 or NSEC3PARAM of more than 150 iterations; a TLSA or SMIMEA hash of another size; an
    `ohttp` (`key8`) or `tls-supported-groups` (`key9`) value against the rules of its name; an SVCB or HTTPS `key65535`; a DSYNC type written as a number; a
    GPOS value that is not a number; nor a catalog zone made from type `PRODUCER`. A secondary of 0.7.2 also rejects the first three of these from a primary of
-   0.8.
+   0.8. Nor does it read `DELEG` and `DELEGPARAM` by name, in a file or the database: write them as `TYPE61440 \# ...` and `TYPE54 \# ...` first
+   (`dag +unknownformat` prints them so). It serves them as data of an unknown type, and logs `store.damaged` once for the stored copy of 0.8 of a zone with
+   type 61440 to 61567, which it reads or transfers again.
 6. **Look again at what changes its meaning back:** `transfers-out 0;` refuses every transfer; `none`, `!none` and `{ }` mean what they did; database zones take
    the lists of `options` again.
 7. `pkg add -f /var/backups/karidns-db-0.7.2.pkg` (and the 0.7.2 packages of the signer and the WebAdmin), `karicheck conf`, `service karidns restart`.

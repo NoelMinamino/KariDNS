@@ -53,6 +53,9 @@ ns.del A 192.0.2.4
 sdel NS ns.sdel
 ns.sdel A 192.0.2.5
 odel NS ns.absent.example.
+x.del NS ns.x.del
+ns.x.del A 192.0.2.6
+y.x.del TXT "below two cuts"
 todel CNAME x.del
 todelapex CNAME del
 tosdel CNAME x.sdel
@@ -131,7 +134,7 @@ if [ -z "$NAMED" ]; then
 else
     : > "$T/questions"
     # (not asked: CNAME of a name below a DNAME, and DS at a cut: see run_additional_auth_chain_test.sh for the first; for the second the two differ in the NS RRs of the Authority section)
-    for n in todel todelapex tosdel toodel twodel threedel out outon x.w x.ws x.ww x.dndel ns.dndel x.dnsdel c.dnin x.dnout x.del del x.sdel sdel x.odel host; do
+    for n in y.x.del z.x.del ns.x.del todel todelapex tosdel toodel twodel threedel out outon x.w x.ws x.ww x.dndel ns.dndel x.dnsdel c.dnin x.dnout x.del del x.sdel sdel x.odel host; do
         for t in A AAAA MX NS TXT SOA DS CNAME ANY; do
             case $t:$n in CNAME:*.dn*|ANY:*.dn*|DS:del|DS:sdel|DS:todelapex) continue ;; esac
             echo "$n.a.test $t" >> "$T/questions"

@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1907,7 +1907,8 @@ disabled group, counts for nothing.
 A grant carries a record policy: \fBallowed_types\fR (a list; never a
 DNSSEC-managed type: \fBRRSIG\fR, \fBNSEC\fR, \fBNSEC3\fR, \fBNSEC3PARAM\fR,
 \fBDNSKEY\fR, \fBCDS\fR, \fBCDNSKEY\fR; \fBDS\fR is an ordinary type),
-\fBallow_wildcard\fR, \fBallow_delegation\fR (\fBNS\fR below the apex),
+\fBallow_wildcard\fR, \fBallow_delegation\fR (\fBNS\fR, \fBDELEG\fR and the
+other Delegation Types, \fBTYPE61440\fR to \fBTYPE61951\fR, below the apex),
 \fBallow_dname\fR, \fBapex_editable\fR, \fBttl_min\fR and \fBttl_max\fR, and
 \fBmax_rr\fR. All the flags default to false. The database enforces everything
 but \fBmax_rr\fR, which the API checks.
@@ -2134,12 +2135,13 @@ writes.
 A row is \fBwritable\fR when one effective grant of the principal covers it: the
 name is in the grant's scope, the type is allowed and not DNSSEC-managed, the
 TTL (NULL counts as 0) is in the policy's range, a wildcard label needs
-\fBallow_wildcard\fR, \fBNS\fR below the apex needs \fBallow_delegation\fR,
-\fBDNAME\fR needs \fBallow_dname\fR, and the apex needs \fBapex_editable\fR and
-a role other than subdomain master. Two grants never combine for one row. The
-SOA changes only through \fBkaridns_auth.bump_serial(schema, domain_id)\fR (adds
-1, RFC 1982; any grant on the zone may call it), or for a global master whose
-policy allows it. The type names \fBTYPE2\fR, \fBTYPE6\fR, \fBTYPE39\fR and
+\fBallow_wildcard\fR, \fBNS\fR, \fBDELEG\fR and \fBTYPE61440\fR to
+\fBTYPE61951\fR below the apex need \fBallow_delegation\fR, \fBDNAME\fR needs
+\fBallow_dname\fR, and the apex needs \fBapex_editable\fR and a role other than
+subdomain master. Two grants never combine for one row. The SOA changes only
+through \fBkaridns_auth.bump_serial(schema, domain_id)\fR (adds 1, RFC 1982; any
+grant on the zone may call it), or for a global master whose policy allows
+it. The type names \fBTYPE2\fR, \fBTYPE6\fR, \fBTYPE39\fR and
 \fBTYPE46\fR ... \fBTYPE60\fR are read as the names they stand for, so an alias
 gets the rules of the name. A record outside its zone, a row without a name and
 (outside the apex) an empty non-terminal follow the same scope rule.

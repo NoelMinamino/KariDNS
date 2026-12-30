@@ -37,12 +37,15 @@ STALE_PORT=$((PPORT + 2))   # secondary, serve-stale yes (default)
 PRIMARY_PID=""
 SECONDARY_PID=""
 STALE_PID=""
+NPORT=$((PPORT + 3))     # named, a secondary of the same primary (when BIND 9.20 is installed)
+NAMED_PID=""
 
 cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     [ -n "$PRIMARY_PID" ] && kari_kill_tree "$PRIMARY_PID"
     [ -n "$SECONDARY_PID" ] && kari_kill_tree "$SECONDARY_PID"
     [ -n "$STALE_PID" ] && kari_kill_tree "$STALE_PID"
+    [ -n "$NAMED_PID" ] && kari_kill_tree "$NAMED_PID"
     kari_kill_conf "$W/primary.conf" "$W/secondary.conf" "$W/stale.conf"
     rm -rf "$W"
 }
@@ -166,6 +169,30 @@ grep -E -q "^new\.sec\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]
     fail "record added with serial 2 missing on the secondary"
 echo "[OK] secondary refreshed to serial 2 $(( $(date +%s) - T1 )) s after the primary reload (REFRESH 2 s)"
 
+NAMED=${NAMED:-named}
+if command -v "$NAMED" >/dev/null 2>&1 && "$NAMED" -v 2>/dev/null | grep -q '^BIND 9\.20\.'; then
+    mkdir "$W/named"
+    [ "$(id -u)" = "0" ] && chown nobody "$W/named"
+    cat > "$W/named.conf" <<EOF
+options { directory "$W/named"; listen-on port $NPORT { 127.0.0.1; }; listen-on-v6 { none; }; pid-file none; session-keyfile "$W/named/session.key";
+          recursion no; notify no; dnssec-validation no; min-refresh-time 1; min-retry-time 1; };
+controls { };
+zone "sec.test" { type secondary; primaries port $PPORT { 127.0.0.1; }; file "sec.zone"; };
+EOF
+    NAMED_USER=""
+    [ "$(id -u)" = "0" ] && NAMED_USER="-u nobody"
+    # shellcheck disable=SC2086
+    "$NAMED" -g $NAMED_USER -c "$W/named.conf" > "$W/named.log" 2>&1 &
+    NAMED_PID=$!
+    wait_serial "$NPORT" 2 20 || { tail -20 "$W/named.log"; fail "named did not load the zone by AXFR"; }
+    # does this named answer ANY over UDP without a cookie with TC=1 (the 9.20 after 9.20.32)?
+    q "$NPORT" www.sec.test ANY "+notcp +ignore +nocookie"
+    NAMED_ANY_TC=""
+    grep -E -q '^;; flags:[^;]* tc( |;)' "$W/q.txt" && NAMED_ANY_TC=1
+else
+    echo "[SKIP] comparison with named: BIND 9.20 is not installed"
+fi
+
 # 3. primary gone: answers continue until EXPIRE, then SERVFAIL + EDE 24
 kari_kill_tree "$PRIMARY_PID"
 PRIMARY_PID=""
@@ -197,6 +224,45 @@ grep -q "flags: qr;" "$W/q.txt" || fail "expired zone: SERVFAIL must not have AA
 # the last successful check was at most REFRESH (2 s) before the shutdown
 [ $((T3 - T2)) -ge 5 ] || fail "zone expired $((T3 - T2)) s after the shutdown, earlier than EXPIRE (8 s) minus REFRESH (2 s) allows"
 echo "[OK] secondary answered SERVFAIL + EDE 24 $((T3 - T2)) s after the primary went away (EXPIRE 8 s)"
+
+# The cookie answers come before the zone is looked at (BIND 9.20), so before the SERVFAIL of the expired zone: BADCOOKIE to a
+# server cookie that is not the server's, and TC=1 to ANY over UDP without one (the latter in BIND from the 9.20 after 9.20.32).
+# status_of <port> <type> <options>: "STATUS" or "STATUS tc"
+status_of() {
+    q "$1" www.sec.test "$2" "$3"
+    awk '/status: / { s = $0; sub(/.*status: /, "", s); sub(/,.*/, "", s) }
+         /^;; flags:/ { f = $0; sub(/^;; flags:/, "", f); sub(/;.*/, "", f); if ((f " ") ~ / tc /) t = " tc" }
+         END { print s t }' "$W/q.txt"
+}
+BADC="+notcp +nobadcookie +cookie=0102030405060708090a0b0c0d0e0f101112131415161718"
+ANYU="+notcp +ignore +nocookie"
+R=$(status_of "$SPORT" A "$BADC")
+[ "$R" = BADCOOKIE ] || fail "expired zone, a bad server cookie: '$R', expected BADCOOKIE"
+R=$(status_of "$SPORT" ANY "$ANYU")
+[ "$R" = "NOERROR tc" ] || fail "expired zone, ANY over UDP without a cookie: '$R', expected NOERROR with TC=1"
+R=$(status_of "$SPORT" A "+notcp +nocookie")
+[ "$R" = SERVFAIL ] || fail "expired zone, a query without a cookie: '$R', expected SERVFAIL"
+echo "[OK] expired zone: BADCOOKIE and ANY over UDP TC=1 come before the SERVFAIL"
+if [ -n "$NAMED_PID" ]; then
+    i=0
+    while [ "$(status_of "$NPORT" A "+notcp +nocookie")" != SERVFAIL ]; do
+        i=$((i + 1))
+        kari_poll i 100 || { tail -20 "$W/named.log"; fail "named: the zone did not expire"; }
+        sleep 0.2
+    done
+    for o in "$BADC" "+notcp +nocookie"; do
+        K=$(status_of "$SPORT" A "$o")
+        N=$(status_of "$NPORT" A "$o")
+        [ "$K" = "$N" ] || fail "expired zone, A $o: '$K', named '$N'"
+    done
+    if [ -n "$NAMED_ANY_TC" ]; then
+        K=$(status_of "$SPORT" ANY "$ANYU")
+        N=$(status_of "$NPORT" ANY "$ANYU")
+        [ "$K" = "$N" ] || fail "expired zone, ANY over UDP: '$K', named '$N'"
+        echo "[OK] expired zone: ANY over UDP as named"
+    fi
+    echo "[OK] expired zone: the same status as named"
+fi
 
 # R2-1: the expired zone that queries get SERVFAIL for is not transferred: one SERVFAIL message with EDE 24, no SOA, no records
 if [ -n "$XFR_CLIENT" ]; then

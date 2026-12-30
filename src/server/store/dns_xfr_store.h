@@ -146,6 +146,9 @@ extern void (*_Atomic xfr_store_test_restore_hook)(struct zone_db_entry_s *e);
 extern const char *_Atomic xfr_store_test_read_enomem;
 /* tests: the time the item in work may take beyond the safety net's 30 s (what the restore thread sets from the size of the image it reads) */
 void xfr_store_test_item_allow(int64_t ms);
+void xfr_store_test_zs_add(uint32_t zid);                             /* a copy that a test wrote itself is one the GC knows */
+size_t xfr_store_test_gone(void);                                    /* how many lists of zones that left are kept */
+pthread_mutex_t *xfr_store_test_copy_lock(const char *key, size_t klen);      /* the lock of a copy, not taken */
 /* tests: a pass calls this after its walk and restores, before the GC decides whether to defer (a test publishes snapshots there, as a stream of database deltas does) */
 extern void (*_Atomic xfr_store_test_pass_hook)(void);
 extern void (*_Atomic xfr_store_test_gc_hook)(const char *key);       /* the GC is about to delete this copy, or to look at it (one of a database secondary) */

@@ -256,7 +256,9 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
             echo "view \"$_v$_pad\" { match-clients { $_m; }; $_x };" >> "$W/s.conf"; _i=$((_i + 1))
         done
     }
-    loaded() { : > "$W/s.log"; "$KARIDNS" -f -c "$W/s.conf" > "$W/s.log" 2>&1 & PID=$!; { [ -n "$NOPQ" ] || ctrl_ready 'ready: remote control on' 30; } && kari_wait_log "$W/s.log" "\[DB\] initial load complete" 40 || fail "the server with many views does not start: $(tail -8 "$W/s.log")"; }
+    # `initial load complete` counts the zones of the store that have no body yet, and dbstatus says so of each: the checks below begin when every body is there
+    loaded() { : > "$W/s.log"; "$KARIDNS" -f -c "$W/s.conf" > "$W/s.log" 2>&1 & PID=$!; { [ -n "$NOPQ" ] || ctrl_ready 'ready: remote control on' 30; } && kari_wait_log "$W/s.log" "\[DB\] initial load complete" 40 || fail "the server with many views does not start: $(tail -8 "$W/s.log")"; filled; }
+    filled() { i=0; while kari_poll i 150 30; do kc dbstatus | grep -q "zone(s) without a body yet" || return 0; sleep 0.2; i=$((i + 1)); done; fail "zones without a body: $(kc dbstatus | grep "without a body yet")"; }
     views() { grep "^zone $1[.] view " "$W/st.out" | sed "s/^zone $1[.] view \([^:]*\):.*/\1/" | sort | uniq | wc -l | tr -d " "; }
     lines() { grep -c "^zone $1[.] view " "$W/st.out"; }
     all12() { kc dbstatus many.test > "$W/st.out"; [ "$(lines many.test)" = 12 ] && [ "$(views many.test)" = 12 ] && ! grep -q "more view" "$W/st.out" && pass "$1: 12 views, each once" || fail "$1: $(lines many.test) lines of $(views many.test) views: $(cut -c1-120 "$W/st.out")"; }

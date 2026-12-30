@@ -1209,9 +1209,9 @@ static void test_r3z1_lint_walks(void) {
         static const char WANT[] =
             "W CNAME 'al.a.test.' co-exists with other records (type 16) (RFC 1912)\n"
             "E CNAME record at 'al.a.test.' coexists with other record type 'TXT'\n"
-            "W Record 'sub.a.test. TXT' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n"
-            "W Record 'sub.a.test. TXT' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n"
-            "W Record 'sub.a.test. MX' is at a delegation point, where only NS, DS and DNSSEC records belong (RFC 4035 section 2.2)\n"
+            "W Record 'sub.a.test. TXT' is at a delegation point, where only NS, DS, Delegation Types and DNSSEC records belong (RFC 4035 section 2.2)\n"
+            "W Record 'sub.a.test. TXT' is at a delegation point, where only NS, DS, Delegation Types and DNSSEC records belong (RFC 4035 section 2.2)\n"
+            "W Record 'sub.a.test. MX' is at a delegation point, where only NS, DS, Delegation Types and DNSSEC records belong (RFC 4035 section 2.2)\n"
             "E MX record 'm1.a.test.' points to CNAME target 'al.a.test.' (RFC 2181 section 10.3)\n"
             "E MX record 'm2.a.test.' points to CNAME target 'al.a.test.' (RFC 2181 section 10.3)\n"
             "E NS record 'dn.a.test.' points to CNAME target 'al.a.test.' (RFC 2181 section 10.3)\n"
@@ -1543,6 +1543,9 @@ static void test_checkzone_options(void) {
     assert(zone_lint_max_ttl(&a, 300) == -1);
     octets[1] = 28;
     assert(zone_lint_max_ttl(&a, 300) == 1);
+    rec[0].type_code = rec[1].type_code = 24;                                 /* SIG: one RRset whatever it covers (BIND 9.20.32) */
+    assert(zone_lint_max_ttl(&a, 300) == -1);
+    rec[0].type_code = rec[1].type_code = 46;
 
     /* the resolver of the host: addresses and a name that cannot be asked for (no question leaves the host) */
     zone_lint_addrs_t ad;

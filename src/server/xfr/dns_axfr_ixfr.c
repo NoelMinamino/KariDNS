@@ -2562,7 +2562,7 @@ static int axfr_send_message(axfr_emit_ctx_t *ec, uint16_t len, bool last) {
     }
     ec->res[10] = (arcount >> 8) & 0xFF;
     ec->res[11] = arcount & 0xFF;
-    if (!ec->opt_sent) ec->resp_edns = (edns_info_t){ .present = true, .dnssec_ok = ec->resp_edns.dnssec_ok };
+    if (!ec->opt_sent) ec->resp_edns = (edns_info_t){ .present = true, .dnssec_ok = ec->resp_edns.dnssec_ok, .delegation_ext = ec->resp_edns.delegation_ext };
     ec->opt_sent = true;
   }
   if (ec->tsig_key) {
@@ -3174,6 +3174,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   /* R-16, RFC 5936 §2.2.5: 要求に OPT があれば最初のメッセージに OPT を1つ付ける */
   if (req_edns.present) resp_edns.present = true;
   resp_edns.dnssec_ok = req_edns.dnssec_ok;
+  resp_edns.delegation_ext = req_edns.delegation_ext;      /* (draft-ietf-dnsop-delext-14 section 4) */
   resp_edns.has_keepalive_query = req_edns.has_keepalive_query && out->transport == XFR_OVER_TLS;      /* (plain TCP: this connection ends with the transfer) */
   if (stale_xfr) {
     /* R2-1: the stale copy of an expired secondary (above): EDE 3 in the OPT of the first message when the request has one (RFC 8914 §2), counted with the
@@ -3598,6 +3599,7 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
                      (uint16_t)((a->req[8] << 8) | a->req[9]), (uint16_t)((a->req[10] << 8) | a->req[11]), &req_edns) == 0) {
     resp_edns.present = req_edns.present;
     resp_edns.dnssec_ok = req_edns.dnssec_ok;
+    resp_edns.delegation_ext = req_edns.delegation_ext;
     resp_edns.has_keepalive_query = req_edns.has_keepalive_query && a->out.transport == XFR_OVER_TLS;
     if (req_edns.has_karidns_ext && KARIDNS_EXT_VERSION_OK(req_edns.karidns_ext_version) && req_edns.karidns_ext_hash == calc_fnv1a_str(zname)) {
       ext = true;

@@ -958,9 +958,9 @@ static void val_targeted(const zone_image_t *img) {
     MUT("total_size+8", 0, H->total_size += 8);
     MUT("total_size-8", 0, H->total_size -= 8);
     MUT("reserved", 0, H->reserved_ = 1);
-    MUT("unknown flag", 0, H->flags |= 0x200);
+    MUT("unknown flag", 0, H->flags |= 0x400);
     MUT("unknown flag 31", 0, H->flags |= 0x80000000u);
-    for (unsigned b = 1; b < 9; b++) MUT("image flag toggled", b, H->flags ^= 1u << b);
+    for (unsigned b = 1; b < 10; b++) MUT("image flag toggled", b, H->flags ^= 1u << b);
     {
         uint32_t *cnt[] = { &H->n_names, &H->n_rrs, &H->n_ext, &H->n_canon, &H->n_n3chains, &H->hash_size, &H->zattr_len };
         for (size_t i = 0; i < sizeof(cnt) / sizeof(cnt[0]); i++) {
@@ -1011,7 +1011,7 @@ static void val_targeted(const zone_image_t *img) {
         MUT("name count+1", i, N[i].rr_count_flags += 1);
         MUT("name count 0", i, N[i].rr_count_flags &= ~ZONE_IMAGE_NAME_COUNT_MASK);
         MUT("name count huge", i, N[i].rr_count_flags |= ZONE_IMAGE_NAME_COUNT_MASK);
-        MUT("name flag 31", i, N[i].rr_count_flags |= 0x80000000u);
+        MUT("name flag 31", i, N[i].rr_count_flags ^= 0x80000000u);
         for (unsigned b = 24; b < 31; b++)
             if (b != 29) MUT("name flag toggled", i * 100 + b, N[i].rr_count_flags ^= 1u << b);
         if (!(N[i].rr_count_flags & ZONE_IMAGE_NAME_GLUE) ) {
@@ -1911,7 +1911,12 @@ static void run_zone_files(const char *dir) {
         /* the apex is the owner of the first SOA, like the server's zone name */
         const char *apex = origin;
         for (size_t i = 0; i < z.a.count; i++) if (z.a.records[i].type_code == 6 && z.a.records[i].name) { apex = z.a.records[i].name; break; }
-        check_zone(de->d_name, &z, apex);
+        if (strcmp(de->d_name, "test_lint_cname_coexist.zone") == 0) {      /* (0.8: a CNAME beside a TXT: karicheck's error, and no zone of the server) */
+            char why[400];
+            CHECK(zone_image_freeze_why(&z.a, apex, why, sizeof(why)) == NULL && strstr(why, "CNAME and other data"));
+        } else {
+            check_zone(de->d_name, &z, apex);
+        }
         free_zone(&z);
         n++;
     }
@@ -2851,6 +2856,132 @@ static uint8_t *rv_rehash(const zone_image_t *img, uint32_t hs, size_t *len_out)
     return b;
 }
 
+/* 15c. (0.8) img_cname_conflict() where every RR of the owner is restricted: what each one is restricted to decides (img_vis()).  The zone parser reads nine CNAME and nine other RRs that no client sees
+ * together; the values are then changed in the image, so that the check of the image decides, not that of the parser.  CNAME i has the tags l<i> and e<i>, the other RR j the tags L<j> and E<j + 1> (A, AAAA,
+ * TXT in turn: the type in the reason says which one was found). */
+#define CX_N 9
+typedef struct {
+    char loc[3];           /* the tinydns location, "" none */
+    char lt, et;           /* the $LOCATION and the $ECS-SUBNET tag: '0' ... '8', 0 none */
+    int ttd;               /* seconds from now, 0 none */
+    bool countdown;        /* ttd is the end, not the begin */
+} cx_vis_t;
+typedef struct { const char *what; cx_vis_t c[3], o[3]; int hit; /* the RR of o[] that is named, -1: the zone is taken */ } cx_case_t;
+#define CX_END(s) .ttd = (s), .countdown = true
+
+static bool cx_used(const cx_vis_t *v) { return v->loc[0] || v->lt || v->et || v->ttd; }
+
+static void m3_cname_restricted(void) {
+    static const char *const types[3] = { "type A (", "type AAAA (", "type TXT (" };
+    static const cx_case_t cases[] = {
+        { "locations that differ", { { .loc = "aa" } }, { { .loc = "bb" } }, -1 },
+        { "locations that differ in the first octet", { { .loc = "ab" } }, { { .loc = "cb" } }, -1 },
+        { "locations that differ in the second octet", { { .loc = "ab" } }, { { .loc = "ac" } }, -1 },
+        { "the same location", { { .loc = "aa" } }, { { .loc = "aa" } }, 0 },
+        { "$LOCATION tags that differ", { { .lt = '1' } }, { { .lt = '2' } }, -1 },
+        { "the same $LOCATION tag, other case", { { .lt = '1' } }, { { .lt = '1' } }, 0 },
+        { "$ECS-SUBNET tags that differ", { { .et = '1' } }, { { .et = '2' } }, -1 },
+        { "the same $ECS-SUBNET tag, other case", { { .et = '1' } }, { { .et = '1' } }, 0 },
+        { "both tags, both the same", { { .lt = '1', .et = '2' } }, { { .lt = '1', .et = '2' } }, 0 },
+        { "both tags, $ECS-SUBNET differs", { { .lt = '1', .et = '2' } }, { { .lt = '1', .et = '3' } }, -1 },
+        { "both tags, $LOCATION differs", { { .lt = '1', .et = '2' } }, { { .lt = '3', .et = '2' } }, -1 },
+        { "both tags beside one of them", { { .lt = '1', .et = '2' } }, { { .lt = '1' } }, 0 },
+        { "a $LOCATION tag beside an $ECS-SUBNET tag of the same number", { { .lt = '1' } }, { { .et = '1' } }, 0 },
+        { "a $LOCATION tag beside an $ECS-SUBNET tag of another number", { { .lt = '1' } }, { { .et = '2' } }, 0 },
+        { "a location beside a tag", { { .loc = "aa" } }, { { .lt = '1' } }, 0 },
+        { "the CNAME ends before the other begins", { { CX_END(3600) } }, { { .ttd = 7200 } }, -1 },
+        { "the other ends before the CNAME begins", { { .ttd = 7200 } }, { { CX_END(3600) } }, -1 },
+        { "the CNAME ends after the other begins", { { CX_END(7200) } }, { { .ttd = 3600 } }, 0 },
+        { "the other ends after the CNAME begins", { { .ttd = 3600 } }, { { CX_END(7200) } }, 0 },
+        { "both begin, at different times", { { .ttd = 3600 } }, { { .ttd = 7200 } }, 0 },
+        { "both end, at different times", { { CX_END(3600) } }, { { CX_END(7200) } }, 0 },
+        { "a time in common, locations that differ", { { .loc = "aa", .ttd = 3600 } }, { { .loc = "bb", CX_END(7200) } }, -1 },
+        { "the same location, no time in common", { { .loc = "aa", CX_END(3600) } }, { { .loc = "aa", .ttd = 7200 } }, -1 },
+        { "the end of the CNAME is over", { { .loc = "aa", CX_END(-3600) } }, { { .loc = "aa" } }, -1 },
+        { "the end of the other is over", { { .loc = "aa" } }, { { .loc = "aa", CX_END(-3600) } }, -1 },
+        { "the other has begun long ago", { { .loc = "aa" } }, { { .loc = "aa", .ttd = -3600 } }, 0 },
+        { "several of both, apart", { { .loc = "aa" }, { .loc = "bb" }, { .loc = "cc" } }, { { .loc = "dd" }, { .loc = "ee" }, { .loc = "ff" } }, -1 },
+        { "several of both, the last two meet", { { .loc = "aa" }, { .loc = "bb" }, { .loc = "cc" } }, { { .loc = "dd" }, { .loc = "ee" }, { .loc = "cc" } }, 2 },
+        { "several of both, the one that would meet is over", { { .loc = "aa" }, { .loc = "bb" } }, { { .loc = "bb", CX_END(-3600) }, { .loc = "dd" }, { .loc = "ee" } }, -1 },
+        { "several of both, one over before the one that meets", { { .loc = "aa", CX_END(-3600) }, { .loc = "bb" } }, { { .loc = "aa" }, { .loc = "bb" }, { .loc = "ee" } }, 1 },
+    };
+    char text[4096];
+    size_t tl = (size_t)snprintf(text, sizeof(text), "$ORIGIN rv.test.\n$TTL 300\n@ IN SOA ns1 host 7 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+    for (int i = 0; i < CX_N; i++) tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "$LOCATION l%d\n$ECS-SUBNET e%d\nc IN CNAME ns1\n", i, i);
+    for (int j = 0; j < CX_N; j++)
+        tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "$LOCATION L%d\n$ECS-SUBNET E%d\nc IN %s\n", j, (j + 1) % CX_N, j % 3 == 0 ? "A 192.0.2.5" : j % 3 == 1 ? "AAAA 2001:db8::5" : "TXT \"x\"");
+    CHECK(tl < sizeof(text));
+    zone_image_t *const img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL);
+    if (!img) return;
+    const zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+    const zone_image_name_t *const N = zone_image_names(img);
+    const zone_image_rr_t *const R = zone_image_rrs(img);
+    const zone_image_ext_t *const X = zone_image_exts(img);
+    uint32_t cx[CX_N], ox[CX_N], nc = 0, no = 0;                                     /* the extras of CNAME i and of the other RR j */
+    uint32_t cl[CX_N] = { 0 }, ce[CX_N] = { 0 }, ol[CX_N] = { 0 }, oe[CX_N] = { 0 };  /* the tags in the strings of the image, by their number */
+    const uint32_t id = zone_image_find_name(img, "c.rv.test.");
+    CHECK(id != ZONE_IMAGE_NONE && img->n_ext == 2 * CX_N);
+    if (id != ZONE_IMAGE_NONE) {
+        for (uint32_t k = N[id].first_rr; k < N[id].first_rr + (N[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK); k++) {
+            if (!R[k].ext_idx) continue;
+            const zone_image_ext_t *const x = &X[R[k].ext_idx - 1];
+            const char *const l = zone_image_str(img, x->loc_tag_off), *const e = zone_image_str(img, x->ecs_tag_off);
+            const int li = l[1] - '0', ei = e[1] - '0';
+            if (li < 0 || li >= CX_N || ei < 0 || ei >= CX_N) continue;
+            if (R[k].type == 5 && l[0] == 'l' && e[0] == 'e') { cx[li] = R[k].ext_idx - 1; cl[li] = x->loc_tag_off; ce[ei] = x->ecs_tag_off; nc++; }
+            if (R[k].type == (li % 3 == 0 ? 1 : li % 3 == 1 ? 28 : 16) && l[0] == 'L' && e[0] == 'E') { ox[li] = R[k].ext_idx - 1; ol[li] = x->loc_tag_off; oe[ei] = x->ecs_tag_off; no++; }
+        }
+    }
+    CHECK(nc == CX_N && no == CX_N);
+    if (nc != CX_N || no != CX_N) { zone_image_free(img); return; }
+
+    const int64_t now = (int64_t)time(NULL);
+    for (size_t t = 0; t < sizeof(cases) / sizeof(cases[0]); t++) {
+        uint8_t *const m = m3_copy(img);
+        CHECK(m != NULL);
+        if (!m) break;
+        zone_image_ext_t *const x = (zone_image_ext_t *)(void *)(m + img->off_ext);
+        for (int side = 0; side < 2; side++)
+            for (int i = 0; i < CX_N; i++) {
+                zone_image_ext_t *const e = &x[side ? ox[i] : cx[i]];
+                const cx_vis_t *const v = i < 3 ? (side ? &cases[t].o[i] : &cases[t].c[i]) : NULL;
+                e->loc[0] = e->loc[1] = 0;
+                e->loc_tag_off = e->ecs_tag_off = 0;
+                e->flags = ZONE_IMAGE_EXT_COUNTDOWN;
+                e->ttd = now - 86400;                                                  /* (an RR that the case does not use: its end is over) */
+                if (!v || !cx_used(v)) continue;
+                memcpy(e->loc, v->loc, 2);
+                if (v->lt) e->loc_tag_off = (side ? ol : cl)[v->lt - '0'];
+                if (v->et) e->ecs_tag_off = (side ? oe : ce)[v->et - '0'];
+                e->ttd = v->ttd ? now + v->ttd : 0;
+                e->flags = v->countdown ? ZONE_IMAGE_EXT_COUNTDOWN : 0;
+            }
+        char why[300], want[200];
+        const int rc = m3_vex(m, img->total_size, &p, why, sizeof(why));
+        snprintf(want, sizeof(want), "CNAME and other data: 'c.rv.test.' has a CNAME and a record of %s", cases[t].hit < 0 ? "" : types[cases[t].hit]);
+        const bool good = cases[t].hit < 0 ? rc == 0 : rc == -1 && strncmp(why, want, strlen(want)) == 0;
+        CHECK(good);
+        if (!good) printf("    [%s] %s: got %d '%s'\n", g_label, cases[t].what, rc, why);
+        free(m);
+    }
+
+    /* nine of each (looked up in a table, no longer pair by pair): apart as they were read; then one of the others gets the tags of a CNAME, one tag alone is not enough */
+    M3_POS(img, img->total_size, &p);
+    for (int both = 0; both < 2; both++) {
+        uint8_t *const m = m3_copy(img);
+        CHECK(m != NULL);
+        if (!m) break;
+        zone_image_ext_t *const x = (zone_image_ext_t *)(void *)(m + img->off_ext);
+        x[ox[5]].loc_tag_off = ol[7];
+        if (both) x[ox[5]].ecs_tag_off = oe[7];
+        if (both) M3_NEG(m, img->total_size, &p, "'c.rv.test.' has a CNAME and a record of type TXT");
+        else M3_POS(m, img->total_size, &p);
+        free(m);
+    }
+    zone_image_free(img);
+}
+
 static void m3_review_rules(void) {
     g_label = "review";
     char why[300];
@@ -2949,7 +3080,7 @@ static void m3_review_rules(void) {
     CHECK(img != NULL);
     if (img) {
         zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
-        for (int what = 0; what < 6; what++) {
+        for (int what = 0; what < 7; what++) {
             uint8_t *m = m3_copy(img);
             CHECK(m != NULL);
             if (!m) continue;
@@ -2961,8 +3092,8 @@ static void m3_review_rules(void) {
             CHECK(id != ZONE_IMAGE_NONE);
             if (id == ZONE_IMAGE_NONE) { free(m); continue; }
             const uint32_t first = N[id].first_rr, last = first + (N[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK);
-            uint16_t to = what <= 3 ? 65401 : what == 4 ? 5 : 39;                 /* the TXT RRs of the owner become ALIAS, CNAME or DNAME */
-            for (uint32_t k = first; k < last; k++) if (R[k].type == 16) R[k].type = to;
+            uint16_t to = what <= 3 ? 65401 : what == 4 || what == 6 ? 5 : 39;    /* the TXT RRs of the owner become ALIAS, CNAME or DNAME */
+            for (uint32_t k = first; k < last; k++) if (R[k].type == 16 && !(what == 6 && k > first)) R[k].type = to;
             if (to == 65401) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_ALIAS; H->flags |= ZONE_IMAGE_F_ALIAS; }
             if (to == 39) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_DNAME; H->flags |= ZONE_IMAGE_F_DNAME; }
             if (what == 3) {                                                          /* a DNSKEY RR in the zone (the AAAA of www takes the type: its RDATA is raw, 16 octets: flags, protocol, algorithm 184 and a key) */
@@ -2973,13 +3104,37 @@ static void m3_review_rules(void) {
             if (what == 1) M3_POS(m, img->total_size, &p);                                      /* al: an ALIAS alone, with a whole name for its RDATA */
             if (what == 2) M3_NEG(m, img->total_size, &p, "malformed RDATA");                   /* 01 78 is no whole name */
             if (what == 3) M3_NEG(m, img->total_size, &p, "DNSSEC records");
-            if (what >= 4) M3_NEG(m, img->total_size, &p, "singleton");
+            if (what == 4 || what == 5) M3_NEG(m, img->total_size, &p, "singleton");
+            if (what == 6) M3_NEG(m, img->total_size, &p, "CNAME and other data: 'c.rv.test.' has a CNAME and a record of type TXT");      /* (0.8) one of the two is a CNAME */
             free(m);
         }
         zone_image_free(img);
     }
 
-    /* 21. the hash table: a load of more than three quarters (the freeze makes tables of at most that load) is refused; the old rule allowed one empty slot */
+    /* 15b. (0.8) a CNAME beside a record whose end is over: nobody sees both (dns_rr_vis_over()); beside one that has not ended, a client does */
+    img = m3_image_of("Zrv.test:ns1.rv.test:host.rv.test:7\n&rv.test::ns1.rv.test:300\nCc.rv.test:ns1.rv.test:300\n+c.rv.test:192.0.2.5:0:4000000065000000\n", "rv.test.", true, false);
+    CHECK(img != NULL);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        p.tinydns = (img->flags & ZONE_IMAGE_F_TINYDNS) != 0;
+        M3_POS(img, img->total_size, &p);
+        uint8_t *m = m3_copy(img);
+        CHECK(m != NULL && img->n_ext > 0);
+        if (m) {
+            zone_image_ext_t *const x = (zone_image_ext_t *)(void *)(m + img->off_ext);
+            unsigned n = 0;
+            for (uint32_t k = 0; k < img->n_ext; k++) if (x[k].flags & ZONE_IMAGE_EXT_COUNTDOWN) { x[k].ttd = (int64_t)time(NULL) + 3600; n++; }
+            CHECK(n == 1);
+            M3_NEG(m, img->total_size, &p, "CNAME and other data: 'c.rv.test.' has a CNAME and a record of type A");
+            free(m);
+        }
+        zone_image_free(img);
+    }
+
+    m3_cname_restricted();                                                       /* 15c. */
+
+    /* 21. the hash table: a load of more than three quarters
+ (the freeze makes tables of at most that load) is refused; the old rule allowed one empty slot */
     snprintf(text, sizeof(text), "%sa A 192.0.2.2\nb A 192.0.2.3\nc A 192.0.2.4\nd A 192.0.2.5\ne A 192.0.2.6\n", HDR);
     img = m3_image_of(text, "rv.test.", false, false);
     CHECK(img != NULL && img->n_names == 7 && img->hash_size == 16);

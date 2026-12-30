@@ -5,6 +5,8 @@
     "web":     { "allowed_types": ["A", "AAAA", "CNAME", "TXT"],                                    "allow_wildcard": false, "allow_delegation": false, "allow_dname": false, "apex_editable": false, "ttl_min": 60, "ttl_max": 86400,      "max_rr": 100 },
     "web50":   { "allowed_types": ["A", "AAAA", "CNAME", "TXT"],                                    "allow_wildcard": false, "allow_delegation": false, "allow_dname": false, "apex_editable": false, "ttl_min": 60, "ttl_max": 86400,      "max_rr": 50 },
     "wide":    { "allowed_types": ["A", "AAAA", "CNAME", "TXT"],                                    "allow_wildcard": false, "allow_delegation": false, "allow_dname": false, "apex_editable": false, "ttl_min": 0,  "ttl_max": 86400,      "max_rr": 100 },
+    "deleg":   { "allowed_types": ["A", "DELEG", "TYPE61440", "TYPE61951", "TYPE61952"],            "allow_wildcard": false, "allow_delegation": false, "allow_dname": false, "apex_editable": false, "ttl_min": 0,  "ttl_max": 2147483647, "max_rr": null },
+    "delegok": { "allowed_types": ["A", "DELEG", "TYPE61440"],                                      "allow_wildcard": false, "allow_delegation": true,  "allow_dname": false, "apex_editable": false, "ttl_min": 0,  "ttl_max": 2147483647, "max_rr": null },
     "nsok":    { "allowed_types": ["A", "NS"],                                                      "allow_wildcard": false, "allow_delegation": true,  "allow_dname": false, "apex_editable": false, "ttl_min": 0,  "ttl_max": 2147483647, "max_rr": null },
     "apexpol": { "allowed_types": ["A", "NS", "SOA"],                                               "allow_wildcard": false, "allow_delegation": false, "allow_dname": false, "apex_editable": true,  "ttl_min": 0,  "ttl_max": 2147483647, "max_rr": null },
     "dn":      { "allowed_types": ["DNAME", "A"],                                                   "allow_wildcard": false, "allow_delegation": false, "allow_dname": true,  "apex_editable": false, "ttl_min": 0,  "ttl_max": 2147483647, "max_rr": null },
@@ -80,6 +82,21 @@
         { "fn": "rr_visible", "schema": "s1", "zone": "example.test", "name": "example.test", "type": "A", "expect": false },
         { "fn": "zone_grant", "schema": "s1", "zone": "example.test", "expect": "subdomain_master" },
         { "fn": "is_global", "expect": false }
+      ]
+    },
+    {
+      "name": "DELEG and the Delegation Types (TYPE61440 to TYPE61951) are a delegation: allow_delegation, as for NS",
+      "grants": [ { "to": "u", "role": "domain_master", "schema": "s1", "zone": "example.test", "suffix": null, "policy": "deleg" },
+                  { "to": "u", "role": "domain_master", "schema": "s1", "zone": "other.test", "suffix": null, "policy": "delegok" } ],
+      "checks": [
+        { "fn": "rr_ok", "schema": "s1", "zone": "example.test", "name": "sub.example.test", "type": "DELEG", "ttl": 300, "expect": false },
+        { "fn": "rr_ok", "schema": "s1", "zone": "example.test", "name": "sub.example.test", "type": "deleg", "ttl": 300, "expect": false },
+        { "fn": "rr_ok", "schema": "s1", "zone": "example.test", "name": "sub.example.test", "type": "TYPE61440", "ttl": 300, "expect": false },
+        { "fn": "rr_ok", "schema": "s1", "zone": "example.test", "name": "sub.example.test", "type": "TYPE61951", "ttl": 300, "expect": false },
+        { "fn": "rr_ok", "schema": "s1", "zone": "example.test", "name": "sub.example.test", "type": "TYPE61952", "ttl": 300, "expect": true },
+        { "fn": "rr_ok", "schema": "s1", "zone": "example.test", "name": "sub.example.test", "type": "A", "ttl": 300, "expect": true },
+        { "fn": "rr_ok", "schema": "s1", "zone": "other.test", "name": "sub.other.test", "type": "DELEG", "ttl": 300, "expect": true },
+        { "fn": "rr_ok", "schema": "s1", "zone": "other.test", "name": "sub.other.test", "type": "TYPE61440", "ttl": 300, "expect": true }
       ]
     },
     {

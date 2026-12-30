@@ -2161,6 +2161,7 @@ static void ing_kick(void) {
   (void)kevent(kq, &t, 1, NULL, 0, NULL);
 }
 
+static _Atomic uint64_t g_fetch_failed; /* reads that brought no zone (dd_note()) */
 static _Atomic uint64_t g_fetch_shed;   /* fetch requests not made because of memory-limit */
 static _Atomic uint32_t g_fetch_rate = 0;   /* database { fetch-rate }: zones read for queries per second */
 static _Atomic uint64_t g_fetch_limited;  /* fetch requests not made because the rate was used up */
@@ -2527,6 +2528,7 @@ static void dd_note(ing_t *g, bool ok, const char *why) {
     return;
   }
   g->dd_fail++;
+  atomic_fetch_add_explicit(&g_fetch_failed, 1, memory_order_relaxed);
   snprintf(g->dd_why, sizeof(g->dd_why), "%s", why && why[0] ? why : "no reason given");
 }
 static void dd_counts(uint64_t c[3]) {
@@ -5936,7 +5938,12 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
     if (gd == DBC_OK) db_store_mark_refused(done.view_name, done.zone, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     db_store_commit_end();
+    if (gd == DBC_OK) dbreg_err_note_record(done.view_name, done.zone, why);      /* (karictl dbstatus says why the zone has no body) */
     zone_published_new(done.view_name, done.zone, &was);       /* (0.8 B3: the feeds wait for its data no longer) */
+  } else if (!ok && done.sec_res == SECR_REFUSED && dbdir()) {    /* ... and when it is the Backend that refuses what was sent (no mark in the record) */
+    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
+    db_store_commit_end();
+    if (gd == DBC_OK) dbreg_err_note_record(done.view_name, done.zone, why);
   }
   req_fetch_done(g, &done, ok, why);
   g->delta_wake = true;                                  /* a zone that was new to the index becomes visible before its queries are woken: the delta is published once, by wake_flush(), before the triggers go out (0.7 M3: at 10k zones a second a publish per zone was most of the work) */
@@ -7303,6 +7310,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
   in.issued = atomic_load_explicit(&g_fetch_issued, memory_order_relaxed);
   in.misses = cs.misses;
   in.refused = atomic_load_explicit(&g_fetch_shed, memory_order_relaxed) + atomic_load_explicit(&g_fetch_limited, memory_order_relaxed);
+  in.failed = atomic_load_explicit(&g_fetch_failed, memory_order_relaxed);
   in.park_full = ps.full;
   in.park_timeout = ps.timeout;
   in.concurrency = atomic_load_explicit(&g_fetch_conc, memory_order_relaxed);
@@ -8301,11 +8309,12 @@ static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
 }
 
 static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z) {
-  const char *st = z->shadowed ? "shadowed" : (z->last_result == DBREG_REJECTED ? "rejected" : "applied");
+  const bool rejected = dbreg_rejected_locked(view, z);
+  const char *st = z->shadowed ? "shadowed" : rejected ? "rejected" : "applied";
   st_append(c, "zone %s view %s: source id %lld, serial %u, status %s", z->name, view, (long long)z->source_id,
             zdir_entry(z) ? (zdir_entry(z)->is_secondary ? atomic_load_explicit(&zdir_entry(z)->serial, memory_order_relaxed) : zdir_serial(z)) : zdir_serial(z), st);
   if (z->shadowed) st_append(c, "%s", shadow_why(z->shadow_by));
-  if (z->last_result == DBREG_REJECTED && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
+  if (rejected && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
   if (!zdir_entry(z)) st_append(c, z->digest && atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_ERROR
                                        ? (z->shadowed ? " (the data is out of memory)" : " (the data is out of memory: it is read when a query needs it)") : " (no version loaded)");
   {
@@ -8338,9 +8347,10 @@ static void status_stored(status_ctx_t *c, const char *zone, const dbreg_info_t 
   const char *const why = i->shadowed ? shadow_why(i->shadow_by) : "";
   st_append(c, "zone %s view %s: source id %lld, ", zone, i->view, (long long)i->source_id);
   if (has_rr && rr.state == STORE_STATE_KNOWN) {       /* 0.7 WP7b: the reconcile has the zone, its body is not here yet */
-    if (i->shadowed) st_append(c, "status shadowed%s (in the zone store without a body, not in memory)\n", why);
-    else st_append(c, "in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it\n",
+    if (i->shadowed) st_append(c, "status shadowed%s (in the zone store without a body, not in memory)", why);
+    else st_append(c, "in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it",
                    (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version, and one over a limit when the configuration changes" : "asked for");
+    st_append(c, "%s%s\n", i->error[0] ? ", last error: " : "", i->error);
   } else {
     st_append(c, "serial %u, status %s%s (in the zone store, not in memory%s)%s%s%s\n", (unsigned)i->serial, i->shadowed ? "shadowed" : i->last_result == DBREG_REJECTED ? "rejected" : "applied", why,
               i->shadowed ? "" : ": it is attached when a query needs it",

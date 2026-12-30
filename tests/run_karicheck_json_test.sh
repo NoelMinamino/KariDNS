@@ -238,9 +238,9 @@ fi
 rm -f "$T/big_ok.zone" "$T/big_bad.zone"
 : > "$T/empty.zone"
 STDIN_FILE=$T/empty.zone
-jrun "stdin, empty input" 1 zone ex.test - && has "stdin: an empty input is a syntax error, as an empty file is" zone.syntax
+jrun "stdin, empty input" 1 zone ex.test - && has "stdin: an empty input has no records, as an empty file" zone.empty
 STDIN_FILE=
-jrun "an empty file" 1 zone ex.test "$T/empty.zone" && has "an empty file is a syntax error" zone.syntax
+jrun "an empty file" 1 zone ex.test "$T/empty.zone" && has "an empty file has no records" zone.empty
 # a file: the size the server reads (256 MiB), checked from its size (a sparse file)
 truncate -s 268435457 "$T/huge.zone"
 jrun "a file larger than 256 MiB" 1 zone ex.test "$T/huge.zone" && has "file: too large" io.file.too-large

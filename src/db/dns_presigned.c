@@ -14,10 +14,9 @@
 #include "dns_presigned.h"
 #include "dns_utils.h"
 #include "dns_dnssec_key.h"
+#include "dns_zone_cut.h"
 
-#define T_NS 2
 #define T_SOA 6
-#define T_DS 43
 #define T_RRSIG 46
 #define T_NSEC 47
 #define T_NSEC3 50
@@ -201,7 +200,7 @@ typedef struct {
     const char *name;
     size_t first, count;        /* records of the name: order[first .. first+count) */
     uint32_t sig_ttl;           /* Original TTL of the RRSIG(NSEC3 / NSEC) at the name */
-    bool chain, has_ns, has_ds, occluded, is_apex, required;
+    bool chain, cut, has_signed, occluded, is_apex, required;      /* cut: a delegation point; has_signed: it has a DS or a Delegation Type RRset (dns_zone_cut.h) */
     char hash[33];              /* NSEC3: hash of the name (chain: the owner's label) */
     bool hashed;
 } ps_node_t;
@@ -282,12 +281,12 @@ static int build_nodes(ps_ctx_t *c, char *err, size_t errlen) {
         }
         for (size_t k = i; k < j; k++) {
             const dns_record_t *r = &a->records[c->order[k].idx];
-            if (r->type_code == T_NS) n->has_ns = true;
-            if (r->type_code == T_DS) n->has_ds = true;
+            if (!n->is_apex && zone_cut_makes(r->type_code, n->name[0] == '*' && n->name[1] == '.')) n->cut = true;
+            if (zone_cut_signs(r->type_code)) n->has_signed = true;
         }
         i = j;
     }
-    /* occluded: strictly below a delegation point (a non-apex name with NS), RFC 1034 s4.2.1; glue lives there.  The nodes are in canonical
+    /* occluded: strictly below a delegation point (dns_zone_cut.h), RFC 1034 s4.2.1; glue lives there.  The nodes are in canonical
      * order (RFC 4034 s6.1), where everything below a name follows it without a gap, so one pass with the delegation point in force is
      * enough (a delegation point inside an occluded subtree changes nothing: its names are occluded already). */
     const char *deleg = NULL;
@@ -297,7 +296,7 @@ static int build_nodes(ps_ctx_t *c, char *err, size_t errlen) {
             n->occluded = true;
             continue;
         }
-        deleg = !n->is_apex && n->has_ns ? n->name : NULL;
+        deleg = n->cut ? n->name : NULL;
     }
     return 0;
 oom:
@@ -327,7 +326,7 @@ static int cmp_u16(const void *a, const void *b) {
 }
 
 /* " TYPEnnn" for the distinct types of the records of a node (ascending), the type bit map of RFC 5155 s7.1 / RFC 4034 s4.1.2:
- * at a delegation only NS, DS and RRSIG (s4.1.2); add1 / add2 are types added whatever the node holds (the NSEC3PARAM of
+ * at a delegation only NS, DS, the Delegation Types and RRSIG (s4.1.2, dns_zone_cut.h); add1 / add2 are types added whatever the node holds (the NSEC3PARAM of
  * the apex, the NSEC of an NSEC chain); add_rrsig_always adds RRSIG; NSEC3 is never listed (s7.1). */
 static void put_types(ps_sb_t *sb, const ps_ctx_t *c, const ps_node_t *n, bool delegation, uint16_t add1, uint16_t add2,
                       bool add_rrsig_always, bool node_has_types) {
@@ -343,7 +342,7 @@ static void put_types(ps_sb_t *sb, const ps_ctx_t *c, const ps_node_t *n, bool d
         for (size_t k = 0; k < n->count; k++) {
             uint16_t ty = c->arena->records[c->order[n->first + k].idx].type_code;
             if (ty == T_NSEC3 || ty == 0) continue;
-            if (delegation && ty != T_NS && ty != T_DS && ty != T_RRSIG) continue;
+            if (delegation && !zone_cut_holds(ty)) continue;
             t[nt++] = ty;
         }
     }
@@ -526,7 +525,7 @@ static int rebuild_nsec3(ps_ctx_t *c, const presigned_n3param_t *np, const char 
             }
         }
         if (n->occluded) continue;
-        bool optional = optout && !n->is_apex && n->has_ns && !n->has_ds;      /* unsigned delegation */
+        bool optional = optout && n->cut && !n->has_signed;      /* unsigned delegation */
         n->required = !optional;
         /* ENT ancestors that are new since the previous name (RFC 5155 s7.1 step 4) */
         while (n_stack > 0 && !(domain_name_is_at_or_below(n->name, c->ents[stack[n_stack - 1]].name) &&
@@ -678,7 +677,7 @@ static int rebuild_nsec3(ps_ctx_t *c, const presigned_n3param_t *np, const char 
             sb_puts(&sb, nxt->hash);
             if (h->kind == 0) {
                 const ps_node_t *n = &c->nodes[h->ref];
-                bool deleg = !n->is_apex && n->has_ns;
+                bool deleg = n->cut;
                 /* RRSIG: when the name has RRSIG rows; the RRSIG(NSEC3) rows are at the hashed owners, not here */
                 bool has_sig = false;
                 for (size_t k = 0; k < n->count; k++)
@@ -773,7 +772,7 @@ static int rebuild_nsec(ps_ctx_t *c, const char *const *ordernames, const presig
         const ps_node_t *n = &c->nodes[chain[j]];
         out->anchor[j] = first_sig_idx(c, n, T_NSEC);
         const ps_node_t *nx = &c->nodes[chain[(j + 1) % n_chain]];
-        bool deleg = !n->is_apex && n->has_ns;
+        bool deleg = n->cut;
         sb_put_name(&sb, n->name);
         sb_printf(&sb, " %u IN NSEC ", (unsigned)n->sig_ttl);
         sb_put_name(&sb, nx->name);

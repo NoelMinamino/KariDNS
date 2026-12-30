@@ -740,8 +740,13 @@ static void test_include(void) {
     assert(after->ttl_value == 300 || after->ttl_value == 77);
     zt_free(&z);
 
-    /* An empty include file is rejected (rc -1, no message); BIND accepts it. Executed only, not pinned. */
-    zt_load_in(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n$INCLUDE empty.inc\n", "example.", dir);
+    /* an empty include file holds no records, as BIND takes it (it was an error without a message), and so does an empty zone text */
+    zt_load_in(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n$INCLUDE empty.inc\nafter A 192.0.2.15\n", "example.", dir);
+    ASSERT_PARSED(&z);
+    assert(z.arena.count == 3 && zt_find(&z, "after.example.", 1));
+    zt_free(&z);
+    zt_load_in(&z, "", "example.", dir);
+    assert(z.rc == 0 && z.arena.count == 0);
     zt_free(&z);
 
     static const char *const bad_inc[] = {
@@ -3505,8 +3510,138 @@ static void test_out_of_memory_names_and_tags(void) {
     rmdir(dir);
 }
 
+/* 0.8: a CNAME beside other data (validate_zone_cname(), BIND 9.20.32: named-checkzone and named refuse it, "CNAME and other data"; planning/results/2026-12-29_cname_other_data): which types may stand there, what
+ * locations, tags and time stamps keep apart, the line in the message */
+static bool cn_meet(const dns_rr_vis_t *c, size_t nc, const dns_rr_vis_t *o, size_t no) {
+    for (size_t i = 0; i < nc; i++)
+        for (size_t k = 0; k < no; k++)
+            if (dns_rr_vis_meet(&c[i], &o[k])) return true;
+    return false;
+}
+/* the definition, without dns_rr_vis_meet(): some client (location, tags: one of each or none) at some time sees both */
+static bool cn_seen(const dns_rr_vis_t *r, const char *loc, const char *t0, const char *t1, int64_t now) {
+    if ((r->loc[0] || r->loc[1]) && (r->loc[0] != loc[0] || r->loc[1] != loc[1])) return false;
+    if (r->tag[0] && (!t0 || strcasecmp(r->tag[0], t0) != 0)) return false;
+    if (r->tag[1] && (!t1 || strcasecmp(r->tag[1], t1) != 0)) return false;
+    return r->ttd == 0 || (r->countdown ? r->ttd >= now : r->ttd < now);      /* (zone_image_rr_valid()) */
+}
+static void test_cname_other_data(void) {
+    printf("[TEST] a CNAME beside other data (0.8, as BIND 9.20.32)...\n");
+#define CN_HD "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n"
+#define CN_SIG "RRSIG CNAME 13 2 300 20370101000000 20260101000000 1 example. AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n"
+    static const struct { const char *text, *want; bool tinydns; } t[] = {      /* want: NULL = the zone is good */
+        { CN_HD "w CNAME g\nw A 192.0.2.1\n", "at zone.txt:6: 'w.example.' has a CNAME and a record of type A ", false },
+        { CN_HD "w A 192.0.2.1\nw CNAME g\n", "at zone.txt:6: 'w.example.'", false },
+        { CN_HD "w CNAME g\n\n; x\nW ( TXT\n a )\n", "at zone.txt:8: 'W.example.' has a CNAME and a record of type TXT ", false },
+        { CN_HD "w CNAME g\nw KEY 512 3 8 AwEAAQ==\n", "type KEY ", false },
+        { CN_HD "w CNAME g\nw DNAME o.test.\n", "type DNAME ", false },
+        { CN_HD "w CNAME g\nw TYPE65280 \\# 1 00\n", "type TYPE65280 ", false },
+        { CN_HD "@ CNAME g\n", "'example.' has a CNAME", false },
+        { CN_HD "s NS ns\nw.s CNAME g\nw.s A 192.0.2.1\n", "'w.s.example.'", false },
+        { CN_HD "$GENERATE 1-2 w$ CNAME g\nw2 A 192.0.2.1\n", "at zone.txt:6: 'w2.example.'", false },
+        { CN_HD "w CNAME g\nw " CN_SIG "w NSEC x.example. CNAME RRSIG NSEC\nx A 192.0.2.1\n", NULL, false },
+        { CN_HD "w CNAME g\nw CNAME g\nw 60 CNAME g\n", NULL, false },
+        { CN_HD "w CNAME g\nx.w A 192.0.2.1\n", NULL, false },
+        { CN_HD "$LOCATION-TAG eu 10.0.0.0/8\n$LOCATION-TAG us 11.0.0.0/8\n$LOCATION eu\nw CNAME g\n$LOCATION us\nw A 192.0.2.1\n", NULL, false },
+        { CN_HD "$LOCATION-TAG eu 10.0.0.0/8\n$LOCATION eu\nw CNAME g\n$LOCATION EU\nw A 192.0.2.1\n", "'w.example.'", false },
+        { CN_HD "$LOCATION-TAG eu 10.0.0.0/8\nw A 192.0.2.1\n$LOCATION eu\nw CNAME g\n", "at zone.txt:8: 'w.example.'", false },
+        { CN_HD "$ECS-SUBNET-TAG eu 10.0.0.0/8\n$ECS-SUBNET-TAG us 11.0.0.0/8\n$ECS-SUBNET eu\nw CNAME g\n$ECS-SUBNET us\nw A 192.0.2.1\n", NULL, false },
+        { CN_HD "$LOCATION-TAG eu 10.0.0.0/8\n$ECS-SUBNET-TAG us 11.0.0.0/8\n$LOCATION eu\nw CNAME g\n$LOCATION none\n$ECS-SUBNET us\nw A 192.0.2.1\n", "'w.example.'", false },      /* (a client can have both) */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300::eu\n+w.example:192.0.2.1:300::us\n", NULL, true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300::eu\n+w.example:192.0.2.1:300\n", "at zone.txt:3: 'w.example.' has a CNAME and a record of type A ", true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300:4000000065000000\n+w.example:192.0.2.1:0:4000000065000000\n", NULL, true },      /* the A ends when the CNAME begins */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300:4000000065000000\n+w.example:192.0.2.1:0:4000000070000000\n", "'w.example.'", true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300:4000000065000000\n+w.example:192.0.2.1:300:4000000070000000\n", "'w.example.'", true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:0:4000000065000000\n+w.example:192.0.2.1:300\n", NULL, true },      /* the CNAME is over (2023): a line that was left behind */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300\n+w.example:192.0.2.1:0:4000000065000000\n'w.example:x:0:4000000065000001\n", NULL, true },      /* ... the others are */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300::eu\n+w.example:192.0.2.1:0:4000000065000000:eu\n", NULL, true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:0:4000000065000000\nCw.example:h.example:0:4000000070000000\n+w.example:192.0.2.1:300\n", "'w.example.'", true },      /* one of two CNAMEs is over, the other is not */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300\n+w.example:192.0.2.1:0:4000000065000000\n+w.example:192.0.2.2:0:4000000070000000\n", "'w.example.'", true },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        zone_arena_t a;
+        zone_arena_init(&a);
+        parse_error_t pe = { 0 };
+        char *ttl = NULL, *ecs = NULL, *loc = NULL, why[400] = "";
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "example.", .is_standalone_mode = true, .err_out = &pe, .shared_ttl_io = &ttl, .shared_ecs_tag_io = &ecs, .shared_loc_tag_io = &loc };
+        char *buf = strdup(t[i].text);
+        assert(buf && zone_arena_add_file(&a, buf, NULL, strdup("zone.txt")) == 0);
+        const int rc = t[i].tinydns ? parse_tinydns_data(buf, strlen(buf), &a, &ctx) : parse_zone_fast(buf, strlen(buf), &a, &ctx);
+        if (rc < 0) fprintf(stderr, "case %zu: %s\n", i, pe.error_message ? pe.error_message : "?");
+        assert(rc > 0 && build_zone_index(&a, true) == 0);
+        const int v = validate_zone_cname(&a, &pe, why, sizeof(why));
+        const bool ok = t[i].want ? v == -1 && strncmp(why, "CNAME and other data", 20) == 0 && strstr(why, t[i].want) && pe.error_message == why : v == 0;
+        if (!ok) fprintf(stderr, "case %zu: %d '%s', want '%s'\n%s", i, v, why, t[i].want ? t[i].want : "(good)", t[i].text);
+        assert(ok);
+        zone_arena_destroy(&a);
+    }
+    /* many of both: the table finds what the pairs do, and what a client sees */
+    static const char *const tag[3] = { "a", "B", "b" };       /* (without case: two tags) */
+    uint32_t r = 4711;
+#define CN_RND(n) ((r = r * 1103515245u + 12345u) >> 8) % (n)
+    int hits = 0, table = 0;
+    for (int round = 0; round < 20000; round++) {
+        dns_rr_vis_t c[24], o[24];
+        const size_t nc = 1 + CN_RND(24), no = 1 + CN_RND(24);
+        const unsigned rare = 1 + CN_RND(3);
+        for (size_t k = 0; k < nc + no; k++) {
+            dns_rr_vis_t *const v = k < nc ? &c[k] : &o[k - nc];
+            memset(v, 0, sizeof(*v));
+            const unsigned side = k < nc ? 0 : 1;                /* (mostly apart, else every round has a pair) */
+            if (CN_RND(8 * rare)) v->loc[0] = (char)('a' + side + 2 * (CN_RND(3)));
+            else v->loc[1] = 0;
+            if (CN_RND(2)) v->tag[0] = tag[CN_RND(3)];
+            if (CN_RND(2)) v->tag[1] = tag[CN_RND(3)];
+            if (CN_RND(3) == 0) { v->ttd = 10 + CN_RND(5); v->countdown = CN_RND(2); }
+        }
+        size_t oi = 999;
+        const int got = dns_cname_conflict(c, nc, o, no, &oi);
+        const bool want = cn_meet(c, nc, o, no);
+        assert(got == (want ? 1 : 0));
+        if (got) assert(oi < no && cn_meet(c, nc, &o[oi], 1));
+        hits += got;
+        table += nc > 1 && no > 1 && nc * no > 64;
+        if (round % 50 == 0) {                                    /* dns_rr_vis_meet() against the clients */
+            bool both = false;
+            static const char locs[7][2] = { { 0, 0 }, { 'a', 0 }, { 'b', 0 }, { 'c', 0 }, { 'd', 0 }, { 'e', 0 }, { 'f', 0 } };
+            for (int l = 0; l < 7; l++)
+                for (int x = 0; x < 3; x++)
+                    for (int y = 0; y < 3; y++)
+                        for (int64_t now = 8; now < 18; now++)
+                            both = both || (cn_seen(&c[0], locs[l], x == 2 ? NULL : tag[x], y == 2 ? NULL : tag[y], now) && cn_seen(&o[0], locs[l], x == 2 ? NULL : tag[x], y == 2 ? NULL : tag[y], now));
+            if (both != dns_rr_vis_meet(&c[0], &o[0]))
+                fprintf(stderr, "c %c %s %s %lld%d, o %c %s %s %lld%d: %d\n", c[0].loc[0], c[0].tag[0], c[0].tag[1], (long long)c[0].ttd, c[0].countdown, o[0].loc[0], o[0].tag[0], o[0].tag[1], (long long)o[0].ttd,
+                        o[0].countdown, both);
+            assert(both == dns_rr_vis_meet(&c[0], &o[0]));
+        }
+    }
+    printf("       %d of 20000 with a pair, %d by the table\n", hits, table);
+    assert(hits > 1000 && hits < 19000 && table > 1000);
+    /* 30,000 of each at one name, each for a location of its own: not 900,000,000 pairs */
+    enum { MANY = 30000 };
+    dns_rr_vis_t *m = calloc(2 * MANY, sizeof(*m));
+    assert(m);
+    for (int k = 0; k < 2 * MANY; k++) {
+        m[k].loc[0] = (char)(1 + k % 251);
+        m[k].loc[1] = (char)(1 + k / 251);
+    }
+    size_t oi = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(dns_cname_conflict(m, MANY, m + MANY, MANY, &oi) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    printf("       %d CNAMEs and %d other records in locations of their own: %.3f s\n", MANY, MANY, dt);
+    assert(dt < 5.0);
+    m[2 * MANY - 1].loc[0] = m[77].loc[0];
+    m[2 * MANY - 1].loc[1] = m[77].loc[1];
+    assert(dns_cname_conflict(m, MANY, m + MANY, MANY, &oi) == 1 && oi == MANY - 1);
+    free(m);
+}
+
 int main(void) {
     printf("=== Starting Zone Parser Path Coverage Tests ===\n");
+    test_cname_other_data();
     test_out_of_memory_names_and_tags();
     test_r3_pr3_zone_parser();
     test_review_2026_11_22();

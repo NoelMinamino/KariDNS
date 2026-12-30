@@ -156,6 +156,8 @@ for t in "-k default|dnssec-policy is not supported" "-l x|dnssec-policy configu
 done
 run kt1 "$SZ" keygen -a 13 -q --stdout -3 example.com; expect "keygen -3 is accepted (every algorithm here does NSEC3)" 0 kt1 'Algorithm: 13'
 run kt2 "$SZ" keygen -a 13 -M 5:3 --stdout example.com; expect "keygen -M with a bad range" 1 kt2 '-M range invalid'
+run kt6 "$SZ" keygen -a 15 -M 1000:1254 --stdout example.com; expect "keygen -M with 255 key tags" 1 kt6 '-M range too small'
+run kt7 "$SZ" keygen -a 15 -M 1000:1255 --stdout example.com; expect "keygen -M with 256 key tags" 0 kt7 'key tag '
 run kt5 "$SZ" keygen -a 15 -M 1000:3000 --stdout example.com
 tg=$(sed -n 's/^key tag \([0-9]*\),.*/\1/p' kt5); [ "$(cat kt5.rc)" = 0 ] && [ -n "$tg" ] && [ "$tg" -ge 1000 ] && [ "$tg" -le 3000 ] && pass "keygen -M 1000:3000: the key tag ($tg) is in the range" || fail "keygen -M: tag $tg"
 run kt3 "$SZ" keygen -a 13 -C -P now --stdout example.com; expect "keygen -C with -P" 1 kt3 'cannot use -C together with'
@@ -465,9 +467,9 @@ expect "key dnskey: one JSON line per key, in their order" 0 k1 "^\\{\"algorithm
 [ "$(wc -l < k1 | tr -d ' ')" = 2 ] && pass "...two lines for two keys" || fail "key dnskey: $(wc -l < k1) lines"
 [ "$(sed -n 1p k1 | sed 's/.*"dnskey":"257 3 13 \([^"]*\)".*/\1/')" = "$(grep -v '^;' kd/$ksk.key | sed 's/^.*DNSKEY 257 3 13 //' | tr -d ' ')" ] && pass "...the DNSKEY RDATA is the one of the .key file" || fail "key dnskey: the DNSKEY of the KSK differs from kd/$ksk.key"
 printf 'Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: SECRET-NOT-BASE64!\n' > secret.private
-bundle sha1.private:257:1-1 ksk.content:0:1-1 ksk.content:258:1-1 secret.private:256:1-1 zsk.content:256:1-1 > kd2.bundle
+bundle sha1.private:257:1-1 ksk.content:0:1-1 ksk.content:260:1-1 secret.private:256:1-1 zsk.content:256:1-1 > kd2.bundle
 run k2 "$SZ" key dnskey --keys-fd 3 3< kd2.bundle
-expect "key dnskey: a key that cannot be read is an answer of its own (the others are read)" 0 k2 '^\{"error":"algorithm 5 \(RSA/SHA-1\) is refused' '^\{"error":"the key has flags 0: 256 or 257' '^\{"error":"the key has flags 258: 256 or 257' "^\\{\"algorithm\":13,\"tag\":$ZTAG,"
+expect "key dnskey: a key that cannot be read is an answer of its own (the others are read)" 0 k2 '^\{"error":"algorithm 5 \(RSA/SHA-1\) is refused' '^\{"error":"the key has flags 0: 256 or 257' '^\{"error":"the key has flags 260: 256 or 257' "^\\{\"algorithm\":13,\"tag\":$ZTAG,"
 [ "$(wc -l < k2 | tr -d ' ')" = 5 ] && pass "...five lines for five keys" || fail "key dnskey: $(wc -l < k2) lines for five keys"
 grep -q SECRET k2 && fail "key dnskey: key material in an answer" || pass "...no key material in an answer"
 run k3 "$SZ" key dnskey --keys-fd 3 3< bad.bundle;   expect "key dnskey: a descriptor that is not records" 1 k3 'bad header line|without a header'

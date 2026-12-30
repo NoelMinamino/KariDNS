@@ -18,6 +18,7 @@
 #include "dns_utils.h"
 #include "dns_zone_parser.h"
 #include "dns_presigned.h"
+#include "dns_zone_cut.h"
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* reading the zone file                                                                                          */
@@ -606,6 +607,16 @@ static bool record_content(const dns_record_t *r, dstr_t *out, long *prio, char 
         }
         return true;
     }
+    if (r->generic_data && dns_type_has_deleginfos(r->type_code)) {       /* DELEG, DELEGPARAM (dns_zone_text.c) */
+        char *t = dns_deleg_text_dup(r->generic_data, r->generic_len);
+        if (!t) {
+            snprintf(err, errlen, "malformed DelegInfos");
+            return false;
+        }
+        ds_adds(out, t);
+        free(t);
+        return !out->oom;
+    }
     if (r->generic_data) {       /* RFC 3597 form as written in the zone */
         char b[32];
         snprintf(b, sizeof(b), "\\# %u", (unsigned)r->generic_len);
@@ -963,7 +974,7 @@ bool zrows_make_presigned(zrows_t *o, char *err, size_t errlen) {
             return false;
         }
     }
-    zrows_set_t deleg = {0}, ds = {0}, all = {0}, ents = {0};
+    zrows_set_t deleg = {0}, secure = {0}, all = {0}, ents = {0};
     db_record_row_t *nr = NULL;
     uint8_t *na = NULL;
     zrows_tag_t *ntag = NULL;
@@ -973,13 +984,18 @@ bool zrows_make_presigned(zrows_t *o, char *err, size_t errlen) {
     char hash[33], rel[600], abs[DNS_NAME_TEXT_SIZE + 2];
     size_t ents_cap = o->n * 4 + 1;
 
-    deleg.v = malloc((o->n ? o->n : 1) * sizeof(char *));          /* delegation points: NS below the apex */
-    if (!deleg.v) goto oom;
-    for (size_t i = 0; i < o->n; i++)
-        if (o->rows[i].type && strcmp(o->rows[i].type, "NS") == 0 && strcmp(o->rows[i].name, o->zone) != 0)
-            deleg.v[deleg.n++] = (char *)o->rows[i].name;
+    deleg.v = malloc((o->n ? o->n : 1) * sizeof(char *));          /* delegation points, and those with an RRset that the parent signs (dns_zone_cut.h) */
+    secure.v = malloc((o->n ? o->n : 1) * sizeof(char *));
+    if (!deleg.v || !secure.v) goto oom;
+    for (size_t i = 0; i < o->n; i++) {
+        const char *nm = o->rows[i].name;
+        const uint16_t tc = o->rows[i].type ? get_type_code(o->rows[i].type) : 0;
+        if (strcmp(nm, o->zone) != 0 && zone_cut_makes(tc, nm[0] == '*' && nm[1] == '.')) deleg.v[deleg.n++] = (char *)nm;
+        if (zone_cut_signs(tc)) secure.v[secure.n++] = (char *)nm;
+    }
     qsort(deleg.v, deleg.n, sizeof(char *), zrows_cmp_str);
-    if (!zrows_set_build(o, "DS", &ds) || !zrows_set_build(o, NULL, &all)) goto oom;
+    qsort(secure.v, secure.n, sizeof(char *), zrows_cmp_str);
+    if (!zrows_set_build(o, NULL, &all)) goto oom;
     /* ENTs: ancestors (below the apex) of the names that are not occluded and are no owner themselves.
      * review Z-3: the list had a fixed size (4 per row) and took every ancestor of every row, duplicates included; a zone whose rows used it
      * up lost its later ENTs (and their NSEC3 rows) without a word, and the denial chain was broken.  It grows now, and the rows of one owner
@@ -1036,7 +1052,7 @@ bool zrows_make_presigned(zrows_t *o, char *err, size_t errlen) {
         if (occ || is_deleg_ns) na[nn] = 0;
         if (!is_rrsig && !occ) {
             if (mode3) {
-                bool insecure = zrows_set_has(&deleg, r->name) && !zrows_set_has(&ds, r->name);
+                bool insecure = zrows_set_has(&deleg, r->name) && !zrows_set_has(&secure, r->name);
                 if (!((np.flags & 1) && insecure)) {
                     snprintf(abs, sizeof(abs), "%s.", r->name);
                     if (!presigned_nsec3_hash(abs, &np, hash)) goto oom;
@@ -1094,7 +1110,7 @@ oom:
     snprintf(err, errlen, "out of memory");
 done:
     free(deleg.v);
-    free(ds.v);
+    free(secure.v);
     free(all.v);
     free(ents.v);
     free(nr);

@@ -169,6 +169,7 @@ const char *get_ede_error_string(uint16_t code) {
         case 27: return "Unsupported NSEC3 Iterations Value";
         case 28: return "Unable to conform to policy";
         case 29: return "Synthesized";
+        case DNS_EDE_NEW_DELEGATION_ONLY: return "New Delegation Only";     /* (draft-ietf-deleg-13 8.1) */
         /* later codes are printed by number ("; EDE: 30: (text)") */
         default: return NULL;
     }
@@ -1533,6 +1534,15 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
             }
             break;
         }
+        case DNS_TYPE_DELEGPARAM: case DNS_TYPE_DELEG: { // draft-ietf-deleg-13 3
+            char *t = dns_deleg_text_dup(&pkt[abs_offset], rdlen);
+            if (t) {
+                sink_printf(sink, "%s", t);
+                free(t);
+                return;
+            }
+            break;
+        }
         case 66: { // DSYNC (RFC 9859)
             if (rdlen >= 5) {
                 uint16_t target_type = (pkt[abs_offset] << 8) | pkt[abs_offset + 1];
@@ -2336,10 +2346,11 @@ KARIDNS_TOOL_FN void print_opt_extra_options(const uint8_t *pkt, size_t pkt_len,
 }
 
 
-KARIDNS_TOOL_FN void format_edns_flags(bool dnssec_ok, bool compact_answers_ok, char *buf, size_t buf_size) {
+KARIDNS_TOOL_FN void format_edns_flags(bool dnssec_ok, bool compact_answers_ok, bool delegation_ext, char *buf, size_t buf_size) {
     buf[0] = '\0';
     if (dnssec_ok) strncat(buf, " do", buf_size - strlen(buf) - 1);
     if (compact_answers_ok) strncat(buf, " co", buf_size - strlen(buf) - 1);
+    if (delegation_ext) strncat(buf, " de", buf_size - strlen(buf) - 1);
 }
 
 /* ADDITIONAL の最後の RR が TSIG (RFC 8945 §5.1) か SIG(0) (RFC 2931 §3.1, Type Covered 0) なら、その位置を
@@ -2485,7 +2496,7 @@ KARIDNS_TOOL_FN void print_sent_query(const uint8_t *pkt, size_t pkt_len, const 
                qdcount, ancount, nscount, arcount);
         if (qo->want_opt) {
             char flags_buf[32];
-            format_edns_flags(qo->dnssec_ok, qo->compact_answers_ok, flags_buf, sizeof(flags_buf));
+            format_edns_flags(qo->dnssec_ok, qo->compact_answers_ok, qo->delegation_ext, flags_buf, sizeof(flags_buf));
             printf(";; OPT PSEUDOSECTION:\n");
             printf("; EDNS: version: %d, flags:%s; udp: %u\n", qo->edns_version, flags_buf, qo->udp_payload_size);
             print_opt_extra_options(pkt, pkt_len, qdcount, ancount, nscount, arcount, dopt);
@@ -2712,6 +2723,10 @@ static int dag_check_rdata(const uint8_t *pkt, size_t len, uint16_t type, uint16
         DAG_NAME_AT(p);
         break;
     }
+    case DNS_TYPE_DELEGPARAM: case DNS_TYPE_DELEG:
+        if (dns_deleg_check(d, n) != NULL) return DAG_RD_FORMERR;
+        p = rend;
+        break;
     case 64: case 65: {                                      /* SVCB, HTTPS: generic_fromwire_in_svcb() and svcb_validate() */
         DAG_NEED(2);
         DAG_NAME_AT(p);
@@ -3219,7 +3234,7 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
         printf("\n;; OPT PSEUDOSECTION:\n");
         gap = false; /* dig: the first section header after the OPT pseudosection has no blank line before it */
         char flags_buf[32];
-        format_edns_flags(edns.dnssec_ok, edns.compact_answers_ok, flags_buf, sizeof(flags_buf));
+        format_edns_flags(edns.dnssec_ok, edns.compact_answers_ok, edns.delegation_ext, flags_buf, sizeof(flags_buf));
         printf("; EDNS: version: %d, flags:%s; udp: %d\n", edns.version, flags_buf, edns.udp_payload_size);
         /* dig と同じく、オプションは COOKIE/EDE も含めて受信した順に出す。拡張 RCODE は status に含める */
         print_opt_extra_options(pkt, pkt_len, qdcount, ancount, nscount, arcount, dopt);
@@ -4095,6 +4110,9 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             }
 
             const bool xfr_first = axfr_state.rr_count == 0;
+            /* a truncated UDP answer that is asked again over TCP: it keeps its row, and without comments (+short, +nocomments, +noall) it is
+             * not shown, as dig: nothing would set its records apart from those of the answer */
+            const bool retry_follows = !use_tcp && !tc_retried && !eff_qo.ignore_tc && n >= 4 && (resp[2] & 0x02) != 0;
             if (!dopt->short_mode) {
                 if (!dopt->yaml && !no_hexdump_response && dopt->show_comments) {
                     const char *resp_proto = "UDP";
@@ -4130,7 +4148,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, &xfr_dopt);
                 } else if (dopt->yaml) {
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, dopt);
-                } else {
+                } else if (dopt->show_comments || !retry_follows) {
                     print_response(resp, (size_t)n, &axfr_state, &resp_dopt);
                 }
             } else {
@@ -4139,8 +4157,6 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 dag_parse_t short_ps;
                 dag_parse_message(resp, (size_t)n, &short_ps);
                 if (axfr_state.is_axfr) print_parse_diagnostics(resp, (size_t)n, &short_ps, xfr_first ? 1 : 2, dopt->query_header_only);   /* (of another answer: above) */
-                /* +short: as dig, a truncated UDP answer that is asked again over TCP is not shown (the other formats show both); it keeps its row */
-                const bool retry_follows = !use_tcp && !tc_retried && !eff_qo.ignore_tc && n >= 4 && (resp[2] & 0x02) != 0;
                 uint16_t ancount = short_ps.count[1];
                 size_t off = 12;
                 uint16_t qdcount = short_ps.count[0];
@@ -4252,7 +4268,8 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             }
         }
 
-        if (!dopt->short_mode && !dopt->yaml && dopt->show_stats && !axfr_state.failed && !xfr_cut && !bad_packet) {
+        if (!dopt->short_mode && !dopt->yaml && dopt->show_stats && !axfr_state.failed && !xfr_cut && !bad_packet
+            && (dopt->show_comments || use_tcp || tc_retried || eff_qo.ignore_tc || n < 4 || !(resp[2] & 0x02))) {   /* (as above) */
             print_lookup_stats(dopt, qo, elapsed_usec, server, port, use_tcp, qtype == 252 || qtype == 251,
                                xfr_stream ? axfr_state.rr_count : (unsigned)total_records, msg_index, total_bytes, qo->want_tsig && had_tsig_fail);
         }
@@ -4264,11 +4281,11 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         bool is_truncated = (!use_tcp && n >= 4 && (resp[2] & 0x02) != 0);
         if (is_truncated && !tc_retried) {
             if (eff_qo.ignore_tc) {
-                if (!dopt->short_mode && !dopt->yaml) {
+                if (!dopt->short_mode && !dopt->yaml && dopt->show_comments) {
                     fprintf(stderr, "\n;; Truncated response received, but +ignore specified; not retrying in TCP mode.\n");
                 }
             } else {
-                if (!dopt->short_mode && !dopt->yaml) {
+                if (!dopt->short_mode && !dopt->yaml && dopt->show_comments) {   /* (dig: nothing with +nocomments / +noall) */
                     printf("\n;; Truncated, retrying in TCP mode.\n");
                 }
                 use_tcp = true;
@@ -4300,10 +4317,17 @@ static bool results_comparable(const server_result_t *a, const server_result_t *
 
 /* show_table: +trace / +trace2 / +nssearch / +search の行はそれぞれ別の質問への応答なので、
  * 比較表は出さない (dig も出さない)。+ldnsz の URL は全行を使う。 */
-KARIDNS_TOOL_FN void print_multi_server_summary(bool use_ldnsz, bool is_yaml, bool short_mode, bool is_trace, bool show_table) {
+KARIDNS_TOOL_FN void print_multi_server_summary(bool use_ldnsz, bool is_yaml, bool short_mode, bool show_comments, bool is_trace, bool show_table) {
     if (is_yaml || g_server_count == 0) return;
 
-    if (g_server_count > 1 && show_table && (!short_mode || g_rows_of_list)) {   /* (+short: only the servers of a list are compared) */
+    /* the responses there are to compare.  The further messages of a transfer are parts of one response: each row has its own message number and
+     * would be its own base, so a transfer from one server has nothing to compare (dig prints no table).  A truncated answer and its TCP retry are two */
+    int responses = 0;
+    for (int i = 0; i < g_server_count; i++)
+        if (g_results[i].msg_index <= 1) responses++;
+
+    /* one server: the table is a remark of dag's (dig has none), so +short, +nocomments and +noall leave it out; a list is asked for to be compared */
+    if (responses > 1 && show_table && (g_rows_of_list || (!short_mode && show_comments))) {
 
     int max_server_len = 18;
     for (int i = 0; i < g_server_count; i++) {
@@ -4422,7 +4446,7 @@ void finish_query_tuple(const query_spec_t *s) {
     bool used_nofail = s->qo.nofail && !s->test_all && !s->do_trace && !s->do_trace2 && !s->do_nssearch &&
                        s->server_arg && strchr(s->server_arg, ',') != NULL;
     if (!used_nofail)
-        print_multi_server_summary(s->use_ldnsz, s->dopt.yaml, s->dopt.short_mode, s->do_trace || s->do_trace2,
+        print_multi_server_summary(s->use_ldnsz, s->dopt.yaml, s->dopt.short_mode, s->dopt.show_comments, s->do_trace || s->do_trace2,
                                    !(s->do_trace || s->do_trace2 || s->do_nssearch));
     g_server_count = 0;
     g_rows_of_list = false;
@@ -4544,6 +4568,7 @@ KARIDNS_TOOL_FN void usage(const char *prog) {
         "  +noednsopt                   Clear all configured custom EDNS options\n"
         "  +ednsflags=N                 Set raw EDNS Z flag bits in OPT record\n"
         "  +[no]coflag                  Set Compact Answers OK (CO) flag bit in OPT record (+[no]co)\n"
+        "  +[no]deflag                  Set the Delegation Extensions (DE) flag bit in OPT record: the client knows DELEG; +trace then follows DELEG\n"
         "  +[no]ednsnegotiation         Enable/disable EDNS version negotiation fallback on BADVERS\n"
         "  +[no]showbadvers             Display diagnostic message when BADVERS fallback occurs\n"
         "\n"
@@ -4713,6 +4738,8 @@ static const char *get_system_resolver_family(int family, bool *listed) {
     return resolver;
 #endif
 }
+
+const char *dag_system_resolver(int family) { return get_system_resolver_family(family, NULL); }
 
 KARIDNS_TOOL_FN int get_system_search_domains(char domains[][256], int max_domains) {
 #ifdef _WIN32
@@ -5948,6 +5975,10 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             spec->qo.want_opt = true; spec->qo.compact_answers_ok = true;
         } else if (strcmp(arg, "+nocoflag") == 0 || strcmp(arg, "+noco") == 0) {
             spec->qo.compact_answers_ok = false;
+        } else if (strcmp(arg, "+deflag") == 0) {
+            spec->qo.want_opt = true; spec->qo.delegation_ext = true;
+        } else if (strcmp(arg, "+nodeflag") == 0) {
+            spec->qo.delegation_ext = false;
         } else if (strncmp(arg, "+ednsflags=", 11) == 0) {
             spec->qo.want_opt = true; spec->qo.ednsflags_z = (uint16_t)strtol(arg + 11, NULL, 0);
         } else if (strcmp(arg, "+ednsflags") == 0 || strcmp(arg, "+noednsflags") == 0) {
@@ -6531,6 +6562,7 @@ void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
             qo->udp_payload_size = e.udp_payload_size;
             qo->dnssec_ok = e.dnssec_ok;
             qo->compact_answers_ok = e.compact_answers_ok;
+            qo->delegation_ext = e.delegation_ext;
             if (e.has_cookie) {
                 qo->want_cookie = true;
                 memcpy(qo->client_cookie, e.client_cookie, 8);
@@ -6971,7 +7003,7 @@ int main(int argc, char **argv) {
         cmd.finish_each = true;
         const dag_cmdline_t before = {read_cmdline_queries, ask_cmdline_queries, &cmd};
         last_exit_code = execute_batch_spec(&global_spec, query_count ? &before : NULL);
-        print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, global_spec.do_trace || global_spec.do_trace2,
+        print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, global_spec.dopt.show_comments, global_spec.do_trace || global_spec.do_trace2,
                                    !(global_spec.do_trace || global_spec.do_trace2 || global_spec.do_nssearch));
     } else {
         // クエリタプルが0個の場合はデフォルトクエリを1個作成
@@ -6985,7 +7017,9 @@ int main(int argc, char **argv) {
         if (!cmd.finish_each) {
             bool used_nofail_failover = global_spec.qo.nofail && (!global_spec.test_all) && (!global_spec.do_trace) && (!global_spec.do_trace2) && (!global_spec.do_nssearch) && (global_spec.server_arg && strchr(global_spec.server_arg, ',') != NULL);
             if (!used_nofail_failover) {
-                print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, cmd.any_trace, !cmd.any_trace && !cmd.any_nssearch);
+                const query_spec_t *one = cmd.parsed ? &cmd.parsed[0].spec : &global_spec;   /* (what follows the name is in the query's own options) */
+                print_multi_server_summary(global_spec.use_ldnsz, one->dopt.yaml, one->dopt.short_mode, one->dopt.show_comments, cmd.any_trace,
+                                           !cmd.any_trace && !cmd.any_nssearch);
             }
         }
     }

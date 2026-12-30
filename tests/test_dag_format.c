@@ -872,7 +872,7 @@ static void test_dag_cli_parsing_helpers_and_error_paths(void) {
         "+onesoa", "+noonesoa", "+split=40", "+nosplit", "+unknownformat", "+nounknownformat",
         "+ttlunits", "+nottlunits", "+ttlid", "+nottlid", "+expire", "+noexpire",
         "+showsearch", "+noshowsearch", "+idn", "+noidn", "+idnin", "+noidnin", "+idnout", "+noidnout",
-        "+rec", "+norec", "+raflag", "+noraflag", "+aaonly", "+noaaonly", "+coflag", "+nocoflag",
+        "+rec", "+norec", "+raflag", "+noraflag", "+aaonly", "+noaaonly", "+coflag", "+nocoflag", "+deflag", "+nodeflag",
         "+ednsflags=0x80", "+opcode=QUERY", "+qid=1234", "+header-only", "+noheader-only",
         "+keepalive", "+nokeepalive", "+keepopen", "+nokeepopen", "+fuzztime=123456", "+nofuzztime",
         "+dns64prefix", "+nodns64prefix", "+proxy-plain", "+noproxy-plain", "+tls", "+notls",
@@ -1153,7 +1153,7 @@ static void test_dag_plus_option_spelling(void) {
         /* abbreviations: the shortest dig accepts, and the longer prefixes */
         { "+shor", "+short" }, { "+shor=1", "+short" }, { "+sh", NULL }, { "+s", NULL }, { "+short", NULL }, { "+short=1", "+short" },
         { "+com", "+comments" }, { "+comm", "+comments" }, { "+stat", "+stats" }, { "+st", "+stats" }, { "+sta", "+stats" },
-        { "+co", "+coflag" }, { "+nocoflag", NULL }, { "+noco", "+nocoflag" }, { "+coo", "+cookie" }, { "+coo=0102030405060708", "+cookie=0102030405060708" },
+        { "+co", "+coflag" }, { "+nocoflag", NULL }, { "+noco", "+nocoflag" }, { "+defl", "+deflag" }, { "+nodefla", "+nodeflag" }, { "+de", "+defname" }, { "+def", "+defname" }, { "+coo", "+cookie" }, { "+coo=0102030405060708", "+cookie=0102030405060708" },
         { "+ad", "+adflag" }, { "+add", "+additional" }, { "+cd", "+cdflag" }, { "+cl", "+class" }, { "+noclass", NULL }, { "+nocl", "+noclass" },
         { "+ttl", "+ttlid" }, { "+nottl", "+nottlid" }, { "+ttli", "+ttlid" }, { "+ttlu", "+ttlunits" }, { "+v", "+vc" }, { "+nov", "+novc" },
         { "+do", "+dnssec" }, { "+nodo", "+nodnssec" }, { "+dnss", "+dnssec" }, { "+dns", NULL }, { "+dns6", "+dns64prefix" },

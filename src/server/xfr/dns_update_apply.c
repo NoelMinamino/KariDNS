@@ -6,6 +6,7 @@
 #include "dns_wire.h"
 #include "dns_utils.h"
 #include "dns_zone_parser.h"
+#include "dns_zone_cut.h"
 #include "dns_log.h"
 
 #include <stdbool.h>
@@ -23,9 +24,10 @@ static bool update_type_is_meta(uint16_t type) {
     return type == 0 || type == 41 || (type >= 128 && type <= 255);
 }
 
-/* RFC 4035 §2.5: CNAME と同じ名前に置けるのは RRSIG と NSEC、および KEY (RFC 3007) だけ。*/
+/* RFC 4035 §2.5: CNAME と同じ名前に置けるのは RRSIG と NSEC だけ (BIND 9.20.32。KEY は含まない)。一覧は dns_type_beside_cname() (NSEC3 は
+ * ゾーンの名前ではないので、そこでは別に扱う。UPDATE は CNAME の名前に NSEC3 を足さない)。*/
 static bool type_may_coexist_with_cname(uint16_t type) {
-    return type == 46 || type == 47 || type == 25;
+    return type != 50 && dns_type_beside_cname(type);
 }
 
 static int update_bucket_head(const zone_arena_t *arena, const char *name) {
@@ -42,6 +44,16 @@ static bool update_zone_has(const zone_arena_t *arena, const char *name, uint16_
         const dns_record_t *r = &arena->records[k];
         if (update_rec_is_at(r, name) && (type == 255 || r->type_code == type) && !dns_record_is_restricted(r)) return true;
     }
+    return false;
+}
+
+/* An RR of the update section adds a Delegation Type, as `omits` one that makes a zone cut (DELEG) or another one */
+static bool update_adds_deleg(uint16_t type, uint16_t class_val, bool omits) {
+    return class_val != 255 && class_val != 254 && dns_type_is_delegation(type) && dns_type_ns_omitting(type) == omits;
+}
+static bool update_is_cut(const zone_arena_t *arena, const char *name) {
+    for (int k = update_bucket_head(arena, name); k != -1; k = arena->records[k].next_record)
+        if (update_rec_is_at(&arena->records[k], name) && zone_cut_makes(arena->records[k].type_code, update_name_is_wildcard(name))) return true;
     return false;
 }
 
@@ -368,6 +380,10 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         if (update_read_rr_header(req, req_len, &offset, standby, &name, &type, &class_val, &ttl, &rdlen) != 0) return 1;
         const int rr_rcode = update_rr_rcode(name, zone_name, type, class_val, ttl, rdlen);
         if (rr_rcode) return rr_rcode;
+        if ((update_adds_deleg(type, class_val, true) || update_adds_deleg(type, class_val, false)) && (update_name_is_wildcard(name) || domain_names_match_ci(name, zone_name))) {
+            if (out) out->why = UPD_WHY_DELEG;
+            return 5; // REFUSED
+        }
         /* (RDATA that does not have the structure of its type was refused before anything else, update_message_rdata_rcode()) */
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {
@@ -486,6 +502,19 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
 
         if (update_append_record(standby, &rr) != 0) return 2; // SERVFAIL (§3.4.2.1)
         result.changed = true;
+    }
+
+    /* the Delegation Types that only go with a zone cut: whether the name is one is known when every RR has been applied */
+    offset = update_offset;
+    for (int i = 0; i < upcount; i++) {
+        char *name;
+        uint16_t type, class_val, rdlen;
+        uint32_t ttl;
+        if (update_read_rr_header(req, req_len, &offset, standby, &name, &type, &class_val, &ttl, &rdlen) != 0) return 1;
+        if (update_adds_deleg(type, class_val, false) && update_zone_has(standby, name, type) && !update_is_cut(standby, name)) {
+            if (out) out->why = UPD_WHY_DELEG;
+            return 5; // REFUSED
+        }
     }
 
     // Compaction pass: remove tombstoned records

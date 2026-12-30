@@ -105,10 +105,11 @@ static void usage(FILE *f) {
 "usage: karidns-signzone <command> [options] ...\n"
 "  keygen -a ALG [options] <zone>                 a new key as dnssec-keygen makes it: K<zone>+aaa+ttttt.key and .private in the directory (-K, default .), the stem on standard output\n"
 "      options of BIND 9.20: -a ALG (required: RSASHA256 RSASHA512 ECDSAP256SHA256 ECDSAP384SHA384 ED25519 ED448, MLDSA44 or the numbers) -b BITS -f KSK|ZSK|REVOKE -K DIR -L TTL -M MIN:MAX -C -q\n"
+"      -f ADT, also beside another -f: the ADT flag of draft-ietf-dnsop-delext (the zone proves the types of each delegation; only when every server of the zone knows DELEG)\n"
 "      times: -P DATE|sync DATE -A DATE -R DATE -I DATE -D DATE|sync DATE -i INTERVAL -G -S KEY (DATE: YYYYMMDD[HHMMSS], +offset, now, none); karidns: --stdout (the key text on standard output,\n"
 "      no files), --json, --avoid ALG+TAG,...|@FILE, --now T\n"
 "  key import [--json] <K*.private> [<K*.key>]    BIND key file(s) to the key text (timing lines are dropped and listed on standard error)\n"
-"  key export --flags 256|257 [--dir DIR] <zone> <key-text-file|->    the key text to K<zone>.+aaa+ttttt.key and .private\n"
+"  key export --flags 256|257|258|259 [--dir DIR] <zone> <key-text-file|->    the key text to K<zone>.+aaa+ttttt.key and .private\n"
 "  key dnskey --keys-fd N                         the DNSKEY RDATA and key tag of each key of a key descriptor (the records of sign --keys-fd), one JSON line each\n"
 "  dsfromkey [-2|-a ALG] [-A] [-C] [-T ttl] [-w] <keyfile>      DS records (SHA-256 by default; -a SHA-384; SHA-1 is refused) of a key file, of the DNSKEY RRs of a zone file (-f file [zone]: the keys with\n"
 "                                                 the SEP flag, -A all), or of keyset-<name> (-s [-K dir] name); -C: CDS records\n"
@@ -838,7 +839,7 @@ static int cmd_keygen(int argc, char **argv) {
                                         { "stdout", 0, 0, O_STDOUT }, { "now", 1, 0, O_NOW }, { "help", 0, 0, 'h' }, { 0, 0, 0, 0 } };
     const char *algname = NULL, *avoid = NULL, *dir = NULL, *pred_name = NULL;
     long bits = -1;
-    bool wantksk = false, wantzsk = false, wantrev = false, oldstyle = false, genonly = false, json = false, to_stdout = false, quiet = false, setttl = false, use_nsec3 = false;
+    bool wantksk = false, wantzsk = false, wantrev = false, wantadt = false, oldstyle = false, genonly = false, json = false, to_stdout = false, quiet = false, setttl = false, use_nsec3 = false;
     bool set[8] = { false }, unset[8] = { false };
     uint32_t tval[8] = { 0 };
     bool setsyncadd = false, setsyncdel = false;
@@ -865,6 +866,7 @@ static int cmd_keygen(int argc, char **argv) {
             if (toupper((unsigned char)optarg[0]) == 'K') wantksk = true;
             else if (toupper((unsigned char)optarg[0]) == 'Z') wantzsk = true;
             else if (toupper((unsigned char)optarg[0]) == 'R') wantrev = true;
+            else if (strcasecmp(optarg, "ADT") == 0) wantadt = true;      /* (karidns: with the other flags, -f KSK -f ADT) */
             else die("unknown flag '%s'", optarg);
             break;
         case O_KSK: wantksk = true; break;
@@ -887,6 +889,7 @@ static int cmd_keygen(int argc, char **argv) {
             ul = strtoul(e + 1, &e, 10);
             tag_max = (unsigned)ul;
             if (*e != '\0' || ul > 0xffff || tag_max <= tag_min) die("-M range invalid");
+            if (tag_min + 255 > tag_max) die("-M range too small");   /* as the next BIND 9.20: 256 key tags or more, a key and its tag when revoked */
             break;
         }
         case 'm': break;
@@ -1045,6 +1048,9 @@ static int cmd_keygen(int argc, char **argv) {
         flags = 256;
         if (wantksk) flags |= 1;
         if (wantrev) flags |= 0x80;
+    }
+    if (wantadt) {                                         /* (a successor has the flags of its predecessor: -S -f ADT adds this one) */
+        flags |= ZD_KEYFLAG_ADT;
     }
     if (avoid && avoid[0] == '@') {                        /* --avoid @FILE: the list is in a file (a zone has many keys of one algorithm and the command line is short) */
         size_t al = 0;
@@ -1276,7 +1282,7 @@ static int cmd_key_export(int argc, char **argv) {
         default: usage_error("bad option");
         }
     }
-    if (flags != 256 && flags != 257) usage_error("key export needs --flags 256 or 257");
+    if ((flags & ~(unsigned)ZD_KEYFLAG_ADT) != 256 && (flags & ~(unsigned)ZD_KEYFLAG_ADT) != 257) usage_error("key export needs --flags 256 or 257 (258 or 259 with the ADT flag)");
     if (argc - optind != 2) usage_error("key export needs the zone and the key text file");
     process_init();
     char *zone = zone_abs(argv[optind]);
@@ -2045,15 +2051,15 @@ static void load_keys_fd(int fd) {
 
 /* key dnskey: one JSON line per record of the descriptor, in its order: the DNSKEY RDATA (presentation form), the key tag (RFC 4034 appendix B) and the algorithm,
  * or {"error": why} for a record whose key cannot be read (karidns-signer: the DNSKEY RRset of a zone and the key tags of its keys, with no key arithmetic in Node).
- * The flags must have the Zone Key bit and no other bit than SEP and REVOKE (RFC 4034 section 2.1.1, RFC 5011 section 2.1).  ud: "capsicum" or "none", what enter_sandbox() said
+ * The flags must have the Zone Key bit and no other bit than SEP, REVOKE and ADT (RFC 4034 section 2.1.1, RFC 5011 section 2.1, draft-ietf-dnsop-delext section 6.1).  ud: "capsicum" or "none", what enter_sandbox() said
  * (every line has it: the key text, which the database gives, is read in the sandbox). */
 static void keyrec_dnskey(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published) {
     (void)active; (void)published;
     const char *sandbox = ud;
     char err[SZ_ERR];
     dns_dnssec_key_t k;
-    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE)))
-        snprintf(err, sizeof(err), "the key has flags %u: 256 or 257 (384 or 385 when revoked) is expected", flags);
+    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE | ZD_KEYFLAG_ADT)))
+        snprintf(err, sizeof(err), "the key has flags %u: 256 or 257 (384 or 385 when revoked; 2 more with the ADT flag) is expected", flags);
     else if (dns_dnssec_key_parse(text, len, NULL, &k, err, sizeof(err)) == 0)
         err[0] = '\0';
     if (err[0]) {

@@ -11,6 +11,7 @@
 #include "dns_axfr_ixfr.h"
 #include "dns_siphash.h"
 #include "dns_zone_image.h"
+#include "dns_zone_cut.h"
 #include "dns_alias.h"
 #include "dns_cookie_client.h"
 #include "dns_plugin_sup.h"
@@ -56,6 +57,10 @@ static _Thread_local bool t_resolve_referral;
  * (RFC 8767 §4, RFC 8914 §4.4); a chain sets the flag, and so does the glue of a sibling zone as soon as one of its records is written (also when the rest did not fit). */
 static _Thread_local bool t_resolve_xzone_expired;
 static _Thread_local bool t_resolve_xzone_stale;
+/* The query has the DE flag (draft-ietf-dnsop-delext-14 §2.3): set by process_query_body() around resolve_name(), whose other callers have no client that knows Delegation Types */
+static _Thread_local bool t_resolve_de;
+/* The answer is negative because of a zone cut with a Delegation Type and no NS, which this client does not know (EDE 34, draft-ietf-deleg-13 §5.2.2.1) */
+static _Thread_local bool t_resolve_deleg_only;
 
 /* (zone_expiry_state(), ZX_*: dns_server_internal.h, shared with the outbound transfers) */
 
@@ -490,15 +495,13 @@ static int emit_rrset(const zone_image_t *img, uint32_t name_id, const char *own
   return written;
 }
 
-/* R-03: name はこのゾーンの権威データか。頂点より下の名前 (name 自身を含む) に NS RRset があれば、そこはゾーン
+/* R-03: name はこのゾーンの権威データか。頂点より下の名前 (name 自身を含む) に NS RRset (or a Delegation Type that takes its place) があれば、そこはゾーン
  * カットで、name はグルー (権威データではなく署名されない。RFC 4035 §2.2、RFC 1034 §4.2.1)。 */
 static bool name_is_authoritative(const zone_image_t *img, const char *name, const char *apex) {
   if (!domain_name_is_at_or_below(name, apex)) return false;
   for (const char *n = name; n && *n && !domain_names_match_ci(n, apex);) {
     uint32_t id = zone_image_find_name(img, n);
-    if (id != ZONE_IMAGE_NONE &&
-        zone_image_rrset_next(img, id, 2, zone_image_name_first_rr(img, id)) != ZONE_IMAGE_NONE)
-      return false;
+    if (id != ZONE_IMAGE_NONE && (zone_image_name_flags(img, id) & (ZONE_IMAGE_NAME_CUT | ZONE_IMAGE_NAME_DELEG))) return false;
     n = strchr_unescaped(n, '.');
     if (n) n++;
   }
@@ -591,7 +594,7 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
   // 3. Fallback: Search sibling authoritative zones in view dynamically if policy == ADDITIONAL_AUTH_YES
   if (policy == ADDITIONAL_AUTH_YES && sib_ctx && sib_ctx->view) {
     zref_t sib_pel;
-    zone_db_entry_t *sib_entry = find_zone_for_query_zref(sib_ctx->view, target, 0, &sib_pel);
+    zone_db_entry_t *sib_entry = find_zone_for_query_zref(sib_ctx->view, sib_ctx->cfg, target, 0, &sib_pel);
     if (!sib_entry && zref_present(&sib_pel)) {
       /* a sibling zone that is in the directory and not in memory (D1a): no glue from it now, the answer is not stored, the zone is asked for in the background */
       t_resolve_sibling_glue = true;
@@ -971,11 +974,8 @@ static void note_denial_gap(zone_db_entry_t *e, const char *name, const char *wh
  * NSEC3 RR") and cannot be proved; "the closest enclosing authoritative name is used instead" (§7.2.1): the closest ancestor that an NSEC3
  * matches, the walk going on through names whose hash is in an Opt-Out span.  The validator then finds that name matched and the name one
  * label longer covered (§8.3).  *match = the matching NSEC3, ZONE_IMAGE_NONE when no name on the way has one (a gap of the chain: the closest
- * encloser itself is returned).  The result points into qname or is zone_apex; no copy, no allocation. */
-static const char *closest_provable_encloser(const zone_image_t *img, const zone_n3_t *n3, const char *qname, const char *zone_apex,
-                                             const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag,
-                                             uint32_t *match) {
-  const char *ce = find_closest_encloser(img, qname, zone_apex, client_loc, client_ecs_tag, client_loc_tag);
+ * encloser itself is returned).  ce: the closest encloser of qname; the result points into it or is zone_apex; no copy, no allocation. */
+static const char *closest_provable_encloser(const zone_image_t *img, const zone_n3_t *n3, const char *ce, const char *zone_apex, uint32_t *match) {
   if (!ce) ce = zone_apex;
   *match = ZONE_IMAGE_NONE;
   for (const char *c = ce;;) {
@@ -1006,7 +1006,7 @@ static bool attach_nsec3_optout_proof(const zone_image_t *img, const zone_n3_t *
                                       const zone_image_rr_t **attached, int *attached_count,
                                       zone_db_entry_t *gap_entry, const char *rfc) {
   uint32_t ce_rec;
-  const char *encloser = closest_provable_encloser(img, n3, name, zone_apex, client_loc, client_ecs_tag, client_loc_tag, &ce_rec);
+  const char *encloser = closest_provable_encloser(img, n3, find_closest_encloser(img, name, zone_apex, client_loc, client_ecs_tag, client_loc_tag), zone_apex, &ce_rec);
   char what[160];
   if (ce_rec == ZONE_IMAGE_NONE) {
     snprintf(what, sizeof(what), "NSEC3 that matches the closest provable encloser (%s)", rfc);
@@ -1032,15 +1032,33 @@ static bool attach_nsec3_optout_proof(const zone_image_t *img, const zone_n3_t *
   return true;
 }
 
-/* 委任 (referral) の応答を作る。qname から apex の手前まで順に、NS RRset のある名前 (ゾーンカット) を探し、
- * あれば Authority に NS、DS または DS の不在の証明、Additional にグルーを書いて true を返す。
+/* Is the name of the image a zone cut for this client: an NS RRset below the apex, or one of an NS-Omitting Delegation Type (DELEG), of which it sees a record?  0: neither, else the CUT_BY_* it has */
+enum { CUT_BY_NS = 1, CUT_BY_DELEG = 2 };
+static unsigned cut_seen(const zone_image_t *img, uint32_t id, time_t now, const rr_filter_t *f) {
+  const uint32_t nf = zone_image_name_flags(img, id);
+  const unsigned has = (nf & ZONE_IMAGE_NAME_CUT ? CUT_BY_NS : 0u) | (nf & ZONE_IMAGE_NAME_DELEG ? CUT_BY_DELEG : 0u);
+  if (!has || !(img->flags & (ZONE_IMAGE_F_VIEW | ZONE_IMAGE_F_TINYDNS))) return has;
+  const zone_image_rr_t *rrs = zone_image_rrs(img);
+  unsigned seen = 0;
+  for (uint32_t k = zone_image_name_first_rr(img, id), end = k + zone_image_name_rr_count(img, id); k < end && seen != has; k++) {
+    const unsigned by = rrs[k].type == 2 ? CUT_BY_NS : dns_type_ns_omitting(rrs[k].type) ? CUT_BY_DELEG : 0u;
+    uint32_t ttl;
+    if ((by & has & ~seen) && rr_valid(img, k, now, f->client_loc, f->client_ecs_tag, f->client_loc_tag, &ttl)) seen |= by;
+  }
+  return seen;
+}
+
+/* 委任 (referral) の応答を作る。apex に一番近いゾーンカット (NS RRset, or one of an NS-Omitting Delegation Type; dns_zone_cut.h) を qname から探し、
+ * あれば Authority に NS、DS または DS の不在の証明、Additional にグルーを書いて CUT_REFERS を返す (cut_result_t)。
+ * de: the client set DE (draft-ietf-dnsop-delext-14 §4.1): the NS-Omitting types of the cut go into the referral and NS and glue do not (a cut without them has its NS and glue as ever), the
+ * NS-Preserving ones go beside either, an On-Demand type is left out, and a signed zone proves which types the name has, also when it has a DS.
  * denial_attached / denial_attached_cnt: the denial records the answer already holds (DENIAL_ATTACHED_MAX entries; NULL: none), so that the
  * proof of an insecure delegation does not write one of them again (RFC 2181 §5). */
-static bool find_delegation_dd(const zone_image_t *img, const char *qname,
+static cut_result_t find_delegation_dd(const zone_image_t *img, const char *qname,
                             const char *zone_apex, uint8_t *res,
                             size_t max_res_len, uint16_t *offset,
                             compress_ctx_t *comp_ctx, uint16_t *nscount,
-                            uint16_t *arcount, bool is_ds_query,
+                            uint16_t *arcount, uint16_t qtype, bool de, const char **cut,
                             const char client_loc[2],
                             const char *client_ecs_tag,
                             const char *client_loc_tag,
@@ -1050,141 +1068,163 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
                             zone_db_entry_t *gap_entry,
                             const zone_image_rr_t **denial_attached, int *denial_attached_cnt) {
   if (!img || img->n_names == 0)
-    return false;
-  /* E3: no owner below the apex has an NS RR: there is no zone cut to find, so skip the hash lookup per label */
-  if (!(img->flags & ZONE_IMAGE_F_CUT))
-    return false;
+    return CUT_NONE;
+  /* E3: no owner below the apex has an NS RR (or a DELEG): there is no zone cut to find, so skip the hash lookup per label */
+  if (!(img->flags & (ZONE_IMAGE_F_CUT | ZONE_IMAGE_F_DELEG)))
+    return CUT_NONE;
   time_t tinydns_now = (img->flags & ZONE_IMAGE_F_TINYDNS) ? time(NULL) : 0;
   const zone_image_rr_t *rrs = zone_image_rrs(img);
-  const char *name = qname;
-  while (name && *name && !domain_names_match_ci(name, zone_apex)) {
-    // RFC 4035 §3.1.4.1: 委任点そのもの(name == qname)へのDSクエリは、
-    // 参照応答(referral)にせず、権威応答としてフェーズ2の通常検索へ継続させる。
-    uint32_t id = (is_ds_query && name == qname) ? ZONE_IMAGE_NONE : zone_image_find_name(img, name);
-    if (id != ZONE_IMAGE_NONE) {
-      /* the referral NS and DS go in the Authority section, which a resolver does not tie to a network (RFC 7871 §7.3.1, §7.4:
-       * SCOPE 0 on delegations): they are chosen without ECS, as the Additional section (append_glue_records()) */
-      rr_filter_t flt = { client_loc, NULL, client_loc_tag, 0, NULL };
-      // 委任の NS は子ゾーンのデータで署名されない (RFC 4035 §2.2)。入りきらなければ NS を丸ごと外して TC。
-      int ns_written = emit_rrset(img, id, NULL, 2, 255, &flt, RRSIG_NONE, res, max_res_len,
-                                  offset, comp_ctx, nscount, NULL);
-      if (ns_written < 0) {
-        res[2] &= ~0x04;
+  /* the referral NS and DS go in the Authority section, which a resolver does not tie to a network (RFC 7871 §7.3.1, §7.4:
+   * SCOPE 0 on delegations): they are chosen without ECS, as the Additional section (append_glue_records()) */
+  const rr_filter_t flt = { client_loc, NULL, client_loc_tag, 0, NULL };
+  /* RFC 1034 §4.3.2 step 3 matches down from the apex, so the cut nearest to it counts: an NS RRset below another one is no longer this zone's (as BIND 9.20).
+   * RFC 4035 §3.1.4.1: a DS query for the cut itself is answered here (phase 2), so a cut at the QNAME gives no referral then; with DE so are the Delegation Types (delext-14 §4.2). */
+  const char *name = NULL;
+  uint32_t id = ZONE_IMAGE_NONE;
+  unsigned by = 0;
+  const bool parent_side = dns_type_parent_side(qtype, de);
+  for (const char *n = qname; n && *n && !domain_names_match_ci(n, zone_apex);) {
+    const uint32_t i = zone_image_find_name(img, n);
+    const unsigned b = i != ZONE_IMAGE_NONE ? cut_seen(img, i, tinydns_now, &flt) : 0;
+    if (b && !(parent_side && n == qname && zone_cut_refers(b & CUT_BY_NS, de))) {
+      name = n;
+      id = i;
+      by = b;
+    }
+    n = strchr_unescaped(n, '.');
+    if (n) n++;
+  }
+  if (id == ZONE_IMAGE_NONE) return CUT_NONE;
+  if (!zone_cut_refers(by & CUT_BY_NS, de)) {
+    *cut = name;
+    return CUT_HIDES;
+  }
+  const bool ns_omitted = de && (by & CUT_BY_DELEG);
+  // 委任の NS は子ゾーンのデータで署名されない (RFC 4035 §2.2)。入りきらなければ NS を丸ごと外して TC。
+  int written = ns_omitted ? 0 : emit_rrset(img, id, NULL, 2, 255, &flt, RRSIG_NONE, res, max_res_len, offset, comp_ctx, nscount, NULL);
+  /* (each RRset once, in the order of the numbers.  At a wildcard they are data like any other, delext-14 §4.4) */
+  const bool with_types = de && !(zone_image_name_flags(img, id) & ZONE_IMAGE_NAME_WILDCARD);
+  for (uint32_t t = 0xF000u, next; with_types && written >= 0; t = next + 1) {
+    next = 0x10000u;
+    for (uint32_t k = zone_image_name_first_rr(img, id), end = k + zone_image_name_rr_count(img, id); k < end; k++)
+      if ((dns_type_ns_omitting(rrs[k].type) || dns_type_ns_preserving(rrs[k].type)) && rrs[k].type >= t && rrs[k].type < next) next = rrs[k].type;
+    if (next == 0x10000u) break;
+    const int w = emit_rrset(img, id, NULL, (uint16_t)next, 255, &flt, dnssec_ok ? RRSIG_REQUIRED : RRSIG_NONE, res, max_res_len, offset, comp_ctx, nscount, NULL);
+    written = w < 0 ? w : written + w;
+  }
+  if (written < 0) {
+    res[2] &= ~0x04;
+    res[2] |= 0x02;
+    return CUT_REFERS;
+  }
+  if (written > 0) {
+    res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set; behind a CNAME / DNAME resolve_name_answer() sets it again)
+
+    // DNSSEC delegation handling (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
+    if (dnssec_ok) {
+      int ds_written = emit_rrset(img, id, NULL, 43, 255, &flt, RRSIG_REQUIRED, res,
+                                  max_res_len, offset, comp_ctx, nscount, NULL);
+      if (ds_written < 0) {
         res[2] |= 0x02;
-        return true;
+        return CUT_REFERS;
       }
-      if (ns_written > 0) {
-        res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set; behind a CNAME / DNAME resolve_name_answer() sets it again)
-
-        // DNSSEC delegation handling (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
-        if (dnssec_ok) {
-          int ds_written = emit_rrset(img, id, NULL, 43, 255, &flt, RRSIG_REQUIRED, res,
-                                      max_res_len, offset, comp_ctx, nscount, NULL);
-          if (ds_written < 0) {
+      if (ds_written == 0 || de) {
+        // Insecure Delegation: Prove non-existence of DS (RFC 4035 §3.1.4 / RFC 5155 §7.2.3); with DE, which types the name has, whatever they are (delext-14 §4.1)
+        const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX];
+        int attached_cnt = 0;
+        /* the caller's list of the denial records already in the answer (the proofs of wildcard CNAMEs on the way): none twice */
+        const zone_image_rr_t **dd = denial_attached ? denial_attached : attached;
+        int *dd_cnt = denial_attached ? denial_attached_cnt : &attached_cnt;
+        zone_n3_t n3;
+        if (!zone_nsec3(img, zone_apex, &n3)) {
+          uint32_t nsec = ZONE_IMAGE_NONE;
+          uint32_t nsec_ttl = 0xFFFFFFFF;
+          uint32_t k = zone_image_name_first_rr(img, id);
+          uint32_t end = k + zone_image_name_rr_count(img, id);
+          for (; k < end; k++) {
+            if (rrs[k].type == 47 /* NSEC */) {
+              if (rrs[k].rdata_len < 1) break;
+              if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &nsec_ttl)) continue;
+              nsec = k;
+              break;
+            }
+          }
+          if (nsec == ZONE_IMAGE_NONE) {
+            /* RFC 4035 3.1.4: the NSEC of the delegation proves that it has no DS; a signed zone without it has a gap */
+            if (zone_image_nsec_count(img) > 0) note_denial_gap(gap_entry, name, "NSEC of the delegation (RFC 4035 3.1.4)");
+            nsec = find_covering_nsec(img, name);
+            nsec_ttl = 0xFFFFFFFF;
+          }
+          if (!attach_denial_record(img, nsec, nsec_ttl, res, max_res_len, offset, comp_ctx, nscount,
+                                    dd, dd_cnt)) {
             res[2] |= 0x02;
-            return true;
+            return CUT_REFERS;
           }
-          if (ds_written == 0) {
-            // Insecure Delegation: Prove non-existence of DS (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
-            const zone_image_rr_t *attached[DENIAL_ATTACHED_MAX];
-            int attached_cnt = 0;
-            /* the caller's list of the denial records already in the answer (the proofs of wildcard CNAMEs on the way): none twice */
-            const zone_image_rr_t **dd = denial_attached ? denial_attached : attached;
-            int *dd_cnt = denial_attached ? denial_attached_cnt : &attached_cnt;
-            zone_n3_t n3;
-            if (!zone_nsec3(img, zone_apex, &n3)) {
-              uint32_t nsec = ZONE_IMAGE_NONE;
-              uint32_t nsec_ttl = 0xFFFFFFFF;
-              uint32_t k = zone_image_name_first_rr(img, id);
-              uint32_t end = k + zone_image_name_rr_count(img, id);
-              for (; k < end; k++) {
-                if (rrs[k].type == 47 /* NSEC */) {
-                  if (rrs[k].rdata_len < 1) break;
-                  if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &nsec_ttl)) continue;
-                  nsec = k;
-                  break;
+        } else {
+          // NSEC3 Insecure Delegation Proof (RFC 5155 §7.2.3)
+          {
+            char q_hash[64];
+            if (compute_nsec3_hash(name, n3.algorithm, n3.iterations, n3.salt, n3.salt_len, q_hash, sizeof(q_hash))) {
+              uint32_t m_rec = find_matching_nsec3(img, n3.chain, q_hash, zone_apex);
+              if (m_rec != ZONE_IMAGE_NONE) {
+                if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, dd, dd_cnt)) {
+                  res[2] |= 0x02;
+                  return CUT_REFERS;
                 }
-              }
-              if (nsec == ZONE_IMAGE_NONE) {
-                /* RFC 4035 3.1.4: the NSEC of the delegation proves that it has no DS; a signed zone without it has a gap */
-                if (zone_image_nsec_count(img) > 0) note_denial_gap(gap_entry, name, "NSEC of the delegation (RFC 4035 3.1.4)");
-                nsec = find_covering_nsec(img, name);
-                nsec_ttl = 0xFFFFFFFF;
-              }
-              if (!attach_denial_record(img, nsec, nsec_ttl, res, max_res_len, offset, comp_ctx, nscount,
-                                        dd, dd_cnt)) {
+              } else if (!attach_nsec3_optout_proof(img, &n3, name, zone_apex, client_loc, client_ecs_tag,
+                                                    client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
+                                                    dd, dd_cnt, gap_entry, "RFC 5155 7.2.7")) {
+                // Opt-Out: Closest Provable Encloser matching NSEC3 and Next Closer covering NSEC3 (RFC 5155 §7.2.3)
                 res[2] |= 0x02;
-                return true;
-              }
-            } else {
-              // NSEC3 Insecure Delegation Proof (RFC 5155 §7.2.3)
-              {
-                char q_hash[64];
-                if (compute_nsec3_hash(name, n3.algorithm, n3.iterations, n3.salt, n3.salt_len, q_hash, sizeof(q_hash))) {
-                  uint32_t m_rec = find_matching_nsec3(img, n3.chain, q_hash, zone_apex);
-                  if (m_rec != ZONE_IMAGE_NONE) {
-                    if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, dd, dd_cnt)) {
-                      res[2] |= 0x02;
-                      return true;
-                    }
-                  } else if (!attach_nsec3_optout_proof(img, &n3, name, zone_apex, client_loc, client_ecs_tag,
-                                                        client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
-                                                        dd, dd_cnt, gap_entry, "RFC 5155 7.2.7")) {
-                    // Opt-Out: Closest Provable Encloser matching NSEC3 and Next Closer covering NSEC3 (RFC 5155 §7.2.3)
-                    res[2] |= 0x02;
-                    return true;
-                  }
-                }
+                return CUT_REFERS;
               }
             }
           }
         }
-
-        /* glue for every NS of the delegation that this client sees (chosen as those of the Authority section above).
-         * A1, RFC 9471: the glue of a name server inside the delegated zone (target at or below the cut, "in-domain") is required
-         * (§3.1: MUST include all of it, else set TC=1; §3.3 the same for RFC 1034's algorithm).  The glue of the other name
-         * servers (sibling, §3.2) SHOULD be included, but when it does not fit the server MAY set TC=1 and is not obliged to, and
-         * RFC 2181 §9 says TC is not set merely because extra information did not fit.  So only a missing in-domain glue sets TC;
-         * after the first sibling glue that does not fit no more sibling glue is added (as in the positive-answer path, Phase 10 of
-         * resolve_name_answer(): the Additional section is cut there, without TC) while the in-domain glue of the later name
-         * servers is still tried. */
-        uint32_t k = zone_image_name_first_rr(img, id);
-        uint32_t end = k + zone_image_name_rr_count(img, id);
-        bool optional_full = false;
-        for (; k < end; k++) {
-          char target[DNS_NAME_TEXT_SIZE];
-          uint32_t ns_ttl;
-          if (rrs[k].type == 2 && rr_valid(img, k, tinydns_now, client_loc, NULL, client_loc_tag, &ns_ttl) && rr_target_text(img, k, target, sizeof(target))) {
-            bool in_domain = domain_name_is_at_or_below(target, name);
-            if (!in_domain && optional_full) continue;
-            if (!append_glue_records(img, target, zone_apex, res,
-                                     max_res_len, offset, comp_ctx, arcount, client_loc, client_loc_tag, policy, sib_ctx,
-                                     dnssec_ok)) {
-              if (in_domain) {
-                res[2] |= 0x02;
-                return true;
-              }
-              optional_full = true;
-              t_resolve_additional_cut = true;   /* (a referral is not stored, t_resolve_referral: its Additional section depends on the size all the same) */
-            }
-          }
-        }
-        return true;
       }
     }
-    name = strchr_unescaped(name, '.');
-    if (name)
-      name++;
+
+    /* glue for every NS of the delegation that this client sees (chosen as those of the Authority section above).
+     * A1, RFC 9471: the glue of a name server inside the delegated zone (target at or below the cut, "in-domain") is required
+     * (§3.1: MUST include all of it, else set TC=1; §3.3 the same for RFC 1034's algorithm).  The glue of the other name
+     * servers (sibling, §3.2) SHOULD be included, but when it does not fit the server MAY set TC=1 and is not obliged to, and
+     * RFC 2181 §9 says TC is not set merely because extra information did not fit.  So only a missing in-domain glue sets TC;
+     * after the first sibling glue that does not fit no more sibling glue is added (as in the positive-answer path, Phase 10 of
+     * resolve_name_answer(): the Additional section is cut there, without TC) while the in-domain glue of the later name
+     * servers is still tried.  Without NS in the referral there is no glue: DELEG carries the addresses itself (deleg-13 §3.4) */
+    if (ns_omitted) return CUT_REFERS;
+    uint32_t k = zone_image_name_first_rr(img, id);
+    uint32_t end = k + zone_image_name_rr_count(img, id);
+    bool optional_full = false;
+    for (; k < end; k++) {
+      char target[DNS_NAME_TEXT_SIZE];
+      uint32_t ns_ttl;
+      if (rrs[k].type == 2 && rr_valid(img, k, tinydns_now, client_loc, NULL, client_loc_tag, &ns_ttl) && rr_target_text(img, k, target, sizeof(target))) {
+        bool in_domain = domain_name_is_at_or_below(target, name);
+        if (!in_domain && optional_full) continue;
+        if (!append_glue_records(img, target, zone_apex, res,
+                                 max_res_len, offset, comp_ctx, arcount, client_loc, client_loc_tag, policy, sib_ctx,
+                                 dnssec_ok)) {
+          if (in_domain) {
+            res[2] |= 0x02;
+            return CUT_REFERS;
+          }
+          optional_full = true;
+          t_resolve_additional_cut = true;   /* (a referral is not stored, t_resolve_referral: its Additional section depends on the size all the same) */
+        }
+      }
+    }
+    return CUT_REFERS;
   }
-  return false;
+  return CUT_NONE;
 }
 
-STATIC_TEST bool find_delegation(const zone_image_t *img, const char *qname, const char *zone_apex, uint8_t *res, size_t max_res_len,
-                                 uint16_t *offset, compress_ctx_t *comp_ctx, uint16_t *nscount, uint16_t *arcount, bool is_ds_query,
+STATIC_TEST cut_result_t find_delegation(const zone_image_t *img, const char *qname, const char *zone_apex, uint8_t *res, size_t max_res_len,
+                                 uint16_t *offset, compress_ctx_t *comp_ctx, uint16_t *nscount, uint16_t *arcount, uint16_t qtype, bool de, const char **cut,
                                  const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag,
                                  additional_from_auth_t policy, const glue_sibling_ctx_t *sib_ctx, bool dnssec_ok,
                                  zone_db_entry_t *gap_entry) {
-  return find_delegation_dd(img, qname, zone_apex, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query, client_loc,
+  return find_delegation_dd(img, qname, zone_apex, res, max_res_len, offset, comp_ctx, nscount, arcount, qtype, de, cut, client_loc,
                             client_ecs_tag, client_loc_tag, policy, sib_ctx, dnssec_ok, gap_entry, NULL, NULL);
 }
 
@@ -1550,6 +1590,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
   for (int k = 0; k < num_qtypes; k++)
     if (qtypes[k] == 46) rrsig_requested = true;
   bool sign_answers = dnssec_ok && !rrsig_requested;
+  const bool de = t_resolve_de;
+  const bool parent_side = dns_type_parent_side(qtypes[0], de);   /* DS, and with DE the Delegation Types: what the parent of a zone cut answers */
   bool chain_exhausted = true;
   bool chain_in_zone = false;   /* additional-from-auth of the zone of the question is not yes: the chain does not leave that zone */
   wc_proofs_t wc_proofs;
@@ -1597,11 +1639,12 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                                         ? zext(zcfg)->additional_from_auth
                                         : (cfg ? cfg->additional_from_auth : ADDITIONAL_AUTH_YES);
     if (depth == 0) chain_in_zone = policy != ADDITIONAL_AUTH_YES;
-    bool is_ds_query = (num_qtypes > 0 && qtypes[0] == 43);
+    const char *cut = NULL;
     resolve_checkpoint_t deleg_cp = save_checkpoint(offset, ancount, nscount, arcount);
     const uint8_t chain_aa = depth > 0 ? (uint8_t)(res[2] & 0x04) : 0;
-    if (find_delegation(img, current_qname, db_entry->domain, res,
-                        max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query, client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry)) {
+    const cut_result_t cut_does = find_delegation(img, current_qname, db_entry->domain, res,
+                        max_res_len, offset, comp_ctx, nscount, arcount, qtypes[0], de, &cut, client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry);
+    if (cut_does == CUT_REFERS) {
       /* RFC 1035 §4.1.1: with aliases the AA bit "corresponds to the name which matches the query name, or the first owner name in the answer section", and RFC 2181 §5.4.1: of an alias
        * "only the record describing that alias is necessarily authoritative".  That CNAME / DNAME is this server's own data, so a chain that ends in a referral keeps AA (as BIND 9.20);
        * the referral itself (depth 0) has AA=0 */
@@ -1619,16 +1662,20 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         if (!wc_proofs_at_stop(&wc_proofs, dnssec_ok, client_loc, client_ecs_tag, client_loc_tag, res, max_res_len, offset, comp_ctx,
                                ancount, nscount, arcount, dd, &dd_cnt))
           return;
-        (void)find_delegation_dd(img, current_qname, db_entry->domain, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query,
+        (void)find_delegation_dd(img, current_qname, db_entry->domain, res, max_res_len, offset, comp_ctx, nscount, arcount, qtypes[0], de, &cut,
                                  client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry, dd, &dd_cnt);
         res[2] |= chain_aa;
       }
       return;
     }
+    /* A cut of a Delegation Type alone, and a client that does not know it (deleg-13 §5.2.2.1): the zone has the name of the cut, with the types of zone_cut_holds(), and nothing below it, whatever
+     * records are there */
+    const bool cut_here = cut_does == CUT_HIDES && cut == current_qname;
+    const char *cut_above = cut_does == CUT_HIDES && !cut_here ? cut : NULL;
 
     // ==== フェーズ2: QNAME完全一致検索 ====
     bool found = false, type_matched = false, cname_followed = false, wc_found = false;
-    uint32_t qname_id = zone_image_find_name(img, current_qname);
+    uint32_t qname_id = cut_above ? ZONE_IMAGE_NONE : zone_image_find_name(img, current_qname);
     uint32_t q_first = 0, q_end = 0;
     if (qname_id != ZONE_IMAGE_NONE) {
       q_first = img_names[qname_id].first_rr;
@@ -1636,7 +1683,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     }
     /* B9a: this owner has an ALIAS RR and the zone has resolvers (alias-resolver): the ALIAS is expanded, not answered */
     uint64_t alias_key = 0;
-    if (qname_id != ZONE_IMAGE_NONE && (img_names[qname_id].rr_count_flags & ZONE_IMAGE_NAME_ALIAS) && (qclass == 1 || qclass == 255))
+    if (qname_id != ZONE_IMAGE_NONE && (img_names[qname_id].rr_count_flags & ZONE_IMAGE_NAME_ALIAS) && (qclass == 1 || qclass == 255) && !cut_here)
       alias_key = alias_resolvers_key(cfg, zcfg, db_entry->source == ZONE_SRC_DB);
     uint16_t written_types[64];
     int written_count = 0;
@@ -1648,6 +1695,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       bool name_exists = false, has_cname = false, has_rrsig = false;
       for (uint32_t k = q_first; k < q_end; k++) {
         if (rr_not_served(img, k)) continue; // RFC 5155 §7.2.8 / LUA: 名前の存在に数えない
+        if (cut_here && !zone_cut_holds(img_rrs[k].type)) continue;
         uint32_t eff_ttl;
         note_ecs_variant(img, k, 255, zone_scope, answer_scope);
         if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &eff_ttl)) continue;
@@ -1689,6 +1737,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       if (!class_matches) continue;
       // RFC 5155 §7.2.8: NSEC3 チェーンのレコードは QTYPE NSEC3/RRSIG/ANY でも答えず、名前の存在にも数えない
       if (rr_not_served(img, k)) continue;
+      if (cut_here && !zone_cut_holds(img_rrs[k].type)) continue;
       uint32_t eff_ttl;
       note_ecs_variant(img, k, qtypes[0], zone_scope, answer_scope);
       if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &eff_ttl)) continue;
@@ -1779,8 +1828,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
 
     /* (in the root zone the walks end at the root: a DNAME at the apex "." redirects every name below it: RFC 6672 §2.2 has no rule of its own for the root) */
     const bool root_zone = apex_is_root(db_entry->domain);
-    const char *above = NULL;                  /* the closest ancestor of the QNAME that can exist: the walks of phases 3 and 4 begin there */
-    const bool qname_exists = found || name_exists_for(img, current_qname, &flt, root_zone, (img->flags & (ZONE_IMAGE_F_DNAME | ZONE_IMAGE_F_WILDCARD)) ? &above : NULL);
+    const char *above = NULL;                  /* the closest ancestor of the QNAME that can exist: the walks of phases 3 and 4 begin there (below a cut: nowhere) */
+    if (cut_here) found = true;                /* (the client saw the record that makes the cut) */
+    const bool qname_exists = found || (!cut_above && name_exists_for(img, current_qname, &flt, root_zone, (img->flags & (ZONE_IMAGE_F_DNAME | ZONE_IMAGE_F_WILDCARD)) ? &above : NULL));
 
     // ==== フェーズ3: DNAME合成 ====
     if (!found) {
@@ -1971,6 +2021,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 }
                 break;
               } else {
+                if (dns_type_is_delegation(rec_type)) continue;   /* no delegation is made from a wildcard (delext-14 §4.4) */
                 if (has_any && wc_single) {             /* minimal-any: the first RRset only (RRSIGs come with it when DO=1) */
                   if (rec_type == 46) continue;
                   if (wc_chosen_type == 0) wc_chosen_type = rec_type;
@@ -2010,15 +2061,16 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
        * find_zone_for_query() が親ゾーンを選ぶ。forward/program ゾーンのデータは持たないので CNAME で止める。 */
       zref_t new_pel;
       zref_clear(&new_pel);
-      zone_db_entry_t *new_db_entry = view ? find_zone_for_query_zref(view, current_qname, qtypes[0], &new_pel) : find_zone_for_query(view, current_qname, qtypes[0]);
+      const uint16_t route_type = dns_type_for_route(qtypes[0], de);
+      zone_db_entry_t *new_db_entry = view ? find_zone_for_query_zref(view, cfg, current_qname, route_type, &new_pel) : find_zone_for_query(view, current_qname, route_type);
       if (!view && domain_name_is_at_or_below(current_qname, db_entry->domain) &&
-          !(qtypes[0] == 43 && domain_names_match_ci(current_qname, db_entry->domain)))
+          !(parent_side && domain_names_match_ci(current_qname, db_entry->domain)))
         new_db_entry = db_entry; // ビューの無い呼び出し (応答キャッシュの構築など) はこのゾーンだけで続ける
       if (chain_in_zone && new_db_entry != db_entry) {
         /* additional-from-auth no / in-domain: the chain ends where it leaves the zone of the question, as BIND's does with recursion no (lib/ns/query.c, the check of
          * client->query.authdb), and nothing of the other zone is looked at: not its data, its allow-query nor its expiry (RFC 1034 §4.3.2 step 3a: the resolver goes on itself).
-         * DS at the apex: the zone above, which would be asked first, is another one, so this zone answers (NODATA), again as BIND */
-        if (qtypes[0] != 43 || !domain_names_match_ci(current_qname, db_entry->domain)) {
+         * DS and DELEG at the apex: the zone above, which would be asked first, is another one, so this zone answers (NODATA), again as BIND */
+        if ((route_type != 43 && route_type != DNS_TYPE_DELEG) || !domain_names_match_ci(current_qname, db_entry->domain)) {
           /* (a target inside the zone, in a zone of its own there: rcache_chain_same() would take it for one that this zone answered) */
           if (domain_name_is_at_or_below(current_qname, db_entry->domain)) t_resolve_crossed_zone = true;
           WC_PROOFS_AT_STOP();
@@ -2081,8 +2133,13 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     uint32_t included_mask = 0;
     if (found && num_qtypes > 1) {
       uint32_t final_id = zone_image_find_name(img, current_qname);
+      /* a DS question at a zone cut: every other type there is a referral (AA=0) when it is asked alone, so it is not answered here and not listed (RFC 10029 §3.4, §A.3): it is asked again by itself */
+      const rr_filter_t cut_flt = { client_loc, NULL, client_loc_tag, 0, NULL };
+      const unsigned cut_by = (img->flags & (ZONE_IMAGE_F_CUT | ZONE_IMAGE_F_DELEG)) && final_id != ZONE_IMAGE_NONE ? cut_seen(img, final_id, tinydns_now, &cut_flt) : 0;
+      const bool at_cut = cut_by && zone_cut_refers(cut_by & CUT_BY_NS, de);
       for (int j = 1; j < num_qtypes; j++) {
         uint16_t qtx = qtypes[j];
+        if (at_cut && !dns_type_parent_side(qtx, de)) continue;
         bool this_qtx_failed = false;
         bool qtx_matched = false;
         int saved_glue_count = glue.count;
@@ -2090,7 +2147,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         int qtx_mode = (sign_answers && qtx != 46) ? RRSIG_REQUIRED : RRSIG_NONE;
 
         // O-16: RRset を続けて書き、その後ろに RRSIG (exact-name と同じヘルパー)
-        int w = (alias_key && qtx == DNS_TYPE_PDNS_ALIAS)   /* B9a: with an alias-resolver the ALIAS RR is not an answer (as for the first QTYPE) */
+        int w = (alias_key && qtx == DNS_TYPE_PDNS_ALIAS) || (cut_here && !zone_cut_holds(qtx))   /* B9a: with an alias-resolver the ALIAS RR is not an answer (as for the first QTYPE) */
                     ? 0
                     : emit_rrset(img, final_id, NULL, qtx, qclass, &flt, qtx_mode, res,
                                  max_res_len, offset, comp_ctx, ancount, &glue);
@@ -2118,7 +2175,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
             if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
             bool wcx_found = false;
             uint32_t wc_id = zone_image_find_name(img, wc_name);
-            if (wc_id != ZONE_IMAGE_NONE) {
+            if (wc_id != ZONE_IMAGE_NONE && !dns_type_is_delegation(qtx)) {
               int ww = emit_rrset(img, wc_id, current_qname, qtx, qclass, &flt, qtx_mode,
                                   res, max_res_len, offset, comp_ctx, ancount, &glue);
               if (ww < 0) this_qtx_failed = true;
@@ -2157,6 +2214,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
 
     // ==== フェーズ7: ネガティブ応答(SOA)付加 ====
     if (!found || !type_matched) {
+      if (cut_does == CUT_HIDES) t_resolve_deleg_only = true;
       if (!found)
         res[3] = (res[3] & 0xF0) | 3;
       else
@@ -2264,7 +2322,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           nsec_failed = true;
 
         if (!nsec_failed) {
-          const char *encloser = find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag);
+          const char *encloser = cut_above ? cut_above : find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag);
           if (encloser) {
             char wc_name[DNS_NAME_TEXT_SIZE];
             if (wildcard_at(encloser, strlen(encloser), wc_name, sizeof(wc_name))) {
@@ -2344,17 +2402,17 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
              *    proof (the NSEC3 of the closest provable encloser, the Opt-Out NSEC3 that covers the next closer name), as BIND 9.20
              *    does (named 9.20.30; delv 9.20.30 validates it as a negative response).  A part of it the zone lacks is a gap;
              *  - anything else is a gap of the chain: said, the answer goes out without it. */
-            bool opt_out_ent = m_rec == ZONE_IMAGE_NONE && qtypes[0] != 43 && nsec3_opt_out_at(img, n3.chain, q_hash);
-            if (m_rec == ZONE_IMAGE_NONE && qtypes[0] != 43 && !opt_out_ent) note_denial_gap(db_entry, current_qname, "NSEC3 that matches the name (RFC 5155 7.2.3)");
+            bool opt_out_ent = m_rec == ZONE_IMAGE_NONE && !parent_side && nsec3_opt_out_at(img, n3.chain, q_hash);
+            if (m_rec == ZONE_IMAGE_NONE && !parent_side && !opt_out_ent) note_denial_gap(db_entry, current_qname, "NSEC3 that matches the name (RFC 5155 7.2.3)");
             if (m_rec != ZONE_IMAGE_NONE) {
               if (!attach_nsec3_record(img, m_rec, res, max_res_len, offset, comp_ctx, nscount, attached_nsec3, &attached_nsec3_cnt)) {
                 nsec_failed = true;
               }
-            } else if ((qtypes[0] == 43 || opt_out_ent) &&
+            } else if ((parent_side || opt_out_ent) &&
                        !attach_nsec3_optout_proof(img, &n3, current_qname, db_entry->domain, client_loc, client_ecs_tag,
                                                   client_loc_tag, res, max_res_len, offset, comp_ctx, nscount,
                                                   attached_nsec3, &attached_nsec3_cnt, db_entry,
-                                                  qtypes[0] == 43 ? "RFC 5155 7.2.4" : "RFC 5155 7.2.1, no data at an Opt-Out empty non-terminal")) {
+                                                  parent_side ? "RFC 5155 7.2.4" : "RFC 5155 7.2.1, no data at an Opt-Out empty non-terminal")) {
               nsec_failed = true;
             }
           }
@@ -2363,8 +2421,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           // that only insecure delegations in an Opt-Out span make, the closest ancestor an NSEC3 matches), and the NSEC3 that covers the
           // wildcard at that encloser
           uint32_t ce_rec;
-          const char *encloser = closest_provable_encloser(img, &n3, current_qname, db_entry->domain, client_loc, client_ecs_tag,
-                                                           client_loc_tag, &ce_rec);
+          const char *encloser = closest_provable_encloser(img, &n3, cut_above ? cut_above : find_closest_encloser(img, current_qname, db_entry->domain, client_loc, client_ecs_tag, client_loc_tag),
+                                                           db_entry->domain, &ce_rec);
           if (ce_rec == ZONE_IMAGE_NONE) note_denial_gap(db_entry, encloser, "NSEC3 that matches the closest encloser (RFC 5155 7.2.2)");
           if (ce_rec != ZONE_IMAGE_NONE) {
             if (!attach_nsec3_record(img, ce_rec, res, max_res_len, offset, comp_ctx, nscount, attached_nsec3, &attached_nsec3_cnt)) {
@@ -3781,7 +3839,7 @@ static bool rcache_chain_same(server_config_t *cfg, view_snapshot_t *view, const
       if (qtype != 43 && domain_names_match_ci(target, entry->domain)) { p += rdlen; continue; }   /* (the apex: no longer apex can hold it; DS: find_zone_for_query_zref() asks the parent) */
       zref_t pel;
       zref_clear(&pel);
-      const zone_db_entry_t *e = find_zone_for_query_zref(view, target, qtype, &pel);
+      const zone_db_entry_t *e = find_zone_for_query_zref(view, cfg, target, qtype, &pel);
       const bool inside = domain_name_is_at_or_below(target, entry->domain);
       if ((inside ? e != entry : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel)) &&
           !((!inside || domain_names_match_ci(target, entry->domain)) && chain_stays_in_zone(cfg, entry)))
@@ -4192,7 +4250,7 @@ static int build_apex_soa_answer(const uint8_t *req, size_t req_len, uint8_t *re
       const bool in_zone = domain_name_is_at_or_below(nm, elem->name);
       if (policy == ADDITIONAL_AUTH_IN_DOMAIN && !in_zone) continue;
       zref_t pz;
-      zone_db_entry_t *ze = find_zone_for_query_zref(view, nm, 1, &pz);
+      zone_db_entry_t *ze = find_zone_for_query_zref(view, NULL, nm, 1, &pz);
       if (ze != NULL || (zref_present(&pz) && pz.el != elem) || (in_zone && pz.el != elem)) return -1;
     }
   }
@@ -4372,7 +4430,7 @@ static void qe_own_route(zone_db_snapshot_t *snap, server_config_t *cfg, const u
     bool done = false;
     route->view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, false, tsig, &done);
     zref_clear(pel);
-    route->entry = route->view ? find_zone_for_query_zref(route->view, qname, ((req[2] >> 3) & 0x0F) == 0 ? qtype : 0, pel) : NULL;
+    route->entry = route->view ? find_zone_for_query_zref(route->view, cfg, qname, ((req[2] >> 3) & 0x0F) == 0 ? dns_route_type(req, req_len, qtype) : 0, pel) : NULL;
     /* D1a: a zone that is in the directory and not in memory (TLS, DoH and the other callers that do not park): "not ready", not REFUSED.  A zone of the store is asked for in the background (the
      * next query finds it in memory) */
     if (!route->entry && zref_present(pel) && !*not_ready_zone) {
@@ -4636,6 +4694,24 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     qe_why(edns_req_err_text(option_err));
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
+  /* The class of a request, as BIND 9.20 (lib/ns/client.c ns__client_request()): looked at before any view is chosen, so before the ACLs, the
+   * cookie answers, the opcode, the question count and every zone.  0, NONE and ANY are a FORMERR (a NOTIFY / UPDATE of class NONE or ANY was one above); HS
+   * is a class with no view here: REFUSED, EDE 18 Prohibited; any other than IN and CH is NOTIMP.  (CH: a NOTIFY or UPDATE has its rule below.)  An opcode
+   * other than QUERY, NOTIFY and UPDATE: HS, NONE and ANY alike, without the question; every other class, 0 too, is the NOTIMP of the opcode below. */
+  const uint8_t cls_opcode = (req[2] >> 3) & 0x0F;
+  if (qdcount > 0) {
+    const bool cls_known_op = cls_opcode == 0 || cls_opcode == 4 || cls_opcode == 5;
+    const size_t c_end = qs.n_read == 1 ? qs.read_end : get_question_end_offset(req, req_len, 1);
+    const uint16_t cls = c_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[c_end - 2] << 8) | req[c_end - 1]) : 1;
+    if (__builtin_expect(cls != 1 && cls != 3, 0) && (cls_known_op || cls == 4 || cls == 254 || cls == 255)) {
+      t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (no view is chosen: as for BADVERS above) */
+      qe_why("the query class is not supported");
+      if (cls == 4) add_ede(&edns, send_ede, 18, "Query refused due to access control (no view matched)");
+      const uint8_t rc = cls == 4 ? 5 : cls == 0 || cls == 254 || cls == 255 ? 1 : 4;
+      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, rc, 0, cls_known_op ? qs.echo : 0, &edns, is_tcp, cfg);
+    }
+  }
+
   /* RFC 10029 §3.3: an MQTYPE-Response option in a request, or two MQTYPE-Query options: FORMERR with OPT (RFC 6891 §7).  After BADVERS, as
    * the other option errors (the meaning of an option is the EDNS version's) */
   const edns_req_err_t mqtype_err = edns_request_mqtype_check(&edns);
@@ -4712,8 +4788,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
   }
 
-  /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: a class other than IN
-   * (ANY and NONE were a FORMERR above) has no view here -- NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
+  /* NOTIFY and UPDATE, before the zone, the ACLs and the keys are looked at (also for a zone out of memory below), as BIND 9.20: class CH (the other classes
+   * than IN were answered above) is NOTIMP, as named answers; a NOTIFY whose question is not an SOA is a FORMERR (RFC 1996 §4.5,
    * §4.7: QTYPE=SOA; named answers FORMERR), the question echoed with the OPT.  (An UPDATE whose zone section is not an SOA is the FORMERR of the UPDATE code below.) */
   if (opcode == 4 || opcode == 5) {
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
@@ -4727,13 +4803,20 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   /* RFC 9824 3.5: an explicit query for the NXNAME meta-type MUST get FORMERR; EDE 30 Invalid Query Type is the MAY of the same section.
-   * Before the zone, as the RRSIG question below.  A forward or program zone is not this server's data: it relays the question and returns
-   * the forwarder's or the plugin's answer as it comes, as for ANY and RRSIG (qe_relayed_zone()); the "MUST NOT forward" of 3.5 is a
-   * resolver's rule. */
-  if (opcode == 0 && qdcount == 1 && qtype == 128 && !qe_relayed_zone(zone_cfg_any)) {
+   * Before the zone, as the RRSIG question below; a name in a forward or program zone too: the question is not relayed ("MUST NOT forward" in 3.5, and named
+   * refuses a meta-type before it recurses or forwards). */
+  if (opcode == 0 && qdcount == 1 && qtype == 128) {
     qe_why("a question for the meta-type NXNAME (RFC 9824 3.5)");
     add_ede(&edns, send_ede, 30, "NXNAME queries are not allowed");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg); // FORMERR
+  }
+
+  /* The other meta-types in a question, as BIND 9.20 (lib/ns/query.c ns_query_start()): MAILB and MAILA are NOTIMP; OPT, TKEY, TSIG and the unassigned types
+   * of 129-248 are FORMERR (NXNAME above; IXFR, AXFR and ANY have answers of their own).  Before the zone, as NXNAME: nor does a forward or program zone get
+   * the question. */
+  if (opcode == 0 && qdcount == 1 && __builtin_expect(qtype == 41 || (qtype > 128 && qtype < 255 && qtype != 251 && qtype != 252), 0)) {
+    qe_why("a question for a meta-type");
+    return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, qtype == 253 || qtype == 254 ? 4 : 1, 0, qs.echo, &edns, is_tcp, cfg);
   }
 
   /* 0.7: a question for type RRSIG alone is a FORMERR with EDE 30 Invalid Query Type (IANA EDE registry), whatever the name, the class, the
@@ -5172,45 +5255,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 18, "Query refused due to access control");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
-    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
-    if (db_entry) {
-        time_t deadline = zone_expire_deadline(db_entry);
-        const time_t qnow = deadline > 0 ? time(NULL) : 0;
-        if (deadline > 0 && qnow > deadline) {
-            /* 0.7 (secondary store D9): serve-stale answers with the data (RFC 8767 §4) until secondary-stale-max, when set, has passed after the deadline (RFC 8767 §5: a bounded
-             * stale period); then SERVFAIL + EDE 24 as without serve-stale.  (Only an expired zone gets here: the lookup of the limit is not on the path of a live zone.) */
-            bool serve_stale = zone_expired_serves_stale(cfg_for_ede, zone_cfg_any, zone_vname(db_entry), deadline, qnow);
-            if (serve_stale) atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
-            if (!serve_stale) {
-                /* R-18: 期限切れのゾーンは答えられない。RFC 8914 §4.25 (24 Invalid Data) が
-                 * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
-                 * 答えたときのもので、下の serve-stale の経路だけで使う。 */
-                add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
-                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
-            } else {
-                add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
-                stale_ede_added = true;
-            }
-        }
-    }
-
     uint16_t qclass = (req[q_offset + 2] << 8) | req[q_offset + 3];
 
     /* An AXFR over UDP (RFC 5936 §4.2: TCP only) is a FORMERR after the checks of a transfer, as BIND's ns_xfr_start() makes them whatever the transport: a
      * name that is not a zone here (a forward zone too) is refused as one, then a client that may not transfer is refused (the UDP IXFR below; a program
      * zone in the transfer checks of the zone types). */
 
-    if (__builtin_expect(qclass == 1, 1)) {
-      // IN class (fast path)
-    } else if (qclass == 255) {
-      // ANY class
-    } else if (qclass == 3) {
-      // CH class
-    } else {
-      add_ede(&edns, send_ede, 0, NULL);
-      qe_why("the query class is not supported");
-      return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg); // REFUSED
-    }
   q_offset += 4;
   memcpy(res, req, q_offset);
   /* (the question name is put into the compression table only where an answer is written with it -- the two serializations below and, after the response cache missed, resolve_name(); a cache hit, the most frequent answer, copies its body whole and never reads the table.  compress_ctx_init_packet() above is still made for every query.) */
@@ -5275,6 +5325,29 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     add_ede(&edns, send_ede, 20, "This server is not authoritative for the queried zone");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
   }
+  /* The zone's expiry, after the cookie answers above: ns__query_start() of BIND 9.20 sends BADCOOKIE (and, from the next 9.20, TC=1 to ANY over UDP)
+   * before the zone is looked up, so an expired zone is not a SERVFAIL to a client that does not get its data yet. */
+    bool stale_ede_added = false;   /* the routed zone is expired and serves stale: EDE 3 is on the answer (a zone the chain leads into does not add a second one) */
+    if (db_entry) {
+        time_t deadline = zone_expire_deadline(db_entry);
+        const time_t qnow = deadline > 0 ? time(NULL) : 0;
+        if (deadline > 0 && qnow > deadline) {
+            /* 0.7 (secondary store D9): serve-stale answers with the data (RFC 8767 §4) until secondary-stale-max, when set, has passed after the deadline (RFC 8767 §5: a bounded
+             * stale period); then SERVFAIL + EDE 24 as without serve-stale.  (Only an expired zone gets here: the lookup of the limit is not on the path of a live zone.) */
+            bool serve_stale = zone_expired_serves_stale(cfg_for_ede, zone_cfg_any, zone_vname(db_entry), deadline, qnow);
+            if (serve_stale) atomic_fetch_add_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
+            if (!serve_stale) {
+                /* R-18: 期限切れのゾーンは答えられない。RFC 8914 §4.25 (24 Invalid Data) が
+                 * 「最新のゾーンが古すぎる、または期限切れ」を例に挙げる。EDE 3 (§4.4) は古いデータで
+                 * 答えたときのもので、下の serve-stale の経路だけで使う。 */
+                add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
+                return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
+            } else {
+                add_ede(&edns, send_ede, 3, "Stale Answer (Zone EXPIRED)");
+                stale_ede_added = true;
+            }
+        }
+    }
   if (db_entry && view) {
     const zone_config_t *zcfg = zone_cfg_any;
     const bool fwd_zone = zcfg && zcfg->type && dns_ascii_case_eq(zcfg->type, "forward");
@@ -5580,7 +5653,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * data answer differently is the response variant: here the minimal-responses mode the client's view and its RD bit select (the high bits of
      * the class slot, which is 1 here), and the DO bit where it changes the answers of the zone (these have sets of their own, too).  Two views with the same mode share entries; the generation of the configuration covers every other
      * setting. */
-    rc_tag = rcache_tag(current_qname_lc, qtype, (uint16_t)(qclass | (mr_mode << 12) | (rc_do ? 0x800 : 0)), rc_gen, cfg ? cfg->generation : 0);
+    const bool rc_de = edns.delegation_ext && (current_zone->image->flags & ZONE_IMAGE_F_DELEG);   /* (no other zone answers a query with DE from what is stored otherwise than one without) */
+    rc_tag = rcache_tag(current_qname_lc, qtype, (uint16_t)(qclass | (mr_mode << 12) | (rc_do ? 0x800 : 0) | (rc_de ? 0x400 : 0)), rc_gen, cfg ? cfg->generation : 0);
     uint16_t c_an, c_ns, c_ar;
     unsigned c_marks;
     int blen = rcache_lookup(rc_tag, rc_do, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_marks);
@@ -5632,6 +5706,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
   t_resolve_xzone_stale = false;
+  t_resolve_deleg_only = false;
+  t_resolve_de = edns.delegation_ext;
   int minimal_mode = mr_mode;   /* minimal-responses of the client's view, no-auth-recursive resolved by the RD bit (above) */
   resolve_name(current_qname, qclass, qtypes, num_qtypes, &db_entry, &current_zone, res, body_max_len,
                &offset, comp_ctx, &ancount, &nscount, &arcount,
@@ -5642,6 +5718,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                cfg, ecs_trusted, edns.has_ecs ? edns.ecs_addr : NULL, edns.ecs_family,
                edns.ecs_source_prefix,
                &edns.ecs_scope_prefix);
+  t_resolve_de = false;
+  if (t_resolve_deleg_only) add_ede(&edns, send_ede, DNS_EDE_NEW_DELEGATION_ONLY, "delegated with DELEG only");
   if (t_resolve_alias_failed && (res[3] & 0x0F) == 2) add_ede(&edns, send_ede, 22, "ALIAS target could not be resolved");   // 22: No Reachable Authority (RFC 8914)
   if (t_resolve_xzone_expired && (req[2] & 0x01)) {
     /* a chain into a zone of the view that has expired and does not serve stale, asked with RD=1: BIND 9.20.31 chases the chain into the zone and answers SERVFAIL
@@ -5677,7 +5755,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   /* 応答キャッシュに入れる: NOERROR、AA、TC なしで answer があり、EDE の付かない応答
    * (UDP の 512 オクテットに入る大きさに限る。DO で変わる応答は RCACHE_BODY_MAX まで: rcache_do_stored())。別のゾーンへ移った応答と、Additional を打ち切った応答、兄弟ゾーンのグルーを使った応答 (C1) は入れない */
   if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && !t_resolve_referral && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
-      edns.ede_count == 0 && offset > q_offset && (rc_do ? rcache_do_stored(qtype) : offset <= UDP_DEFAULT_MAX_RES_LEN)) {
+      edns.ede_count == 0 && offset > q_offset && !dns_type_is_delegation(qtype) && (rc_do ? rcache_do_stored(qtype) : offset <= UDP_DEFAULT_MAX_RES_LEN)) {
 #ifdef KARIDNS_UNIT_TEST
     if (g_rcache_test_resolved) g_rcache_test_resolved();
 #endif

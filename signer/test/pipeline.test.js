@@ -113,7 +113,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
         if (code) return res(code, '', 'karidns-signzone: fatal: bad algorithm');
         const alg = Number(argv[argv.indexOf('-a') + 1]);
         if (alg === 18 && state.noMldsa) return res(1, '', 'karidns-signzone: fatal: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)');
-        const flags = argv.includes('-f') ? 257 : 256;
+        const flags = (argv.includes('KSK') ? 257 : 256) | (argv.includes('ADT') ? 2 : 0);
         const avoid = argv.includes('--avoid') ? argv[argv.indexOf('--avoid') + 1].split(',') : [];
         const k = POOL(alg).find((x) => !avoid.includes(`${alg}+${tagFor(x, flags)}`) && !state.given.has(x.content));
         if (!k) return res(1, '', 'karidns-signzone: fatal: no key with a key tag that does not collide with another key, is not on the --avoid list and is inside -M after 64 tries');
@@ -339,6 +339,15 @@ test('first signing with an opt-out setting', async () => {
   } finally { s.done(); }
 });
 
+test('first signing with adt = yes: the new keys have the flag, a KSK stays one', async () => {
+  const s = setup(`${SQLITE_CONF}\nadt = yes`, { meta: { signer: false, presigned: false, nsec3param: null }, exportText: EXPORT_UNSIGNED });
+  try {
+    await signZone(s.ctx, { ...JOB, request: { ...ENABLE, keyType: 'ksk_zsk' } });
+    assert.deepEqual(s.state.inserted.map((k) => k.flags), [259, 258]);
+    assert.ok(s.calls.find((c) => c.name === 'sign').argv.includes('-x'));
+  } finally { s.done(); }
+});
+
 test('request enable for a zone with keys but not signed: refused, nothing is run', async () => {
   const s = setup(SQLITE_CONF, { meta: { signer: false, presigned: false, nsec3param: null }, keys: [row(KSK, 257)] });
   try {
@@ -442,7 +451,7 @@ test('keys that cannot sign: none active, no KSK, the same key twice, a SHA-1 ke
     [[row(ZSK, 256)], /no active key-signing key .*: make it active, or add a new one/, ['dnskey']],
     [[row(KSK, 257), { ...row(KSK, 257), id: 9 }], /^two rows of cryptokeys have the same key$/, ['dnskey']],
     [[{ id: 1, flags: 257, active: true, published: true, content: 'Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n' }], /^cryptokeys row 1: algorithm 5 .*RFC 9904/, ['dnskey']],
-    [[{ ...row(KSK, 257), flags: 385 }], /^cryptokeys row 1: the key has flags 385, 256 or 257 is expected$/, []],
+    [[{ ...row(KSK, 257), flags: 385 }], /^cryptokeys row 1: the key has flags 385, 256 or 257 \(258 or 259 with the ADT flag\) is expected$/, []],
     [[{ ...row(KSK, 257), content: '' }], /^cryptokeys row 1: the key has no content$/, []],
     [[row(POOL(18)[0], 257)], /^cryptokeys row 1: this OpenSSL has no ML-DSA-44 \(OpenSSL 3\.5 or later is required for algorithm 18\)$/, ['dnskey'], { noMldsa: true }],
   ]) {
@@ -986,6 +995,9 @@ test('signing mode and requested keys', () => {
   assert.equal(signingMode([k(257)]), 'csk');
   assert.equal(signingMode([k(257), k(257)]), 'csk');
   assert.equal(signingMode([k(257), k(256)]), 'split');
+  assert.equal(signingMode([k(257), k(258)]), 'split');
+  assert.equal(signingMode([k(259), k(256)]), 'split');
+  assert.equal(signingMode([k(259)]), 'csk');
   assert.equal(signingMode([k(257), k(257), k(256)]), 'split');
   // -z while an algorithm has a KSK and no ZSK, whatever the other algorithm has, and only then
   assert.equal(signingMode([k(257), k(257, 15), k(256, 15)]), 'csk');

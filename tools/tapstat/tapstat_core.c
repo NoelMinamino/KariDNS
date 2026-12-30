@@ -213,8 +213,8 @@ const char *tapstat_qtype_name(uint16_t t, char *buf, size_t cap) {
     static const struct { uint16_t t; const char *n; } names[] = {
         {1, "A"}, {2, "NS"}, {5, "CNAME"}, {6, "SOA"}, {12, "PTR"}, {13, "HINFO"}, {15, "MX"}, {16, "TXT"}, {28, "AAAA"},
         {33, "SRV"}, {35, "NAPTR"}, {39, "DNAME"}, {41, "OPT"}, {43, "DS"}, {44, "SSHFP"}, {46, "RRSIG"}, {47, "NSEC"},
-        {48, "DNSKEY"}, {50, "NSEC3"}, {51, "NSEC3PARAM"}, {52, "TLSA"}, {64, "SVCB"}, {65, "HTTPS"}, {251, "IXFR"},
-        {252, "AXFR"}, {255, "ANY"}, {257, "CAA"}
+        {48, "DNSKEY"}, {50, "NSEC3"}, {51, "NSEC3PARAM"}, {52, "TLSA"}, {54, "DELEGPARAM"}, {64, "SVCB"}, {65, "HTTPS"}, {251, "IXFR"},
+        {252, "AXFR"}, {255, "ANY"}, {257, "CAA"}, {61440, "DELEG"}
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (names[i].t == t) return names[i].n;

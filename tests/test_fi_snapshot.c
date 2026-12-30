@@ -1046,9 +1046,63 @@ static void test_fi_thaw_trusted_resolvers(void) {
     printf("  -> thaw with a failing allocation: %u thawed with the list, %u refused\n", thawed, refused);
 }
 
+/* 0.8: the check of an image for a CNAME beside other data, where every record is restricted by tags (img_cname_conflict()), with the Nth allocation failing, for every N: out of memory is said as such (-2),
+ * never that the zone is good or that its data are refused. */
+static void test_fi_image_cname(void) {
+    for (int meet = 0; meet < 2; meet++) {
+        char text[4096];
+        size_t tl = (size_t)snprintf(text, sizeof(text), "$ORIGIN fi.test.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n");
+        for (int i = 0; i < 18; i++) tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "$LOCATION t%02d\nc %s\n", i, i < 9 ? "CNAME ns" : "A 192.0.2.5");
+        assert(tl < sizeof(text));
+        zone_arena_t a;
+        zone_arena_init(&a);
+        parse_error_t err = {0};
+        char *root_ttl = NULL, *root_ecs = NULL, *root_loc = NULL;
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "fi.test.", .is_standalone_mode = true, .err_out = &err,
+                                .shared_ttl_io = &root_ttl, .shared_ecs_tag_io = &root_ecs, .shared_loc_tag_io = &root_loc };
+        fi_reset();
+        assert(parse_zone_fast(text, tl, &a, &ctx) >= 0 && build_zone_index(&a, true) == 0);
+        zone_image_t *const img = zone_image_freeze(&a, "fi.test.");
+        assert(img && img->n_ext == 18);
+        if (meet) {                                                                   /* (changed in the image: the parser would refuse the zone) */
+            const zone_image_rr_t *const r = zone_image_rrs(img);
+            zone_image_ext_t *const x = (zone_image_ext_t *)(void *)((uint8_t *)img + img->off_ext);
+            uint32_t tag = 0;
+            for (uint32_t k = 0; k < img->n_rrs; k++) if (r[k].type == 5) tag = x[r[k].ext_idx - 1].loc_tag_off;
+            for (uint32_t k = 0; k < img->n_rrs; k++) if (r[k].type == 1 && r[k].ext_idx) x[r[k].ext_idx - 1].loc_tag_off = tag;
+            assert(tag != 0);
+        }
+        zone_image_policy_t p;
+        memset(&p, 0, sizeof(p));
+        p.apex = "fi.test.";
+        p.serial = 1;
+        p.rr_count = img->n_rrs;
+        p.extended = true;
+        unsigned judged = 0, no_memory = 0, in_cname = 0;
+        FI_SWEEP({
+            char why[300] = "";
+            const int rc = zone_image_validate_ex(img, img->total_size, &p, why, sizeof(why));
+            if (rc == -2) {
+                assert(strncmp(why, "out of memory", 13) == 0);
+                no_memory++;
+                if (strstr(why, "CNAME")) in_cname++;
+            } else {
+                assert(rc == (meet ? -1 : 0) && (!meet || strstr(why, "CNAME and other data: 'c.fi.test.'")));
+                judged++;
+            }
+        });
+        fi_reset();
+        assert(judged == 1 && no_memory >= 4 && in_cname == 3);                       /* (the two lists and the table) */
+        zone_image_free(img);
+        zone_arena_destroy(&a);
+    }
+    printf("  -> an image with restricted CNAME records, a failing allocation: out of memory, no verdict\n");
+}
+
 int main(void) {
     printf("[*] Running test_fi_snapshot...\n");
     test_fi_thaw_trusted_resolvers();
+    test_fi_image_cname();
     test_fi_snapshot_rebuild();
     test_fi_directory_delta();
     test_fi_gc_thread_start();

@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -293,6 +293,18 @@ zone by another import is ignored. SIMPLE digests the whole zone on every run
 (RFC 8976 section 3.3.1: "probably not good for zones that are large and/or
 dynamic").
 .TP 8
+\fBadt\fR
+\fIDefault:\fR \fBno\fR
+.br
+\fIMeaning:\fR \fByes\fR: the keys that a key request makes get the ADT flag
+(\fBkeygen \-f ADT\fR, flags 258 and 259; draft-ietf-dnsop-delext section 6.1),
+which tells a resolver that every referral of the zone proves which types the
+delegated name has. Set it for a zone with \fBDELEG\fR records, and only when
+\fBevery\fR name server of the zone knows them: a referral of another server
+fails validation at resolvers that check the flag. Keys that exist keep their
+flags (another flag is another key tag, and another DS); one key with it is
+enough, so a new zone-signing key carries it into a zone that is signed already.
+.TP 8
 \fBdebounce\fR
 \fIDefault:\fR \fB5\fR
 .br
@@ -312,15 +324,16 @@ is killed and the zone fails.
 \fBlocal0\fR ... \fBlocal7\fR, ...): lines go to \fBlogger(1)\fR, tag
 \fBkaridns\-signer\fR, priority \fBnotice\fR.
 .PP
-\fBvalidity\fR, \fBrefresh\fR, \fBjitter\fR, \fBverify\fR, \fBnsec3\-opt\-out\fR
-and \fBzonemd\fR can also be set per zone, in a \fB[zone <name>]\fR section; the
-zone name is plain LDH (letters, digits, hyphen, underscore; IDNs in their
-punycode form) and written once. A section applies to the zone however the
-database writes its name (\fBdomains.name\fR in upper case or with a final dot:
-the names are compared in lower case, without the dot). The whole must satisfy
-\fBrefresh > 0\fR and \fB\fBrefresh + jitter < validity\fB\fR for the global
-values and for every zone (otherwise every signature would fall due at once);
-\fB\-\-check\fR and \fBSIGHUP\fR say which one does not.
+\fBvalidity\fR, \fBrefresh\fR, \fBjitter\fR, \fBverify\fR,
+\fBnsec3\-opt\-out\fR, \fBzonemd\fR and \fBadt\fR can also be set per zone, in a
+\fB[zone <name>]\fR section; the zone name is plain LDH (letters, digits,
+hyphen, underscore; IDNs in their punycode form) and written once. A section
+applies to the zone however the database writes its name (\fBdomains.name\fR in
+upper case or with a final dot: the names are compared in lower case, without
+the dot). The whole must satisfy \fBrefresh > 0\fR and \fB\fBrefresh + jitter <
+validity\fB\fR for the global values and for every zone (otherwise every
+signature would fall due at once); \fB\-\-check\fR and \fBSIGHUP\fR say which
+one does not.
 .PP
 .RS 2
 .nf

@@ -42,10 +42,10 @@ export function reloadArgv(cfg, zone) {
   return ['-c', cfg['karictl-config'], ...(cfg['karictl-socket'] ? ['-s', cfg['karictl-socket']] : []), 'reload', canonicalZone(zone)];
 }
 
-// karidns-signzone keygen -a <alg> [-b <bits>] [-f KSK] --json [--avoid ALG+TAG,...] <zone>: one key, as JSON on standard output (no key directory: no files).
+// karidns-signzone keygen -a <alg> [-b <bits>] [-f KSK] [-f ADT] --json [--avoid ALG+TAG,...] <zone>: one key, as JSON on standard output (no key directory: no files).
 // avoid: the "<alg>+<tag>" pairs the new key must not have (the keys of the zone and the ones made before it in this run; RFC 4034 appendix B tags are 16 bits,
 // not unique): karidns-signzone makes the key again itself (at most 64 times).
-export function keygenArgv({ zone, algorithm, bits, ksk, avoid = [] }) {
+export function keygenArgv({ zone, algorithm, bits, ksk, adt = false, avoid = [] }) {
   if (!ALGORITHMS.has(algorithm)) throw new Error(`algorithm ${algorithm} is not supported (${[...ALGORITHMS.keys()].join(', ')} are)`);
   const a = ['keygen', '-a', String(algorithm)];
   if (bits != null) {
@@ -54,6 +54,7 @@ export function keygenArgv({ zone, algorithm, bits, ksk, avoid = [] }) {
     a.push('-b', String(bits));
   }
   if (ksk) a.push('-f', 'KSK');
+  if (adt) a.push('-f', 'ADT');
   a.push('--json');
   const pairs = [...avoid];
   for (const p of pairs) if (!/^[0-9]{1,3}\+[0-9]{1,5}$/.test(p)) throw new Error('bad key id to avoid');

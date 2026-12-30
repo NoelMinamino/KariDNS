@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -10,7 +10,7 @@ optional ZONEMD) and checks a signed zone, with the options and defaults of BIND
 .nf
 karidns\-signzone keygen \-a ALG [options] <zone>
 karidns\-signzone key import [\-\-json] <K*.private> [<K*.key>]
-karidns\-signzone key export \-\-flags 256|257 [\-\-dir DIR] [\-\-json] <zone> <key\-text\-file|\->
+karidns\-signzone key export \-\-flags 256|257|258|259 [\-\-dir DIR] [\-\-json] <zone> <key\-text\-file|\->
 karidns\-signzone key dnskey \-\-keys\-fd N
 karidns\-signzone dsfromkey [options] <keyfile>
 karidns\-signzone dsfromkey [options] \-f <zonefile|\-> [<zone>]
@@ -204,9 +204,9 @@ sign with ACTIVE 0). A key of the descriptor is its text, not the name of a
 file: two keys with the same algorithm and key tag are two keys, and both sign;
 the same key twice is refused.
 .PP
-The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the
-Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP
-and REVOKE bits is free.
+The flags of a key must be 256 or 257 (and 384, 385 when it is revoked; 2 more
+with the ADT flag, below): the Zone Key bit must be set (RFC 4034 section 2.1.1)
+and no other bit than the SEP, REVOKE and ADT bits is free.
 .PP
 Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
 never contains key material, and the process takes no core file.
@@ -327,12 +327,19 @@ active when it does, and the two files name each other (\fBSuccessor\fR,
 \fBPredecessor\fR); when the private file of the other key cannot be replaced,
 no new key is left. A private file of another user that may be written becomes
 the file of the user who runs \fBkeygen\fR (with a warning). \fB\-f KSK\fR sets
-the SEP flag, \fB\-f REVOKE\fR the REVOKE bit. \fB\-L TTL\fR is the TTL of the
-DNSKEY RR in the \fB.key\fR file. \fB\-M MIN:MAX\fR keeps the key tag in the
-range, as does a collision check against the keys of the zone in the directory
-(a key tag that could collide with the tag of a revoked key is made
-again). Dates are \fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR, \fB+offset\fR (\fB30d\fR,
-\fB1y\fR, \fB2h\fR, \fBmi\fR minutes, \fBmo\fR months), \fBnone\fR.
+the SEP flag, \fB\-f REVOKE\fR the REVOKE bit. \fB\-f ADT\fR (not in BIND; it
+may stand beside another \fB\-f\fR) sets the ADT flag of draft-ietf-dnsop-delext
+section 6.1, flags 258 and 259: it tells resolvers that every referral of the
+zone proves which Delegation Types (\fBDELEG\fR) the name has, so that nobody
+can take \fBDELEG\fR out of an answer. Never set by itself: it is right only
+when every server of the zone knows these types, since a referral of another
+server then fails validation. \fB\-L TTL\fR is the TTL of the DNSKEY RR in the
+\fB.key\fR file. \fB\-M MIN:MAX\fR (256 key tags or more, as the BIND 9.20 after
+9.20.32) keeps the key tag in the range, as does a collision check against the
+keys of the zone in the directory (a key tag that could collide with the tag of
+a revoked key is made again). Dates are \fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR,
+\fB+offset\fR (\fB30d\fR, \fB1y\fR, \fB2h\fR, \fBmi\fR minutes, \fBmo\fR
+months), \fBnone\fR.
 .PP
 Karidns extensions: \fB\-\-stdout\fR writes the key text to standard output
 instead of files (the line \fBkey tag N, algorithm A, flags F\fR goes to

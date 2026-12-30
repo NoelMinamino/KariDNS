@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #ifdef __FreeBSD__
@@ -21,8 +22,18 @@
 #define cap_rights_limit(a, b) ((void)(a), (void)(b), 0)
 /* the disk of a busy host */
 static unsigned g_fsync_ms;
+static struct { uint64_t end; unsigned soon; } *g_slow;      /* (shared with the children) when the last slow one ended, and how many began less than 2.5 s later */
+static uint64_t mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
 static int slow_fsync(int fd) {
-    if (g_fsync_ms) usleep(g_fsync_ms * 1000);
+    if (g_fsync_ms) {
+        if (g_slow->end && mono_ms() - g_slow->end < 2500) g_slow->soon++;
+        usleep(g_fsync_ms * 1000);
+        g_slow->end = mono_ms();
+    }
     return fsync(fd);
 }
 #define fsync(fd) slow_fsync(fd)
@@ -624,15 +635,16 @@ static void call_slow_reader(void) {
     char args[300];
     for (int k = 0; k < 2; k++) {
         (void)z("quota");
-        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 1 : 20);
+        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 5 : 20);      /* (the session is part of the time: with 1 s for both, a slow disk or CPU took it for the session, exit status 9) */
         g_out_full = true;
         proc_t p = begin(args);
         g_out_full = false;
         give(&p.in, "{\"id\":\"1\",\"op\":\"obspage\",\"all\":true}\n");
         if (k) {                                 /* nobody reads: it ends by itself */
             int st = 0, i = 0;
-            while (waitpid(p.pid, &st, WNOHANG) == 0 && i++ < 100) usleep(100000);
-            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1 && i < 100);
+            while (waitpid(p.pid, &st, WNOHANG) == 0 && i++ < 300) usleep(100000);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 1 || i >= 300) fprintf(stderr, "nobody reads: status %#x after %d ms\n", (unsigned)st, i * 100);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1 && i < 300);
             close(p.out);
             close(p.err);
             close(p.prof);
@@ -670,7 +682,8 @@ static void call_losses(void) {
     WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 30", g_dir) == 0);
     /* the timestamp takes 3.2 s to reach the disk: the client waits for the answer from then on, and does not make its next attempt instead */
     g_fsync_ms = 3200;
-    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
+    memset(g_slow, 0, sizeof(*g_slow));
+    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 30", g_dir) == 0 && g_slow->end && g_slow->soon == 0);      /* (each attempt stores a timestamp, the next one 3 s after the disk is done; that of the host comes on top of the 3.2 s) */
     g_fsync_ms = 0;
     /* nobody is there */
     (void)z("deaf 1");
@@ -949,6 +962,8 @@ int main(void) {
     printf("Running tests of the client side of karidns-ctrl...\n");
     t_fake_pq = true;
     CHECK(ctl_crypto_new(&C) != CTL_ERR && mkdtemp(g_top));
+    g_slow = mmap(NULL, sizeof(*g_slow), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(g_slow != MAP_FAILED);
     unsetenv("KARIDNS_CTRL_CLOCK");
     signal(SIGPIPE, SIG_IGN);                    /* a program that has ended before it read its input */
     snprintf(g_dir, sizeof(g_dir), "%s/state", g_top);

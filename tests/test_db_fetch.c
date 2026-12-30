@@ -1388,6 +1388,8 @@ int main(void) {
 
         /* zones of a batch while the database zones are above the high mark are not built: cold (the directory has the serial and the digest) */
         dbreg_cache_test_pause(true);                                           /* (the manager does not run while the zones come) */
+        dbreg_cache_stats(&cs);
+        const uint64_t high = limit / 100 * 95, used = cs.resident + cs.retired, room = high > used ? high - used : 0;      /* (the manager stops anywhere between 90 and 95 % of the limit) */
         kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
         kdb_enc_u64(&e, 1, 3); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
         kdb_enc_end(&e);
@@ -1414,7 +1416,7 @@ int main(void) {
         dbreg_cache_stats(&cs);
         /* a body that was left out of memory is answered NOT_RESIDENT (the loader then knows the Backend has no data of the zone), the others APPLIED */
         CHECK(n_notres == (int)cs.cold && n_applied == NY - n_notres);
-        CHECK(cs.cold > 0 && cs.cold < NY);                                      /* the first ones fitted under the high mark, the rest came cold */
+        CHECK(cs.cold > 0 && (cs.cold < NY || room < 2 * (added / (NZ + 2))));      /* the first ones fitted under the high mark (when there was room for one), the rest came cold */
         int ncold = 0, nin = 0;
         char coldzone[40] = "", firstcold[40] = "", coldz[8][40];
         for (int i = 0; i < NY; i++) {

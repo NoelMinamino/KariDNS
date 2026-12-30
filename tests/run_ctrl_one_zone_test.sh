@@ -109,9 +109,9 @@ _z=$(ms zonestatus "z$ZONES.bulk.test")
 for op in observatory dbstatus; do
     _m=$(ms $op "z$ZONES.bulk.test")
     # (one look-up more or less is nothing; a walk over 100,000 zones is several milliseconds)
-    "$PERL" -e 'exit($ARGV[0] <= 3 * $ARGV[1] + 1 ? 0 : 1)' "$_m" "$_z" && pass "$op of one zone of $ZONES: $_m ms (zonestatus: $_z ms)" || fail "$op of one zone of $ZONES: $_m ms, zonestatus $_z ms"
+    "$PERL" -e 'exit($ARGV[0] <= 3 * $ARGV[1] + 1 ? 0 : 1)' "${_m%% *}" "${_z%% *}" && pass "$op of one zone of $ZONES: $_m ms (zonestatus: $_z)" || fail "$op of one zone of $ZONES: $_m ms, zonestatus $_z ms"
 done
-_m=$(ms observatory nosuch.test); "$PERL" -e 'exit($ARGV[0] <= 3 * $ARGV[1] + 1 ? 0 : 1)' "$_m" "$_z" && pass "observatory of a zone that is not there: $_m ms" || fail "observatory of a zone that is not there: $_m ms"
+_m=$(ms observatory nosuch.test); "$PERL" -e 'exit($ARGV[0] <= 3 * $ARGV[1] + 1 ? 0 : 1)' "${_m%% *}" "${_z%% *}" && pass "observatory of a zone that is not there: $_m ms" || fail "observatory of a zone that is not there: $_m ms"
 stop
 echo "$CHECKS checks, $FAILS failed"
 [ "$FAILS" -eq 0 ] && { echo "PASS: run_ctrl_one_zone_test"; exit 0; }

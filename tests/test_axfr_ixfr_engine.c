@@ -1084,9 +1084,9 @@ static void test_send_axfr_response_large_multi_chunk_tsig(void) {
     uint8_t opt[] = { 0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 4, 0, 9, 0, 0 };               /* . OPT 4096, an empty EXPIRE option */
     uint8_t mac64[64];
     memset(mac64, 0x5B, sizeof(mac64));
-    for (int round = 0; round < 3; round++) {      /* no OPT; an OPT; one with the DO bit */
+    for (int round = 0; round < 4; round++) {      /* no OPT; an OPT; one with the DO bit; one with the DE bit (draft-ietf-dnsop-delext-14 4) */
         const int with_opt = round > 0;
-        opt[7] = round == 2 ? 0x80 : 0;
+        opt[7] = round == 2 ? 0x80 : round == 3 ? 0x20 : 0;
         memcpy(req + qoff, opt, sizeof(opt));
         req[11] = (uint8_t)with_opt;
         g_tcp_out_len = 0;
@@ -1105,7 +1105,7 @@ static void test_send_axfr_response_large_multi_chunk_tsig(void) {
             edns_info_t e;
             memset(&e, 0, sizeof(e));
             assert(parse_edns_opt(m, len, 1, (uint16_t)(m[6] << 8 | m[7]), 0, (uint16_t)(m[10] << 8 | m[11]), &e) == 0);
-            assert(m[10] == 0 && m[11] == 1 + with_opt && e.present == (with_opt != 0) && e.dnssec_ok == (round == 2));
+            assert(m[10] == 0 && m[11] == 1 + with_opt && e.present == (with_opt != 0) && e.dnssec_ok == (round == 2) && e.delegation_ext == (round == 3));
             assert(e.has_expire_value == (with_opt && n == 0));
             if (len > 65100) full++;      /* (an RR here has about 200 octets, the TSIG more than 350) */
             uint8_t mac[64];
@@ -2014,17 +2014,17 @@ static void test_axfr_worker_zone_out_of_memory(void) {
     assert((rep.msg[2] & 0x84) == 0x84 && (rep.msg[3] & 0x0F) == 0 && rep.msg[7] == 1 && rep.msg[5] == 1 && rep.msg[11] == 0);   /* QR AA, NOERROR, one answer, no OPT */
     assert(serial == 4242 && atomic_load(&g_nr_await_calls) == 0);
     n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4243, true, true);     /* newer than the zone's, with an OPT and the EXPIRE option (RFC 7314 3) */
-    for (int with_do = 0; with_do < 2; with_do++) {      /* (the DO bit is copied, RFC 3225 3) */
-        req[n - 15 + 7] = with_do ? 0x80 : 0;            /* the OPT is the last 11 + 4 octets */
+    for (int with_do = 0; with_do < 3; with_do++) {      /* (the DO bit is copied, RFC 3225 3; 2: the DE bit, draft-ietf-dnsop-delext-14 4) */
+        req[n - 15 + 7] = with_do == 2 ? 0x20 : with_do ? 0x80 : 0;            /* the OPT is the last 11 + 4 octets */
         nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);
         nr_parse(&rep, &serial, &expire, &ede);
         assert(rep.nmsgs == 1 && serial == 4242 && rep.msg[11] == 1 && expire == 1209600 && atomic_load(&g_nr_await_calls) == 0);
         edns_info_t e;
         memset(&e, 0, sizeof(e));
-        assert(parse_edns_opt(rep.msg, rep.len, 1, 1, 0, 1, &e) == 0 && e.present && e.dnssec_ok == (with_do != 0));
+        assert(parse_edns_opt(rep.msg, rep.len, 1, 1, 0, 1, &e) == 0 && e.present && e.dnssec_ok == (with_do == 1) && e.delegation_ext == (with_do == 2));
     }
     dbreg_cache_stats(&cs);
-    assert(cs.xfr[DBREG_XFR_SUMMARY] == sum0 + 3);
+    assert(cs.xfr[DBREG_XFR_SUMMARY] == sum0 + 4);
 
     /* a request without the client's SOA: FORMERR (RFC 1995 3), nothing waited for */
     n = nr_request(req, sizeof(req), "nr.example.com.", 251, -1, false, false);

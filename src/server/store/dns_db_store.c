@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #if defined(__FreeBSD__)
+#include <malloc_np.h>
 #include <sys/capsicum.h>
 #include <sys/event.h>
 #endif
@@ -301,6 +302,7 @@ static struct {
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
   _Atomic uint64_t wa_max_ns, wa_slow;  /* the longest worker attach, and those of 1 ms or more (a page that had left memory: the worker waited for the disk, #376) */
   /* 0.7 fix 8 (hot.list) */
+  _Atomic unsigned att_arena[DBS_MAX_ATTACH_THREADS];      /* the malloc arena of each attach thread, plus 1 (0: not known): arena_share() */
   pthread_t hthr[HOT_THREADS_MAX];
   int hot_nstarted;
   bool hthr_started;
@@ -2537,7 +2539,7 @@ typedef struct {
   zone_image_soa_t nums;
   int cause;                      /* STORE_ATT_ERR_*, why not */
   const char *why;
-  char detail[96];                /* what the check of the image said */
+  char detail[700];               /* what the check of the image said (two names fit) */
   bool damaged;                   /* ... of the image against the record that was read before it: attach_fail() looks whether they belong together */
 } att_built_t;
 enum { ATB_OK = 0, ATB_FAIL = -1, ATB_DECLINE = -2 };
@@ -2618,7 +2620,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
     goto fail;
   }
   {
-    char vw[96] = "";
+    char vw[700] = "";
     /* the time of the validations is counted for one in VAL_SAMPLE of them (scaled): where the clock is a system call (a virtual machine without a TSC clock) two readings were a tenth of all the CPU an attach took */
     static _Thread_local unsigned val_n;
     const bool timed = (val_n++ % VAL_SAMPLE) == 0;
@@ -3263,8 +3265,10 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
 
 #if defined(__FreeBSD__)
 static void *attach_thread(void *arg) {
-  (void)arg;
   dns_thread_started("kd-attach");
+  unsigned ar = 0;
+  size_t arl = sizeof(ar);
+  if (mallctl("thread.arena", &ar, &arl, NULL, 0) == 0) atomic_store_explicit(&G.att_arena[(uintptr_t)arg], ar + 1, memory_order_release);
   rcu_aux_thread_pin();
   att_job_t jobs[ATT_BATCH];
   dbreg_att_item_t ri[ATT_BATCH];
@@ -3420,9 +3424,34 @@ static void hot_defer(void) {
   }
 }
 
+/* 0.8: a thread of the list allocates in the arena of an attach thread (one each while there are enough).  It ends when the list is done, and jemalloc would give it an arena of its own: the memory of the zones
+ * that leave from there is never allocated from again, a part of it stays dirty for good, because no thread is there to let it decay, and the rest counts in the resident size until the kernel wants it (measured
+ * with 220,000 zones and queries for others: 240 MB more than after a start without a list).  Where this does not work the thread keeps the arena it has. */
+static void arena_share(unsigned k) {
+#if defined(__FreeBSD__)
+  for (int i = 0; i < G.nathr; i++) {
+    unsigned ar = atomic_load_explicit(&G.att_arena[(k + (unsigned)i) % (unsigned)G.nathr], memory_order_acquire);
+    if (ar == 0) continue;
+    ar--;
+    (void)mallctl("thread.arena", NULL, NULL, &ar, sizeof(ar));
+    return;
+  }
+#else
+  (void)k;
+#endif
+}
+#ifdef KARIDNS_UNIT_TEST
+/* is `arena` one of an attach thread? */
+bool db_store_test_att_arena(unsigned arena) {
+  for (int i = 0; i < DBS_MAX_ATTACH_THREADS; i++)
+    if (atomic_load(&G.att_arena[i]) == arena + 1) return true;
+  return false;
+}
+#endif
+
 static void *hot_thread(void *arg) {
-  (void)arg;
   dns_thread_started("kd-hot");
+  arena_share((unsigned)(uintptr_t)arg);                      /* (before its first allocation) */
   rcu_aux_thread_pin();
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   att_job_t *it = malloc(HOT_BATCH * sizeof(*it));
@@ -3468,7 +3497,7 @@ static void hot_start_locked(void) {
   int started = 0;
   for (int i = 0; i < n; i++) {
     atomic_fetch_add(&G.hot_live, 1);
-    if (pthread_create(&G.hthr[started], NULL, hot_thread, NULL) != 0) {
+    if (pthread_create(&G.hthr[started], NULL, hot_thread, (void *)(uintptr_t)started) != 0) {
       atomic_fetch_sub(&G.hot_live, 1);
       break;
     }
@@ -6116,7 +6145,8 @@ static bool store_start(const server_config_t *cfg) {
   atomic_store(&G.astop, false);
   att_prep_stop(false);
   for (int i = 0; i < n; i++) {
-    if (pthread_create(&G.athr[G.nathr], NULL, attach_thread, NULL) != 0) break;
+    atomic_store(&G.att_arena[G.nathr], 0);
+    if (pthread_create(&G.athr[G.nathr], NULL, attach_thread, (void *)(uintptr_t)G.nathr) != 0) break;
     dns_thread_set_namef(G.athr[G.nathr], "kd-attach", (unsigned)G.nathr);
     G.nathr++;
   }
@@ -6336,9 +6366,12 @@ int db_store_feed_body(const char *view, const char *zone, store_img_t *img) {
   if (r != 0) return r;
   const zone_image_t *const zi = img->data;
   if (img->len >= sizeof(*zi) && ((uintptr_t)img->data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img->len) {
-    const int v = zone_image_validate(img->data, img->len, why, sizeof(why));
+    int v = zone_image_validate(img->data, img->len, why, sizeof(why));
     const uint32_t apex = v == 0 ? zone_image_find_name(zi, zone) : ZONE_IMAGE_NONE;
-    if (apex != ZONE_IMAGE_NONE && apex == zi->apex_name) return 0;      /* (the zone id may have got another zone meanwhile) */
+    if (apex != ZONE_IMAGE_NONE && apex == zi->apex_name) {      /* (the zone id may have got another zone meanwhile) */
+      const zone_image_policy_t pol = { zone, z.serial, UINT64_MAX, 0, 0, 0, true, (zi->flags & ZONE_IMAGE_F_TINYDNS) != 0, false };
+      if ((v = zone_image_check_policy(img->data, img->len, &pol, why, sizeof(why))) == 0) return 0;      /* (as an attach: what an older version stored and this one refuses is given to nobody) */
+    }
     if (v == -2) {
       db_store_feed_release(img);
       return -ENOMEM;

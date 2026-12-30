@@ -2097,9 +2097,10 @@ bool dns_rdata_has_structure_rule(uint16_t type) {
     if (dns_rdata_fixed_len(type)) return true;
     switch (type) {   /* the types of the switch of dns_rdata_structure_check() (tests/test_zone_parser_paths.c checks that the two agree) */
     case 11: case 13: case 16: case 19: case 20: case 22: case 24: case 25: case 27: case 29: case 30: case 31: case 32: case 34: case 35: case 37: case 38:
-    case 40: case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50: case 51: case 52: case 53: case 55: case 56: case 57: case 58:
+    case 40: case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 55: case 56: case 57: case 58:
     case 59: case 60: case 61: case 62: case 63: case 64: case 65: case 66: case 67: case 68:
     case 99: case 256: case 257: case 258: case 259: case 260: case 261: case 262: case 32768: case 32769:
+    case DNS_TYPE_DELEG:
         return true;
     default:
         return false;
@@ -2363,6 +2364,10 @@ dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, si
         if (w) f = DNS_RDF_SVCB_PARAMS;
         break;
     }
+    case DNS_TYPE_DELEG: case DNS_TYPE_DELEGPARAM:   /* (draft-ietf-deleg-13 3.2) */
+        w = dns_deleg_check(rd, len);
+        if (w) f = DNS_RDF_DELEG_INFOS;
+        break;
     case 66: {   /* DSYNC: RRtype 2, scheme 1, port 2, the target, an uncompressed name (RFC 9859 2.1) */
         if (len < 6) { w = "DSYNC RDATA is shorter than its fixed fields (RFC 9859 2.1)"; break; }
         size_t p = 5;
@@ -3701,6 +3706,328 @@ bool dns_svcparam_pdns_name(const char *tok) {
 bool dns_svcparam_is_canon(const char *s) {
     svc_emit_t e = { NULL, 0, s, 0, false };
     return svc_canon(s, &e) == NULL && !e.bad && s[e.n] == '\0';
+}
+
+/* ---- DELEG and DELEGPARAM (draft-ietf-deleg-13; dns_deleg.h) ---- */
+
+static const char *const deleg_keys[] = { "mandatory", "server-ipv4", "server-ipv6", "server-name", "include-delegparam" };   /* deleg-13 8.2.2 */
+#define DELEG_KEYS ((int)(sizeof(deleg_keys) / sizeof(deleg_keys[0])))
+
+/* The next DelegInfo at *p: false at the end or when it is cut short (*p stays before it) */
+bool dns_deleg_next(const uint8_t *rd, size_t len, size_t *p, unsigned *key, const uint8_t **v, size_t *vl) {
+    if (*p > len || len - *p < 4) return false;
+    *key = (unsigned)((rd[*p] << 8) | rd[*p + 1]);
+    *vl = (size_t)((rd[*p + 2] << 8) | rd[*p + 3]);
+    if (len - *p - 4 < *vl) return false;
+    *v = rd + *p + 4;
+    *p += 4 + *vl;
+    return true;
+}
+
+const char *dns_deleg_check(const uint8_t *rd, size_t len) {
+    long prev = -1;
+    size_t p = 0, vl;
+    unsigned key;
+    const uint8_t *v;
+    while (dns_deleg_next(rd, len, &p, &key, &v, &vl)) {
+        if ((long)key <= prev) return "DelegInfoKeys are not in strictly increasing order (RFC 9460 2.2)";
+        prev = (long)key;
+        switch (key) {
+        case 0:
+            if (vl == 0 || vl % 2) return "mandatory value is not a non-empty list of keys (draft-ietf-deleg 3.5)";
+            for (size_t i = 0; i < vl; i += 2) {
+                const unsigned k = (unsigned)((v[i] << 8) | v[i + 1]);
+                if (k == 0) return "mandatory lists the key mandatory (RFC 9460 8: MUST NOT)";
+                if (i && k <= (unsigned)((v[i - 2] << 8) | v[i - 1])) return "mandatory keys are not in strictly increasing order (draft-ietf-deleg 3.5)";
+            }
+            break;
+        case 1:
+            if (vl == 0 || vl % 4) return "server-ipv4 value is not a list of IPv4 addresses (draft-ietf-deleg 3.4)";
+            break;
+        case 2:
+            if (vl == 0 || vl % 16) return "server-ipv6 value is not a list of IPv6 addresses (draft-ietf-deleg 3.4)";
+            break;
+        case 3: case 4:
+            if (vl == 0) return "server-name / include-delegparam value is empty (draft-ietf-deleg 3.4)";
+            for (size_t i = 0; i < vl;) {
+                const char *w = rdata_plain_name(v, vl, &i);
+                if (w) return w;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return p == len ? NULL : "DelegInfo runs past the end of the RDATA (draft-ietf-deleg 3.2)";
+}
+
+unsigned dns_deleg_lint(const uint8_t *rd, size_t len, const char *owner) {
+    unsigned have = 0, notes = 0, key, k2;
+    size_t p = 0, vl, vl2;
+    const uint8_t *v, *v2;
+    while (dns_deleg_next(rd, len, &p, &key, &v, &vl)) {
+        if (key >= 1 && key <= 4) have |= 1u << key;
+        if (key == 0) {
+            for (size_t i = 0; i + 1 < vl; i += 2) {
+                const unsigned want = (unsigned)((v[i] << 8) | v[i + 1]);
+                bool found = false;
+                for (size_t q = 0; !found && dns_deleg_next(rd, len, &q, &k2, &v2, &vl2);) found = k2 == want;
+                if (!found) notes |= DNS_DELEG_L_MANDATORY;
+            }
+        }
+        if (owner && (key == 3 || key == 4)) {
+            for (size_t i = 0, next; i < vl; i = next) {
+                char name[DNS_NAME_TEXT_SIZE];
+                if (expand_wire_name_to_buffer(v, vl, i, &next, name, sizeof(name)) < 0) break;
+                if (domain_name_is_at_or_below(name, owner)) notes |= DNS_DELEG_L_BELOW;
+            }
+        }
+    }
+    if (have == 0) notes |= DNS_DELEG_L_NO_SERVER;
+    else if (have != 0x02 && have != 0x04 && have != 0x06 && have != 0x08 && have != 0x10) notes |= DNS_DELEG_L_COMBINATION;
+    return notes;
+}
+
+/* a DelegInfoKey: its number, -1 if it is none.  *raw: "keyNNNNN", whose value is the wire form (also of a key with a name, deleg-13 Appendix B: key1=\192\000\002\001) */
+static long deleg_key_from_name(const char *s, size_t n, bool *raw) {
+    *raw = false;
+    for (int k = 0; k < DELEG_KEYS; k++)
+        if (strlen(deleg_keys[k]) == n && strncmp(deleg_keys[k], s, n) == 0) return k;
+    long k = n >= 4 && strncmp(s, "key", 3) == 0 ? svc_key_from_name(s, n, false, raw) : -1;
+    return *raw ? k : -1;
+}
+
+/* The names of a value in text, [p, end), as wire names; -1: no room, else what is wrong with them in *why */
+static long deleg_names_from_text(const char *p, const char *end, const char *origin, uint8_t *out, size_t cap, const char **why) {
+    size_t w = 0;
+    *why = "server-name / include-delegparam value is not a comma-separated list of domain names (draft-ietf-deleg 3.4)";
+    if (p == end) return -1;
+    for (;;) {
+        uint8_t name[256];
+        size_t n = 1, lab = 0;                   /* name[lab]: the length octet of the label being read */
+        bool absolute = false, any = false;
+        name[0] = 0;
+        while (p < end && *p != ',') {
+            uint8_t c;
+            bool raw;
+            any = true;
+            if (absolute) return -1;             /* ("." alone is the root: nothing follows it) */
+            if (svc_dec_next(&p, end, &c, &raw) != 1) return -1;
+            if (raw && c == '"') return -1;
+            if (raw && c == '.') {
+                if (n == lab + 1) {              /* an empty label: only as the root alone */
+                    if (lab != 0) return -1;
+                    absolute = true;
+                    continue;
+                }
+                name[lab] = (uint8_t)(n - lab - 1);
+                if (n >= 255) return -1;
+                lab = n;
+                name[n++] = 0;
+                if (p == end || *p == ',') absolute = true;
+                continue;
+            }
+            if (n - lab > 63 || n >= 255) return -1;
+            name[n++] = c;
+        }
+        if (!any) return -1;
+        if (!absolute) {
+            name[lab] = (uint8_t)(n - lab - 1);
+            const long o = write_uncompressed_name_ext(name, n, 255, origin ? origin : ".", false);
+            if (o < 0) return -1;
+            n += (size_t)o;
+        }
+        if (w + n > cap) {
+            *why = "DELEG RDATA is too long";
+            return -1;
+        }
+        memcpy(out + w, name, n);
+        w += n;
+        if (p == end) break;
+        p++;                                     /* the ',': an item follows, else the next round finds none */
+    }
+    *why = NULL;
+    return (long)w;
+}
+
+/* the value of a DelegInfo in text (after the '='; NULL: none) in wire form: its length, or -1 and *why */
+static long deleg_value_from_text(long key, bool raw, const char *val, const char *origin, uint8_t *out, size_t cap, const char **why) {
+    const char *b = "", *end = b;
+    if (val && svc_value_span(val, &b, &end) != 0) {
+        *why = "a quoted DelegInfoValue does not end with its closing '\"'";
+        return -1;
+    }
+    if (!raw && (key == 3 || key == 4)) return deleg_names_from_text(b, end, origin, out, cap, why);
+    size_t n = 0;
+    *why = "bad escape or '\"' in a DelegInfoValue (RFC 9460 Appendix A)";
+    if (raw || key > 4) {
+        for (;;) {
+            uint8_t c;
+            bool plain;
+            const int r = svc_dec_next(&b, end, &c, &plain);
+            if (r == 0) break;
+            if (r < 0 || (plain && c == '"')) return -1;
+            if (n >= cap) {
+                *why = "DELEG RDATA is too long";
+                return -1;
+            }
+            out[n++] = c;
+        }
+        *why = NULL;
+        return (long)n;
+    }
+    /* mandatory, server-ipv4, server-ipv6: a list of simple items */
+    *why = key == 0 ? "mandatory value is not a comma-separated list of DelegInfoKeys, each once and not mandatory itself (draft-ietf-deleg 3.5)"
+         : key == 1 ? "server-ipv4 value is not a comma-separated list of IPv4 addresses (draft-ietf-deleg 3.4)"
+                    : "server-ipv6 value is not a comma-separated list of IPv6 addresses (draft-ietf-deleg 3.4)";
+    size_t pos = 0;
+    const size_t vlen = (size_t)(end - b);
+    do {
+        char item[64];
+        if (svc_simple_item((const uint8_t *)b, vlen, &pos, item, sizeof(item)) != 0) return -1;
+        const size_t al = key == 0 ? 2 : key == 1 ? 4 : 16;
+        if (n + al > cap) {
+            *why = "DELEG RDATA is too long";
+            return -1;
+        }
+        if (key == 0) {
+            bool r;
+            const long k = deleg_key_from_name(item, strlen(item), &r);
+            if (k <= 0) return -1;
+            size_t at = n;                       /* in increasing order (deleg-13 3.5) */
+            while (at > 0 && ((out[at - 2] << 8) | out[at - 1]) > k) {
+                out[at] = out[at - 2];
+                out[at + 1] = out[at - 1];
+                at -= 2;
+            }
+            if (at > 0 && ((out[at - 2] << 8) | out[at - 1]) == k) return -1;
+            out[at] = (uint8_t)(k >> 8);
+            out[at + 1] = (uint8_t)k;
+        } else if (inet_pton(key == 1 ? AF_INET : AF_INET6, item, out + n) != 1) {
+            return -1;
+        }
+        n += al;
+    } while (pos < vlen);
+    *why = NULL;
+    return (long)n;
+}
+
+const char *dns_deleg_from_text(const char *const *tok, int n, const char *origin, uint8_t *out, size_t cap, size_t *len) {
+    size_t w = 0;
+    *len = 0;
+    if (cap > 65535) cap = 65535;                /* (RDLENGTH) */
+    long last = -1;
+    /* In increasing order of the keys (RFC 9460 2.2), whatever the order of the tokens: each round takes the lowest key that is left.  A record has a handful of them, and the number of
+     * tokens is limited by the zone parser (MAX_RDATA) */
+    for (int round = 0; round < n; round++) {
+        int pick = -1;
+        long pick_key = 0;
+        bool pick_raw = false;
+        for (int i = 0; i < n; i++) {
+            const char *eq = strchr(tok[i], '=');
+            bool raw;
+            const long k = deleg_key_from_name(tok[i], eq ? (size_t)(eq - tok[i]) : strlen(tok[i]), &raw);
+            if (k < 0) return "unknown DelegInfoKey: mandatory, server-ipv4, server-ipv6, server-name, include-delegparam or keyNNNNN (draft-ietf-deleg 8.2.2)";
+            if (k <= last || (pick >= 0 && k > pick_key)) continue;
+            if (pick >= 0 && k == pick_key) return "a DelegInfoKey twice (RFC 9460 2.1: MUST NOT)";
+            pick = i;
+            pick_key = k;
+            pick_raw = raw;
+        }
+        if (pick < 0) break;                     /* (not reached: a key twice is found when it is the lowest) */
+        const char *eq = strchr(tok[pick], '=');
+        const char *why = "DELEG RDATA is too long";
+        if (cap - w < 4) return why;
+        const long vl = deleg_value_from_text(pick_key, pick_raw, eq ? eq + 1 : NULL, origin, out + w + 4, cap - w - 4, &why);
+        if (vl < 0) return why;
+        out[w] = (uint8_t)(pick_key >> 8);
+        out[w + 1] = (uint8_t)pick_key;
+        out[w + 2] = (uint8_t)(vl >> 8);
+        out[w + 3] = (uint8_t)vl;
+        w += 4 + (size_t)vl;
+        last = pick_key;
+    }
+    *len = w;
+    return dns_deleg_check(out, w);              /* a key without its value, a keyNNNNN whose octets are not in the format of the key */
+}
+
+static void deleg_put_str(svc_emit_t *e, const char *s) {
+    while (*s) svc_put(e, *s++);
+}
+
+static void deleg_put_key(svc_emit_t *e, unsigned key) {
+    char num[16];
+    snprintf(num, sizeof(num), "key%u", key);
+    deleg_put_str(e, key < (unsigned)DELEG_KEYS ? deleg_keys[key] : num);
+}
+
+/* the names of a value; bare: none of their octets needs an escape */
+static void deleg_put_names(svc_emit_t *e, const uint8_t *v, size_t vl, bool bare) {
+    for (size_t i = 0; i < vl;) {
+        if (i) svc_put(e, ',');
+        if (v[i] == 0) svc_put(e, '.');
+        while (v[i] != 0) {
+            const size_t end = i + 1 + v[i];
+            for (i++; i < end; i++) {
+                if (!bare && (v[i] == '.' || v[i] == ',')) svc_put(e, '\\');
+                svc_put_octet(e, v[i], bare);
+            }
+            svc_put(e, '.');
+        }
+        i++;
+    }
+}
+
+long dns_deleg_to_text(const uint8_t *rd, size_t len, char *out, size_t cap) {
+    if (cap == 0 || dns_deleg_check(rd, len) != NULL) return -1;
+    svc_emit_t e = { out, cap, NULL, 0, false };
+    size_t p = 0, vl;
+    unsigned key;
+    const uint8_t *v;
+    if (len == 0) deleg_put_str(&e, "\\# 0");
+    while (dns_deleg_next(rd, len, &p, &key, &v, &vl)) {
+        if (e.n) svc_put(&e, ' ');
+        deleg_put_key(&e, key);
+        if (vl == 0) continue;
+        svc_put(&e, '=');
+        bool bare = true;
+        if (key == 3 || key == 4) {
+            for (size_t i = 0; i < vl; i++)
+                for (const size_t end = i + v[i]; i < end;) {
+                    i++;
+                    if (!svc_bare_ok(v[i]) || v[i] == '.' || v[i] == ',') bare = false;
+                }
+        } else if (key > 4) {
+            for (size_t i = 0; i < vl; i++) bare = bare && svc_bare_ok(v[i]);
+        }
+        if (!bare) svc_put(&e, '"');
+        if (key == 3 || key == 4) {
+            deleg_put_names(&e, v, vl, bare);
+        } else if (key > 4) {
+            for (size_t i = 0; i < vl; i++) svc_put_octet(&e, v[i], bare);
+        } else {
+            const size_t al = key == 0 ? 2 : key == 1 ? 4 : 16;
+            for (size_t i = 0; i < vl; i += al) {
+                char a[INET6_ADDRSTRLEN] = "";
+                if (i) svc_put(&e, ',');
+                if (key == 0) deleg_put_key(&e, (unsigned)((v[i] << 8) | v[i + 1]));
+                else deleg_put_str(&e, inet_ntop(key == 1 ? AF_INET : AF_INET6, v + i, a, sizeof(a)) ? a : "?");
+            }
+        }
+        if (!bare) svc_put(&e, '"');
+    }
+    if (e.bad) return -1;
+    out[e.n] = '\0';
+    return (long)e.n;
+}
+
+char *dns_deleg_text_dup(const uint8_t *rd, size_t len) {
+    char *t = malloc(DNS_DELEG_TEXT_MAX(len));
+    if (t && dns_deleg_to_text(rd, len, t, DNS_DELEG_TEXT_MAX(len)) < 0) {
+        free(t);
+        t = NULL;
+    }
+    return t;
 }
 
 // RFC非公式だがBIND由来の事実上標準的なTTL表記(w/d/h/m/s)をパースする。
@@ -5247,6 +5574,7 @@ int parse_edns_opt(const uint8_t *req, size_t req_len,
                     edns->version = (ttl >> 16) & 0xFF;
                     edns->dnssec_ok = (ttl & 0x00008000) != 0;
                     edns->compact_answers_ok = (ttl & 0x00004000) != 0;
+                    edns->delegation_ext = (ttl & DNS_EDNS_FLAG_DE) != 0;
                     
                     size_t rdata_offset = scan_offset + 10;
                     size_t rdata_end = rdata_offset + rdlen;
@@ -5430,6 +5758,13 @@ bool dns_find_opt_rr(const uint8_t *msg, size_t msg_len, size_t *opt_off, size_t
         }
     }
     return false;
+}
+
+bool dns_msg_has_de(const uint8_t *msg, size_t msg_len) {
+    size_t off, len;
+    /* (from its end: the owner should be the root, RFC 6891 §6.1.2, and dns_find_opt_rr() does not ask) */
+    if (!dns_find_opt_rr(msg, msg_len, &off, &len) || skip_wire_name(msg, msg_len, off, &off) != 0) return false;
+    return (((msg[off + 6] << 8) | msg[off + 7]) & DNS_EDNS_FLAG_DE) != 0;
 }
 
 void dns_init_response_header(uint8_t *res, const uint8_t *req, uint8_t rcode, bool aa) {

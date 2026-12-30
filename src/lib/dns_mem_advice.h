@@ -230,6 +230,7 @@ typedef struct {
     uint64_t hist[5];           /* fetches installed, by time to install: <=1 ms, <=10 ms, <=100 ms, <=1 s, more (cumulative since the start) */
     uint64_t issued, misses;    /* cumulative: zones fetched, queries that had to wait for a zone */
     uint64_t refused;           /* cumulative: fetches not made (fetch-rate, fetch-concurrency, the limit): the query got "not ready" */
+    uint64_t failed;            /* cumulative: reads of the database that brought no zone (a zone that is refused, a database that is away) */
     uint64_t park_full, park_timeout;   /* cumulative: queries not parked (table full), parked queries that ran out of park-timeout */
     uint32_t concurrency;       /* fetch-concurrency in force */
     uint32_t fetch_rate;        /* fetch-rate in force, 0 = no rate limit */

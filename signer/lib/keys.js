@@ -59,9 +59,13 @@ export function algorithmText(alg) {
 // the longest key text a record may carry (karidns-signzone reads at most 64 KiB of key text for a key; an RSA-4096 key is about 3.3 KB)
 export const KEY_TEXT_MAX = 65536;
 
+// The DNSKEY flag ADT, Authoritative Delegation Types (draft-ietf-dnsop-delext section 6.1), and the role of a key, which the flag does not change
+export const ADT = 2;
+export const isKsk = (k) => (k.flags & 1) === 1;
+
 // A key a run passes to karidns-signzone: { flags, content, active, published }.  Throws for a key that cannot be passed (the message holds no key material).
 export function checkKey(k) {
-  if (k.flags !== 256 && k.flags !== 257) throw new Error(`the key has flags ${k.flags}, 256 or 257 is expected`);
+  if (![256, 257, 256 | ADT, 257 | ADT].includes(k.flags)) throw new Error(`the key has flags ${k.flags}, 256 or 257 (258 or 259 with the ADT flag) is expected`);
   if (typeof k.content !== 'string' || k.content.length === 0) throw new Error('the key has no content');
   if (Buffer.byteLength(k.content) > KEY_TEXT_MAX) throw new Error('the key content is too long');
 }

@@ -227,11 +227,11 @@ static size_t expected_types(const vctx_t *c, const zd_name_t *nm, bool nsec3, u
     for (size_t k = nm->first; k < nm->first + nm->n; k++) {
         uint16_t t = zd_rr_type(&c->data[k]);
         if (n > 0 && types[n - 1] == t) continue;
-        if (nm->kind == ZD_DELEG && t != 2 && t != 43) continue;
+        if (nm->kind == ZD_DELEG && !zone_cut_holds(t)) continue;
         types[n++] = t;
     }
     if (!nsec3) types[n++] = 47;
-    if (!nsec3 || nm->kind == ZD_AUTH || nm->has_ds) types[n++] = 46;
+    if (!nsec3 || nm->kind == ZD_AUTH || nm->has_signed) types[n++] = 46;
     for (size_t i = 1; i < n; i++) {
         uint16_t v = types[i];
         size_t j = i;
@@ -856,7 +856,7 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
             size_t e = k + 1;
             while (e < end && zd_rr_type(&c->data[e]) == t) e++;
             if (t == 46) { k = e; continue; }                  /* the RRSIG of a name that has nothing else (orphan_names()) */
-            bool required = nm->kind == ZD_AUTH || (nm->kind == ZD_DELEG && t == 43);
+            bool required = nm->kind == ZD_AUTH || (nm->kind == ZD_DELEG && zone_cut_signs(t));
             check_rrset(c, &c->data[k], e - k, t, nm->labels, required, nm->apex && (t == 48 || t == 59 || t == 60), nm->kind == ZD_DELEG && t == 2);
             k = e;
         }

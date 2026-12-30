@@ -123,6 +123,12 @@ static const char g_main_zone_text[] =
     "subzone.example.com. IN NS ns1.subzone.example.com.\n"
     "ns1.subzone.example.com. IN A 192.0.2.200\n"
     "sibling.example.com. IN NS ns1.other.example.com.\n"
+    "subzone.example.com. IN DELEG server-ipv4=192.0.2.200\n"
+    "deleg.example.com. IN DELEG server-ipv6=2001:db8::200\n"
+    "deleg.example.com. IN TYPE61568 \\# 1 01\n"
+    "deleg.example.com. IN TXT \"hidden\"\n"
+    "a.deleg.example.com. IN A 192.0.2.201\n"
+    "to-deleg.example.com. IN CNAME a.deleg.example.com.\n"
     "example.com. IN NSEC cname.example.com. A AAAA NS SOA MX TXT CAA RRSIG NSEC\n"
     "example.com. IN RRSIG SOA 13 2 3600 20300101000000 20200101000000 12345 example.com. AAAA\n";
 
