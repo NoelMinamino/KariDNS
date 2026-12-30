@@ -132,6 +132,7 @@ struct ctrl_repl {
     size_t ilen;
     bool again;                                  /* this turn has left something to do: an answer to be sent, a batch that can be begun */
     uint64_t later;                              /* a manifest waits for a descriptor: not before then; 0: none does */
+    uint64_t held;                               /* since then not everything that has come was looked at, because a manifest is being made: an age that waits here counts from it at the latest; 0: all was */
     int fd_max;                                  /* a transfer gets no descriptor from this one on */
     /* the feeds by number, and the list that is coming */
     ctrl_feed_t feed[CTL_KCR_FEEDS];
@@ -1405,6 +1406,9 @@ static ctrl_feed_t *making(ctrl_repl_t *r) {
 static bool work(ctrl_repl_t *r, uint64_t mono) {
     size_t used = 0;
     bool changed;
+    const bool full = r->ilen == IN_SIZE;        /* (there is more in the pipe) */
+    const uint64_t said = r->held ? r->held : mono;
+    int n = 1;
     ctrl_feed_t *const m = making(r);
     if (m) {                                     /* what is said meanwhile belongs to the next manifest, and waits */
         const unsigned i = (unsigned)(m - r->feed);
@@ -1423,15 +1427,16 @@ static bool work(ctrl_repl_t *r, uint64_t mono) {
     for (unsigned i = 0; i < r->nfeeds; i++) feed_redo(&r->feed[i]);
     while (!r->over && used < CTL_KCR_DATA_MAX && !making(r)) {
         ctl_kcr_t f;
-        const int n = ctl_kcr_next(r->ib + used, r->ilen - used, CTL_KCR_BACKEND, !r->greeted, &f);
+        n = ctl_kcr_next(r->ib + used, r->ilen - used, CTL_KCR_BACKEND, !r->greeted, &f);
         if (n == 0) break;
         if (n < 0) {
             broken(r, "what it sent of its zones is no frame");
             break;
         }
-        frame(r, &f, r->ib + used, (size_t)n, mono);
+        frame(r, &f, r->ib + used, (size_t)n, said);
         used += (size_t)n;
     }
+    r->held = n == 0 && !full && !making(r) ? 0 : said;
     memmove(r->ib, r->ib + used, r->ilen - used);
     r->ilen -= used;
     return used > 0;

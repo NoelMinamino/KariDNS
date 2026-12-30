@@ -122,6 +122,9 @@ static int g_to, g_from;                         /* the ends of the server */
 static ctl_kcr_t W;                              /* the last frame of karidns-ctrl */
 static uint8_t g_w[CTL_KCR_WANT_MAX];
 
+static void look(unsigned peer);
+static void say_age(unsigned no, uint32_t age);
+static struct { bool there, aged; uint32_t age; uint64_t times; } H;
 static void turn(void) {
     for (int i = 0; i < 4000; i++) {
         ctrl_repl_read(R);
@@ -1717,6 +1720,28 @@ static void many(void) {
     turn();
     krm_entry_t e;
     CHECK(!R->feed[0].making && memcmp(was, R->feed[0].id, 48) != 0 && feed_find(&R->feed[0], nm(4001).w, nm(4001).n, &e) == 1 && e.serial == 2);
+    /* an age that has waited because a manifest was being made counts from the moment when that began, and not from when it is read; the next one from now again */
+    uint8_t fr[32];
+    zone(0, 3990, 2, 5000);
+    turn();
+    R->feed[0].cached = 0;
+    t_no_open = 1;
+    complete(0);
+    CHECK(R->feed[0].making && t_no_open == 0);
+    raw(fr, ctl_kcr_put_age(fr, 0, 5));
+    for (int i = 0; i < 30; i++) {
+        t_no_open = 1;
+        ctrl_repl_read(R);
+        (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+        CHECK(R->feed[0].making);
+        g_mono += REPL_AGAIN;
+    }
+    t_no_open = 0;
+    look(0);
+    CHECK(H.there && H.age >= 5 + 30 * REPL_AGAIN / CTL_SEC && H.age <= 6 + 30 * REPL_AGAIN / CTL_SEC);
+    say_age(0, 5);
+    look(0);
+    CHECK(H.age == 5);
     /* transfers leave some for the server itself */
     plan_of(0, 0, "one", 4002, 1);
     CHECK(asked() == CTL_KCR_WANT);
@@ -1808,7 +1833,6 @@ static void old(unsigned no, unsigned i, uint32_t age) {
     const nm_t x = nm(i);
     raw(b, ctl_kcr_put_old(b, (uint16_t)no, x.w, x.n, age));
 }
-static struct { bool there, aged; uint32_t age; uint64_t times; } H;
 static void look(unsigned peer) {                /* what REPL_HEAD says of "one" now */
     const uint8_t *p;
     turn();
