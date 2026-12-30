@@ -218,7 +218,7 @@ static void answer(uint8_t s) {                  /* to one of the needs */
     /* a difference, when the version is known that it starts from: the right one, one that says something else of itself, one with another octet, one that starts elsewhere */
     static buf_t d;
     const uint8_t k = p && W[i].object == CTL_KCA_ZONE && stream_of(W[i].has) ? next() : 0;
-    const bool diff = (k & 1) && diff_make(k & 8 ? id : W[i].has, id, k & 2 ? id : W[i].has, k & 4 ? W[i].has : id, &d);
+    const bool diff = (k & 1) && krd_between(k & 8 ? id : W[i].has, id, k & 2 ? id : W[i].has, k & 4 ? W[i].has : id, &d);
     if (diff && k & 16) d.p[(next() * 257u + next()) % d.n] ^= (uint8_t)(1u << next() % 8);
     if (diff) p = d.p, n = d.n;
     if (p && s % 8 != 7) object(W[i].sub, W[i].need, W[i].object, id, W[i].object == CTL_KCA_ZONE ? W[i].zone : NULL, W[i].zone_len, p, n, s, diff);

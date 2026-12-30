@@ -89,7 +89,7 @@ static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, c
     return z;
 }
 /* The difference between two of them (KRD1), which says that it is one from `from` to `to`.  false: one of them is not there any more */
-static bool diff_make(const uint8_t *a, const uint8_t *b, const uint8_t *from, const uint8_t *to, buf_t *out) {
+static inline bool krd_between(const uint8_t *a, const uint8_t *b, const uint8_t *from, const uint8_t *to, buf_t *out) {
     const buf_t *const sa = stream_of(a), *const sb = stream_of(b);
     const char *why = "";
     if (!sa || !sb) return false;

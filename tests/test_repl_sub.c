@@ -382,7 +382,7 @@ static bool diff_for(const want_t *w, buf_t *d) {
     memcpy(to, w->id, 48);
     if (g_diff == DIFF_FROM) from[t_rand() % 48] ^= 1;
     if (g_diff == DIFF_TO) to[t_rand() % 48] ^= 1;
-    if (!diff_make(w->has, w->id, from, to, d) || d->n > 1u << 20 || (g_diff == DIFF && d->n > stream_of(w->id)->n)) return false;
+    if (!krd_between(w->has, w->id, from, to, d) || d->n > 1u << 20 || (g_diff == DIFF && d->n > stream_of(w->id)->n)) return false;
     if (g_diff == DIFF_OCTET) d->p[t_rand() % d->n] ^= (uint8_t)(1u << t_rand() % 8);
     if (g_diff == DIFF_CUT) d->n = t_rand() % d->n;
     if (g_diff == DIFF_NOTHING) d->n = 0;
