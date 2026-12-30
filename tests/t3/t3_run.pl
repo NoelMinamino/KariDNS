@@ -252,7 +252,9 @@ sub conf {
         $rest = (@to ? "publish-feed \"all\" { peers { $peers }; secondaries yes; };\n" : '') . "zone \"cat.test\" { type secondary; primaries { $p; }; };\n";
     } else {
         $o .= " zone-store \"$d/store\";";
-        $rest = "replicate \"all\" { upstreams { $ways }; };\n";
+        # (BIND sends no settings with a zone, and an allow-transfer of `options` at S is that of S alone)
+        my $who = $set->{servers}[0][1] eq 'named' ? ' allow-transfer { 127.0.0.1; };' : '';
+        $rest = "replicate \"all\" { upstreams { $ways };$who };\n";
         $rest .= "publish-feed \"all\" { replicated \"all\"; peers { $peers }; };\n" if @to;
     }
     $s->{rc} = !($by_axfr && !@{ $s->{up} });
@@ -369,7 +371,9 @@ sub hear {
             my $t = now();
             if (!$s->{answers}) { $s->{answers} = 1; $s->{first} = $t; $s->{ready} = 1 if !$s->{rc}; talk("$s->{name} answers after " . sprintf('%.1f s', $t - $s->{since})) }
             if (defined(my $q0 = delete $s->{quiet}{ $q->[0] })) { my $k = "longest silence while a zone came, $s->{name}"; $count{$k} = sprintf '%.0f', $t - $q0 if $t - $q0 > ($count{$k} // 0) }
-            judge($s, $q->[0], $q->[1], $t, understand($d, $q->[2]));
+            my @is = understand($d, $q->[2]);
+            next if $is[0] eq 'expired' && $s->{kind} eq 'named';               # (SERVFAIL: BIND has the zone in its configuration and is still reading its file)
+            judge($s, $q->[0], $q->[1], $t, @is);
         }
     }
 }
