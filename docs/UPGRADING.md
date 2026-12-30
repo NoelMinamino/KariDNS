@@ -196,9 +196,10 @@ Data that 0.7.2 took and 0.8 refuses from **every** source (zone file, database,
   or signature; a KEY that says "no key" and has one; an RKEY with flags.
 - A CERT of 5 octets, a URI of 4, an IPSECKEY without a key or with a gateway type above 3, short ATMA, SINK or DOA data, an ATMA of format 1 that is not
   digits, empty NSAP, EID, NIMLOC, DHCID, OPENPGPKEY, HHIT or BRID data, WKS, LOC or NXT values out of range, a NAPTR regexp that BIND refuses.
+- A SHA-384 or SHA-512 ZONEMD digest of another size, of a scheme other than 1 (0.7.2 refused it for scheme 1 already).
 
 The same for data that 0.7.2 refused as text already and took only in another form (`\#`, tinydns `:`, a transfer, an UPDATE): an RRSIG signer with more labels
-than its Labels field, an X25 that is not 4 digits or more, a SHA-384 or SHA-512 ZONEMD digest of another size (in text: only of a scheme other than 1).
+than its Labels field, an X25 that is not 4 digits or more.
 A6 address bits inside the prefix are refused in these forms; written as text they are cut off, as before.
 
 A primary zone only: apex CDS or CDNSKEY with an algorithm that no apex DNSKEY has, or a delete signal (RFC 8078) beside other records.
