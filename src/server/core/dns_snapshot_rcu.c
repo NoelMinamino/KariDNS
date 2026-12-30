@@ -4458,7 +4458,7 @@ zdir_elem_t *dbreg_staged_new(const char *name, uint16_t sview, const dbdir_rec_
     {
         const uint32_t sq = rec->seq_set ? rec->seq : 0;
         memcpy(z->digest + 32, &sq, sizeof(sq));
-        z->digest[32 + sizeof(sq)] = rec->seq_set ? 1 : 0;
+        z->digest[32 + sizeof(sq)] = (uint8_t)((rec->seq_set ? 1 : 0) | (rec->flags & STORE_F_REJECTED_NEW ? 2 : 0));
     }
     z->flags = (uint16_t)((rec->flags & 0x1 ? ZDIR_F_PRESIGNED : 0) | (rec->flags & 0x2 ? ZDIR_F_ALIAS : 0) | (rec->flags & 0x4 ? ZDIR_F_WILDCARD : 0));
     z->last_result = DBREG_APPLIED;
@@ -4477,7 +4477,8 @@ void dbreg_staged_rec(const zdir_elem_t *z, dbdir_rec_t *rec) {
     rec->source_id = z->source_id;
     memcpy(rec->digest, z->digest, 32);
     memcpy(&rec->seq, z->digest + 32, sizeof(rec->seq));
-    rec->seq_set = z->digest[32 + sizeof(rec->seq)] != 0;
+    rec->seq_set = (z->digest[32 + sizeof(rec->seq)] & 1) != 0;
+    if (z->digest[32 + sizeof(rec->seq)] & 2) rec->flags |= STORE_F_REJECTED_NEW;
 }
 
 /* The staged element leaves (it was taken out of the staging table by the caller) and the registry did not take its entry (the zone is in memory already, changed, or gone): the element is freed after
@@ -5195,7 +5196,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     if (held_by) dbreg_holder_yields_locked(rv, held_by);
     if (offered) notify_owed_attached_locked(view, z, entry);
     if (offered && offered->bg) mark_loaded_locked(z, true);          /* (nobody waits for this zone: it goes first when memory-limit needs room) */
-    err_sink = dbreg_err_forget(rv->name, z->name);
+    if (!(offered && (offered->flags & STORE_F_REJECTED_NEW))) err_sink = dbreg_err_forget(rv->name, z->name);      /* (an attach of the good version, and the newer one that was refused is still the database's: its reason stays) */
     err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : ZREF_NOZID;
     rc = 0;
 out:
@@ -5969,7 +5970,7 @@ static void att_unlock(const dbreg_attach_info_t *o) {
 
 /* the registry's side of an attach of a stored zone, with the lock held (dbreg_attach_store(), dbreg_attach_store_n()); the lock is not released here, and what the commit leaves for after the unlock is in *post.
  * *busy: a cell of the store is being written, so the record cannot be looked at now (the result is STALE; dbreg_attach_store() retries after a pause). */
-static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const char *name, const dbdir_rec_t *rec, zone_db_entry_t *entry, const dbreg_attach_info_t *offered, const cfg_look_t *look, commit_post_t *post, bool *busy) {
+static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const char *name, const dbdir_rec_t *rec, zone_db_entry_t *entry, dbreg_attach_info_t *offered, const cfg_look_t *look, commit_post_t *post, bool *busy) {
     *busy = false;
     dbreg_view_t *rv = dbreg_view_get(view, true);
     dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
@@ -5987,6 +5988,7 @@ static int attach_store_locked(const dbdir_ops_t *ops, const char *view, const c
             return DBREG_ATT_STALE;
         }
         if (gr == 0 || cur.state != 2 /* STORE_STATE_STORED */ || (cur.flags & STORE_F_NONSTORE) || cur.zid != rec->zid || cur.serial != rec->serial || cur.source_id != rec->source_id || memcmp(cur.digest, rec->digest, 32) != 0) return DBREG_ATT_STALE;
+        offered->flags = cur.flags;
     }
     z = store_elem_make_locked(rv, view, name, rec);
     if (!z) return DBREG_ATT_NOT;
@@ -6000,6 +6002,7 @@ static void attach_offered_init(dbreg_attach_info_t *offered, const dbdir_rec_t 
     memset(offered, 0, sizeof(*offered));
     offered->source_id = rec->source_id;
     offered->serial = rec->serial;
+    offered->flags = rec->flags;
     offered->bg = bg;
     offered->under_lock = under_lock;
     offered->under_arg = under_arg;
@@ -6096,6 +6099,14 @@ bool dbreg_err_get_locked(const char *view, const char *zone, uint32_t zid, char
         else zid = 0xFFFFFFFFu;                                              /* (no record, or a cell that is being written: only the ring in memory) */
     }
     return dbreg_err_get_st(view, zone, zid, stamp, out, cap);
+}
+
+/* was the version that the database has now refused?  Of a zone of the store its record says it, also after a restart */
+bool dbreg_rejected_locked(const char *view, const dbreg_zone_t *z) {
+    const dbdir_ops_t *const ops = dbdir();
+    dbdir_rec_t r;
+    if (ops && (z->kind & ZDIR_K_STORED) && rec_get_locked(ops, view, z->name, &r) == 1) return (r.flags & STORE_F_REJECTED_NEW) != 0;
+    return z->last_result == DBREG_REJECTED;
 }
 
 /* the text of a refusal that marks the store's record and nothing else (a body that the loader cannot read), kept for the version the record has */
@@ -9065,7 +9076,7 @@ int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int m
                 o->shadowed = true;
                 o->shadow_by = DBREG_SH_REPLICA;
             }
-            o->last_result = z->last_result;
+            o->last_result = dbreg_rejected_locked(rv->name, z) ? DBREG_REJECTED : z->last_result == DBREG_REJECTED ? DBREG_APPLIED : z->last_result;
             o->flags = z->flags;
             (void)dbreg_err_get_locked(rv->name, z->name, (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu, o->error, sizeof(o->error));
         }

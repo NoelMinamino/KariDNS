@@ -2976,7 +2976,28 @@ static void m3_review_rules(void) {
         zone_image_free(img);
     }
 
-    /* 21. the hash table: a load of more than three quarters (the freeze makes tables of at most that load) is refused; the old rule allowed one empty slot */
+    /* 15b. (0.8) a CNAME beside a record whose end is over: nobody sees both (dns_rr_vis_over()); beside one that has not ended, a client does */
+    img = m3_image_of("Zrv.test:ns1.rv.test:host.rv.test:7\n&rv.test::ns1.rv.test:300\nCc.rv.test:ns1.rv.test:300\n+c.rv.test:192.0.2.5:0:4000000065000000\n", "rv.test.", true, false);
+    CHECK(img != NULL);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        p.tinydns = (img->flags & ZONE_IMAGE_F_TINYDNS) != 0;
+        M3_POS(img, img->total_size, &p);
+        uint8_t *m = m3_copy(img);
+        CHECK(m != NULL && img->n_ext > 0);
+        if (m) {
+            zone_image_ext_t *const x = (zone_image_ext_t *)(void *)(m + img->off_ext);
+            unsigned n = 0;
+            for (uint32_t k = 0; k < img->n_ext; k++) if (x[k].flags & ZONE_IMAGE_EXT_COUNTDOWN) { x[k].ttd = (int64_t)time(NULL) + 3600; n++; }
+            CHECK(n == 1);
+            M3_NEG(m, img->total_size, &p, "CNAME and other data: 'c.rv.test.' has a CNAME and a record of type A");
+            free(m);
+        }
+        zone_image_free(img);
+    }
+
+    /* 21. the hash table: a load of more than three quarters
+ (the freeze makes tables of at most that load) is refused; the old rule allowed one empty slot */
     snprintf(text, sizeof(text), "%sa A 192.0.2.2\nb A 192.0.2.3\nc A 192.0.2.4\nd A 192.0.2.5\ne A 192.0.2.6\n", HDR);
     img = m3_image_of(text, "rv.test.", false, false);
     CHECK(img != NULL && img->n_names == 7 && img->hash_size == 16);

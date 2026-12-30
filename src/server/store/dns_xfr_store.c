@@ -1135,7 +1135,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   bool transient = r != 0 && r != -EBADMSG;
   zone_image_soa_t nums;
   memset(&nums, 0, sizeof(nums));
-  char why[96] = "";
+  char why[700] = "";                                     /* (two names fit) */
   if (ok) {
     const zone_image_t *zi = img.data;
     ok = img.len >= sizeof(zone_image_t) && ((uintptr_t)img.data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img.len;

@@ -2383,7 +2383,12 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   answered SERVFAIL, a secondary and a database zone in the zone store as `not-ready-answer` says, and a database zone without the store
   is not there (REFUSED).
   RRSIG and NSEC may stand beside a CNAME (RFC 4035 §2.5). Records that no client sees together are no error: another tinydns
-  location, another `$LOCATION` or `$ECS-SUBNET` tag, a tinydns record that ends before the other begins. A record without a
+  location, another `$LOCATION` or `$ECS-SUBNET` tag, a tinydns record that ends before the other begins, or whose end is over (a
+  line left behind when an address was changed at a time). The end is compared with the clock when the zone is loaded, so a zone that
+  was refused for a record that ends later is good from then on, but the server does not wait for that moment: `karictl reload <zone>`
+  takes a zone file or a database zone (a restart takes a zone file too; with the zone store it keeps the refusal of a database zone,
+  unless that has no version at all: then the next query for it has it read again); a secondary asks its primary again at its next
+  refresh; a zone of a feed (`replicate`) comes when it changes or with the next reload of the configuration. A record without a
   location or tag is seen by every client, so it may not stand beside a CNAME that has one. `karicheck` says `zone.cname.coexists`.
 - **Singleton types**: `RESINFO` (RFC 9606 §3; BIND marks it `DNS_RDATATYPEATTR_SINGLETON`) may have only one record at a name.
   Two records with different RDATA at one name refuse the zone (BIND: `multiple RRs of singleton type`, `DNS_R_SINGLETON`

@@ -617,7 +617,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.ns.no-address` | error | an in-zone target of the apex NS RRset has no A or AAAA record |
 | `zone.target.no-address` | warning | an in-bailiwick MX, SRV or similar target has no A or AAAA record |
 | `zone.cname.coexists` | error | a CNAME shares its name with other record types that one client can see with it (the server does not load the zone) |
-| `zone.cname.coexists-other` | warning | a CNAME co-exists with other records (RFC 1912) |
+| `zone.cname.coexists-other` | warning | a CNAME co-exists with other records that one client can see with it (RFC 1912) |
 | `zone.record.occluded` | warning | a record is hidden by a delegation above it |
 | `zone.cut.data` | warning | a record other than NS, DS, DNSSEC or address data at a delegation point |
 | `zone.cname.target` | error | an NS or MX record points to a CNAME |

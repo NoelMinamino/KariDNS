@@ -16887,6 +16887,7 @@ static void ts_feed(const char *want, const char *why) {
     CHECK_MSG(r == 0 && strcmp(got, want) == 0, "the zones for the feeds: %s (want %s), the walk ended with %d", got, want, r);
     CHECK_MSG(why ? is && strstr(is, why) : !is, "the list: %s (want %s)", is ? is : "whole", why ? why : "whole");
 }
+#define SBAD "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss." "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss." "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss.sbad.test"
 static void ts_feed_body(void) {                                         /* the data of a stored zone, read without an attach */
     store_img_t im;
     store_zone_t z;
@@ -16898,18 +16899,25 @@ static void ts_feed_body(void) {                                         /* the 
     store_t *const st = db_store_handle();
     const uint16_t vid = (uint16_t)store_view_id(st, "default");
     for (int k = 0; k < 2; k++) {
-        zone_image_t *const img = zone_img("sbad.test.", 5);
+        zone_image_t *const img = zone_img(SBAD ".", 5);
         zone_image_rr_t *const rr = (zone_image_rr_t *)(void *)((uint8_t *)img + img->off_rrs);
         unsigned n = 0;
         for (uint32_t i = 0; i < img->n_rrs; i++) if (rr[i].type == 2 && k) { rr[i].type = 5; n++; }
         char why[96] = "";
         CHECK_MSG(n == (unsigned)k && zone_image_validate(img, img->total_size, why, sizeof(why)) == 0, "%u NS records, %s", n, why);
         const store_meta_t m = { .serial = 5 };
-        CHECK(store_put(st, vid, "sbad.test", 9, &m, img, img->total_size, NULL) == 0);
-        const int r = db_store_feed_body("default", "sbad.test.", &im);
+        CHECK(store_put(st, vid, SBAD, sizeof(SBAD) - 1, &m, img, img->total_size, NULL) == 0);
+        const int r = db_store_feed_body("default", SBAD ".", &im);
         CHECK_MSG(r == (k ? -EBADMSG : 0), "an image with %s: %d", k ? "a CNAME beside a SOA" : "nothing wrong", r);
         if (r == 0) db_store_feed_release(&im);
-        CHECK(store_delete_name(st, vid, "sbad.test", 9) == 0);
+        if (k) {                                             /* (an attach says why, to the end: a long name too) */
+            park_key_t key;
+            log_count("' has a CNAME and a record of type SOA (RFC 1034 section 3.6.2)");
+            CHECK(attach_by_worker(SBAD ".", &key) == 0);
+            CHECK_MSG(atomic_load(&g_log_lines) == 1, "the reason was said to its end %d time(s)", atomic_load(&g_log_lines));
+            log_count(NULL);
+        }
+        CHECK(store_delete_name(st, vid, SBAD, sizeof(SBAD) - 1) == 0);
         free(img);
     }
     CHECK(db_store_feed_next("nosuch", &(uint32_t){ 0 }, &(db_store_feed_t){ 0 }) == 0 && strstr(db_store_list_state("nosuch"), "takes no zones"));

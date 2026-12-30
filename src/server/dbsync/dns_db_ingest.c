@@ -2135,6 +2135,7 @@ static void ing_kick(void) {
   (void)kevent(kq, &t, 1, NULL, 0, NULL);
 }
 
+static _Atomic uint64_t g_fetch_failed; /* reads that brought no zone (dd_note()) */
 static _Atomic uint64_t g_fetch_shed;   /* fetch requests not made because of memory-limit */
 static _Atomic uint32_t g_fetch_rate = 0;   /* database { fetch-rate }: zones read for queries per second */
 static _Atomic uint64_t g_fetch_limited;  /* fetch requests not made because the rate was used up */
@@ -2501,6 +2502,7 @@ static void dd_note(ing_t *g, bool ok, const char *why) {
     return;
   }
   g->dd_fail++;
+  atomic_fetch_add_explicit(&g_fetch_failed, 1, memory_order_relaxed);
   snprintf(g->dd_why, sizeof(g->dd_why), "%s", why && why[0] ? why : "no reason given");
 }
 static void dd_counts(uint64_t c[3]) {
@@ -7282,6 +7284,7 @@ static void ma_tick(uint64_t limit, int64_t now) {
   in.issued = atomic_load_explicit(&g_fetch_issued, memory_order_relaxed);
   in.misses = cs.misses;
   in.refused = atomic_load_explicit(&g_fetch_shed, memory_order_relaxed) + atomic_load_explicit(&g_fetch_limited, memory_order_relaxed);
+  in.failed = atomic_load_explicit(&g_fetch_failed, memory_order_relaxed);
   in.park_full = ps.full;
   in.park_timeout = ps.timeout;
   in.concurrency = atomic_load_explicit(&g_fetch_conc, memory_order_relaxed);
@@ -8280,11 +8283,12 @@ static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
 }
 
 static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z) {
-  const char *st = z->shadowed ? "shadowed" : (z->last_result == DBREG_REJECTED ? "rejected" : "applied");
+  const bool rejected = dbreg_rejected_locked(view, z);
+  const char *st = z->shadowed ? "shadowed" : rejected ? "rejected" : "applied";
   st_append(c, "zone %s view %s: source id %lld, serial %u, status %s", z->name, view, (long long)z->source_id,
             zdir_entry(z) ? (zdir_entry(z)->is_secondary ? atomic_load_explicit(&zdir_entry(z)->serial, memory_order_relaxed) : zdir_serial(z)) : zdir_serial(z), st);
   if (z->shadowed) st_append(c, "%s", shadow_why(z->shadow_by));
-  if (z->last_result == DBREG_REJECTED && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
+  if (rejected && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
   if (!zdir_entry(z)) st_append(c, z->digest && atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_ERROR
                                        ? (z->shadowed ? " (the data is out of memory)" : " (the data is out of memory: it is read when a query needs it)") : " (no version loaded)");
   {

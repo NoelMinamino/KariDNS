@@ -2539,7 +2539,7 @@ typedef struct {
   zone_image_soa_t nums;
   int cause;                      /* STORE_ATT_ERR_*, why not */
   const char *why;
-  char detail[96];                /* what the check of the image said */
+  char detail[700];               /* what the check of the image said (two names fit) */
   bool damaged;                   /* ... of the image against the record that was read before it: attach_fail() looks whether they belong together */
 } att_built_t;
 enum { ATB_OK = 0, ATB_FAIL = -1, ATB_DECLINE = -2 };
@@ -2620,7 +2620,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
     goto fail;
   }
   {
-    char vw[96] = "";
+    char vw[700] = "";
     /* the time of the validations is counted for one in VAL_SAMPLE of them (scaled): where the clock is a system call (a virtual machine without a TSC clock) two readings were a tenth of all the CPU an attach took */
     static _Thread_local unsigned val_n;
     const bool timed = (val_n++ % VAL_SAMPLE) == 0;

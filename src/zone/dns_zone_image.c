@@ -2222,13 +2222,16 @@ static dns_rr_vis_t img_vis(const vstr_t *vs, const zone_image_ext_t *e) {
     v.countdown = (e->flags & ZONE_IMAGE_EXT_COUNTDOWN) != 0;
     return v;
 }
+static bool img_over(const zone_image_ext_t *e, int64_t now) { return dns_rr_vis_over(e->ttd, (e->flags & ZONE_IMAGE_EXT_COUNTDOWN) != 0, now); }
 /* validate_zone_cname() on the RRs first .. last - 1 of one owner: the RR beside the CNAME, ZONE_IMAGE_NONE when there is none that one client sees with it.  -1: out of memory */
 static int img_cname_conflict(const vstr_t *vs, const zone_image_rr_t *rrs, const zone_image_ext_t *exts, uint32_t first, uint32_t last, uint32_t *other) {
     size_t nc = 0, no = 0;
     bool plain = false;
+    const int64_t now = (int64_t)time(NULL);
     *other = ZONE_IMAGE_NONE;
     for (uint32_t k = first; k < last; k++) {
         if (rrs[k].type != 5 && dns_type_beside_cname(rrs[k].type)) continue;
+        if (rrs[k].ext_idx && img_over(&exts[rrs[k].ext_idx - 1], now)) continue;
         const bool p = !rrs[k].ext_idx || !ext_restricts(&exts[rrs[k].ext_idx - 1]);
         if (rrs[k].type == 5) nc++;
         else if (no++ == 0 || (p && !plain)) *other = k;
@@ -2242,6 +2245,7 @@ static int img_cname_conflict(const vstr_t *vs, const zone_image_rr_t *rrs, cons
     size_t c = 0, o = 0, hit = 0;
     for (uint32_t k = first; rc == 0 && k < last; k++) {
         if (rrs[k].type != 5 && dns_type_beside_cname(rrs[k].type)) continue;
+        if (rrs[k].ext_idx && img_over(&exts[rrs[k].ext_idx - 1], now)) continue;
         const dns_rr_vis_t x = img_vis(vs, rrs[k].ext_idx ? &exts[rrs[k].ext_idx - 1] : NULL);
         if (rrs[k].type == 5) v[c++] = x;
         else {
@@ -2350,7 +2354,7 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
                 return -2;
             }
             if (other != ZONE_IMAGE_NONE)
-                PBAD("CNAME and other data: '%.200s' has a CNAME and a record of type %s (RFC 1034 section 3.6.2)", zone_image_name_text(img, id), dns_type_to_string(rrs[other].type));
+                PBAD("CNAME and other data: '%.255s' has a CNAME and a record of type %s (RFC 1034 section 3.6.2)", zone_image_name_text(img, id), dns_type_to_string(rrs[other].type));
         }
         if (nsingle < 2) continue;
         if (nsingle > IMG_MAX_SINGLETONS) PBAD("'%.200s' has %u CNAME, DNAME or RESINFO records", zone_image_name_text(img, id), nsingle);

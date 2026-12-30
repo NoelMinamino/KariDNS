@@ -348,6 +348,8 @@ int validate_zone_name_lengths(zone_arena_t *arena, parse_error_t *err);
 /* 0.8: a CNAME beside other data (RFC 1034 3.6.2).  dns_type_beside_cname(): the types that may stand there.  dns_rr_vis_t: which clients see a record, and when (a zone without locations, tags and time stamps: zeros) */
 typedef struct { char loc[2]; const char *tag[2]; /* $LOCATION, $ECS-SUBNET */ int64_t ttd; bool countdown; } dns_rr_vis_t;
 bool dns_type_beside_cname(uint16_t type);
+/* a tinydns record whose end is over (zone_image_rr_valid()): no client sees it any more, so it stands beside nothing.  What is good at one time stays so: records only end, those that are still to come count from the start */
+static inline bool dns_rr_vis_over(int64_t ttd, bool countdown, int64_t now) { return countdown && ttd != 0 && ttd < now; }
 bool dns_rr_vis_meet(const dns_rr_vis_t *a, const dns_rr_vis_t *b);
 int dns_cname_conflict(const dns_rr_vis_t *c, size_t nc, const dns_rr_vis_t *o, size_t no, size_t *oi);
 int zone_cname_conflict_next(const zone_arena_t *arena, uint8_t **done, size_t *i, size_t *other);

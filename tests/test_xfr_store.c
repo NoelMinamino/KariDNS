@@ -62,6 +62,19 @@ const char *__tsan_default_options(void) { return "report_thread_leaks=0"; }
 #endif
 
 static int g_checks = 0, g_failed = 0;
+/* the log of this binary (it wins over the weak one of test_syslog_quiet.c): how often the whole reason of the copy of cn.test was said */
+#define CN60 "cncncncncncncncncncncncncncncncncncncncncncncncncncncncncncn"
+static _Atomic int g_cn_said;
+void syslog(int priority, const char *format, ...) {
+  char line[2048];
+  va_list ap;
+  va_start(ap, format);
+  vsnprintf(line, sizeof(line), format, ap);
+  va_end(ap);
+  if (strstr(line, "copy of 'cn.test.'") && strstr(line, "CNAME and other data: '" CN60 "." CN60 "." CN60 ".cn.test.' has a CNAME and a record of type A (RFC 1034 section 3.6.2)")) atomic_fetch_add(&g_cn_said, 1);
+  const char *const e = getenv("KARIDNS_TEST_SYSLOG");
+  if (e && strcmp(e, "1") == 0) fprintf(stderr, "syslog<%d>: %s\n", priority, line);
+}
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; printf("  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); fflush(stdout); } } while (0)
 #define CHECK_EQ(a, b) do { long long a_ = (long long)(a), b_ = (long long)(b); g_checks++; if (a_ != b_) { g_failed++; \
     printf("  [FAIL] %s:%d: %s == %s (%lld vs %lld)\n", __FILE__, __LINE__, #a, #b, a_, b_); fflush(stdout); } } while (0)
@@ -426,6 +439,7 @@ static void conf_text(char *out, size_t cap, const char *store_stmt) {
            "  zone \"l.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
            "  zone \"p.test\" { type slave; masters { 192.0.2.2; }; primary-settings no; };\n"
            "  zone \"pol.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
+           "  zone \"cn.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
            "  zone \"lim.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; max-records 4; };\n"
            "  zone \"ecs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
            "  zone \"oom.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n"
@@ -715,6 +729,15 @@ static int life1(void) {
   /* review 2026-11-23 D-L5 / D-L6: a copy with an owner outside its zone (zone_image_check_policy()), one over max-records 4 (8 RRs), and one whose image
    * carries an ECS trusted resolver (an Extended AXFR puts them there: allowed in a secondary's copy, refused from the database) */
   put_img("pol.test.", zi_from_text_ex("pol.test.", "$ORIGIN pol.test.\n$TTL 300\n@ SOA ns1 host 3 3600 600 86400 300\n@ NS ns1\nhost.other.test. A 192.0.2.9\n", true), 3, now);
+  {   /* 0.8: a CNAME beside other data, at a long name: the log has the whole reason (TXT "x" "" has the octets of a CNAME) */
+    char cn[600];
+    snprintf(cn, sizeof(cn), "$ORIGIN cn.test.\n$TTL 300\n@ SOA ns1 host 3 3600 600 86400 300\n@ NS ns1\n%.60s.%.60s.%.60s A 192.0.2.9\n%.60s.%.60s.%.60s TXT \"x\" \"\"\n", CN60, CN60, CN60, CN60, CN60, CN60);
+    zone_image_t *const ci = zi_from_text_ex("cn.test.", cn, true);
+    CHECK(ci != NULL);
+    zone_image_rr_t *const cr = ci ? (zone_image_rr_t *)(void *)((uint8_t *)ci + ci->off_rrs) : NULL;
+    for (uint32_t x = 0; ci && x < ci->n_rrs; x++) if (cr[x].type == 16) cr[x].type = 5;
+    put_img("cn.test.", ci, 3, now);
+  }
   put_img("lim.test.", zi_zone("lim.test.", 3, NULL, NULL, 5), 3, now);
   put_img("oom.test.", zi_zone("oom.test.", 3, NULL, NULL, 1), 3, now);  /* a good copy that life 2 cannot read for want of memory */
   put_img("ecs.test.", zi_from_text_trusted("ecs.test.", "$ORIGIN ecs.test.\n$TTL 300\n@ SOA ns1 host 3 3600 600 86400 300\n@ NS ns1\nwww A 192.0.2.80\n"), 3, now);
@@ -853,6 +876,7 @@ static int life2(void) {
   xfr_store_wait_start(5000);
   wait_pass();
   CHECK_EQ(atomic_load(&g_xfr_pending), 0);
+  CHECK(atomic_load(&g_cn_said) == 1);                                     /* (cn.test: the reason to its end) */
   xfr_store_counters_t c = ctr();
   printf("  restored %llu (expired %llu), bad %llu, identity %llu, file %llu\n", (unsigned long long)c.restored, (unsigned long long)c.restored_expired,
          (unsigned long long)c.restore_bad, (unsigned long long)c.restore_identity, (unsigned long long)c.file_won);
@@ -910,7 +934,7 @@ static int life2(void) {
   CHECK(i && atomic_load(&i->serial) == 4 && atomic_load(&i->next_check) > now && atomic_load(&i->next_check) <= now + 600);
   zone_db_entry_t *j = ent("j.test.");
   CHECK(j && atomic_load(&j->serial) == 0);                                /* (no record) */
-  CHECK(c.restored >= 6 && c.restored_expired >= 1 && c.restore_bad == 4 && c.restore_identity == 1 && c.file_won == 1);
+  CHECK(c.restored >= 6 && c.restored_expired >= 1 && c.restore_bad == 5 && c.restore_identity == 1 && c.file_won == 1);
   /* review 2026-11-23 D-L5 / D-L6: pol (an owner outside the zone) and lim (over max-records) are not restored, their copies stay on the disk (0.8; they were given up); ecs (an ECS trusted resolver in
    * the image, as an Extended AXFR copy has) is restored */
   CHECK(rec("pol.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && atomic_load(&ent("pol.test.")->serial) == 0);
@@ -932,6 +956,8 @@ static int life2(void) {
     refresh_end(pe, XFR_OUT_UPTODATE, now);
     CHECK_EQ(ctr().puts_uptodate, up0 + 1);                                 /* (the copy is a good one now: its state alone) */
     refresh_end(le, XFR_OUT_FAILED, now);
+    install(ent("cn.test."), 3, XFR_ORIGIN_FILE, now, 0);
+    refresh_end(ent("cn.test."), XFR_OUT_UPTODATE, now);
     CHECK(rec("lim.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 3);
   }
   CHECK(ent("ecs.test.") && atomic_load(&ent("ecs.test.")->serial) == 3);

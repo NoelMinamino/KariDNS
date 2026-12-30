@@ -48,9 +48,13 @@ zone live.test 1 'w CNAME good'
 td() { printf 'Z%s:ns1.%s:h.%s:%s:3600:600:86400:300:300\n&%s::ns1.%s:300\n+good.%s:192.0.2.9:300\n%%ab:127\n%%cd:10\n' "$1" "$1" "$1" "$2" "$1" "$1" "$1"; }
 { td tloc.test 1; echo 'Cw.tloc.test:good.tloc.test:300::ab'; echo '+w.tloc.test:192.0.2.2:300::cd'; } > "$T/z/tloc.data"
 { td tall.test 1; echo 'Cw.tall.test:good.tall.test:300::ab'; echo '+w.tall.test:192.0.2.2:300'; } > "$T/z/tall.data"
+# a line whose end is over stands beside nothing (tend: since 2023); one that ends soon does until then (tsoon)
+tai() { printf '4%015x' "$1"; }
+{ td tend.test 1; echo 'Cw.tend.test:good.tend.test:0:4000000065000000'; echo '+w.tend.test:192.0.2.2:300'; } > "$T/z/tend.data"
+{ td tsoon.test 1; echo "Cw.tsoon.test:good.tsoon.test:0:$(tai $(($(date +%s) + 25)))"; echo '+w.tsoon.test:192.0.2.2:300'; } > "$T/z/tsoon.data"
 { echo "options { $USR port $P; listen-on { 127.0.0.1; }; pid-file \"none\"; notify no; }; $CTL"
   for z in bad key ok live; do echo "zone \"$z.test\" { type primary; file \"$T/z/$z.test.zone\"; };"; done
-  for z in tloc tall; do echo "zone \"$z.test\" { type primary; file-format tinydns; file \"$T/z/$z.data\"; };"; done; } > "$T/s.conf"
+  for z in tloc tall tend tsoon; do echo "zone \"$z.test\" { type primary; file-format tinydns; file \"$T/z/$z.data\"; };"; done; } > "$T/s.conf"
 start
 is "a CNAME beside an A: no answer from the zone" "$(ask w.bad.test A)" SERVFAIL
 is "...nor for another name of it" "$(ask good.bad.test A)" SERVFAIL
@@ -60,6 +64,12 @@ is "RRSIG and NSEC beside a CNAME" "$(ask w.ok.test A)" "NOERROR CNAME good.ok.t
 is "tinydns: a CNAME and an A for two locations" "$(ask w.tloc.test A)" "NOERROR CNAME good.tloc.test. A 192.0.2.9"
 is "tinydns: a CNAME for one location, an A for everybody" "$(ask good.tall.test A)" SERVFAIL
 said "zone 'tall.test.?' not loaded .*CNAME and other data at $T/z/tall.data:7: 'w.tall.test.'" "...with the line"
+is "tinydns: a CNAME that is over, beside an A" "$(ask w.tend.test A)" "NOERROR A 192.0.2.2"
+is "tinydns: a CNAME that ends soon, beside an A" "$(ask w.tsoon.test A)" SERVFAIL
+"$KARICHECK" zones "$T/s.conf" > "$T/kc" 2>&1
+is "karicheck: no word about names that nobody sees together (error, RFC 1912 warning)" "$(grep -cE "(w.tloc|w.tend|w.ok).test.' co-?exists" "$T/kc")" 0
+_i=0; while kari_poll _i 400 60 && ! $KCTL reload tsoon.test > /dev/null 2>&1; do sleep 0.5; _i=$((_i + 1)); done
+is "... and a reload takes the zone when it is over" "$(ask w.tsoon.test A)" "NOERROR A 192.0.2.2"
 for z in bad key ok; do "$KARICHECK" zone $z.test "$T/z/$z.test.zone" > "$T/kc" 2>&1; r=$?; n=$(grep -c "coexists with other record type" "$T/kc"); [ $z = ok ] && is "karicheck: $z.test" "$n" 0 || is "karicheck: $z.test" "$r $n" "1 1"; done
 "$KARICHECK" zones "$T/s.conf" > "$T/kc" 2>&1
 is "karicheck zones: the names it calls an error" "$(sed -n "s/.*CNAME record at '\([^']*\)' coexists.*/\1/p" "$T/kc" | sort | tr "\n" " ")" "w.bad.test. w.key.test. w.tall.test. "
@@ -106,11 +116,17 @@ part_db() { # part_db DRIVER on|none
         sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$DB" < db/karidns_ext.sqlite3.sql; chown nobody "$DB"*
         sq() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; chown nobody "$DB"* 2>/dev/null; }; F=0; DS="driver sqlite3; database-file \"$DB\"; loader-user \"nobody\";"
     fi
-    n=0; for z in dgood dbad; do n=$((n + 1))
+    n=0; for z in dgood dbad dend dsoon; do n=$((n + 1))
         sq "INSERT INTO domains (id, name, type) VALUES ($n, '$z.test', 'NATIVE');
             INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES ($n, '$z.test', 'SOA', 'ns1.$z.test h.$z.test 1 3600 600 86400 300', 300, 0, $F), ($n, '$z.test', 'NS', 'ns1.$z.test', 300, 0, $F),
             ($n, 'good.$z.test', 'A', '192.0.2.9', 300, 0, $F), ($n, 'w.$z.test', 'CNAME', 'good.$z.test', 300, 0, $F)"; done
     sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (2, 'w.dbad.test', 'TXT', '\"x\"', 300, 0, $F)"
+    # an A record that is over (dend), or will be in 25 s (dsoon), beside the CNAME
+    for z in 3:dend:1694498816 4:dsoon:$(($(date +%s) + 25)); do
+        _d=${z%%:*}; _t=${z##*:}; z=${z#*:}; z=${z%:*}
+        sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES ($_d, 'w.$z.test', 'A', '192.0.2.2', 0, 0, $F)"
+        sq "INSERT INTO karidns_record_tinydns (record_id, ttd, countdown) SELECT id, $_t, $([ $F = 0 ] && echo 1 || echo true) FROM records WHERE domain_id = $_d AND name = 'w.$z.test' AND type = 'A'"
+    done
     install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
     rm -rf "$T/st/db"; [ "$2" = on ] && ST="store \"$T/st/db\";" || ST="store none;"
     { echo "options { $USR port $P; listen-on { 127.0.0.1; }; pid-file \"none\"; notify no; database { $DS loader-path \"$T/karidns-dbloader\"; $ST auto-reload yes; poll-interval 1; coalesce 100; }; }; $CTL"; } > "$T/s.conf"
@@ -120,11 +136,18 @@ part_db() { # part_db DRIVER on|none
     is "the other one is not" "$(ask good.dbad.test A)" "$([ "$2" = on ] || echo REFUSED)"
     said "dbad.test.*CNAME and other data: 'w.dbad.test.' has a CNAME and a record of type TXT " "the log says why"
     $KCTL dbstatus dbad.test > "$T/dbst" 2>&1; grep -q "CNAME and other data" "$T/dbst" && pass "dbstatus says why" || { fail "dbstatus dbad.test"; sed 's/^/         /' "$T/dbst" | cut -c1-250; }
+    is "an A that is over beside the CNAME" "$(ask w.dend.test A)" "NOERROR CNAME good.dend.test. A 192.0.2.9"
+    kari_wait_log "$LOG" "dsoon.test.*CNAME and other data" 10 && pass "... one that ends soon: refused" || fail "dsoon.test is not refused"
+    _i=0; while kari_poll _i 400 60 && [ "$(ask w.dsoon.test A 1)" != "NOERROR CNAME good.dsoon.test. A 192.0.2.9" ]; do $KCTL reload dsoon.test > "$T/rl" 2>&1; sleep 0.5; _i=$((_i + 1)); done
+    is "... and taken by a reload when it is over" "$(ask w.dsoon.test A)" "NOERROR CNAME good.dsoon.test. A 192.0.2.9"
     sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'w.dgood.test', 'A', '192.0.2.2', 300, 0, $F)"
     sq "UPDATE records SET content = 'ns1.dgood.test h.dgood.test 2 3600 600 86400 300' WHERE domain_id = 1 AND type = 'SOA'"
     kari_wait_log "$LOG" "dgood.test.*CNAME and other data" 20 && pass "a change that puts an A beside the CNAME is refused" || fail "the change of dgood.test is not refused"
     is "...the version before stays" "$(ask w.dgood.test A)" "NOERROR CNAME good.dgood.test. A 192.0.2.9"
-    if [ "$2" = on ]; then stop; start; wait_ask w.dgood.test A "NOERROR CNAME good.dgood.test. A 192.0.2.9" && pass "...also after a restart (the zone store)" || fail "dgood.test after a restart"; fi
+    if [ "$2" = on ]; then stop; start; wait_ask w.dgood.test A "NOERROR CNAME good.dgood.test. A 192.0.2.9" && pass "...also after a restart (the zone store)" || fail "dgood.test after a restart"
+        $KCTL dbstatus dgood.test > "$T/dbst" 2>&1; $KCTL zonestatus dgood.test >> "$T/dbst" 2>&1
+        [ "$(grep -c "CNAME and other data" "$T/dbst")" = 2 ] && grep -q "status rejected (serving the last good version, serial 1)" "$T/dbst" && grep -q "result=rejected" "$T/dbst" && pass "...and the status still says that the newer version was refused, and why" || { fail "the status after a restart"; sed 's/^/         /' "$T/dbst" | cut -c1-300; }
+    fi
     sq "DELETE FROM records WHERE type = 'CNAME'"; sq "UPDATE records SET content = replace(content, ' 3600 600', ' 3601 600') WHERE type = 'SOA'"
     wait_ask w.dgood.test A "NOERROR A 192.0.2.2" && wait_ask w.dbad.test TXT 'NOERROR TXT "x"' && pass "without the CNAME both are served" || fail "corrected, not served"
     stop

@@ -4092,17 +4092,20 @@ static dns_rr_vis_t record_vis(const dns_record_t *r) {
 
 /* The next owner, from record *i on, that has a CNAME and a record that may not stand beside it: 1, *i the CNAME, *other the record; 0 none, -1 out of memory.  *done (NULL at first, the caller frees it) has the CNAMEs
  * whose owner was looked at.  The index must exist (build_zone_index()).  A zone without a CNAME costs one look at each record. */
+static bool record_over(const dns_record_t *r, int64_t now) { return dns_rr_vis_over((int64_t)r->tinydns_ttd, r->tinydns_ttl_countdown, now); }
 int zone_cname_conflict_next(const zone_arena_t *arena, uint8_t **done, size_t *i, size_t *other) {
   if (!arena || !arena->hash_table) return 0;
+  const int64_t now = (int64_t)time(NULL);
   for (; *i < arena->count; (*i)++) {
     const dns_record_t *r = &arena->records[*i];
-    if (r->type_code != 5 || !r->name) continue;
+    if (r->type_code != 5 || !r->name || record_over(r, now)) continue;
     if (*done && ((*done)[*i >> 3] & (1u << (*i & 7)))) continue;
     size_t nc = 0, no = 0, first = 0;
     bool plain_c = false, plain_o = false;
     for (int j = *zone_arena_slot(arena, r->name); j != -1; j = arena->records[j].next_record) {
       const dns_record_t *b = &arena->records[j];
       if (!b->name || (b->type_code != 5 && dns_type_beside_cname(b->type_code)) || !domain_names_match_ci(r->name, b->name)) continue;
+      if (record_over(b, now)) continue;
       const bool plain = !dns_record_is_restricted(b);
       if (b->type_code == 5) {
         nc++;
@@ -4128,6 +4131,7 @@ int zone_cname_conflict_next(const zone_arena_t *arena, uint8_t **done, size_t *
     for (int j = *zone_arena_slot(arena, r->name); rc == 0 && j != -1; j = arena->records[j].next_record) {
       const dns_record_t *b = &arena->records[j];
       if (!b->name || (b->type_code != 5 && dns_type_beside_cname(b->type_code)) || !domain_names_match_ci(r->name, b->name)) continue;
+      if (record_over(b, now)) continue;
       if (b->type_code == 5) v[c++] = record_vis(b);
       else {
         at[o] = (size_t)j;
@@ -4160,7 +4164,7 @@ int validate_zone_cname(const zone_arena_t *arena, parse_error_t *err, char *det
     char where[320] = "";
     if (at->line && at->file_no < arena->file_buf_count && arena->file_paths[at->file_no])
       snprintf(where, sizeof(where), " at %.280s:%u", arena->file_paths[at->file_no], (unsigned)at->line);
-    snprintf(detail, detail_cap, "CNAME and other data%s: '%.200s' has a CNAME and a record of type %.20s (RFC 1034 section 3.6.2)", where, o->name, o->type ? o->type : tn);
+    snprintf(detail, detail_cap, "CNAME and other data%s: '%.255s' has a CNAME and a record of type %.20s (RFC 1034 section 3.6.2)", where, o->name, o->type ? o->type : tn);
     if (err) {
       err->error_line = at->line;
       err->file_path = at->line && at->file_no > 0 && at->file_no < arena->file_buf_count ? arena->file_paths[at->file_no] : NULL;

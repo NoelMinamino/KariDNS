@@ -706,12 +706,6 @@ static long lint_memo_first(lint_memo_t *m, const zone_arena_t *a, const char *n
     return r;
 }
 
-/* a type that a CNAME at the same owner is reported beside by the RFC 1912 check: not CNAME, RRSIG, NSEC, NSEC3 */
-static bool lint_not_cname_dnssec(const dns_record_t *r, const void *ctx) {
-    (void)ctx;
-    return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
-}
-
 /* lint_checkzone_integrity() examines the targets of this type (NS, MX, SRV) */
 static bool lint_checkzone_has(const zone_lint_in_t *in, uint16_t type) {
     const zone_lint_checkzone_t *cz = in ? in->cz : NULL;
@@ -2282,7 +2276,10 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     const ecs_tag_def_t *active_loc_tags = (arena->bind_location_tags && arena->bind_location_tag_count > 0) ? arena->bind_location_tags : in->loc_tags;
     int active_loc_tag_count = (arena->bind_location_tags && arena->bind_location_tag_count > 0) ? arena->bind_location_tag_count : in->loc_tag_count;
 
-    lint_memo_t cname_other_memo = {0};
+    /* the RFC 1912 warning is about what a client can see together, as the error (lint_cname_coexistence()): record cn_i, with cn_other beside it */
+    uint8_t *cn_done = NULL;
+    size_t cn_i = 0, cn_other = 0;
+    bool cn_more = zone_cname_conflict_next(arena, &cn_done, &cn_i, &cn_other) == 1;
     lint_memo_t soa_cname_memo = {0};
     soa_cname_memo.via_is_cname = true;      /* (is_cname() of the MNAME, asked once per name: R3-Z1) */
     for (size_t i = 0; i < arena->count; i++) {
@@ -2329,13 +2326,10 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         if (tcode == 2 && domain_names_match_ci(arena->records[i].name, domain)) {
             has_apex_ns = true;
         }
-        if (tcode == 5) { // CNAME
-            if (arena->hash_table && arena->hash_size > 0) {
-                /* the first record of the owner that is not a CNAME or a DNSSEC record (one answer for the name: asked once per owner, R3-Z1) */
-                long j = lint_memo_first(&cname_other_memo, arena, arena->records[i].name, lint_not_cname_dnssec);
-                if (j >= 0)
-                    kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, arena->records[j].type_code);
-            }
+        if (cn_more && i == cn_i) {
+            kc_warning(t, DC_ZONE_CNAME_COEXISTS_OTHER, "CNAME '%s' co-exists with other records (type %d) (RFC 1912)\n", arena->records[i].name, arena->records[cn_other].type_code);
+            cn_i++;
+            cn_more = zone_cname_conflict_next(arena, &cn_done, &cn_i, &cn_other) == 1;
         }
 
         /* The checks of the text fields.  A record in the RFC 3597 generic form ("\# <length> <hex>", a tinydns ':' line) has its RDATA
@@ -2716,7 +2710,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                 arena->records[i].name, arena->records[i].type ? arena->records[i].type : "?", i);
         }
     }
-    lint_memo_free(&cname_other_memo);
+    free(cn_done);
     lint_memo_free(&soa_cname_memo);
 
     if (!has_soa) {

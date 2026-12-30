@@ -3552,6 +3552,11 @@ static void test_cname_other_data(void) {
         { "Zexample:ns.example:h.example:1\nCw.example:g.example:300:4000000065000000\n+w.example:192.0.2.1:0:4000000065000000\n", NULL, true },      /* the A ends when the CNAME begins */
         { "Zexample:ns.example:h.example:1\nCw.example:g.example:300:4000000065000000\n+w.example:192.0.2.1:0:4000000070000000\n", "'w.example.'", true },
         { "Zexample:ns.example:h.example:1\nCw.example:g.example:300:4000000065000000\n+w.example:192.0.2.1:300:4000000070000000\n", "'w.example.'", true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:0:4000000065000000\n+w.example:192.0.2.1:300\n", NULL, true },      /* the CNAME is over (2023): a line that was left behind */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300\n+w.example:192.0.2.1:0:4000000065000000\n'w.example:x:0:4000000065000001\n", NULL, true },      /* ... the others are */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300::eu\n+w.example:192.0.2.1:0:4000000065000000:eu\n", NULL, true },
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:0:4000000065000000\nCw.example:h.example:0:4000000070000000\n+w.example:192.0.2.1:300\n", "'w.example.'", true },      /* one of two CNAMEs is over, the other is not */
+        { "Zexample:ns.example:h.example:1\nCw.example:g.example:300\n+w.example:192.0.2.1:0:4000000065000000\n+w.example:192.0.2.2:0:4000000070000000\n", "'w.example.'", true },
     };
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         zone_arena_t a;
