@@ -9,6 +9,7 @@
 
 #include "ctl_test.h"
 #include "ctl_txrec.h"
+#include "test_fork.h"
 
 typedef struct {
     char calls[400];
@@ -314,7 +315,7 @@ static void sending(void) {
     flushed(&c);
     CHECK(arrived(&c, 0) == 0);
     /* a set that comes before a record holds for it, also when both wait */
-    kill(c.pid, SIGSTOP);
+    CHECK(test_stop(c.pid));
     rec_to(&c, 0, &c.to, CTL_DATA, 100);
     give_set(&c, true, 10);
     kill(c.pid, SIGCONT);
