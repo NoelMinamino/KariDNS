@@ -353,6 +353,12 @@ u() { _g=$(upd "$2"); [ "$_g" = "status: $3" ] && pass "UPDATE: $1: $3" || fail 
 u "DELEG at a new name" "new.upd.test 300 DELEG server-ipv4=192.0.2.77" NOERROR
 want "... the new delegation" "NOERROR opt de | | new.upd.test. DELEG; |" x.new.upd.test. A 1 0
 want "... and for a client without DE" "NXDOMAIN aa opt ede 34 | | upd.test. SOA; |" x.new.upd.test. A 0 0
+# RFC 2136 3.4.2.2: a CNAME is not added beside other data, nor other data beside a CNAME; the update is done without it
+u "DELEG at the name of a CNAME" "cn.upd.test 300 DELEG server-ipv4=192.0.2.77" NOERROR
+want "... is not added" "NOERROR aa opt | cn.upd.test. CNAME; | |" cn.upd.test. CNAME 0 0
+u "a CNAME at the name of a DELEG" "new.upd.test 300 CNAME host.upd.test." NOERROR
+want "... is not added" "NOERROR aa opt de | new.upd.test. DELEG; | |" new.upd.test. DELEG 1 0
+want "... and the name is a delegation" "NOERROR opt de | | new.upd.test. DELEG; |" new.upd.test. CNAME 1 0
 u "DELEG at the apex" "upd.test 300 DELEG server-ipv4=192.0.2.77" REFUSED
 u "DELEG at a wildcard" "*.w.upd.test 300 DELEG server-ipv4=192.0.2.77" REFUSED
 u "an NS-Preserving type at a name that is no cut" 'host.upd.test 300 TYPE61568 \# 1 00' REFUSED

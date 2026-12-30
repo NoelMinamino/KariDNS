@@ -45,6 +45,11 @@ SIG='RRSIG CNAME 13 3 300 20370101000000 20260101000000 1 ok.test. AAAAAAAAAAAAA
 zone bad.test 1 'w CNAME good' 'w A 192.0.2.2'
 zone key.test 1 'w CNAME good' 'W KEY 512 3 8 AwEAAQ=='
 zone ok.test 1 'w CNAME good' "w $SIG" 'w NSEC x CNAME RRSIG NSEC'
+# the types of delegations (draft-ietf-deleg-13) are other data too, whichever comes first
+zone d1.test 1 'w CNAME good' 'w DELEG server-ipv4=192.0.2.2'
+zone d2.test 1 'w DELEG server-ipv4=192.0.2.2' 'w CNAME good'
+zone d3.test 1 'w TYPE61568 \# 1 00' 'w CNAME good'
+zone d4.test 1 'w CNAME good' 'w DELEGPARAM server-ipv4=192.0.2.2'
 zone live.test 1 'w CNAME good'
 td() { printf 'Z%s:ns1.%s:h.%s:%s:3600:600:86400:300:300\n&%s::ns1.%s:300\n+good.%s:192.0.2.9:300\n%%ab:127\n%%cd:10\n' "$1" "$1" "$1" "$2" "$1" "$1" "$1"; }
 { td tloc.test 1; echo 'Cw.tloc.test:good.tloc.test:300::ab'; echo '+w.tloc.test:192.0.2.2:300::cd'; } > "$T/z/tloc.data"
@@ -54,13 +59,17 @@ tai() { printf '4%015x' "$1"; }
 { td tend.test 1; echo 'Cw.tend.test:good.tend.test:0:4000000065000000'; echo '+w.tend.test:192.0.2.2:300'; } > "$T/z/tend.data"
 { td tsoon.test 1; echo "Cw.tsoon.test:good.tsoon.test:0:$(tai $(($(date +%s) + 25)))"; echo '+w.tsoon.test:192.0.2.2:300'; } > "$T/z/tsoon.data"
 { echo "options { $USR port $P; listen-on { 127.0.0.1; }; pid-file \"none\"; notify no; }; $CTL"
-  for z in bad key ok live; do echo "zone \"$z.test\" { type primary; file \"$T/z/$z.test.zone\"; };"; done
+  for z in bad key ok live d1 d2 d3 d4; do echo "zone \"$z.test\" { type primary; file \"$T/z/$z.test.zone\"; };"; done
   for z in tloc tall tend tsoon; do echo "zone \"$z.test\" { type primary; file-format tinydns; file \"$T/z/$z.data\"; };"; done; } > "$T/s.conf"
 start
 is "a CNAME beside an A: no answer from the zone" "$(ask w.bad.test A)" SERVFAIL
 is "...nor for another name of it" "$(ask good.bad.test A)" SERVFAIL
 is "a CNAME beside a KEY" "$(ask good.key.test A)" SERVFAIL
 said "\(zone.load.parse\) zone 'bad.test.?' not loaded .*CNAME and other data at $T/z/bad.test.zone:8: 'w.bad.test.' has a CNAME and a record of type A " "the log names the file, the line, the name and the type"
+for z in "d1 DELEG" "d2 DELEG" "d3 TYPE61568" "d4 DELEGPARAM"; do
+    is "a CNAME and a ${z#* } (${z% *}.test)" "$(ask good.${z% *}.test A)" SERVFAIL
+    said "zone '${z% *}.test.?' not loaded .*CNAME and other data at $T/z/${z% *}.test.zone:8: 'w.${z% *}.test.' has a CNAME and a record of type ${z#* } " "...with the type"
+done
 is "RRSIG and NSEC beside a CNAME" "$(ask w.ok.test A)" "NOERROR CNAME good.ok.test. A 192.0.2.9"
 is "tinydns: a CNAME and an A for two locations" "$(ask w.tloc.test A)" "NOERROR CNAME good.tloc.test. A 192.0.2.9"
 is "tinydns: a CNAME for one location, an A for everybody" "$(ask good.tall.test A)" SERVFAIL
@@ -73,7 +82,7 @@ _i=0; while kari_poll _i 400 60 && ! $KCTL reload tsoon.test > /dev/null 2>&1; d
 is "... and a reload takes the zone when it is over" "$(ask w.tsoon.test A)" "NOERROR A 192.0.2.2"
 for z in bad key ok; do "$KARICHECK" zone $z.test "$T/z/$z.test.zone" > "$T/kc" 2>&1; r=$?; n=$(grep -c "coexists with other record type" "$T/kc"); [ $z = ok ] && is "karicheck: $z.test" "$n" 0 || is "karicheck: $z.test" "$r $n" "1 1"; done
 "$KARICHECK" zones "$T/s.conf" > "$T/kc" 2>&1
-is "karicheck zones: the names it calls an error" "$(sed -n "s/.*CNAME record at '\([^']*\)' coexists.*/\1/p" "$T/kc" | sort | tr "\n" " ")" "w.bad.test. w.key.test. w.tall.test. "
+is "karicheck zones: the names it calls an error" "$(sed -n "s/.*CNAME record at '\([^']*\)' coexists.*/\1/p" "$T/kc" | sort | tr "\n" " ")" "w.bad.test. w.d1.test. w.d2.test. w.d3.test. w.d4.test. w.key.test. w.tall.test. "
 zone live.test 2 'w TXT x' 'w CNAME good'
 OUT=$($KCTL reload live.test 2>&1); RC=$?
 [ $RC -ne 0 ] && pass "karictl reload of a zone that has become one fails" || fail "karictl reload: rc $RC '$OUT'"
