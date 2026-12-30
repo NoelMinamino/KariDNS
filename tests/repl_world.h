@@ -23,7 +23,7 @@ typedef struct {
     buf_t s;                                     /* its stream */
 } uz_t;
 typedef struct { uz_t z[ZONES]; int n; uint8_t root[KRM_ROOT_MAX]; size_t root_len; uint8_t id[48]; buf_t bucket[KRM_BUCKETS]; krm_root_t r; } up_t;
-static up_t U[2];
+static up_t U[3];
 
 static uz_t *uz(up_t *u, const char *name) {
     for (int i = 0; i < u->n; i++) if (strcmp(u->z[i].name, name) == 0) return &u->z[i];

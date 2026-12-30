@@ -1815,6 +1815,24 @@ static void never_younger(void) {
     go(60);
 }
 
+/* The rest of a list that is on its way (0: the whole of one), and FRESH, as karidns-ctrl has to do it (docs/kdctl1-spec.md 14.11): after every STATE the list comes again, also after one that came while
+ * the list was on its way.  states: those that there were when it began */
+static void list_and_fresh(csub_t *s, uint64_t t, unsigned states) {
+    for (;; t = 0) {
+        if (!t) {
+            UNTIL(!s->token);
+            states = s->states;
+            s->token = t = ++D.token;
+            FRAME(ctl_kca_put_begin(f_, t, s->num, 0, CTL_KCA_TIMES, NULL, s->from->id, NULL, 0));
+            if (g_nlist) data(t, g_list, g_nlist);
+        }
+        end(t, CTL_KCA_OK);
+        UNTIL(s->token != t);
+        go(60);                                  /* (a STATE that is due has come) */
+        if (s->states == states) break;
+    }
+    fresh_age(s, 0);
+}
 /* Two feeds, and the frames of their lists of older zones in every order that the two can have: a list is about its own feed, whatever comes between its frames */
 static void two_lists(void) {
     const unsigned lists = D.lists;
@@ -1875,17 +1893,55 @@ static void two_lists(void) {
     g_nlist = 0;
     older("both.test.", 1000);
     data(t, g_list, g_nlist);
+    unsigned states = s[1]->states;
     has_not(&U[0], "both.test.");
     uz(&U[0], "both.test.")->s = (buf_t){ 0 };
     manifest(&U[0]);
-    unsigned states = s[1]->states;
     root(s[0]);
     UNTIL(in_force(s[0]) && zone_feed_is("both.test.", "two"));
-    end(t, CTL_KCA_OK);
     set_ok("q2.test.", t_time() - 500);
-    fresh_age(s[1], 0);
+    end(t, CTL_KCA_OK);
+    fresh_age(s[1], 0);                          /* (it has crossed the STATE, which can wait for room in the pipe) */
     UNTIL(is_old("q2.test.") < 100 && s[1]->states > states);
     CHECK(OLD("both.test.", 1000));
+    set_ok("q2.test.", t_time() - 500);
+    list_and_fresh(s[1], 0, 0);
+    UNTIL(is_old("q2.test.") < 100);
+    CHECK(OLD("both.test.", 1000));
+    /* it is a healthy one again: the list does not name it any more, and it is confirmed as the others are */
+    g_nlist = 0;
+    list_and_fresh(s[1], 0, 0);
+    UNTIL(is_old("both.test.") < 100);
+    /* a healthy one goes over while the list is on its way and has not named anything yet.  Nobody knows whether it will name this one, so the list has to come again; without that the zone would be taken for
+     * an older one for good, and expire */
+    has(&U[0], "well.test.", 1, 1, NULL);
+    g_zone.age = 0;
+    manifest(&U[0]);
+    root(s[0]);
+    UNTIL(served("well.test.", 1) && zone_feed_is("well.test.", "one"));
+    *uz(&U[1], "well.test.") = *uz(&U[0], "well.test.");
+    manifest(&U[1]);
+    root(s[1]);
+    UNTIL(in_force(s[1]) && !s[1]->token);
+    list_and_fresh(s[1], 0, 0);                  /* (nothing is on the list before) */
+    go(60);
+    states = s[1]->states;
+    const uint64_t e = s[1]->token = ++D.token;
+    FRAME(ctl_kca_put_begin(f_, e, s[1]->num, 0, CTL_KCA_TIMES, NULL, s[1]->from->id, NULL, 0));
+    has_not(&U[0], "well.test.");
+    uz(&U[0], "well.test.")->s = (buf_t){ 0 };
+    manifest(&U[0]);
+    root(s[0]);
+    UNTIL(in_force(s[0]) && zone_feed_is("well.test.", "two"));
+    set_ok("well.test.", t_time() - 500);
+    older(OLDER[1], 1000);
+    data(e, g_list, g_nlist);
+    list_and_fresh(s[1], e, states);
+    UNTIL(is_old("well.test.") < 100);
+    has_not(&U[1], "well.test.");
+    g_nlist = 0;
+    older("both.test.", 1000);
+    g_zone.age = 1000;
     /* its new version comes for the feed that has had it, while the list of the one that has it now names it */
     const uz_t keep = *uz(&U[1], "both.test.");
     uz(&U[1], "both.test.")->s = (buf_t){ 0 };
@@ -1914,6 +1970,8 @@ static void two_lists(void) {
     manifest(&U[0]);
     root(s[0]);
     UNTIL(in_force(s[0]) && zone_feed_is("both.test.", "two") && !s[0]->token && !s[1]->token);
+    go(60);
+    states = s[1]->states;
     const uint64_t u = s[1]->token = ++D.token;
     FRAME(ctl_kca_put_begin(f_, u, s[1]->num, 0, CTL_KCA_TIMES, NULL, s[1]->from->id, NULL, 0));
     data(u, g_list, g_nlist);
@@ -1922,11 +1980,13 @@ static void two_lists(void) {
     const uint64_t v = s[0]->token;
     end(v, CTL_KCA_OK);
     UNTIL(served("both.test.", 2) && s[0]->token != v);
-    end(u, CTL_KCA_OK);
     set_ok("q2.test.", t_time() - 500);
-    fresh_age(s[1], 0);
+    list_and_fresh(s[1], u, states);
     UNTIL(is_old("q2.test.") < 100);
     CHECK(OLD("both.test.", 1000));
+    g_nlist = 0;
+    list_and_fresh(s[1], 0, 0);
+    UNTIL(is_old("both.test.") < 100);
     g_mode = SERVE;
     g_only = NULL;
     for (int f = 0; f < 2; f++) has_not(&U[f], OLDER[f]), has_not(&U[f], FRESHER[f]);
@@ -1939,6 +1999,254 @@ static void two_lists(void) {
     manifest(&U[0]);
     root(one);
     UNTIL(in_force(one) && !zone_is(VIEW, "p1.test.").in && !zone_is(VIEW, "q1.test.").in && !zone_is(VIEW, "both.test.").in);
+    go(60);
+}
+
+/* ---- the frames of three feeds in an order of chance ---- */
+
+/* Eight zones that go from feed to feed, get new versions, and are older than their feed or not; lists that come piece by piece, break off, or are whole; FRESH; connections that begin again.  It is all as
+ * karidns-ctrl may send it: FRESH only behind a list that came whole after the last STATE.  No zone may ever be younger than it is, and when all is quiet a FRESH confirms each one that is healthy */
+#define WZ 8
+#define WVER 400
+static struct { int ver; time_t ok; bool old[WVER]; uz_t is; } W[WZ];                 /* the newest version; old: this version was last known to be the present one at g_wok */
+static time_t g_wok;
+typedef struct {
+    const char *name;
+    bool in[WZ];                                 /* what the upstream has now ... */
+    int has[WZ];
+    bool dirty;                                  /* ... and the server has not been given yet */
+    unsigned no;                                 /* another one with each change of what the list says */
+    struct { bool out, whole, again; uint64_t token; unsigned no; uint8_t b[600]; size_t n, at; } l;     /* the list that is on its way; whole: it waits for its DONE; again: a STATE has come since it began */
+    bool told;                                   /* the server has the list as it is now: FRESH may come */
+} wf_t;
+static wf_t F3[3] = { { .name = "one" }, { .name = "two" }, { .name = "three" } };
+static struct { unsigned young, stuck, moves, links, quiet, lists, broken, again, fresh; } g_w;
+
+static const char *w_name(int z) {
+    static char b[4][20];
+    static unsigned k;
+    snprintf(b[++k % 4], 20, "r%d.test.", z);
+    return b[k % 4];
+}
+static int w_frame(int ms) {
+    const int r = frame(ms);
+    for (int f = 0; r == 1 && f < 3; f++) {
+        wf_t *const x = &F3[f];
+        const csub_t *const s = sub_named(x->name);
+        if (D.f.type == CTL_KCA_STATE && s && s->num == D.f.sub) x->told = false, x->l.again = x->l.out;
+        if (D.f.type != CTL_KCA_DONE || !x->l.out || x->l.token != D.f.token) continue;
+        x->told = x->l.whole && D.f.state == CTL_KCA_TAKEN && !x->l.again && x->l.no == x->no && !x->dirty;
+        g_w.lists++;
+        g_w.again += x->l.again;
+        x->l.out = false;
+    }
+    return r;
+}
+static bool w_too_young(int z) {
+    const is_t is = zone_is(VIEW, w_name(z));
+    return is.in && is.data && is.serial < WVER && W[z].old[is.serial] && is.ok > g_wok + 3;
+}
+static void w_look(void) {
+    for (int z = 0; z < WZ; z++) {
+        int k = 0;
+        while (k < 20 && w_too_young(z)) k++, usleep(5000);      /* (an entry gets its version and its time one after the other) */
+        if (k < 20) continue;
+        const is_t is = zone_is(VIEW, w_name(z));
+        printf("    too young: %s serial %u is %lld s old, and it is %lld\n", w_name(z), is.serial, (long long)(t_time() - is.ok), (long long)(t_time() - g_wok));
+        g_w.young++;
+        set_ok(w_name(z), g_wok);
+    }
+}
+static void w_serve(int f) {
+    csub_t *const s = sub_named(F3[f].name);
+    if (s->token || !s->nwant) return;
+    const want_t *const w = &s->want[0];
+    const int z = w->object == CTL_KCA_ZONE && w->zone_len > 2 && w->zone[0] == 2 && w->zone[1] == 'r' ? w->zone[2] - '0' : -1;
+    g_zone = (ctl_kca_zone_t){ 0 };
+    if (z >= 0 && z < WZ && W[z].old[F3[f].has[z]]) g_zone = (ctl_kca_zone_t){ .age = (uint32_t)(t_time() - g_wok), .listed = true };
+    g_mode = t_rand() % 12 == 0 ? BREAK : SERVE;
+    (void)serve_one(s);
+    g_mode = SERVE;
+}
+static void w_list(int f, bool quiet) {          /* its next frame, or it begins */
+    wf_t *const x = &F3[f];
+    csub_t *const s = sub_named(x->name);
+    if (!x->l.out) {
+        if (s->token || (x->told && (quiet || t_rand() % 4)) || x->dirty || !in_force(s)) return;      /* (it can come again at any moment: another zone of the upstream has got older) */
+        x->told = false;
+        x->l.n = x->l.at = 0;
+        for (int z = 0; z < WZ; z++) {           /* (their names are in the order of KRM1) */
+            if (!x->in[z] || !W[z].old[x->has[z]]) continue;
+            x->l.n += wire(w_name(z), x->l.b + x->l.n);
+            ctl_put32(x->l.b + x->l.n, (uint32_t)(t_time() - g_wok));
+            x->l.n += 4;
+        }
+        x->l.no = x->no;
+        x->l.out = true;
+        x->l.whole = x->l.again = false;
+        s->token = x->l.token = ++D.token;
+        FRAME(ctl_kca_put_begin(f_, x->l.token, s->num, 0, CTL_KCA_TIMES, NULL, s->from->id, NULL, 0));
+    } else if (x->l.whole) {
+        return;
+    } else if (t_rand() % 25 == 0) {
+        end(x->l.token, CTL_KCA_BROKEN);
+        s->token = 0;
+        x->l.out = false;
+        g_w.broken++;
+    } else if (x->l.at < x->l.n) {
+        size_t k = 1 + t_rand() % 8;
+        if (k > x->l.n - x->l.at) k = x->l.n - x->l.at;
+        data(x->l.token, x->l.b + x->l.at, k);
+        x->l.at += k;
+    } else {
+        end(x->l.token, CTL_KCA_OK);
+        x->l.whole = true;
+    }
+}
+static void w_root(int f) {
+    wf_t *const x = &F3[f];
+    csub_t *const s = sub_named(x->name);
+    if (!x->dirty || s->token) return;
+    x->dirty = x->told = false;
+    root(s);
+}
+static void w_fresh(int f) {
+    const csub_t *const s = sub_named(F3[f].name);
+    if (!F3[f].told || F3[f].dirty || !in_force(s)) return;
+    g_w.fresh++;
+    fresh_age(s, 0);
+}
+static void w_put(int f, int z, bool in) {       /* the upstream of f has the newest version of the zone, or does not have it */
+    wf_t *const x = &F3[f];
+    uz_t *const u = uz(&U[f], w_name(z));
+    x->in[z] = in;
+    x->has[z] = W[z].ver;
+    const uz_t was = *u;
+    *u = W[z].is;                                /* (the same octets for all feeds) */
+    memcpy(u->name, was.name, sizeof(was.name));
+    u->in = in;
+    manifest(&U[f]);
+    x->no++;
+    x->dirty = true;
+    x->told = false;
+}
+static void w_version(int z, bool old) {
+    static up_t made;
+    const buf_t was = W[z].is.s;
+    uz(&made, w_name(z))->s = (buf_t){ 0 };
+    W[z].is = *has(&made, w_name(z), (uint32_t)++W[z].ver, 1, NULL);
+    W[z].old[W[z].ver] = old;
+    for (int f = 0; f < 3; f++) {
+        if (F3[f].in[z]) w_put(f, z, true);
+        else uz(&U[f], w_name(z))->s = (buf_t){ 0 };
+    }
+    free(was.p);
+}
+static void w_change(void) {
+    const int z = (int)(t_rand() % WZ), f = (int)(t_rand() % 3), what = (int)(t_rand() % 10);
+    if (what < 4) {                              /* this feed gets it too */
+        w_put(f, z, true);
+    } else if (what < 7) {                       /* ... and the one that it is served from does not have it any more */
+        for (int g = 0; g < 3; g++) {
+            if (!F3[g].in[z] || F3[0].in[z] + F3[1].in[z] + F3[2].in[z] < 2 || !zone_is(VIEW, w_name(z)).in || !zone_feed_is(w_name(z), F3[g].name)) continue;
+            g_w.moves++;
+            w_put(g, z, false);
+            break;
+        }
+    } else if (what == 7 && W[z].ver < WVER - 1) {
+        w_version(z, t_rand() % 2);
+    } else if (what == 8 && F3[f].in[z]) {
+        w_put(f, z, false);
+    } else if (what == 9 && W[z].old[W[z].ver]) {                      /* it is a healthy one again */
+        W[z].old[W[z].ver] = false;
+        for (int g = 0; g < 3; g++) F3[g].no++, F3[g].told = false;
+    }
+}
+static void w_hello(void) {
+    g_w.links++;
+    hello();
+    for (int f = 0; f < 3; f++) F3[f].l.out = F3[f].told = false, F3[f].dirty = true;
+    for (const int64_t e = dns_mono_ms() + 20000; D.nsub < 3 && dns_mono_ms() < e;) (void)w_frame(1);
+    CHECK(D.nsub == 3);
+    for (int f = 0; f < 3; f++) sub_named(F3[f].name)->from = &U[f];
+}
+static bool w_all_there(void) {
+    for (int f = 0; f < 3; f++) {
+        const csub_t *const s = sub_named(F3[f].name);
+        if (!F3[f].told || F3[f].dirty || !in_force(s) || s->nwant || s->token) return false;
+    }
+    for (int z = 0; z < WZ; z++) if ((F3[0].in[z] || F3[1].in[z] || F3[2].in[z]) && !served(w_name(z), (uint32_t)W[z].ver)) return false;
+    return true;
+}
+/* Nothing changes any more: each zone comes, and FRESH confirms those that are healthy and no other */
+static void w_quiet(void) {
+    g_w.quiet++;
+    int calm = 0;
+    for (const int64_t e = dns_mono_ms() + 30000; calm < 8 && dns_mono_ms() < e;) {
+        const bool any = w_frame(5) == 1;
+        for (int f = 0; f < 3; f++) w_root(f), w_serve(f), w_list(f, true);
+        calm = !any && w_all_there() ? calm + 1 : 0;
+    }
+    if (calm < 8) state_print();
+    CHECK(calm == 8);
+    for (int z = 0; z < WZ; z++) if (zone_is(VIEW, w_name(z)).data && !W[z].old[W[z].ver]) set_ok(w_name(z), t_time() - 500);
+    for (int f = 0; f < 3; f++) w_fresh(f);
+    for (int z = 0; z < WZ; z++) {
+        if (!(F3[0].in[z] || F3[1].in[z] || F3[2].in[z]) || W[z].old[W[z].ver]) continue;
+        int k = 0;
+        while (k < 400 && is_old(w_name(z)) > 100) k++, (void)w_frame(5);
+        if (k < 400) continue;
+        printf("    stays old: %s serial %d is healthy, and no FRESH confirms it; it is of feed %s\n", w_name(z), W[z].ver, zone_feed_is(w_name(z), "one") ? "one" : zone_feed_is(w_name(z), "two") ? "two" : "three");
+        g_w.stuck++;
+    }
+    w_look();
+}
+static void lists_at_random(void) {
+    const unsigned lists = D.lists, steps = getenv("REPL_SUB_STEPS") ? (unsigned)atoi(getenv("REPL_SUB_STEPS")) : 16000;
+    conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\nreplicate \"three\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.lists > lists);
+    g_age = CTL_AGE_NONE;
+    g_loose = true;                              /* (a list that broke off gets no DONE) */
+    g_wok = t_time() - 5000;
+    w_hello();
+    for (int z = 0; z < WZ; z++) w_version(z, z % 2), w_put(z % 3, z, true);
+    const uint64_t was = t_seed;
+    for (unsigned i = 0; i < steps; i++) {
+        if (i == steps / 2) {
+            t_seed = (uint64_t)time(NULL) * 1000003u + (uint64_t)getpid();
+            printf("    seed %llu\n", (unsigned long long)t_seed);
+            fflush(stdout);
+        }
+        const unsigned c = (unsigned)(t_rand() % 100);
+        const int f = (int)(t_rand() % 3);
+        if (c < 45) w_list(f, false);
+        else if (c < 60) w_serve(f);
+        else if (c < 72) w_fresh(f);
+        else if (c < 80) w_root(f);
+        else if (c < 83) w_change();
+        else (void)w_frame(t_rand() % 3 == 0 ? 1 : 0);
+        if (i % 16 == 0) w_look();
+        if (i % 1000 == 999) w_quiet();
+        if (i % 2000 == 500 + i / 2000 * 100) w_hello();
+    }
+    t_seed = was;
+    printf("    (%u steps: %u moves, %u connections, %u lists, %u of them with a STATE beside them, %u broke off, %u FRESH, %u times quiet)\n", steps, g_w.moves, g_w.links, g_w.lists, g_w.again, g_w.broken, g_w.fresh, g_w.quiet);
+    CHECK(g_w.young == 0 && g_w.stuck == 0);
+    CHECK(g_w.moves > 0 && g_w.broken > 0);
+    g_loose = false;
+    for (int z = 0; z < WZ; z++) {
+        for (int f = 0; f < 3; f++) has_not(&U[f], w_name(z)), uz(&U[f], w_name(z))->s = (buf_t){ 0 };
+        free(W[z].is.s.p);
+    }
+    g_zone = (ctl_kca_zone_t){ 0 };
+    g_age = 0;
+    for (int f = 0; f < 3; f++) UNTIL(!sub_named(F3[f].name)->token);
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.nsub == 1);
+    csub_t *const one = sub_named("one");
+    manifest(&U[0]);
+    root(one);
+    UNTIL(in_force(one) && !zone_is(VIEW, "r0.test.").in);
     go(60);
 }
 
@@ -3489,6 +3797,7 @@ int main(void) {
     RUN(ages);
     RUN(never_younger);
     RUN(two_lists);
+    RUN(lists_at_random);
     RUN(soa_times);
     RUN(steps);
     RUN(relay);
@@ -3506,7 +3815,7 @@ int main(void) {
     atomic_store(&g_test_threads_stop, true);
     usleep(300000);
     gc_snapshot_wait_idle();
-    for (int u = 0; u < 2; u++) {
+    for (int u = 0; u < 3; u++) {
         for (int i = 0; i < U[u].n; i++) free(U[u].z[i].s.p);
         for (unsigned k = 0; k < KRM_BUCKETS; k++) free(U[u].bucket[k].p);
     }
