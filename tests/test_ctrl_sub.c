@@ -1564,6 +1564,279 @@ static void as_before(void) {
     CHECK(!x->held[100] && x->when[7] > U[1].f[0].when && x->link_state == 0);
     world_end();
 }
+/* A feed that is again as it was.  E; 1,500 zones go in five steps, and come back all at once; the relay has seen only the way there.  Then it hears of the origin again, which has E and one zone more, and the
+ * origin ends.  For the relay the way from E leads through every list without them: whoever has E goes on to the present one, and no zone goes meanwhile */
+static bsub_t *g_whole;
+static unsigned g_least;
+static void whole_hook(void) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < 1900; i++) n += g_whole->held[i];
+    if (n < g_least) g_least = n;
+}
+static void there_and_back(bool away) {
+    world(2);
+    g_changes = B.slow = true;
+    g_delay = 50000;
+    for (int i = 0; i < 2; i++) u_feed(&U[i], 0, "all", 1900, 60);
+    U[1].f[0].aged = true;
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_start(&U[i]);
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(40 * CTL_SEC);
+    U[0].cut = U[1].cut = away;                  /* (from this server: it has E all the time, or has been there and back too) */
+    for (unsigned z = 0; z < 1500; z++) {
+        both(z, 0);
+        if (z % 300 < 299) continue;
+        both_told();
+        run(CTL_SEC);
+    }
+    for (unsigned z = 0; z < 1500; z++) u_set(&U[0], 0, z, 1, 60);
+    u_told(&U[0]);
+    U[0].cut = U[1].cut = false;
+    CHECK(until_same(x, &U[0], 0, 200 * CTL_SEC));
+    run(100 * CTL_SEC);
+    g_whole = x;
+    g_least = 1900;
+    g_hook = whole_hook;
+    u_stop(&U[0]);
+    for (unsigned z = 0; z < 1500; z++) u_set(&U[1], 0, z, 1, 60);
+    u_set(&U[1], 0, 1950, 1, 60);
+    U[1].f[0].when = w_ms();
+    u_told(&U[1]);
+    u_age(&U[1], 0);
+    hear(x, 2, 200);
+    if (g_least < 1900) printf("%d: %u of 1900 zones at the least\n", away, g_least);
+    CHECK(g_least == 1900 && x->held[1950] && as_at(x, &U[1]) == W_ZONES && x->link_up == 1);
+    g_hook = NULL;
+    world_end();
+}
+
+/* The end of steps that are long over says nothing.  The origin changes six groups of zones; this server takes them by steps, and one ends where four are changed: S.  Later S is the present list again.  Then the
+ * origin ends, before it is asked again, and the relay still has the end of those steps, F, or with 0 what the origin has named on the way back.  how 0: S comes while the way back is asked for; 1: while the
+ * next step from S is; 2: from the origin in front, while the relay is in use */
+static int g_past;
+static void group(int u, unsigned g, unsigned version) { for (unsigned z = g * 300; z < (g + 1) * 300; z++) u_set(&U[u], 0, z, version, 60); }
+static bool undo_exec(wup_t *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    (void)body;
+    (void)len;
+    if (k->op->op != CTL_OP_REPL_CHANGES || !g_past || --g_past) return false;
+    for (unsigned g = 5; g >= 4; g--) {
+        group(0, g, 1);
+        u_told(u);
+        for (int n = 0; n < 400; n++) ctrl_repl_read(u->rp), (void)ctrl_repl_turn(u->rp, now);
+    }
+    return false;
+}
+static void old_end(int how) {
+    world(2);
+    g_changes = B.slow = true;
+    g_delay = 50000;
+    for (int i = 0; i < 2; i++) u_feed(&U[i], 0, "all", 1900, 60);
+    U[1].f[0].aged = true;
+    U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_start(&U[i]);
+    bsub_t *const x = b_take(0, "all", TWO);
+    b_begin();
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    run(40 * CTL_SEC);
+    U[0].cut = U[1].cut = true;
+    run(3 * CTL_SEC);
+    for (unsigned g = 0; g < 6; g++) {
+        for (int i = 0; i < (how == 0 && g == 5 ? 1 : 2); i++) group(i, g, 2);
+        both_told();
+        run(CTL_SEC);
+    }
+    U[0].exec = undo_exec;
+    g_past = how == 1 ? 3 : 0;
+    const unsigned diffs = x->diffs;
+    U[0].cut = false;
+    if (how == 1) UNTIL(g_past == 0, 60);
+    CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC) && x->diffs - diffs == (how == 1 ? 2 : 3));
+    if (how == 0) {
+        run(3600 * CTL_SEC);
+        g_past = 1;
+        group(0, 5, 1);
+        u_told(&U[0]);
+        UNTIL(g_past == 0, 20);
+    } else if (how == 2) {
+        U[1].cut = false;
+        U[0].cut = true;
+        U[1].f[0].when = w_ms();
+        u_age(&U[1], 0);
+        UNTIL(x->link_up == 1 && x->link_state == 1, 200);
+        for (unsigned g = 5; g >= 4; g--) group(0, g, 1), u_told(&U[0]), run(CTL_SEC);
+        U[0].cut = false;
+        UNTIL(x->link_up == 0 && x->link_state == 1, 200);
+    }
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC));
+    run(2 * CTL_SEC);
+    U[1].cut = false;
+    u_stop(&U[0]);
+    run(300 * CTL_SEC);
+    if (as_at(x, &U[0]) != W_ZONES) printf("%d: back at the end of the steps: %s\n", how, x->link_text);
+    CHECK(as_at(x, &U[0]) == W_ZONES && x->link_state == 0);
+    world_end();
+}
+
+/* A feed to and fro at random, so that the same lists come again and again: an origin, two relays of it that take from each other when it is not there, and this server with some of the three, in any order.
+ * Everything is cut, linked, ended and started.  It never goes back to a list that was over 4.5 s before what it had was confirmed, and in the end it has what the best one that it can reach has */
+enum { FLIP_G = 6, FLIP_GS = 300, FLIP_Z = FLIP_G * FLIP_GS, FLIP_LISTS = 1000 };
+static struct {
+    uint8_t id[FLIP_Z][3][48];                   /* of each version of a zone; 0: it is not there */
+    unsigned now[FLIP_G], n;                     /* the version of each group at the origin, and the number of the present list */
+    uint64_t hash[FLIP_LISTS];                   /* the lists that there were, and when each was over; 0: it is the present one */
+    ctl_when_t over[FLIP_LISTS];
+    unsigned has[3];                             /* the list that each server has */
+    bool linked[3], dead;                        /* the relay hears of the origin; that is gone for good */
+    uint64_t next[3];
+} F;
+static uint64_t flip_mix(unsigned z, unsigned v) {
+    uint64_t x = (uint64_t)z * 0x9e3779b97f4a7c15ull ^ (uint64_t)v * 0xc2b2ae3d27d4eb4full;
+    x ^= x >> 29;
+    x *= 0xbf58476d1ce4e5b9ull;
+    return x ^ x >> 32;
+}
+static int flip_list(const bsub_t *x) {          /* the last one that is what the server has now */
+    uint64_t h = 0;
+    for (unsigned z = 0; z < FLIP_Z; z++) if (x->listed[z]) h += flip_mix(z, memcmp(F.id[z][1], x->want[z], 48) == 0 ? 1 : memcmp(F.id[z][2], x->want[z], 48) == 0 ? 2 : 0);
+    int at = (int)F.n;
+    while (at >= 0 && F.hash[at] != h) at--;
+    return at;
+}
+static void flip_note(void) {
+    uint64_t h = 0;
+    for (unsigned z = 0; z < FLIP_Z; z++) if (U[0].f[0].z[z].there) h += flip_mix(z, U[0].f[0].z[z].version);
+    F.hash[F.n] = h;
+    F.over[F.n] = 0;
+    F.has[0] = F.n;
+}
+static void flip_change(void) {
+    const unsigned g = (unsigned)(t_rand() % FLIP_G);
+    F.now[g] = 3 - F.now[g];
+    for (unsigned z = g * FLIP_GS; z < (g + 1) * FLIP_GS; z++) u_set(&U[0], 0, z, g == 5 ? 2 - F.now[g] : F.now[g], 40);          /* (the last group is there, or not) */
+    F.over[F.n++] = w_ms();
+    CHECK(F.n < FLIP_LISTS);
+    flip_note();
+    u_told(&U[0]);
+}
+static void flip_take(int to, int from) {        /* a relay has what another server has */
+    wfeed_t *const a = &U[to].f[0], *const b = &U[from].f[0];
+    a->when = from ? b->when : w_ms();
+    F.has[to] = F.has[from];
+    for (unsigned z = 0; z < FLIP_Z; z++) {
+        if (a->z[z].there == b->z[z].there && (!a->z[z].there || a->z[z].version == b->z[z].version)) continue;
+        a->z[z] = b->z[z];
+        a->dirty = true;
+        if (U[to].up) u_zone(&U[to], 0, z);
+    }
+    if (U[to].up) u_age(&U[to], 0);
+    if (a->dirty) u_told(&U[to]);
+}
+static void flip_run(uint64_t us) {
+    for (const uint64_t end = g_now.mono + us; g_now.mono < end;) {
+        for (int u = 1; u < 3; u++) {
+            if (!F.linked[u] || F.dead || !U[u].up || !U[0].up || (F.has[u] == F.n && g_now.mono < F.next[u])) continue;
+            flip_take(u, 0);
+            F.next[u] = g_now.mono + 30 * CTL_SEC;
+        }
+        run(end - g_now.mono < CTL_SEC ? end - g_now.mono : CTL_SEC);
+    }
+}
+static void flip(uint64_t seed) {
+    static const int ORDER[][4] = { { 0, 1, 2, -1 }, { 1, 0, 2, -1 }, { 1, 2, -1, -1 }, { 2, 0, 1, -1 } };
+    t_seed = seed;
+    world(3);
+    g_changes = B.slow = B.gone_ok = true;
+    g_delay = 1000 + t_rand() % 100000;
+    if (ctl_is_zero(F.id[0][1], 48)) {
+        for (unsigned z = 0; z < FLIP_Z; z++) for (unsigned v = 1; v < 3; v++) {
+            wz_t w;
+            wz_set(&w, z, v, 40);
+            memcpy(F.id[z][v], w.id, 48);
+        }
+    }
+    F.dead = false;
+    F.n = 0;
+    for (unsigned g = 0; g < FLIP_G; g++) F.now[g] = 1;
+    for (int u = 0; u < 3; u++) {
+        u_feed(&U[u], 0, "all", FLIP_Z, 40);
+        U[u].f[0].aged = u > 0;
+        U[u].f[0].when = w_ms();
+        u_start(&U[u]);
+        F.has[u] = 0;
+        F.linked[u] = true;
+        F.next[u] = 0;
+    }
+    flip_note();
+    const int *const order = ORDER[t_rand() % 4];
+    bsub_t *const x = b_take(0, "all", order);
+    b_begin();
+    flip_run(40 * CTL_SEC);
+    int was = 0;
+    ctl_when_t confirmed = CTL_WHEN_NEVER;
+    for (unsigned i = 0; i < 70; i++) {
+        const unsigned w = (unsigned)(t_rand() % 100);
+        const int u = (int)(t_rand() % 3), t = u ? u : 1;
+        if (w < 35) {
+            for (unsigned k = U[0].up ? 1 + (unsigned)(t_rand() % 7) : 0; k > 0; k--) {
+                flip_change();
+                flip_run(t_rand() % (t_rand() % 2 ? 300 * CTL_MSEC : 5 * CTL_SEC));
+            }
+        } else if (w < 52) {
+            if (u) F.linked[u] = !F.linked[u];
+        } else if (w < 70) {
+            U[u].cut = !U[u].cut;
+        } else if (w < 74) {
+            if (U[u].up) u_stop(&U[u]);
+        } else if (w < 84) {
+            if (!U[u].up && !(u == 0 && F.dead)) u_start(&U[u]);
+        } else if (w < 87) {
+            r_stop();
+            r_start();
+            for (int k = 0; k < 3; k++) m_socket(&U[k], true);
+            b_begin();
+        } else if (w < 89) {
+            if (!F.dead && i > 20) {
+                F.dead = true;
+                if (U[0].up) u_stop(&U[0]);
+            }
+        } else if (w < 95 && (F.dead || !F.linked[t]) && U[t].f[0].when + 3000 < U[3 - t].f[0].when) {
+            flip_take(t, 3 - t);
+        }
+        for (uint64_t left = t_rand() % 3 == 0 ? t_rand() % (90 * CTL_SEC) : t_rand() % (3 * CTL_SEC); left > 0;) {
+            const uint64_t us = left < CTL_SEC ? left : CTL_SEC;
+            flip_run(us);
+            left -= us;
+            CHECK(r_goes_on());
+            if (!x->have) continue;
+            const int at = flip_list(x);
+            CHECK(at >= 0);
+            const bool back = at < was && confirmed - F.over[at] > 4500;
+            if (back) printf("seed %llu: list %d after %d, and it was over %.1f s before that was confirmed; upstream %d, %s\n", (unsigned long long)seed, at, was, (double)(confirmed - F.over[at]) / 1e3, x->link_up, x->link_text);
+            CHECK(!back);
+            was = at;
+            confirmed = R->sub[0]->have;
+        }
+    }
+    flip_run(420 * CTL_SEC);
+    int best = -1;
+    for (int k = 0; order[k] >= 0; k++) if (U[order[k]].up && !U[order[k]].cut && (best < 0 || F.has[order[k]] > F.has[best])) best = order[k];
+    const bool stuck = best >= 0 && x->have && flip_list(x) < (int)F.has[best] && U[best].f[0].when > R->sub[0]->have + 5000;
+    if (stuck) printf("seed %llu: stays at list %d, and server %d has %u; %s\n", (unsigned long long)seed, flip_list(x), best, F.has[best], x->link_text);
+    CHECK(!stuck);
+    world_end();
+}
+static void to_and_fro(void) {
+    for (int away = 0; away < 2; away++) there_and_back(away);
+    for (int how = 0; how < 3; how++) old_end(how);
+    static const unsigned BACK[] = { 97, 192, 487, 816 };                /* (those of the first 900 that went back when an old step was taken) */
+    const uint64_t was = t_seed;
+    for (uint64_t seed = 1; seed <= 20; seed++) flip(seed);
+    for (unsigned i = 0; i < sizeof(BACK) / sizeof(BACK[0]); i++) flip(BACK[i]);
+    t_seed = was;
+}
 /* Three relays that have all lost the origin, with three lists of its last seconds, and each is as sure of its time as the others.  The changes lead to the last list, and there it ends */
 static void last_seconds(void) {
     static const int LAST[][3] = { { 0, 1, 2 }, { 2, 1, 0 }, { 1, 2, 0 }, { 2, 0, 1 } };             /* so many changes has each of them */
@@ -3827,7 +4100,7 @@ static void storms(void) { for (uint64_t i = 1; i <= 4; i++) storm(i, 300); }
 /* test_ctrl_sub [NAME ...]: these tests only; `storm FROM TO STEPS`: more of that one, the numbers begin its random sequence */
 int main(int argc, char **argv) {
 #define T(f) { #f, f }
-    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(changes), T(diffs), T(ages), T(own_age), T(whose_age), T(long_wait), T(no_list), T(busy_list), T(slow_list), T(endless_list), T(long_list), T(steps), T(origin_gone), T(held_back), T(older), T(lost_origin), T(goes_back), T(back_between), T(overtaken), T(truths), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
+    static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(changes), T(diffs), T(ages), T(own_age), T(whose_age), T(long_wait), T(no_list), T(busy_list), T(slow_list), T(endless_list), T(long_list), T(steps), T(origin_gone), T(to_and_fro), T(held_back), T(older), T(lost_origin), T(goes_back), T(back_between), T(overtaken), T(truths), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(many_buckets), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
         T(beside_rotate), T(lacking), T(wrong_zones), T(unreadable), T(slow_packer), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");

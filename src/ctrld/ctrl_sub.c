@@ -1436,7 +1436,10 @@ static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
         answer_done(&x->changes, &e);
         return head_older(s, x);
     }
-    uint8_t *const mem = any && !stays && zones.len > 0 ? malloc(CTL_KCA_ID + zones.len) : NULL;
+    /* (a feed can be again as it was.  An upstream that has seen it only the first time finds the manifest in force there in its changes, and they lead through all that came after it: back, and forward
+     * again.  Such a step is older than what is here, or nobody knows how old it is.  One to the end has been looked at above) */
+    const bool back = any && behind && !(aged && ctl_when_after(y.when, here(x), -CTL_WHEN_SLACK - 1));
+    uint8_t *const mem = any && !stays && !back && zones.len > 0 ? malloc(CTL_KCA_ID + zones.len) : NULL;
     if (mem) {
         small_drop(&x->root);
         memcpy(mem, x->root_from, CTL_KCA_ID);
@@ -1454,7 +1457,8 @@ static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
     x->behind = mem ? behind : 0;
     behind_look(s, x);
     if (end && (mem || (stays && zones.len == 0))) {
-        x->says = x->led = y;
+        x->says = x->led = x->named = y;
+        ask_drop(&x->goal);                      /* (its answer would be of before) */
         x->confirmed = false;
         still_look(s, x, &y, false);
     } else if (mem && aged) {
@@ -1926,7 +1930,10 @@ static void sub_frame(ctrl_subs_t *s, const ctl_kca_t *f) {
 
 static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t age) {
     if (!x->stated) x->looked = s->now.mono;
-    if (memcmp(x->in_force, id, CTL_KCA_ID) != 0) x->no_way = false;
+    if (memcmp(x->in_force, id, CTL_KCA_ID) != 0) {
+        x->no_way = false;
+        if (memcmp(x->part.id, id, CTL_KCA_ID) != 0) x->part.any = false;           /* (the same manifest can come again, much later and with another end) */
+    }
     x->taken = false;
     x->stated = true;
     memcpy(x->in_force, id, CTL_KCA_ID);

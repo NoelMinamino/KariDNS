@@ -1643,7 +1643,7 @@ static void ages(void) {
     hello();
     UNTIL(D.lists == 1 && (s = sub_named("one"))->states == 1);
     s->from = from;
-    CHECK(in_force(s) && s->state_age < 100);   /* (that of the newest zone, not of the feed) */
+    CHECK(in_force(s) && about(s->state_age, 700));      /* (that of the manifest: there are zones here that were confirmed later, before it came) */
     fresh_age(s, 30);
     UNTIL(OLD("g1.test.", 30) && is_old("g3.test.") < 100);      /* (it was confirmed before, a little later) */
     /* the end: O + expire, whenever the zone came, and whatever arrives after that */
@@ -1698,6 +1698,7 @@ static void ages(void) {
     g_nlist = 0;
     older("both.test.", 5000);
     CHECK(list_send(t, CTL_KCA_OK) == CTL_KCA_TAKEN);
+    fresh_age(t, 700);
     fresh_age(s, 0);
     UNTIL(OLD("both.test.", 0));
     has_not(&U[0], "both.test.");
@@ -1706,6 +1707,7 @@ static void ages(void) {
     states = t->states;
     root(s);
     UNTIL(in_force(s) && zone_feed_is("both.test.", "two") && t->states > states);
+    CHECK(OLD("both.test.", 0) && about(t->state_age, 700));             /* (it keeps its time, and that is none of this feed) */
     set_ok("both.test.", t_time() - 800);
     set_ok("other.test.", t_time() - 800);
     fresh_age(t, 0);
@@ -1972,7 +1974,7 @@ static void soa_times(void) {
     UNTIL(!zone_is(VIEW, "soa.test.").in);
 }
 
-/* Steps: a manifest that nothing confirms, with a zone that is newer than the last FRESH.  Only STATE knows of that */
+/* Steps: a manifest that nothing confirms, and it is newer than the last FRESH, as one of its zones.  Only STATE knows of that */
 static bool status_is(const char *feed, repl_status_state_t state, const char *why);
 static repl_status_t g_st;
 static void steps(void) {
@@ -1987,7 +1989,7 @@ static void steps(void) {
     fresh_age(s, 200);
     UNTIL(OLD("y1.test.", 200) && OLD("y2.test.", 200));
     FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use, and 7 changes behind"));
-    g_zone.age = 50;
+    g_zone.age = g_manifest.age = 50;
     for (uint32_t v = 2; v <= 4; v++) {          /* (several, one directly after the other) */
         has(&U[0], "y1.test.", v, 1, NULL);
         manifest(&U[0]);
@@ -2001,6 +2003,7 @@ static void steps(void) {
     s = sub_named("one");
     s->from = from;
     CHECK(in_force(s) && s->first_age < 100);      /* (the feed itself: 200) */
+    g_manifest.age = CTL_AGE_NONE;
     go(60);
     CHECK(OLD("y1.test.", 50) && OLD("y2.test.", 200) && status_is("one", REPL_ST_BEHIND, "its lists come later") && about(g_st.age, 200));
     /* a version that is newer than its manifest: the next FRESH is not said of it, before a manifest names it */
