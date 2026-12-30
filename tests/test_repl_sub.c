@@ -99,6 +99,11 @@ static zone_ext_shared_t *t_parse(const char *text, size_t len, char *err, size_
     if (f) f();
     return zone_rx_settings_parse_ex(text, len, err, errlen);
 }
+static _Atomic unsigned t_ahead, t_not_ahead;    /* so many versions came into force while the zone was said to have the settings of a version that is still to come; and not */
+static void t_install(zone_db_entry_t *e, zone_version_t *v, const zone_version_t *cur, bool keep) {
+    atomic_fetch_add(atomic_load(&e->data_follows) ? &t_ahead : &t_not_ahead, 1);
+    zone_install_version(e, v, cur, keep);
+}
 static _Atomic time_t t_now;                     /* 0: the real one */
 static time_t t_time(void) { return atomic_load(&t_now) ? atomic_load(&t_now) : time(NULL); }
 #define xfr_store_replica_put t_put
@@ -112,12 +117,14 @@ static time_t t_time(void) { return atomic_load(&t_now) ? atomic_load(&t_now) : 
 #define queries_watch t_queries_watch
 #define snapshot_apply_replicas t_apply
 #define zone_rx_settings_parse_ex t_parse
+#define zone_install_version t_install
 #include "../src/server/xfr/dns_repl_sub.c"
 #undef calloc
 #undef realloc
 #undef queries_watch
 #undef snapshot_apply_replicas
 #undef zone_rx_settings_parse_ex
+#undef zone_install_version
 #undef time
 #undef xfr_store_replica_sub
 #undef xfr_store_replica_delete
@@ -408,15 +415,15 @@ static bool in_force(const csub_t *s) { return s->from && memcmp(s->state, s->fr
 #define RC "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
 #define UP "upstreams { \"ns1\" 192.0.2.7; };"
 static uint64_t g_gen;
+static void in_force_now(server_config_t *c, bool published) { if (published) (void)rcu_writer_publish(&g_config_db.active, c); }
 static void reload_v(const char *fmt, va_list ap) {      /* a reload as the control thread makes it.  Old configurations stay: the thread may read them.  The thread sees nothing of it before look_on() */
     char text[16384];
     vsnprintf(text, sizeof(text), fmt, ap);
     server_config_t *const c = calloc(1, sizeof(*c));
     CHECK(c && parse_named_conf(text, c) == 0);
-    c->generation = ++g_gen;
+    c->generation = c->rules_gen = ++g_gen;
     repl_sub_reload(true);
-    (void)rcu_writer_publish(&g_config_db.active, c);
-    CHECK(rebuild_zone_db_from_config(c, true) >= 0);
+    CHECK(rebuild_zone_db_in_force(c, true, NULL, 0, in_force_now, true) >= 0 && acquire_config_snapshot() == c);
 }
 static void look_on(void) {
     repl_sub_reload(false);
@@ -451,6 +458,13 @@ static is_t zone_is(const char *view, const char *zone) {
     return z;
 }
 #define VIEW "__default__"
+static bool ahead(const char *zone) {
+    rcu_aux_read_lock();
+    const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    const bool is = e && atomic_load(&e->data_follows);
+    rcu_aux_read_unlock();
+    return is;
+}
 static bool served(const char *zone, uint32_t serial) {
     const is_t z = zone_is(VIEW, zone);
     return z.in && z.data && z.serial == serial && z.source == ZONE_SRC_REPLICA && z.secondary;
@@ -491,6 +505,8 @@ static void one_zone(void) {
     CHECK(memcmp(s->want[0].has, was, 48) == 0 && memcmp(s->want[0].id, uz(&U[0], "a.test.")->id, 48) == 0 && served("a.test.", 5));
     UNTIL(served("a.test.", 6));
     CHECK(zone_is(VIEW, "a.test.").id == a.id && logged("without a greater serial") == 0);
+    CHECK(atomic_load(&t_ahead) == 2 && atomic_load(&t_not_ahead) == 0);      /* (who may transfer the zone by the new settings does not get the version before) */
+    UNTIL(!ahead("a.test."));                    /* (it ends a moment after the version is served) */
     /* a lower serial is taken too, and said */
     has(&U[0], "a.test.", 2, 3, NULL);
     manifest(&U[0]);
@@ -1362,6 +1378,13 @@ static bool asks(const char *zone, const char *client) {
     rcu_aux_read_unlock();
     return ok;
 }
+static uint64_t transfer_rules(const char *zone) {
+    rcu_aux_read_lock();
+    const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    const uint64_t h = e ? ixfr_rules_of(acquire_config_snapshot(), e) : 0;
+    rcu_aux_read_unlock();
+    return h;
+}
 static bool zone_feed_is(const char *zone, const char *feed) {
     rcu_aux_read_lock();
     const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
@@ -1432,6 +1455,12 @@ static void held_over(void) {
     conf(HCONF);
     go(60);
     CHECK(served("h2.test.", 77) && asks("h2.test.", "192.0.2.5") && !asks("h2.test.", "198.51.100.5") && !asks("h3.test.", "198.51.100.5"));
+    /* what a reload says of the zones of a feed holds with it, not at the next tick: what the block of the feed says, laid under what came with the zone */
+    const uint64_t rules = transfer_rules("h1.test.");
+    conf(RC "replicate \"db\" { allow-transfer { 192.0.2.77; }; " UP " };\n");
+    CHECK(rules && transfer_rules("h1.test.") != rules);
+    conf(HCONF);
+    CHECK(transfer_rules("h1.test.") == rules);
     /* a feed that goes from the configuration while the first version of a zone is installed: nobody knows any more who may transfer that zone, so nobody may */
     conf(RC "replicate \"db\" { " UP " };\nreplicate \"other\" { allow-transfer { 192.0.2.77; }; " UP " };\n");
     UNTIL(D.nsub == 2);

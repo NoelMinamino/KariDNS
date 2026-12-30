@@ -140,6 +140,7 @@ void alias_test_rescan(void);             /* what a new scan does first: the job
 bool alias_test_cookie(const struct sockaddr_storage *sa, bool *capable, uint8_t cc[8], uint8_t *sc_len);
 int64_t alias_test_next_try(const uint8_t *name, size_t nlen, uint16_t qtype);   /* -1 when there is no such job */
 void alias_test_pass(void);
+void alias_test_scan(void);                /* the zones of the snapshot in force */
 void alias_test_reset(void);
 size_t alias_test_job_count(void);
 uint64_t alias_test_notices(void);        /* alias_notify() calls so far */

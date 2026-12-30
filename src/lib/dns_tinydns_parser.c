@@ -1,6 +1,7 @@
 #include "dns_zone_parser.h"
 #include "dns_wire.h"
 #include "dns_utils.h"
+#include "dns_long_work.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1282,6 +1283,7 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
  * a test each, and a pool the arena could not grow gives NULL (the lint pass and the serializers read these fields as C strings). */
 static bool tinydns_records_complete(const zone_arena_t *arena, size_t from) {
     for (size_t i = from; i < arena->count; i++) {
+        long_work_step();
         const dns_record_t *r = &arena->records[i];
         if (!r->name || !r->type || !r->ttl) return false;
         for (int j = 0; j < r->rdata_count; j++)
@@ -1309,6 +1311,7 @@ int parse_tinydns_data(char *buf, size_t len, zone_arena_t *arena, parse_context
     size_t linestart = 0;
     unsigned long linenum = 1;
     while (linestart < len) {
+        long_work_step();
         size_t lineend = linestart;
         while (lineend < len && buf[lineend] != '\n') lineend++;
         size_t linelen = lineend - linestart;
@@ -1378,6 +1381,7 @@ int parse_tinydns_data(char *buf, size_t len, zone_arena_t *arena, parse_context
     }
 
     for (size_t i = 0; i < arena->count; i++) {
+        long_work_step();
         dns_record_preparse_cache(arena, &arena->records[i]);
     }
 

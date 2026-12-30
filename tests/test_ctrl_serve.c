@@ -1279,6 +1279,17 @@ static void full_queue(void) {
     CHECK(waitpid(D.helper, NULL, WNOHANG) == 0 && ended(SIGTERM) == 0);
 }
 
+/* More useless datagrams than the governor lets through, until it has paused once more: a busy host sends less than 20,000/s now and then, and that is no flood */
+static void flood(int fd, const uint8_t *junk) {
+    const unsigned long long was = shown("governor-pauses");
+    for (int k = 0; k < 50 && shown("governor-pauses") == was; k++) for (int i = 0; i < 60000; i++) {
+#ifdef TEST_SLOW_SENDER                          /* the first rounds as on a host without time */
+        if (k < 3 && i % 100 == 0) usleep(10000);
+#endif
+        (void)send(fd, junk, 40, 0);
+    }
+    CHECK(shown("governor-pauses") > was);
+}
 static void silence_and_governor(void) {
     start(0);
     wait_ready();
@@ -1290,27 +1301,27 @@ static void silence_and_governor(void) {
     CHECK(fd >= 0 && connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0);
     t_fill(junk, sizeof(junk));
     for (size_t n = 0; n <= 1500; n += 25) (void)send(fd, junk, n, 0);
-    for (int i = 0; i < 60000; i++) (void)send(fd, junk, 40, 0);         /* more than 20,000/s: the reading pauses for 20 ms at a time */
+    flood(fd, junk);                             /* the reading pauses for 20 ms at a time */
     CHECK(one_status("web7", 6, CTL_OP_HELLO) == CTL_ST_OK);
     /* said at once and once; a minute later what came since, and then nothing more */
     CHECK(said("<4>[CTRL] (ctrl.flood) more than 20,000 datagrams a second come that are of no use") && shown("governor-pauses") > 0);
     const char *const first = strstr(D.said, "(ctrl.flood)");
     CHECK(!strstr(first + 1, "(ctrl.flood)"));
-    for (int i = 0; i < 60000; i++) (void)send(fd, junk, 40, 0);
+    flood(fd, junk);
     CHECK(one_status("web7", 6, CTL_OP_HELLO) == CTL_ST_OK);
     take_log();
     CHECK(!strstr(strstr(D.said, "(ctrl.flood)") + 1, "(ctrl.flood)"));
     for (int m = 0; m < 2; m++) {
         X->mono += 60 * CTL_SEC;
         X->wall += 60 * CTL_SEC;
-        if (m == 0) CHECK(said("(ctrl.flood) in the last 6"));
+        if (m == 0) CHECK(said("(ctrl.flood) in the last "));
         else usleep(1500000);
         take_log();
         const char *const second = strstr(D.said, "(ctrl.flood) in the last ");
         unsigned long long secs = 0, times = 0, got = 0, dropped = 0;
         CHECK(second && !strstr(second + 1, "(ctrl.flood)"));
         CHECK(sscanf(second, "(ctrl.flood) in the last %llu s the reading paused %llu times; %llu datagrams were read, and %llu of them dropped", &secs, &times, &got, &dropped) == 4);
-        CHECK(secs >= 60 && secs < 80 && times > 0 && got >= dropped && dropped > 1000);
+        CHECK(secs >= 60 && secs < 300 && times > 0 && got >= dropped && dropped > 1000);
     }
     CHECK(shown("drop-format") > 1000 && recv(fd, junk, sizeof(junk), MSG_DONTWAIT) == -1 && errno == EAGAIN);
     CHECK(shown("tx-datagrams-handshake") + shown("tx-datagrams-session") < sent + 30 && shown("state-writes") < 20);

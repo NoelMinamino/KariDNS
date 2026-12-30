@@ -369,7 +369,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
 
     size_t tab_size = 8;
     while (tab_size < n * 2 + 2) tab_size <<= 1;
-    ix.tab = calloc(tab_size, sizeof(*ix.tab));
+    ix.tab = long_work_calloc(tab_size, sizeof(*ix.tab));
     ix.mask = tab_size - 1;
     ix.names = malloc((n ? n : 1) * sizeof(tmp_name_t));
     uint32_t *rec_name = malloc((n ? n : 1) * sizeof(uint32_t));
@@ -404,6 +404,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
     {
         uint32_t run = 0;
         for (uint32_t id = 0; id < n_names; id++) {
+            long_work_step();
             if (ix.names[id].count > ZONE_IMAGE_NAME_COUNT_MASK) {
                 syslog(LOG_ERR, "[Image] freeze: more than %u RRs at one owner", ZONE_IMAGE_NAME_COUNT_MASK);
                 freeze_refused(refused, refused_cap, "too many RRs at one owner");
@@ -413,13 +414,14 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
             run += ix.names[id].count;
         }
     }
-    names = calloc(n_names ? n_names : 1, sizeof(*names));
-    rrs = calloc(n_rrs ? n_rrs : 1, sizeof(*rrs));
+    names = long_work_calloc(n_names ? n_names : 1, sizeof(*names));
+    rrs = long_work_calloc(n_rrs ? n_rrs : 1, sizeof(*rrs));
     rr_rec = malloc((n_rrs ? n_rrs : 1) * sizeof(uint32_t));
     if (!names || !rrs || !rr_rec) IMG_FAIL();
     {
         uint32_t run = 0;
         for (uint32_t id = 0; id < n_names; id++) {
+            long_work_step();
             names[id].first_rr = run;
             names[id].rr_count_flags = ix.names[id].count;
             names[id].canon_rank = ZONE_IMAGE_NONE;
@@ -428,6 +430,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
         }
     }
     for (size_t i = 0; i < n; i++) {
+        long_work_step();
         if (rec_name[i] == ZONE_IMAGE_NONE) continue;
         uint32_t idx = ix.names[rec_name[i]].cursor++;
         rec_rr[i] = idx;
@@ -547,6 +550,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
         bool identity = true;
         uint32_t seq = 0;
         for (size_t i = 0; i < n; i++) {
+            long_work_step();
             if (rec_rr[i] == ZONE_IMAGE_NONE || REC_IS_TWIN(i)) continue;
             if (rec_rr[i] != seq) identity = false;
             seq++;
@@ -579,6 +583,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
         }
     }
     for (uint32_t id = 0; id < n_names; id++) {
+        long_work_step();
         const char *t = ix.names[id].text;
         if (t[0] == '*' && t[1] == '.') {
             names[id].rr_count_flags |= ZONE_IMAGE_NAME_WILDCARD;
@@ -672,7 +677,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
     }
 
     /* 9. glue targets: names NS / MX / SRV RRs point to that have A / AAAA RRs here (first appearance order) */
-    seen = calloc(n_names ? n_names : 1, 1);
+    seen = long_work_calloc(n_names ? n_names : 1, 1);
     glue = malloc((n_names ? n_names : 1) * sizeof(uint32_t));
     if (!seen || !glue) IMG_FAIL();
     /* ZONE_IMAGE_NAME_GLUE mirrors zone_glue_track_build(): its target list holds the first
@@ -680,6 +685,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
     const char *prelink_targets[IMG_MAX_PRELINK_TARGETS];
     int n_prelink = 0;
     for (size_t i = 0; i < n; i++) {
+        long_work_step();
         const dns_record_t *r = &a->records[i];
         const char *tgt = NULL;
         if (!r->name) continue;
@@ -711,7 +717,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
     /* 10. name hash table, load factor <= 0.75 */
     size_t hash_size = 4;
     while (hash_size * 3 < (size_t)n_names * 4) hash_size <<= 1;
-    hashtab = calloc(hash_size, sizeof(uint32_t));
+    hashtab = long_work_calloc(hash_size, sizeof(uint32_t));
     if (!hashtab) IMG_FAIL();
     /* Linear probing.  Names chosen to share a home would each walk over all before them (M6): after 16 slots the search follows the cursor (free since step 2) of the
      * name in a slot, a later slot with none empty in between, and leaves the place behind its own there.  The table is that of plain probing. */
@@ -756,7 +762,7 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
             freeze_refused(refused, refused_cap, "the zone would exceed 4 GiB in memory");
             IMG_FAIL();
         }
-        img = calloc(1, off);
+        img = long_work_calloc(1, off);
         if (!img) IMG_FAIL();
         uint8_t *b = (uint8_t *)img;
         img->magic = ZONE_IMAGE_MAGIC;
@@ -777,18 +783,18 @@ zone_image_t *zone_image_freeze_why(const zone_arena_t *a, const char *apex, cha
         img->n3_iterations = a->nsec3_active.param ? a->nsec3_active.iterations : 0;
         img->n3_algorithm = a->nsec3_active.param ? a->nsec3_active.algorithm : 0;
         img->n3_salt_len = a->nsec3_active.param ? a->nsec3_active.salt_len : 0;
-        if (n_names) memcpy(b + o_names, names, (size_t)n_names * sizeof(*names));
-        if (n_rrs) memcpy(b + o_rrs, rrs, (size_t)n_rrs * sizeof(*rrs));
+        if (n_names) long_work_copy(b + o_names, names, (size_t)n_names * sizeof(*names));
+        if (n_rrs) long_work_copy(b + o_rrs, rrs, (size_t)n_rrs * sizeof(*rrs));
         if (n_ext) memcpy(b + o_ext, exts, n_ext * sizeof(*exts));
         if (n_n3ch) memcpy(b + o_n3c, n3chains, (size_t)n_n3ch * sizeof(*n3chains));
-        memcpy(b + o_hash, hashtab, hash_size * sizeof(uint32_t));
-        if (n_canon) memcpy(b + o_canon, canon, n_canon * sizeof(uint32_t));
-        if (n_nsec) memcpy(b + o_nsec, nsec, (size_t)n_nsec * sizeof(uint32_t));
-        if (n_n3e) memcpy(b + o_n3e, n3entries, (size_t)n_n3e * sizeof(uint32_t));
+        long_work_copy(b + o_hash, hashtab, hash_size * sizeof(uint32_t));
+        if (n_canon) long_work_copy(b + o_canon, canon, n_canon * sizeof(uint32_t));
+        if (n_nsec) long_work_copy(b + o_nsec, nsec, (size_t)n_nsec * sizeof(uint32_t));
+        if (n_n3e) long_work_copy(b + o_n3e, n3entries, (size_t)n_n3e * sizeof(uint32_t));
         if (n_glue) memcpy(b + o_glue, glue, (size_t)n_glue * sizeof(uint32_t));
-        if (perm) memcpy(b + o_perm, perm, (size_t)n_rrs * sizeof(uint32_t));
+        if (perm) long_work_copy(b + o_perm, perm, (size_t)n_rrs * sizeof(uint32_t));
         if (za.len) memcpy(b + o_zattr, za.p, za.len);
-        memcpy(b + o_str, sb.p, sb.len);
+        long_work_copy(b + o_str, sb.p, sb.len);
         if (image_soa_restricted(img)) img->flags |= ZONE_IMAGE_F_SOA_ATTR;
     }
     ok = true;
@@ -798,8 +804,16 @@ out:
         free(img);
         img = NULL;
     }
-    free(ix.tab); free(ix.names); free(rec_name); free(rec_rr); free(rr_rec); free(names); free(rrs); free(exts);
+    free(ix.tab);
+    long_work_big_step();
+    free(ix.names);
+    long_work_big_step();
+    free(rec_name); free(rec_rr); free(rr_rec); free(names);
+    long_work_big_step();
+    free(rrs); free(exts);
+    long_work_big_step();
     free(canon); free(nsec); free(n3chains); free(n3entries); free(glue); free(hashtab); free(cap); free(seen);
+    long_work_big_step();
     free(perm);
     free(twins.tab);
     free(sb.p); free(za.p);
@@ -1651,7 +1665,7 @@ int zone_image_thaw(const zone_image_t *img, zone_arena_t *a) {
     a->first_pool_cap = hint > (16u << 20) ? (16u << 20) : hint;
     /* an arena that was used and emptied (count 0) may still own a record array: replace it */
     free(a->records);
-    a->records = calloc(n ? n : 1, sizeof(dns_record_t));
+    a->records = long_work_calloc(n ? n : 1, sizeof(dns_record_t));
     if (!a->records) { a->records_cap = 0; return -1; } /* review dns_zone_image.c [1]: the capacity only with the array */
     a->records_cap = n ? n : 1;
     uint8_t *pkt = malloc(255 + 10 + 65535);
@@ -1902,6 +1916,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
     uint32_t next_ext = 1, n_glue_flag = 0;
     bool any_wild = false, any_dname = false, any_alias = false, any_cut = false, any_view = false, soa_attr = false;
     for (uint32_t id = 0; id < n_names; id++) {
+        long_work_step();
         const zone_image_name_t *nm = &names[id];
         const char *text = v_owner(&vs, nm->text_off, nm->wire_off);
         if (!text) BAD("name %u: owner text / wire form", id);
@@ -2029,6 +2044,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         const uint32_t *canon = zone_image_u32s(img, img->off_canon);
         const char *prev = NULL;
         for (uint32_t i = 0; i < img->n_canon; i++) {
+            long_work_step();
             if (canon[i] >= n_names || names[canon[i]].canon_rank != i) BAD("canon[%u] = %u", i, canon[i]);
             const char *t = (const char *)vs.s + names[canon[i]].text_off;
             if (prev && compare_canonical_name(prev, t) >= 0) BAD("canon[%u] is not after canon[%u]", i, i - 1);
@@ -2041,6 +2057,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         const uint32_t *nsec = zone_image_u32s(img, img->off_nsec);
         const char *prev = NULL;
         for (uint32_t i = 0; i < img->n_nsec; i++) {
+            long_work_step();
             if (nsec[i] >= n_rrs || rrs[nsec[i]].type != 47) BAD("nsec[%u] = %u", i, nsec[i]);
             const char *t = (const char *)vs.s + names[rrs[nsec[i]].name_id].text_off;
             if (prev && compare_canonical_name(prev, t) > 0) BAD("nsec[%u] is out of order", i);
@@ -2134,6 +2151,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         const uint32_t *perm = zone_image_u32s(img, img->off_perm);
         bm_clear(bits, n_rrs);
         for (uint32_t i = 0; i < n_rrs; i++) {
+            long_work_step();
             if (perm[i] >= n_rrs || bm_get(bits, perm[i])) BAD("perm[%u] = %u", i, perm[i]);
             bm_set(bits, perm[i]);
         }
@@ -2298,6 +2316,7 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
     uint32_t nsoa = 0, n_alias = 0, n_apex_n3p = 0;
     bool apex_n3p_sha1 = false;
     for (uint32_t k = 0; k < n_rrs; k++) {
+        long_work_step();
         const zone_image_rr_t *r = &rrs[k];
         if (r->class_val != 1) PBAD("RR %u: class %u, a zone holds class IN only", k, (unsigned)r->class_val);
         if (r->type == 0 || is_meta_rrtype(r->type)) PBAD("RR %u: type %u cannot be zone data", k, (unsigned)r->type);
@@ -2331,6 +2350,7 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
      * RFC 6672 §2.4, RFC 9606 §3; two RRs that locations or tags keep apart are not one RRset, the same RR twice is one RR) */
     if (n_alias && dnssec_rr) PBAD("the zone has ALIAS records and DNSSEC records: an ALIAS answer cannot be signed offline");
     for (uint32_t id = 0; id < n_names; id++) {
+        long_work_step();
         const uint32_t first = names[id].first_rr, last = first + (names[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK);
         bool has_alias = false, has_addr = false, has_cname = false, has_other = false;
         uint32_t nsingle = 0;
@@ -2479,6 +2499,7 @@ int zone_image_check_limits(const zone_image_t *img, const zone_limits_t *lim, c
     const zone_image_rr_t *rrs = zone_image_rrs(img);
     if (lim->max_zone_ttl) {
         for (uint32_t k = 0; k < img->n_rrs; k++) {
+            long_work_step();
             if (rrs[k].ttl > lim->max_zone_ttl) {
                 const char *nm = zone_image_name_text(img, rrs[k].name_id);
                 snprintf(err, errlen, "'%.200s' type %u has TTL %u, which exceeds the configured max-zone-ttl %u", nm ? nm : "?", (unsigned)rrs[k].type,
@@ -2497,6 +2518,7 @@ int zone_image_check_limits(const zone_image_t *img, const zone_limits_t *lim, c
     int rc = 0;
     const zone_image_name_t *names = zone_image_names(img);
     for (uint32_t id = 0; id < img->n_names && rc == 0; id++) {
+        long_work_step();
         const uint32_t n = names[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK;
         if (n <= floor_n) continue;
         if (n > types_cap) {
