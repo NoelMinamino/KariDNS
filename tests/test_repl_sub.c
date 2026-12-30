@@ -27,7 +27,9 @@
 #endif
 #if __has_feature(thread_sanitizer)
 const char *__tsan_default_options(void);
-const char *__tsan_default_options(void) { return "report_thread_leaks=0"; }      /* (the lives below end with _exit()) */
+/* (the lives below end with _exit().  A reload holds the locks of all zones with received settings at once, in the order of their numbers; the sanitizer looks for deadlocks with 64 locks of a thread at
+ * most, and ends the program at the next one.  test_repl_pub-tsan reloads with fewer zones and has the detection) */
+const char *__tsan_default_options(void) { return "report_thread_leaks=0:detect_deadlocks=0"; }
 #endif
 
 static _Atomic int t_no_memory;                  /* the n-th allocation of dns_repl_sub.c from now fails (0: none) */
