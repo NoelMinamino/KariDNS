@@ -27,6 +27,7 @@
 #include <string.h>
 #include "dns_log.h"
 #include "dns_kq_retry.h"
+#include "dns_long_work.h"
 #include <time.h>
 #include <unistd.h>
 #include <sys/capsicum.h>
@@ -1885,7 +1886,10 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       goto rejected;
     }
     new_cfg = nc;
+    pthread_mutex_lock(&entry->writer_lock);               /* (both at once for an UPDATE, which looks at the mark and publishes under it) */
+    atomic_store_explicit(&entry->data_follows, true, memory_order_seq_cst);      /* (until the data is there: who may transfer the zone by these settings does not get the version before) */
     old_cfg = db_entry_swap_config(entry, nc, &cfg_epoch);
+    pthread_mutex_unlock(&entry->writer_lock);
     apply_ixfr_depth(entry, nc);
   }
   const int ir = db_zone_install_image(entry, (zone_image_t *)(void *)j->img, NULL, j->reason, sizeof(j->reason));
@@ -1895,14 +1899,20 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       free_zone_db_entry(entry);                         /* never registered or published into a snapshot */
     } else if (new_cfg) {
       uint64_t e2;
+      pthread_mutex_lock(&entry->writer_lock);
       (void)db_entry_swap_config(entry, old_cfg, &e2);   /* take the previous settings back ... */
+      atomic_store_explicit(&entry->data_follows, false, memory_order_release);
+      pthread_mutex_unlock(&entry->writer_lock);
       db_entry_retire_config(entry, new_cfg, e2);        /* ... and retire the ones that were refused */
       if (old_cfg) apply_ixfr_depth(entry, old_cfg);
     }
     j->status = KDB_ST_REJECTED;
     goto rejected;
   }
-  if (new_cfg) db_entry_retire_config(entry, old_cfg, cfg_epoch);
+  if (new_cfg) {
+    atomic_store_explicit(&entry->data_follows, false, memory_order_release);
+    db_entry_retire_config(entry, old_cfg, cfg_epoch);
+  }
   if (j->zflags & KDB_ZF_CATALOG_PRODUCED) {             /* 0.8 A10: dbstatus says what the zone is */
     zone_x_t *zx = zone_x_need(entry);
     if (zx) atomic_store_explicit(&zx->catalog_produced, j->cat_members + 1u, memory_order_release);
@@ -1975,6 +1985,22 @@ rejected:
   job_drop_image(j);
 }
 
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic ing_test_job_hook)(bool fetched, bool fill, bool pauses);       /* (a zone is about to be built) */
+#endif
+/* 0.8: beside the queries (dns_long_work.h), but for a body that was fetched and is not of the fill: a query waits for that one */
+static void job_run(ing_job_t *j) {
+  long_work_t work = {0};
+  queries_watch(&work);
+  if (!j->fetch_id || j->fill) t_long_work = &work;
+#ifdef KARIDNS_UNIT_TEST
+  void (*h)(bool, bool, bool) = atomic_load_explicit(&ing_test_job_hook, memory_order_acquire);
+  if (h) h(j->fetch_id != 0, j->fill, t_long_work != NULL);
+#endif
+  job_execute(j);
+  t_long_work = NULL;
+}
+
 static void ing_kick(void);
 static void *builder_thread(void *arg) {
   dns_thread_started("kd-build");
@@ -1997,7 +2023,7 @@ static void *builder_thread(void *arg) {
     ing_job_t *j = atomic_exchange_explicit(&b->slot, NULL, memory_order_acquire);
     if (!j) continue;
     burst_yield_check(&by);                /* a batch of a million zones: the pinned worker on this CPU gets its turns */
-    job_execute(j);
+    job_run(j);
     ing_job_t *h = atomic_load_explicit(&g->res_head, memory_order_relaxed);
     do {
       j->next = h;
@@ -2765,7 +2791,7 @@ static bool name_in_flight(ing_t *g, const ing_job_t *me) {
 static void job_submit(ing_t *g, ing_job_t *j) {
   if (g->nbuilders == 0 || j->skip) {
     while (name_in_flight(g, j)) wait_for_result(g);      /* (a skip job runs here: a zone of the same name may still be in a builder) */
-    job_execute(j);
+    job_run(j);
     job_finish(g, j);
     retire_if_due(g, false);
     maybe_apply_delta(g);
@@ -8176,7 +8202,7 @@ static void secondary_status(status_ctx_t *c, const zone_db_entry_t *e, const zo
   else
     st_append(c, "  transfer: no transfer has succeeded yet (%s)\n", xfr_store_active() ? "the first one is kept in the zone store" : "kept in memory only");
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR version 3); the statements of the zone's own metadata win */
-  if (atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire))
+  if (zone_rx_on(e))
     st_append(c, "  settings from the primary: in force (what the zone's own metadata sets wins over them)\n");
   /* 0.7 P4 (secondary store 11): the lines of `karictl zonestatus` about the copy in the store (Store:, Last-refresh:, Expired:), indented.  Under the registry's lock and in a read
    * section: they read the store's index and the configuration only (no lock, no write) */

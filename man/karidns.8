@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-29" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -827,6 +827,39 @@ authenticated via an HMAC challenge-response (\fBcontrol\-channel { algorithm
 }\fR, default HMAC-SHA256) using the \fBkarictl(8)\fR utility. A key can be
 restricted to some commands (\fBcontrol\-channel { keys { } }\fR, see above);
 every command is logged with the name of the key.
+.PP
+\fBReloads beside queries.\fR A zone is built by a thread that answers no
+queries: the control thread for a reload of a zone file, a new zone or a
+rollback, threads of their own for an incoming transfer, a dynamic update, a
+zone from the database and the stored copies of secondaries. A zone of a million
+records takes some seconds of CPU time, and as long as there are queries such a
+thread leaves the CPU to the workers again and again: 1 ms after 2 ms of work,
+and longer while all the workers have more to do than they can take: up to 8 ms
+with one CPU, 4 ms with two, 2 ms with four and more. So on a server whose CPUs
+are busy a reload takes longer, but it ends however many queries come: after up
+to five times its CPU time with one CPU, twice with four and more, and what it
+waits for a CPU. The refreshes of secondary zones and the NOTIFY messages wait
+for the control thread meanwhile; without queries, and at the start, nothing
+pauses. (The queries count as there always while a client of DNS over TLS is
+connected and with \fBudp\-receive frontend;\fR.) A zone that a query waits for
+is built without pauses. \fBkarictl\fR waits 60 seconds for the answer to a
+reload (\fB\-t\fR); the reload goes on when it has given up. When the text of
+the configuration has changed (an include counts), the zone files that differ
+from what is served are read before the new configuration comes into force as
+well, so that new data is never served by old rules, nor old data by new ones:
+until then the server has two versions of those zones in memory. A dynamic
+update of a zone that is being loaded waits until that is over and is judged by
+the new rules; the updates of other zones are done meanwhile. For the same
+reason a zone whose transfer rules have changed gives up its IXFR differences
+(\fBixfr\-history\fR), which have the records that were deleted before: the next
+IXFR is answered with the whole zone, once for each secondary. The rules are its
+\fBallow\-transfer\fR (its own, the view's or that of \fBoptions\fR) with
+everything it names, also the secret of a key, \fBtransfer\-acl\-match\fR,
+\fBtsig\-key\fR, and \fBmatch\-clients\fR / \fBmatch\-destinations\fR of its
+view and of the views before it. It is the same when these rules come with the
+data of a zone, from its primary (Extended AXFR) or from the database: there is
+no difference from the version before, and while the new one is still being
+installed a transfer is answered with SERVFAIL.
 .PP
 \fBReloads and long readers.\fR A reload (\fBkarictl reload\fR, \fBreconfig\fR,
 \fBSIGHUP\fR), a database batch and a dynamic UPDATE replace zone versions and

@@ -88,12 +88,19 @@ void update_queue(update_place_t *p) {
   pthread_mutex_unlock(&g_uq.lock);
 }
 
-/* The oldest one whose zone no thread works on.  With the lock */
-static update_place_t *update_next(void) {
+/* A reload has the zone of an update: it is tried again after this time, and those of its zone that came later wait behind it */
+#define UPDATE_ASIDE_MS 20
+
+/* The oldest one whose zone no thread works on, and no reload has.  With the lock.  *aside: there is one that waits for a reload */
+static update_place_t *update_next(bool *aside) {
+  const int64_t now = dns_mono_ms();
+  *aside = false;
   for (update_place_t **at = &g_uq.wait; *at; at = &(*at)->next) {
     update_place_t *const p = *at;
-    bool busy = false;
+    bool busy = p->aside_until > now;
+    *aside |= busy;
     for (int i = 0; i < g_uq.threads; i++) busy |= g_uq.busy[i] && g_uq.zone[i] == p->zone;
+    for (const update_place_t *q = *aside && !busy ? g_uq.wait : p; q != p && !busy; q = q->next) busy = q->aside_until > now && q->zone == p->zone;
     if (busy) continue;
     *at = p->next;
     if (g_uq.end == &p->next) g_uq.end = at;
@@ -139,6 +146,10 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, rcu_
     rcu_slot_reader_enter(slot);
   }
   if (p->tls) edns_resp_transport(false, false);
+  if (len == DNS_UPDATE_HELD) {
+    tsig_received_at(0);
+    return len;
+  }
   if (late) {
     update_who(UPDATE_HERE);
     *expired = update_passed();              /* (not when it would have been refused in any case: that is an answer like any other) */
@@ -164,7 +175,19 @@ static void *update_thread(void *arg) {
   compress_ctx_t cc = {0};
   pthread_mutex_lock(&g_uq.lock);
   for (;;) {
-    update_place_t *const p = update_next();
+    bool aside;
+    update_place_t *const p = update_next(&aside);
+    if (!p && aside) {
+      struct timespec t;
+      clock_gettime(CLOCK_REALTIME, &t);
+      t.tv_nsec += UPDATE_ASIDE_MS * 1000000;
+      if (t.tv_nsec >= 1000000000) {
+        t.tv_nsec -= 1000000000;
+        t.tv_sec++;
+      }
+      (void)pthread_cond_timedwait(&g_uq.cond, &g_uq.lock, &t);
+      continue;
+    }
     if (!p) {
       if (!g_uq.running) break;            /* (what still waits is of a zone that a thread works on: that one does it) */
       pthread_cond_wait(&g_uq.cond, &g_uq.lock);
@@ -183,6 +206,17 @@ static void *update_thread(void *arg) {
     bool expired = false;
     const int len = update_run(p, full, &cc, slot, late, &expired);
     t_long_work = NULL;
+    if (len == DNS_UPDATE_HELD) {              /* (nothing was done and nobody is answered: back to the place it had) */
+      rcu_slot_reader_exit(slot);
+      pthread_mutex_lock(&g_uq.lock);
+      g_uq.busy[me] = false;
+      g_uq.nrun--;
+      p->aside_until = dns_mono_ms() + UPDATE_ASIDE_MS;
+      p->next = g_uq.wait;
+      g_uq.wait = p;
+      if (g_uq.end == &g_uq.wait) g_uq.end = &p->next;
+      continue;
+    }
     const server_config_t *const cfg = acquire_config_snapshot();
     const bool keep = len == DNS_NR_DROP || (cfg && cfg->tcp_connection_reuse);
     rcu_slot_reader_exit(slot);

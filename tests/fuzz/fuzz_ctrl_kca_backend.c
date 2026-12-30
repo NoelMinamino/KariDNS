@@ -307,7 +307,7 @@ static void look(void) {
             const uint32_t serial = atomic_load(&e->serial);
             bool known = false;
             for (int u = 0; u < 2; u++) for (int k = 0; k < U[u].n; k++) known = known || (U[u].z[k].there && strcmp(U[u].z[k].name, NAME[i]) == 0 && U[u].z[k].serial == serial);
-            MUST(known && atomic_load(&zone_xr(e)->rxcfg) != NULL);
+            MUST(known && rx_slot_get(&zone_xr(e)->rxcfg) != NULL);
         }
         for (unsigned k = 0; k < T.n && T.gen == cfg->generation && !T.look && !atomic_load(&g_replica_recheck); k++) {
             const sub_t *const s = &S[T.order[k]];

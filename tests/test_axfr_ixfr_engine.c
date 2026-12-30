@@ -35,6 +35,7 @@
 #include "dns_server_internal.h"
 #include "dns_utils.h"
 #include "test_zone_slots.h"
+#include "long_work_probe.h"
 
 // Mock globals
 _Atomic int g_control_kq = -1;
@@ -87,7 +88,9 @@ void syslog(int priority, const char *format, ...) {
     }
 }
 
+static int g_cfg_reads;                    /* how often the configuration was asked for */
 server_config_t *acquire_config_snapshot(void) {
+    g_cfg_reads++;
     return atomic_load_explicit(&g_config_db.active, memory_order_acquire);
 }
 void release_config_snapshot(server_config_t *snap) { (void)snap; }
@@ -905,7 +908,10 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
+    g_cfg_reads = 0;
     send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_ext, e_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    printf("  the configuration was asked for %d time(s)\n", g_cfg_reads);
+    assert(g_cfg_reads == 1);              /* 0.8: once: a reload can come at any moment, and the data and the settings that are sent are of one configuration */
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 100);
 
@@ -924,6 +930,23 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
     assert(g_tcp_send_count >= 2);
     uint16_t an_std = (g_tcp_out[2 + 6] << 8) | g_tcp_out[2 + 7];
     assert(an_std == 2);
+
+    /* 0.8: the settings of the next version are in force, and that is still being installed (zone_rules_note(), data_follows): with other rules the zone is given to nobody.  With the same ones it is, and
+     * when nothing is being installed the settings that came later count for the version that is served */
+    zone_version_t *const served = atomic_load(&entry.rcu.active);
+    assert(zone_x_need(&entry));
+    for (int k = 0; k < 4; k++) {
+        rcu_aux_read_lock();
+        const uint32_t now = rules_mark(ixfr_rules_of(acquire_config_snapshot(), &entry));
+        rcu_aux_read_unlock();
+        atomic_store(&entry.data_follows, k > 0);
+        atomic_store(&served->rules_before, k == 3 ? 0 : k == 2 ? now : now + 2);
+        g_tcp_out_len = 0;
+        g_tcp_send_count = 0;
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_std, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        assert((g_tcp_out[2 + 3] & 15) == (k == 1 ? 2 : 0) && (g_tcp_out[2 + 7] > 0) == (k != 1));
+    }
+    atomic_store(&entry.data_follows, false);
 
     // 4. Null entry error response
     g_tcp_out_len = 0;
@@ -1693,6 +1716,7 @@ static void test_axfr_worker_recheck_acl(void) {
     nr_reply_t rep;
     zone_db_entry_t entry;
     vcfg.tls_listen[0].ca_since = 5;
+    vcfg.rules_gen = 1;
     server_config_t one_cfg;                                                        /* the same, and every message has one RR */
     memset(&one_cfg, 0, sizeof(one_cfg));
     assert(parse_named_conf("server 127.0.0.1 { transfer-format one-answer; };\n"
@@ -1754,6 +1778,25 @@ static void test_axfr_worker_recheck_acl(void) {
              * the client comes as soon as he has it.  An error answer is a last message too */
             assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 2 && g_nr_way.place_last == 1 && g_nr_way.place_end == 1);
             assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 2 : got.nmsgs == 1);
+            for (int k = pass == 4 ? 0 : 2; (pass == 4 || pass == 2) && k < 3; k++) {       /* 0.8: in memory when it was asked for; k = 1: another version with other settings has come since then, and nobody has judged the client by those */
+                xfr_out_req_t in = start;                                                   /* 2: not in memory, and allowed by the settings that were known: those that came into memory with it count */
+                in.recheck_acl = false;
+                in.rules_gen = vcfg.rules_gen;
+                if (k < 2) {
+                    in.entry = &entry;
+                    in.elem = NULL;
+                    in.await = NULL;
+                    rcu_aux_read_lock();
+                    in.zone_rules = ixfr_rules_of(&vcfg, &entry) + (uint64_t)k;
+                    rcu_aux_read_unlock();
+                }
+                atomic_init(&none.reader_count, 1);
+                memset(&got, 0, sizeof(got));
+                g_nr_way.gone = 0;
+                assert(xfr_out_start(&in) == 0);
+                for (int i = 0; i < 10000 && !(g_nr_way.gone && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);
+                assert(g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (k == 1 ? 2 : pass == 2 ? 5 : 0) && (got.msg[7] == 0) == (k == 1 || pass == 2));
+            }
             atomic_store(&g_xfr_out_active, 0);
             g_nr_way.out = &rep;
             g_nr_way.complete = complete;
@@ -8905,6 +8948,112 @@ static void test_b8t2_ext_version_fallback_decision(void) {
     printf("  -> version fallback decision passed.\n");
 }
 
+/* The rules that differences were made under are kept in them: neither a difference nor a request for one makes an extension for an entry that has none (a million zones of the database), and those of other
+ * rules go */
+static void test_ixfr_light_entry(void) {
+    printf("[TEST] AXFR/IXFR: a difference, and an IXFR request, make no extension for the entry...\n");
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "le.example.";
+    e.view_name = "default";
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    p10_init_zone(test_zone_slot(&e, 0), "le.example.", "100", "www IN A 192.0.2.80\n");
+    p10_init_zone(test_zone_slot(&e, 1), "le.example.", "101", "www IN A 192.0.2.81\n");
+    atomic_store(&e.rcu.active, &test_zone_slot(&e, 1)->ver);
+    uint8_t q[512];
+    const size_t ql = p10_query(q, sizeof(q), "le.example.", 251, 99, false, false);
+    p10_send(&e, q, ql);                                            /* (nothing is kept yet) */
+    assert(p10_first_msg().rcode == 0 && zone_x(&e) == NULL);
+    compute_ixfr_diff(&e, test_zone_slot(&e, 0), test_zone_slot(&e, 1));
+    assert(e.ixfr_history.count == 1 && zone_x(&e) == NULL);
+    const size_t q2 = p10_query(q, sizeof(q), "le.example.", 251, 100, false, false);
+    p10_send(&e, q, q2);
+    assert(p10_first_msg().soa_count == 4 && e.ixfr_history.count == 1 && zone_x(&e) == NULL);      /* (the difference) */
+    e.ixfr_history.entries[0]->rules++;                             /* (the rules are others now) */
+    p10_send(&e, q, q2);
+    assert(p10_first_msg().soa_count == 2 && e.ixfr_history.count == 0 && zone_x(&e) == NULL);
+    ixfr_history_clear(&e.ixfr_history);
+    for (int i = 0; i < 2; i++) zone_arena_destroy(test_zone_slot(&e, i));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    printf("  -> no extension.\n");
+}
+
+/* 0.8: versions of a zone of the database come with other settings, again and again, while it is transferred: nobody gets the settings of the one with the data of the other.  Data that only one address may
+ * have went out with the settings that let in everybody, and the secondary gave it on */
+static struct { zone_db_entry_t e; zone_ext_shared_t *sh[2]; zone_config_t *c[40000]; atomic_int n; atomic_bool stop; } g_sw;
+static void *swap_thread(void *arg) {
+    (void)arg;
+    for (int i = 1; i < 40000 && !atomic_load(&g_sw.stop); i++) {
+        zone_version_t *const v = &test_zone_slot(&g_sw.e, i & 1)->ver;
+        uint64_t epoch;
+        assert((g_sw.c[i] = db_zone_config_new("sw.example.", g_sw.sh[i & 1])));
+        atomic_store(&g_sw.e.data_follows, true);
+        (void)db_entry_swap_config(&g_sw.e, g_sw.c[i], &epoch);
+        for (int k = i % 7 * 200; k > 0; k--) atomic_signal_fence(memory_order_seq_cst);
+        atomic_store(&v->rules_before, 0);
+        atomic_store_explicit(&g_sw.e.rcu.active, v, memory_order_release);
+        atomic_store(&g_sw.e.data_follows, false);
+        atomic_store(&g_sw.n, i);
+        for (int k = i % 5 * 5000; k > 0; k--) atomic_signal_fence(memory_order_seq_cst);
+    }
+    return NULL;
+}
+static void test_settings_belong_to_version(void) {
+    printf("[TEST] AXFR/IXFR: the settings and the data that are sent are of one version...\n");
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    assert(parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
+                            "view \"default\" { match-clients { any; }; };\n", &cfg) == 0);
+    server_config_t *const cfg0 = atomic_load(&g_config_db.active);
+    atomic_store(&g_config_db.active, &cfg);
+    zone_db_entry_t *const e = &g_sw.e;
+    e->domain = "sw.example.";
+    e->view_name = "default";
+    e->source = ZONE_SRC_DB;
+    pthread_mutex_init(&e->writer_lock, NULL);
+    pthread_mutex_init(&e->ixfr_history.lock, NULL);
+    static const char *const SET[] = { "allow-transfer { 192.0.2.77; };", "allow-transfer { any; };" };
+    for (int i = 0; i < 2; i++) {
+        char err[200];
+        p10_init_zone(test_zone_slot(e, i), "sw.example.", "100", i ? "www IN TXT \"everybody\"\n" : "www IN TXT \"nobody\"\n");
+        assert((g_sw.sh[i] = db_settings_parse(SET[i], strlen(SET[i]), err, sizeof(err))));
+    }
+    assert(zone_x_need(e) && (g_sw.c[0] = db_zone_config_new("sw.example.", g_sw.sh[0])));
+    atomic_store(&e->dbcfg, g_sw.c[0]);
+    atomic_store(&e->rcu.active, &test_zone_slot(e, 0)->ver);
+    pthread_t t;
+    assert(pthread_create(&t, NULL, swap_thread, NULL) == 0);
+    unsigned given = 0, refused = 0, wrong = 0, mixed = 0;
+    uint8_t q[512];
+    const size_t ql = b8_query(q, sizeof(q), "sw.example.", 3);
+    for (int i = 0; i < 20000 || (atomic_load(&g_sw.n) < 5000 && i < 200000); i++) {
+        g_tcp_out_len = 0;
+        p10_send(e, q, ql);
+        if ((g_tcp_out[2 + 3] & 15) == 2) {
+            refused++;
+            continue;
+        }
+        const bool open = memmem(g_tcp_out, g_tcp_out_len, "192.0.2.77", 10) == NULL, all = memmem(g_tcp_out, g_tcp_out_len, "everybody", 9) != NULL;
+        given++;
+        wrong += open && !all;
+        mixed += !open && all;
+    }
+    atomic_store(&g_sw.stop, true);
+    pthread_join(t, NULL);
+    printf("  %u transfers, %u refused while a version came (%d did); the settings of another version: %u and %u\n", given, refused, atomic_load(&g_sw.n), wrong, mixed);
+    assert(given > 1000 && wrong == 0 && mixed == 0);
+    atomic_store(&e->dbcfg, NULL);
+    atomic_store(&g_config_db.active, cfg0);
+    for (int i = 0; i < 40000; i++) if (g_sw.c[i]) free_zone_config(g_sw.c[i]);
+    for (int i = 0; i < 2; i++) zone_arena_destroy(test_zone_slot(e, i)), zone_ext_shared_unref(g_sw.sh[i]);
+    ixfr_history_clear(&e->ixfr_history);
+    pthread_mutex_destroy(&e->writer_lock);
+    pthread_mutex_destroy(&e->ixfr_history.lock);
+    printf("  -> the settings belong to the version.\n");
+}
+
 static void test_b8t2_sender_versions(void) {
     printf("[TEST] B8t-2: the sender answers version 2 and 3, refuses a SOA set to version 2, v2 and v3 of a plain zone agree...\n");
     zone_db_entry_t e;
@@ -9726,6 +9875,70 @@ static void test_ixfr_diff_one_owner(void) {
     printf("  -> the difference at one name passed.\n");
 }
 
+/* 0.8: what a secondary does with the records it receives, and the difference of two versions (names of their own, and many records at one name), give way to the queries (dns_long_work.h) */
+static void test_xfr_long_work(void) {
+    printf("[TEST] AXFR/IXFR: receiving a zone and comparing two versions pause for the queries...\n");
+    enum { PER = 1000, MSGS = 80, N = 60000, D = 2000, TIMES = 10 };
+    zone_arena_t standby;
+    zone_arena_init(&standby);
+    standby.records_cap = 2 * PER * MSGS;                               /* (the array does not grow: that has steps of its own) */
+    standby.records = dns_records_grow(NULL, 0, standby.records_cap);
+    assert(standby.records != NULL);
+    axfr_session_t s;
+    memset(&s, 0, sizeof(s));
+    static m7_msg_t m;
+    lwp_begin(NULL);
+    for (int k = 0; k < MSGS; k++) {
+        m7_begin(&m);
+        if (k == 0) m7_soa(&m, 101);
+        for (int i = 0; i < PER; i++) {
+            char owner[40];
+            snprintf(owner, sizeof(owner), "h%d.example.com.", k * PER + i);
+            m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, owner, (uint32_t)i, 60);
+            m7_count(&m);
+        }
+        if (k == MSGS - 1) m7_soa(&m, 101);
+        assert(parse_xfr_packet(m.p, m.off, &standby, NULL, &s, "example.com.") == 0);
+    }
+    assert(lwp_end("80,000 records are received"));
+    assert(s.is_finished && standby.count == PER * MSGS + 1);
+    zone_arena_destroy(&standby);
+
+    const size_t cap = 256 + (size_t)N * 48;
+    char *const text = malloc(cap);
+    assert(text != NULL);
+    for (int one = 0; one < 2; one++) {
+        zone_arena_t z[2];
+        for (int v = 0; v < 2; v++) {
+            size_t o = (size_t)snprintf(text, cap, "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin %d 7200 3600 1209600 300\n", 100 + v);
+            for (int i = 0; i < N; i++) o += (size_t)snprintf(text + o, cap - o, "h%d IN A %d.%d.%d.%d\n", one ? 0 : i, v && i % (N / D) == 0 ? 11 : 10, i >> 16, i >> 8 & 255, i & 255);
+            diff_zone(&z[v], text, false);
+        }
+        zone_db_entry_t e;
+        memset(&e, 0, sizeof(e));
+        e.domain = "example.com.";
+        pthread_mutex_init(&e.ixfr_history.lock, NULL);
+        lwp_begin(NULL);
+        for (int i = 0; i < TIMES; i++) {
+            compute_ixfr_diff(&e, &z[0].ver, &z[1].ver);
+            assert(e.ixfr_history.count == 1 && e.ixfr_history.entries[0]->deleted_count == D + 1 && e.ixfr_history.entries[0]->added_count == D + 1);
+            /* never with the lock of the history, which a worker takes for an IXFR */
+            const unsigned asked = g_lwp.asked;
+            const int64_t last = g_lwp.w.cpu_us;
+            g_lwp.w.cpu_us = 1;                                         /* (the next step would ask) */
+            ixfr_history_clear(&e.ixfr_history);
+            assert(g_lwp.asked == asked && t_long_work == &g_lwp.w);
+            g_lwp.w.cpu_us = last;
+        }
+        assert(lwp_end(one ? "the difference, one name" : "the difference, 60,000 names"));
+        pthread_mutex_destroy(&e.ixfr_history.lock);
+        zone_arena_destroy(&z[0]);
+        zone_arena_destroy(&z[1]);
+    }
+    free(text);
+    printf("  -> the pauses of a transfer passed.\n");
+}
+
 static void test_ixfr_diff_colliding_names(void) {
     printf("[TEST] AXFR/IXFR: M6 the difference of two versions with names chosen to have one hash...\n");
     static char blk[M6_BLOCKS][2][8];
@@ -10234,6 +10447,8 @@ static void test_batch4_failover_and_sources(void) {
     ctx->prim[2].has_src = true;
     inet_pton(AF_INET, "192.0.2.78", ctx->prim[2].src);
     pthread_t th;
+    atomic_store(&g_lwp_threads, 0);
+    long_work_watch_set(lwp_watch);
     assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
     uint8_t len_buf[2], req[2048];
     assert(read(sv[1], len_buf, 2) == 2);
@@ -10241,6 +10456,8 @@ static void test_batch4_failover_and_sources(void) {
     assert(read(sv[1], req, req_len) == req_len);
     close(sv[1]);                      /* the stream ends: the second primary failed too */
     pthread_join(th, NULL);
+    long_work_watch_set(NULL);
+    assert(atomic_load(&g_lwp_threads) == 1);      /* (0.8: what it receives is built beside the queries) */
     /* all three were tried, in the order written; the ones that fail go on (the third connection fails: the queue is empty) */
     assert(g_conn_n == 3);
     assert(strcmp(g_conn_log[0].ip, "192.0.2.1") == 0 && g_conn_log[0].port == 5301 && !g_conn_log[0].has_src);
@@ -10931,12 +11148,15 @@ int main(void) {
     test_b8t2_ixfr_settings_survive_thaw();
     test_b8t2_ext_version_fallback_decision();
     test_b8t2_sender_versions();
+    test_settings_belong_to_version();
+    test_ixfr_light_entry();
     test_b8t2_settings();
     test_b8t2_same_visibility_ttl();
     test_sr_i1_ixfr_sequence_chain();
     test_m7_ixfr_delete_same_result();
     test_ixfr_delete_repeated();
     test_m7_ixfr_missing_record();
+    test_xfr_long_work();
     test_m7_ixfr_delete_cost();
     test_ixfr_diff_same_result();
     test_ixfr_diff_colliding_names();
