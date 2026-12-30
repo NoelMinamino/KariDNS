@@ -1,5 +1,6 @@
 #define OPENSSL_SUPPRESS_DEPRECATED 1
 #include "dns_axfr_ixfr.h"
+#include "ctl_age.h"
 #include "dns_wire.h"
 #include "dns_zone_parser.h"
 #include "dns_zone_image.h"
@@ -1543,6 +1544,17 @@ void zone_install_version(zone_db_entry_t *entry, zone_version_t *standby, const
   zone_publish_ex(entry, standby, keep_secs);
 }
 
+/* 0.8 B3: what a refresh says about the server where the zone begins: the primary has heard of it so long ago as its EXPIRE option (RFC 7314) lacks of the SOA EXPIRE; without the option it is that server.
+ * For the version that is served the latest word counts, also one of before the start; a new version brings its own.  By the monotonic clock, from before the question: a clock that is set changes nothing.
+ * With the writer lock, and before the other times of the entry are those of this refresh */
+static void xfr_confirm(zone_db_entry_t *entry, const axfr_session_t *session, uint32_t soa_expire, bool same_version) {
+  zone_x_t *const x = zone_x_need(entry);
+  if (!x) return;
+  const uint32_t gone = session->has_expire && session->expire < soa_expire ? soa_expire - session->expire : 0;
+  const ctl_when_t now = ctl_when(session->asked_ms ? session->asked_ms : dns_mono_ms(), gone < CTL_AGE_MAX ? gone : CTL_AGE_MAX);
+  atomic_store_explicit(&x->xfr_confirmed, same_version ? ctl_when_later(zone_confirmed(entry, dns_mono_ms(), time(NULL)), now) : now, memory_order_release);
+}
+
 /* The primary says the zone is up to date (an IXFR answered with the one SOA of our serial, or a SOA query with the same serial): the
  * refresh timer and the expire timer start again (RFC 1034 §4.3.5, RFC 7314 §4 for the EXPIRE option).  The timers are held to the
  * limits of the zone first (BIND zone_xfrdone(): the up-to-date answer clamps them too).  entry->writer_lock is held. */
@@ -1556,6 +1568,7 @@ static void xfr_note_uptodate(zone_db_entry_t *entry, const axfr_session_t *sess
     atomic_store_explicit(&entry->retry, t, memory_order_release);
     atomic_store_explicit(&entry->expire, x, memory_order_release);
   }
+  xfr_confirm(entry, session, entry->expire, true);
   time_t now = time(NULL);
   atomic_store_explicit(&entry->next_check, now + entry->refresh, memory_order_release);
   atomic_store_explicit(&entry->expire_at,
@@ -1852,6 +1865,7 @@ int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
           free(rx_text);
           return -1;
         }
+        xfr_confirm(entry, session, entry->expire, false);
         atomic_store_explicit(&entry->data_follows, false, memory_order_release);
         entry->xfr_origin = XFR_ORIGIN_XFR;            /* 0.7: a transferred version; a restore never replaces it */
         pthread_mutex_unlock(&entry->writer_lock);
@@ -2114,6 +2128,7 @@ static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struc
   bool later;
   peer_conn_t *const conn = xfr_connect(ctx, p, master_addr, &later);
   if (!conn) return later ? XFR_R_DEFERRED : XFR_R_FAILED;
+  session->asked_ms = dns_mono_ms();
   int result = XFR_R_FAILED;
   tcp_stream_ctx_t *sctx = calloc(1, sizeof(tcp_stream_ctx_t));
   uint8_t req[2048], req_mac[64], *msg = NULL;
@@ -2166,6 +2181,7 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct 
                        bool ext_probe, tsig_key_t *tsig_key, uint32_t ixfr_serial, axfr_session_t *session) {
   uint32_t active_serial = ctx->entry ? ctx->entry->serial : 0;
   memset(session, 0, sizeof(*session));
+  session->asked_ms = dns_mono_ms();
   session->query_id = (uint16_t)(arc4random() & 0xFFFF);
   session->query_type = ixfr_serial ? 251 : 252;
   session->is_ixfr = ixfr_serial != 0;
@@ -2398,6 +2414,7 @@ void *axfr_bg_thread_func(void *arg) {
    * a transfer ends the refresh) */
   xfr_run_t run;
   const time_t attempt_at = time(NULL);
+  const int64_t asked_ms = dns_mono_ms();            /* (before the question: what the primary says is true for this moment at least) */
   if (ctx->entry && zone_x(ctx->entry)) atomic_store_explicit(&zone_x(ctx->entry)->tls_why, NULL, memory_order_relaxed);
   xfr_run_primaries(ctx->nprim, xfr_try_primary, ctx, &run);
   xfr_log_failures(ctx, &run);
@@ -2426,6 +2443,11 @@ void *axfr_bg_thread_func(void *arg) {
     if (outcome == XFR_OUT_TRANSFERRED || outcome == XFR_OUT_UPTODATE) {
       zone_x_t *rx = zone_x_need(ctx->entry);
       if (rx) atomic_store_explicit(&rx->xfr_refreshed, true, memory_order_release);
+      if (rx) atomic_store_explicit(&rx->xfr_ok_ms, asked_ms, memory_order_release);
+    }
+    if (outcome != XFR_OUT_NONE) {                 /* (0.8 B3: a feed says how old the zone is) */
+      zone_x_t *const fx = zone_x_need(ctx->entry);
+      if (fx) atomic_store_explicit(&fx->xfr_failed, outcome == XFR_OUT_FAILED, memory_order_release);
     }
     const xfr_store_ops_t *xo = atomic_load_explicit(&g_xfr_ops, memory_order_acquire);
     if (xo && xo->after_refresh && outcome != XFR_OUT_NONE) xo->after_refresh(ctx->entry, outcome, attempt_at);

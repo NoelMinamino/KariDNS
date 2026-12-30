@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -957,6 +957,52 @@ never
 \fBtls.starts\fR
 starts of \fBkaridns\-tls\fR: more than 1 means it ended and was started again
 (the log says why)
+.RE
+.TP 8
+\fBreplstatus [feed]\fR
+The feeds that the server gives (\fBpublish\-feed\fR) and takes
+(\fBreplicate\fR), one line for each (only the feed that is named, when one
+is). The first three words are for programs: \fBgive\fR or \fBtake\fR, the name,
+and the state; behind them how many zones, what is missing, and why. \fBThe exit
+status is 1 when one of them is not \fBok\fB.\fR The server writes this down
+about once a second; the command looks at no zone.
+.RS 8
+.PP
+.TS
+lb lbw(56)
+l lw(56).
+\&State	\&
+_
+\&\fBok\fR	\&Every zone of the feed is there, or was given out.
+\&\fBbehind\fR	T{
+Zones are missing or unavailable, or a new list is being made. The line names
+one, or the reason. A zone that stays unavailable has a file that is missing or
+broken, a primary that does not answer, or has expired: see \fBzonestatus\fR for
+it.
+T}
+\&\fBstale\fR	T{
+Nobody confirms the zones, or the one that the line names: the upstream or the
+primary is away, and they expire when their SOA EXPIRE has passed.
+T}
+\&\fBno\-list\fR	T{
+There is no whole list, and nobody gets one: since the start a catalog zone has
+not come, the database has not been read, or \fBkaridns\-ctrl\fR does not
+run. Peers keep the zones that they have.
+T}
+\&\fBrefused\fR	T{
+Everything else is right, but this server has zones of its own, or from its
+database or a catalog zone, with names of the feed. Those are not taken, and a
+relay gives them on as unavailable. Take the local zone out, or put it in
+another view.
+T}
+.TE
+.PP
+.RS 2
+.nf
+karictl replstatus
+karictl replstatus customers || echo "customers needs a look"
+.fi
+.RE
 .RE
 .TP 8
 \fBplugins [zone [view]]\fR

@@ -48,6 +48,10 @@ static int f_usleep(useconds_t us) { g_ms += us / 1000; return 0; }
 #undef ctl_kcr_next
 #undef dns_mono_ms
 
+/* (this server takes no feed) */
+bool repl_relay_get(const char *view, const char *feed, repl_relay_t *out) { (void)view; (void)feed; (void)out; return false; }
+void repl_relay_drop(repl_relay_t *r) { (void)r; }
+
 /* what the server core has */
 _Atomic int g_control_kq = -1;
 int g_notify_ipc[2] = {-1, -1};

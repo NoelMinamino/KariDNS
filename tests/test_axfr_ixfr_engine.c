@@ -3772,6 +3772,8 @@ static void test_axfr_background_thread_error_cleanup(void) {
         }
         strlcpy(ctx->domain, "bgerr.example.", sizeof(ctx->domain));
         ctx->entry = &entry;
+        assert(zone_x_need(&entry));
+        atomic_store(&zone_x(&entry)->xfr_ok_ms, 7);
         ctx->gen = peer_conf_gen() + (old == 1);
         next_cfg.generation = ctx->gen + 1;
         g_conn_reload = old == 2 ? &next_cfg : NULL;
@@ -3781,6 +3783,8 @@ static void test_axfr_background_thread_error_cleanup(void) {
         g_conn_reload = NULL;
         atomic_store(&g_config_db.active, cfg0);
         assert(g_conn_n == (old == 0 ? 2 : old == 1 ? 0 : 1) && (atomic_load(&entry.next_check) <= time(NULL) + 1) == (old > 0));
+        /* 0.8 B3: the feeds ask when the last refresh succeeded, and whether the last one that asked anybody failed */
+        assert(atomic_load(&zone_x(&entry)->xfr_ok_ms) == 7 && atomic_load(&zone_x(&entry)->xfr_failed) == (old != 1));
     }
     printf("  -> axfr bg thread error cleanup passed.\n");
 }
@@ -6798,6 +6802,79 @@ static void test_axfr_ixfr_feature_case_151(void) {
 
     close(sv[1]);
     pthread_join(th, NULL);
+
+    /* 0.8 B3: the primary says that the zone is up to date (one SOA with the serial of the request).  The time of the question counts, for the feeds */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    uint8_t ans[12 + 17 + 12 + 22 + 19] = { 0, 0, 0x84, 0, 0, 1, 0, 1 };
+    memcpy(ans + 12, req_pkt + 12, 17);
+    static const uint8_t soa[] = { 0xc0, 12, 0, 6, 0, 1, 0, 0, 0, 0, 0, 22, 0, 0 };
+    memcpy(ans + 29, soa, sizeof(soa));
+    for (int i = 0; i < 4; i++) ans[43 + i] = (uint8_t)(20260901u >> (24 - 8 * i));
+    ans[50] = 60, ans[54] = 60, ans[57] = 14, ans[58] = 16;
+    reset_mock_tcp_stream();
+    push_mock_tcp_msg(ans, sizeof(ans) - 19);
+    ctx = calloc(1, sizeof(*ctx));
+    assert(ctx != NULL);
+    strlcpy(ctx->domain, "example.com.", sizeof(ctx->domain));
+    ctx->nprim = 1;
+    strlcpy(ctx->prim[0].ip, "127.0.0.1", sizeof(ctx->prim[0].ip));
+    ctx->prim[0].port = 5353;
+    ctx->prim[0].via.way = PEER_PLAIN;
+    ctx->prim[0].no_edns = true;              /* (one question: no version of Extended AXFR is tried) */
+    ctx->entry = &entry;
+    pthread_mutex_init(&entry.writer_lock, NULL);
+    zone_x_t *const x = zone_x_need(&entry);
+    assert(x && atomic_load(&x->xfr_ok_ms) == 0);
+    atomic_store(&x->xfr_failed, true);
+    g_mock_broker_fd = sv[0];
+    g_mock_patch_id_peer = sv[1];
+    const int64_t before_ms = dns_mono_ms();
+    assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+    pthread_join(th, NULL);
+    g_mock_patch_id_peer = -1;
+    reset_mock_tcp_stream();
+    close(sv[1]);
+    const int64_t ok_ms = atomic_load(&x->xfr_ok_ms);
+    assert(ok_ms >= before_ms && ok_ms <= dns_mono_ms() && !atomic_load(&x->xfr_failed));
+    assert(atomic_load(&x->xfr_confirmed) >= before_ms && atomic_load(&x->xfr_confirmed) <= dns_mono_ms());
+    /* it is a secondary itself, and says with EXPIRE (RFC 7314) that it has not heard of its own primary for 600 s.  That we know more of this version stays; that we know less does not.  A clock that was
+     * set back (the end of the zone is far away then) hides nothing */
+    static const uint8_t opt[] = { 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 8, 0, 9, 0, 4, 0, 0, 0x0b, 0xb8 };      /* 3000 of 3600 s */
+    memcpy(ans + 63, opt, sizeof(opt));
+    ans[11] = 1;
+    for (int more = 1; more >= -1; more--) {
+        const int64_t knew = dns_mono_ms() - (more ? 5000 : 2000000);
+        atomic_store(&x->xfr_confirmed, knew);
+        atomic_store(&entry.expire, 3600);
+        atomic_store(&entry.expire_at, time(NULL) + 90000);
+        if (more < 0) {                         /* the first refresh since the start: the time that was stored is a later one */
+            atomic_store(&x->xfr_ok_ms, 0);
+            atomic_store(&entry.expire_at, 0);
+            atomic_store(&entry.last_successful_transfer, time(NULL) - 100);
+        }
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        push_mock_tcp_msg(ans, sizeof(ans));
+        assert((ctx = calloc(1, sizeof(*ctx))) != NULL);
+        strlcpy(ctx->domain, "example.com.", sizeof(ctx->domain));
+        ctx->nprim = 1;
+        strlcpy(ctx->prim[0].ip, "127.0.0.1", sizeof(ctx->prim[0].ip));
+        ctx->prim[0].port = 5353;
+        ctx->prim[0].via.way = PEER_PLAIN;
+        ctx->prim[0].no_edns = true;
+        ctx->entry = &entry;
+        g_mock_broker_fd = sv[0];
+        g_mock_patch_id_peer = sv[1];
+        const int64_t t0 = dns_mono_ms();
+        assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+        pthread_join(th, NULL);
+        g_mock_patch_id_peer = -1;
+        reset_mock_tcp_stream();
+        close(sv[1]);
+        const int64_t is = atomic_load(&x->xfr_confirmed);
+        assert(atomic_load(&x->xfr_ok_ms) >= t0);
+        if (more < 0) assert(is >= t0 - 101000 && is <= dns_mono_ms() - 99000);
+        else assert(more ? is == knew : is >= t0 - 600000 && is <= dns_mono_ms() - 600000);
+    }
     printf("  -> Case 151 passed.\n");
 }
 
@@ -7281,7 +7358,8 @@ static void test_edns_expire_rfc7314(void) {
     atomic_store(&e.expire, 600);
     assert(zone_expire_option_value(&e, now) == 600);
     e.is_secondary = true;
-    assert(zone_expire_option_value(&e, now) == 600);            /* no timer yet */
+    /* (0.8 B3: never the whole of it, which says that the zone begins here: in a circle of secondaries it would live for ever) */
+    assert(zone_expire_option_value(&e, now) == 599);            /* no timer yet */
     atomic_store(&e.last_successful_transfer, now - 100);
     assert(zone_expire_deadline(&e) == now + 500);
     assert(zone_expire_option_value(&e, now) == 500);
@@ -7290,7 +7368,13 @@ static void test_edns_expire_rfc7314(void) {
     assert(zone_expire_option_value(&e, now) == 42);
     assert(zone_expire_option_value(&e, now + 43) == 0);         /* expired */
     atomic_store(&e.expire_at, now + 5000);
-    assert(zone_expire_option_value(&e, now) == 600);            /* never above SOA EXPIRE */
+    assert(zone_expire_option_value(&e, now) == 599);            /* never above SOA EXPIRE */
+    atomic_store(&e.expire_at, now + 600);
+    assert(zone_expire_option_value(&e, now) == 599 && zone_expire_option_value(&e, now + 1) == 599 && zone_expire_option_value(&e, now + 2) == 598);
+    atomic_store(&e.expire, 0);
+    atomic_store(&e.expire_at, 0);
+    assert(zone_expire_option_value(&e, now) == 0);
+    atomic_store(&e.expire, 600);
 
     /* parse_edns_opt: §2 query (length 0), §3 response (length 4), other lengths ignored */
     static const uint8_t opt_query[] = { 0, 9, 0, 0,  0, 9, 0, 2, 1, 2 };   /* len 0 + bad len 2 */

@@ -538,7 +538,7 @@ TEST_TINYPATHS_SRCS = tests/test_tinydns_paths.c $(CONF_SRCS) $(TEST_SYSLOG_QUIE
 TEST_SIG0_SRCS = tests/test_sig0_sign.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_SNAPREBUILD_SRCS = tests/test_snapshot_rebuild.c $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
 # the thread of the feeds (publish-feed): the test includes dns_repl_pub.c
-TEST_REPL_PUB_SRCS = tests/test_repl_pub.c $(ENGINE_SANDBOX_SRCS) $(KRS_SRCS) src/zone/dns_zone_canon.c src/ctl/ctl_kcr.c src/ctl/ctl_wire.c $(TEST_SYSLOG_QUIET)
+TEST_REPL_PUB_SRCS = tests/test_repl_pub.c $(ENGINE_SANDBOX_SRCS) $(KRS_SRCS) src/zone/dns_zone_krs_diff.c src/zone/dns_zone_krs_build.c src/zone/dns_zone_canon.c src/ctl/ctl_kcr.c src/ctl/ctl_wire.c src/server/xfr/dns_repl_manifest.c src/lib/dns_krm.c src/server/store/dns_xfr_state.c $(TEST_SYSLOG_QUIET)
 # ... and the one that takes those of other servers (replicate): the test includes dns_repl_sub.c
 # (the whole server, with the zone store: the test has dns_repl_sub.c in itself)
 TEST_REPL_SUB_SRCS = $(SERVER_STATE_SRCS:src/server/xfr/dns_repl_sub.c=tests/test_repl_sub.c) src/server/core/dns_server_core.c $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)

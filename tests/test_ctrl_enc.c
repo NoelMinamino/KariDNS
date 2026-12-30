@@ -389,6 +389,19 @@ static void lines_and_rows(void) {
   CHECK(is_str(R, "zone", "a.test.") && is_str(R, "view", "-") && is_u64(R, "pid", 77) && is_str(R, "user", "53") && is_u64(R, "starts", 1) && is_str(R, "breaker", "closed"));
   t = row(&a, 1);
   CHECK(is_str(R, "zone", "b") && is_u64(R, "u", 5) && is_u64(R, "pid", 0));
+  /* the feeds */
+  repl_status_t f = { .view = "v", .feed = "all", .state = REPL_ST_NO_LIST, .why = "the catalog zone 'c.test.' has not been received yet", .zones = 7, .unavailable = 2, .age = CTL_AGE_NONE, .whole = 5, .relay = true };
+  a = answer(CTL_OP_REPLSTATUS);
+  CHECK(ctrl_enc_repl(&a, &f, false));
+  f = (repl_status_t){ .feed = "from", .state = REPL_ST_OK, .zones = 3, .age = 12, .upstream = "ns1", .up = 1, .nup = 2, .expires = 99, .first = "x.test." };
+  CHECK(ctrl_enc_repl(&a, &f, true) && rows(&a) == 2);
+  right(&a);
+  t = row(&a, 0);
+  CHECK(is_str(R, "side", "give") && is_str(R, "view", "v") && is_str(R, "feed", "all") && is_str(R, "state", "no-list") && is_u64(R, "zones", 7) && is_u64(R, "unavailable", 2) && is_u64(R, "missing", 0));
+  CHECK(is_str(R, "why", "the catalog zone 'c.test.' has not been received yet") && !is_u64(R, "age", 0));
+  t = row(&a, 1);
+  CHECK(is_str(R, "side", "take") && is_str(R, "state", "ok") && is_u64(R, "age", 12) && is_str(R, "upstream", "ns1") && is_str(R, "first", "x.test."));
+  SHORT(CTL_OP_REPLSTATUS, ctrl_enc_repl(&a, &f, true));
   /* names of views as the configuration allows them */
   static const char *const VIEW[] = { "my view", "a  b ", " x", "v=1 state=up", "in mode=free", "mode=", "=" };
   for (size_t i = 0; i < sizeof(VIEW) / sizeof(VIEW[0]); i++) {

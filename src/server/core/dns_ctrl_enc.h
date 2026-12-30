@@ -11,6 +11,7 @@
 
 #include "ctl_kcw.h"
 #include "dns_ctrl_wire.h"
+#include "dns_repl_link.h"
 #include "dns_server_internal.h"
 
 /* ---- requests ---- */
@@ -57,6 +58,8 @@ bool ctrl_enc_dbstatus(ctrl_wire_answer_t *a, int state, int64_t ms, uint64_t un
 bool ctrl_enc_lines(ctrl_wire_answer_t *a, const char *text);
 /* lines "key=value key=value" (plug_format_status()): each a RECORD */
 bool ctrl_enc_rows(ctrl_wire_answer_t *a, const char *text);
+/* a feed that is taken or given, as a RECORD (REPLSTATUS) */
+bool ctrl_enc_repl(ctrl_wire_answer_t *a, const repl_status_t *s, bool take);
 /* reply: that of format_reload_reply().  The status of the answer, with DETAIL_CODE and TEXT */
 uint16_t ctrl_enc_reload(ctrl_wire_answer_t *a, const config_reload_result_t *r, const char *reply);
 

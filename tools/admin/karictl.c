@@ -412,6 +412,8 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "                              configuration file\n"
         "  ipcstats                    the queries and replies lost between the Frontend routers and the Backend workers, as ipc.<name>=<n> lines\n"
         "  tlsstats                    the DNS-over-TLS connections, handshakes and certificates, as tls.<name>=<n> lines\n"
+        "  replstatus [feed]           the feeds that the server gives (publish-feed) and takes (replicate): state, zones, what is\n"
+        "                              missing and why; ends with 1 when one is not ok\n"
         "  plugins [zone [view]]       the plugin of each program zone: state, pid, user, starts, queries waiting, dropped past\n"
         "                              program-max-waiting, timeouts, failures (one line each, key=value)\n"
         "  dbstatus [zone [view]]      the database loader, the last batch, the zones of the database\n"
@@ -2245,6 +2247,28 @@ int main(int argc, char **argv) {
         if (total == 0 || strncmp(pbuf, "ERROR", 5) == 0) {
             close(sock);
             return 3;
+        }
+    } else if (strcmp(argv[optind], "replstatus") == 0) {
+        /* 0.8 B3: a line for each feed, "take|give FEED STATE ...".  1: one of them is not ok, for monitoring */
+        static char qbuf[32768];
+        size_t total = 0;
+        while (total < sizeof(qbuf) - 1) {
+            r = ctl_recv(sock, qbuf + total, sizeof(qbuf) - 1 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        qbuf[total] = '\0';
+        printf("%s", qbuf);
+        if (total == 0 || strncmp(qbuf, "ERROR", 5) == 0) {
+            close(sock);
+            return 3;
+        }
+        for (const char *l = qbuf; *l; l += strcspn(l, "\n"), l += *l == '\n') {
+            char side[8], feed[64], state[16];
+            if (sscanf(l, "%7s %63s %15s", side, feed, state) == 3 && (strcmp(side, "take") == 0 || strcmp(side, "give") == 0) && strcmp(state, "ok") != 0) {
+                close(sock);
+                return 1;
+            }
         }
     } else if (strcmp(argv[optind], "ipcstats") == 0 || strcmp(argv[optind], "tlsstats") == 0) {
         /* the lines "ipc.<name>=<n>" ("tls.<name>=<n>") of the server, as they are (the server closes the connection after the reply) */

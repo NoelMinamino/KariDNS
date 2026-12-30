@@ -7,6 +7,7 @@
 #include "dns_utils.h"
 #include "dns_zone_image.h"
 #include "dns_axfr_ixfr.h"
+#include "dns_catalog_zone.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_config_parser.h"
 #include "dns_log.h"
@@ -326,6 +327,7 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
   if (cur_snap) retain_zone_snapshot(cur_snap);
   server_config_t *active_cfg_prelink = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
   const zone_config_t *zcfg = zone_entry_config(active_cfg_prelink, entry);
+  const bool is_catalog = zcfg && zcfg->is_catalog;
   additional_from_auth_t policy = (zcfg && zext(zcfg)->additional_from_auth_specified)
                                       ? zext(zcfg)->additional_from_auth
                                       : (active_cfg_prelink ? active_cfg_prelink->additional_from_auth : ADDITIONAL_AUTH_YES);
@@ -341,6 +343,7 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
   if (atomic_load_explicit(&entry->data_follows, memory_order_acquire))
     atomic_store_explicit(&z_next->rules_before, atomic_load_explicit(&z_active->rules_before, memory_order_relaxed), memory_order_release);
   zone_publish(entry, z_next);
+  if (is_catalog) atomic_store(&g_catalog_recheck, true);      /* (RFC 9432: its members follow it.  The control thread makes them, within a second) */
   if (entry->source == ZONE_SRC_DB) atomic_store_explicit(&entry->updated, true, memory_order_release);      /* D1a: the cache manager does not take the zone out of memory: the UPDATE lives only there */
   pthread_mutex_unlock(&entry->writer_lock);
   dbreg_pin_changed(entry);                                   /* (0.7 store S5: the zone is pinned from here on, with the bytes of this version: the pinned total of the store) */

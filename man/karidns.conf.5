@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -939,10 +939,11 @@ version TXT record makes the catalog zone broken and it is not processed, RFC
 9432 \[u00A7]4.1, \[u00A7]5.1). Member zones listed under \fBzones.<zone>\fR are
 served as secondary zones that transfer from the primaries of the catalog
 zone. The other parts are read and have no effect (members use the primaries of
-the catalog zone and are always in memory). A zone of the server's own database
-wins over a catalog member of the same name: the member is not made, with a
-WARNING that names both (\fBkarictl dbstatus\fR counts the database zones that
-are hidden by catalog members).
+the catalog zone and are always in memory). After a Dynamic Update (RFC 2136) of
+a primary catalog zone the members follow within about a second. A zone of the
+server's own database wins over a catalog member of the same name: the member is
+not made, with a WARNING that names both (\fBkarictl dbstatus\fR counts the
+database zones that are hidden by catalog members).
 .TP 8
 \fBcookie\-secret "<32 hex digits>";\fR
 \fIDefault:\fR random per process
@@ -2244,8 +2245,8 @@ rights that \fBkarictl remote enroll \-\-allow\fR gave it, and this list.
 .IP \(bu 2
 \fBnamed\fR and \fBnamed\-checkconf\fR do not know the block.
 .SS Giving zones to other servers: publish-feed
-KariDNS only, 0.8. A \fBfeed\fR is a set of primary zones that other hosts can
-fetch over the remote control channel, with their settings.
+KariDNS only, 0.8. A \fBfeed\fR is a set of zones that other hosts can fetch
+over the remote control channel, with their settings.
 .PP
 \fBThe feed alone decides who gets a zone.\fR Every peer it names gets every
 zone of the feed, also one with \fBallow\-transfer { none; }\fR:
@@ -2338,6 +2339,21 @@ secondary that does not reach its primary. The log has a line when a feed has
 its first whole list (\fB[CTRL] feed 'customers' has its first complete set\fR),
 and a warning when there was none for a minute, with the reason
 (\fBctrl.feed.incomplete\fR, error codes).
+.IP \(bu 2
+\fBSecondary zones\fR (\fBsecondaries yes\fR, or named in \fBzones\fR) are given
+as this server has them, with the settings that it would send with a
+transfer. One without data, because its primary has not answered yet or because
+it has expired here (and \fBserve\-stale\fR does not keep it), is marked as
+unavailable; nobody waits for it, and nobody deletes it.
+.IP \(bu 2
+\fBThe members of a catalog zone\fR are in the feed when they are made
+here. There is no whole list while a catalog zone of the view has not been
+received, or cannot be used since the start, because nobody knows its members
+then; the warning names it. When a good catalog zone gets a broken version, or
+expires, its members stay. A member that a good version does not list any more
+leaves the feed, and the peers delete it, as this server does. A feed with
+\fBzones\fR waits for the catalog zones only when one of its names is nowhere
+else.
 .IP \(bu 2
 \fBSpace:\fR \fBkaridns\-ctrl\fR packs the zones that are asked for in the
 directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth
@@ -4206,10 +4222,12 @@ control\-channel {
 A key without \fBread\-only\fR (or with \fBread\-only no\fR) has full
 power. \fBread\-only yes\fR has BIND's meaning (\fBcontrols { ... read\-only
 yes; }\fR): only \fBstatus\fR, \fBzonestatus\fR, \fBobservatory\fR,
-\fBdbstatus\fR and \fBstats\fR. \fBallow\-commands { ... }\fR is a KariDNS
-extension that adds commands to a read-only key; without \fBread\-only yes\fR it
-is an error, because a key that is not read-only can run everything already. The
-clauses may be written in either order.
+\fBdbstatus\fR, \fBstats\fR, \fBstore\fR (without the subcommands that change
+it), \fBipcstats\fR, \fBtlsstats\fR, \fBplugins\fR and
+\fBreplstatus\fR. \fBallow\-commands { ... }\fR is a KariDNS extension that adds
+commands to a read-only key; without \fBread\-only yes\fR it is an error,
+because a key that is not read-only can run everything already. The clauses may
+be written in either order.
 .IP \(bu 2
 The names that \fBallow\-commands\fR takes (nothing else is accepted, the
 test-only commands included):
