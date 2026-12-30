@@ -16,6 +16,7 @@
 #include "ctl_fake_pq.h"
 #include "ctl_selftest.h"
 #include "ctrl_responder.h"
+#include "no_fsync.h"
 
 /* The sandbox is real in tests/run_ctrl_supervisor_test.sh.  Here it would keep the coverage from being written */
 #define cap_enter() 0
@@ -191,7 +192,7 @@ static int runf(const char *in, const char *prof, const char *fmt, ...) {
     (void)z("quota");
     return run(t, in, prof);
 }
-/* The client and the server write a file to the disk before each handshake, and an fsync() takes seconds on a host whose disk has other work: a minute for what has to come, 7 s where the time has to run out */
+/* A minute for what has to come on a busy host, 7 s where the time has to run out */
 static int call(const char *in) { return runf(in, NULL, "call --server ns1 --state-dir %s --timeout 60", g_dir); }
 static int call_vain(const char *in) { return runf(in, NULL, "call --server ns1 --state-dir %s --timeout 7", g_dir); }
 static int lines(const char *s) { int n = 0; for (; *s; s++) n += *s == '\n'; return n; }
@@ -677,7 +678,7 @@ static void call_losses(void) {
     CHECK(strcmp(z("execs"), "1") == 0);
     /* no answer until the time is up */
     WANT(call_vain("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
-    /* the server is there, and its first datagrams are lost: the same bytes come once more after a second (the time is for a slow disk) */
+    /* the server is there, and its first datagrams are lost: the same bytes come once more after a second */
     (void)z("lose 3");
     WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 60", g_dir) == 0);
     /* the timestamp takes 3.2 s to reach the disk: the client waits for the answer from then on, and does not make its next attempt instead */
