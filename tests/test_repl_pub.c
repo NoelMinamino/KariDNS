@@ -63,9 +63,25 @@ static int t_expiry(server_config_t *cfg, zone_db_entry_t *e) {
     if (strcmp(e->domain, "o.test.") == 0) atomic_fetch_add(&t_looks, 1);
     return zone_expiry_state(cfg, e);
 }
+/* The thread rests when it has nothing to do: so many times to the end.  And it can be held there, so that it sees two things at once */
+static atomic_uint t_rests;
+static atomic_bool t_hold, t_held;
+static int t_poll(struct pollfd *p, nfds_t n, int ms) {
+    const bool rests = n == 1 && ms == REPL_NEWS_MS;
+    while (rests && atomic_load(&t_hold)) {
+        atomic_store(&t_held, true);
+        usleep(1000);
+    }
+    atomic_store(&t_held, false);
+    const int r = poll(p, n, ms);
+    if (rests && r == 0) atomic_fetch_add(&t_rests, 1);
+    return r;
+}
+#define poll t_poll
 #define krs_image_new t_image_new
 #define zone_expiry_state t_expiry
 #include "../src/server/xfr/dns_repl_pub.c"
+#undef poll
 #undef krs_image_new
 #undef zone_expiry_state
 #undef time
@@ -909,7 +925,28 @@ static uint64_t next_list(void) {                /* until the list of the reload
     while (D.lists == n) CHECK(frame(20000) == 1);
     return D.def[0];
 }
-static void settled(void) { while (frame(5 * REPL_NEWS_MS) == 1) { } }      /* (conf() reads the files after the snapshot is there, so a first set can come before them) */
+/* Until the thread has done everything that was there before this: it has taken the names of the zones that were published, and has then had nothing to do six times, with no frame between them.  No time
+ * says that: on a busy host the thread gets no CPU for longer than any silence that one would wait for.  (conf() reads the files after the snapshot is there, so a first set can come before them) */
+static void settled(void) {
+    bool taken = false;
+    unsigned from = atomic_load(&t_rests);
+    for (const int64_t end = dns_mono_ms() + 120000; dns_mono_ms() < end;) {
+        const int r = frame(taken && atomic_load(&t_rests) - from >= 6 ? 0 : REPL_NEWS_MS / 4);
+        if (r < 0) return;
+        if (r == 0 && taken && atomic_load(&t_rests) - from >= 6) return;
+        if (r == 0 && taken) continue;
+        pthread_mutex_lock(&M.mu);
+        taken = M.len == 0;
+        pthread_mutex_unlock(&M.mu);
+        from = atomic_load(&t_rests);
+    }
+    CHECK(!"the thread has always something to do");
+}
+static void hold(bool on) {
+    atomic_store(&t_hold, on);
+    for (int i = 0; on && i < 12000 && !atomic_load(&t_held); i++) usleep(10000);
+    CHECK(!on || atomic_load(&t_held));
+}
 /* It can speak all the time, or take a zone an octet at a time: the thread rests all the same, and lets the zone go */
 static double cpu_s(clockid_t c) {
     struct timespec t;
@@ -1711,10 +1748,12 @@ static void differences(void) {
     CHECK(none_kept() && unpinned(V, "d.test."));
     /* only the last step; two publications in a row are one step */
     take_before(0, "d.test.", id);
+    hold(true);
     d_file(3, 9);
     reload_zone(V, "d.test.");
     d_file(4, 11);
     reload_zone(V, "d.test.");
+    hold(false);
     settled();
     CHECK(k->diff && memcmp(k->from, two, 48) == 0);
     ask_has(0, "d.test.", one);
@@ -1731,9 +1770,11 @@ static void differences(void) {
     settled();
     CHECK(right(0, V, "d.test.") && !k->diff);
     /* other settings between two versions: none; and then again */
+    hold(true);                                  /* (with a look between them there are two versions, and a difference from the first of them) */
     d_file(7, 3);
     conf(DIFFS("allow-transfer { 192.0.2.7; };"), g_dir, g_dir);
     reload_zone(V, "d.test.");
+    hold(false);
     settled();
     CHECK(right(0, V, "d.test.") && !k->diff);
     d_file(8, 4);

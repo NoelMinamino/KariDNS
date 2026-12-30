@@ -23,9 +23,9 @@
 #include "ctl_kcw.h"
 #include "ctl_selftest.h"
 #include "ctl_test.h"
+#include "no_fsync.h"
 
-/* So many seconds for what has to come.  The daemon writes a file to the disk before a start is over, before it answers a handshake and before it says OK, and an fsync() takes seconds on a host whose disk
- * has other work.  What must not come is waited for 2 s */
+/* So many seconds for what has to come on a busy host.  What must not come is waited for 2 s */
 #define OK_S 60
 
 typedef struct {
