@@ -237,6 +237,8 @@ sub conf {
     my $ways = join ' ', map { "\"$_\" 127.0.0.1 port $W{\"$s->{name}_$_\"}{port};" } @{ $s->{up} };
     my $rest = '';
     $o .= $by_axfr && !@{ $s->{up} } ? " notify explicit; also-notify { 127.0.0.1 port $S{S}{port}; };" : " notify no;";
+    # (some 230 zones with a refresh of 5 s, of which 200 can be new at a time: with the default quotas, for zones that are looked at once an hour, a secondary would be minutes behind)
+    $o .= " transfers-in 100; transfers-out 100; transfers-per-ns 100; serial-query-rate 1000;" if $by_axfr;
     if ($s->{kind} eq 'file') {
         $o .= " zone-store none;";
         $rest = $by_axfr ? "zone \"cat.test\" { type primary; file \"$d/zones/cat.test\"; allow-transfer { 127.0.0.1; }; };\n" : "publish-feed \"all\" { peers { $peers }; };\n";
@@ -478,7 +480,7 @@ sub away {
 sub set_clock { my ($s, $by) = @_; open my $h, '+<', "$s->{dir}/clock" or die "clock: $!\n"; syswrite $h, pack('q', $by); close $h }
 sub jump {          # the wall clock of one server, for a while
     my ($s, $by, $for) = @_;
-    return 0 if !$clock || $s->{shifted};
+    return 0 if !$clock || $s->{shifted} || $s->{kind} eq 'secondary';     # (a zone that came by AXFR expires by the clock of the wall, as ever: docs/karidns.md)
     $s->{shifted} = 1;
     set_clock($s, $by);
     $m->note(now(), "$s->{name}: the clock is set by $by s");

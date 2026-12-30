@@ -2480,8 +2480,10 @@ the right time, because the age of the stored copies is the time of the host
 when they were last confirmed. A host that starts with a clock that is behind
 takes them for younger than they are, at most for just confirmed; with one that
 is ahead they are older, or expired, until the upstream answers, as a rule
-within seconds. So let the time be set before \fBkaridns\fR starts (\fBntpd
-\-g\fR, or \fBntpd_sync_on_start=YES\fR on FreeBSD).
+within seconds. All of this is about zones of feeds; one that came by AXFR
+expires by the clock of the host, as in every release. So let the time be set
+before \fBkaridns\fR starts (\fBntpd \-g\fR, or \fBntpd_sync_on_start=YES\fR on
+FreeBSD).
 .PP
 \fBA \fBzone\fB block that goes, and a \fBreplicate\fB that goes,\fR while the
 view still takes a feed: the zones are \fBheld over\fR. They answer as before,
