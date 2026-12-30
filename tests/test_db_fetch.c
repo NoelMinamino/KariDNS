@@ -644,10 +644,10 @@ static void feed_zones(int fd, ch_t *fc, kdb_enc_t *e) {
     CHECK(atomic_load(&v->xfr_refs) == 0 && !t.b.entry && !t.b.img);
     /* the settings of its next version are in force, and the data is not there yet: not now, and nothing is held */
     zone_db_entry_t *const se = dbreg_lookup_entry("default", "s.test.");
-    atomic_store(&zone_x_need(se)->data_follows, true);
+    atomic_store(&se->data_follows, true);
     (void)feed_body_thread(&t);
     CHECK(t.r == -1 && !t.b.entry && atomic_load(&v->xfr_refs) == 0);
-    atomic_store(&zone_x(se)->data_follows, false);
+    atomic_store(&se->data_follows, false);
     /* an UPDATE has changed it: the digest is not that of its data any more */
     atomic_store(&se->updated, true);
     CHECK(g_repl_db_ops.one("default", "s.test.", &key, &sh) == 1 && key == atomic_load(&se->publish_order) << 1);

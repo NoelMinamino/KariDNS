@@ -575,6 +575,7 @@ struct zone_x_s {
   zone_observatory_t obs;                       /* the statistics that are not in the core (zone_obs_read() adds the two parts) */
   _Atomic uint32_t catalog_produced;            /* 0.8 A10: 0 = not a catalog the loader makes from the database; else the member nodes of the version in force + 1 (dbstatus) */
   _Atomic uint32_t ctr_carry[ZCTR_N];           /* how many times the 32-bit counter of the core passed a multiple of 2^31 (zone_ctr_get()): the counters are 64-bit while this exists */
+  int catalog_member_count;
   /* catalog zones and their members (S5) */
   catalog_member_id_t *catalog_members;
   char **groups;
@@ -582,16 +583,11 @@ struct zone_x_s {
   char *catalog_member_unique_id;               /* S5: malloc.  NULL when the zone is not a catalog member (zone_entry_catalog_uid() reads it as "") */
   char *owning_catalog_domain;                  /* S5: malloc, the same */
   _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone, or had it last; NULL: none did, it was a zone { } (zone_view_name() keeps the text) */
-  _Atomic bool data_follows;                    /* 0.8: settings are in force that came with a version which is still being installed: with other rules the one before is given to nobody (zone_version_t.rules_before) */
   _Atomic int64_t replica_confirmed;            /* ... when the server where the zone begins was last known to have the version that is served: a ctl_when_t (ctl_age.h) by dns_mono_ms(); 0: that is not known (dns_repl_link.h) */
   _Atomic uint64_t catalog_made;                /* 0.8 B3, a catalog zone: the publish_order of its version of which all members were made last; 0: of none yet, and nobody may say which there are.  Also of a broken version that came after a good one */
   _Atomic int64_t xfr_ok_ms;                    /* 0.8 B3, a secondary: dns_mono_ms() of its last refresh that succeeded; 0: none has since the start */
   _Atomic int64_t xfr_confirmed;                /* ... when the server where the zone begins was last known to have the version that is served, as that refresh and those before it have said (a ctl_when_t, ctl_age.h; valid when xfr_ok_ms is not 0) */
-  _Atomic bool xfr_failed;                      /* ... the last one that was tried did not */
   _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
-  _Atomic uint8_t replica_is;                   /* ... what the feed says of the version that is served: REPLICA_IS_*, for karictl zonestatus */
-  int catalog_member_count;
-  int group_count;
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR v3).  rxcfg is the zone configuration in force: a copy of the zone's own block (karidns.conf zone {}, or dbcfg) in which the
    * statements the secondary did not write itself come from the received settings (zone_config_with_received()); NULL = no received settings in force.  Read by zone_entry_config(); replaced
    * through the S2 retire stack.  rx_sh (the parsed text), rx_base, rx_gen and rx_note belong to the writers (entry->writer_lock) */
@@ -601,19 +597,13 @@ struct zone_x_s {
   const zone_config_t *rx_base;                 /* the block rxcfg was made from (compared, never dereferenced) */
   uint64_t rx_gen;                              /* server_config_t.generation of that merge */
   char *rx_note;                                /* why part of the received settings is not in force (NULL or "" = all of it is); malloc, only when there is a note; under writer_lock, read by zone_rx_settings_status() */
-  uint8_t xfr_ext_state;                        /* B8t-2: what the primary speaks (XFR_EXT_*, dns_axfr_ixfr.h); written by the transfer thread only */
   _Atomic(time_t) notify_next;                  /* notify-delay: the time before which the next set of NOTIFY messages for the zone is not sent (the control thread writes it; read when the zone leaves memory) */
-  bool notify_left;                             /* the zone was taken out of memory, and what its NOTIFY needs with it (dbreg_notify_claim(); under the lock of that table) */
   _Atomic(time_t) last_stale_log_time;
   /* 0.7 (secondary store D9): the `[Zone] (zone.expired) secondary-expired:` events of the control thread's tick (only it writes them): 0 not expired, 1 expired (the event was said), 2 the
    * secondary-stale-max limit was reached; exp_since is the deadline that passed.  xfr_refreshed: a refresh (transferred or up to date) ended since the start (the GC exemption of a
    * catalog's members, 5).  xfr_axfr_once: the next refresh asks for the whole zone (a restored copy whose received settings were not kept, R2) */
-  uint8_t exp_state;
   time_t exp_since;
-  bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
   _Atomic(const char *) tls_why;                /* 0.8 A3: why TLS kept a primary from being used at the last refresh (a constant text), NULL: nothing */
-  _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
-  _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
   _Atomic(time_t) xfr_later_at;                 /* from then on */
   _Atomic bool xfr_copy_unread;                 /* 0.8: the stored copy of the zone is one that the restore could not use, kept until the zone is stored again (dns_xfr_store.c restore_do()) */
   _Atomic bool xfr_refreshed;
@@ -622,9 +612,20 @@ struct zone_x_s {
    * the first refresh asks for the whole zone and takes it whatever its serial, smaller or equal too (the masters' serials are not the primary's lineage); cleared by that transfer */
   _Atomic bool xfr_take_any_serial;
   _Atomic bool xfr_retransfer;                  /* karictl retransfer: the next refresh starts from serial 0 (zone_retransfer_ask(); taken by the tick) */
+  /* flags of the groups above and below, together: each of them would cost eight octets where it belongs */
+  _Atomic bool xfr_failed;                      /* 0.8 B3, a secondary: the last refresh that was tried did not succeed (xfr_ok_ms) */
+  _Atomic uint8_t replica_is;                   /* ZONE_SRC_REPLICA: what the feed says of the version that is served: REPLICA_IS_*, for karictl zonestatus */
+  uint8_t xfr_ext_state;                        /* B8t-2: what the primary speaks (XFR_EXT_*, dns_axfr_ixfr.h); written by the transfer thread only */
+  bool notify_left;                             /* the zone was taken out of memory, and what its NOTIFY needs with it (dbreg_notify_claim(); under the lock of that table) */
+  uint8_t exp_state;                            /* see exp_since */
+  bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
+  _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
+  bool prev_linked;
   /* 0.7 (the unlogged first fill of the store): the store write of the last refresh was put off while the fill ended (XFR_OUT_* of it, 0: none) and the time of that attempt; the restore
    * thread's next pass writes it once the end is on disk (dns_xfr_store.c) */
   _Atomic int xfr_store_retry;
+  int group_count;
+  _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
   _Atomic(time_t) xfr_store_retry_at;
   _Atomic int64_t xfr_db_sid;                   /* 0.7 (secondary store 3.3, P3): a database secondary or catalog consumer: the domains.id of its row, part of the identity of its copy (set by the ingest thread before the entry is registered) */
   _Atomic(time_t) last_denial_gap_log;          /* 0.7 (audit): when a missing NSEC / NSEC3 proof of this zone was last logged (dns_query_engine.c note_denial_gap()) */
@@ -640,12 +641,15 @@ struct zone_x_s {
   zone_version_t *prev;
   uint64_t prev_epoch;                          /* the RCU epoch at which prev left rcu.active (its retirement waits for it) */
   struct zone_db_entry_s *prev_next, *prev_prev;
-  bool prev_linked;
   _Atomic uint64_t prev_bytes;                  /* 0 = no prev */
   _Atomic(time_t) prev_deadline;                /* when the control thread's tick drops prev */
   _Atomic uint32_t prev_serial, rb_serial, rb_from;
   uint32_t ixfr_tags;                           /* (ixfr_history.lock) the tag definitions of the configuration that count for the zone, as a number (ixfr_tags_now()): 0 = none do, IXFR_TAGS_UNKNOWN = a secondary may have others.  See ixfr_tags_seen() */
 };
+/* (512 is a size of the allocator, and the next one is 640: every zone of karidns.conf has one of these) */
+#if UINTPTR_MAX > 0xffffffffu
+_Static_assert(sizeof(zone_x_t) <= 512, "the extension of an entry has the size that it had in 0.7");
+#endif
 struct zone_db_entry_s {
   /* The apex, FQDN with the trailing dot.  0.7 (B2): not an array of 256 octets in every entry (a database zone's name is about 20): create_new_zone_entry()
    * puts the text behind the struct in the same block (the name never changes), and a test that keeps an entry on its stack points it at a string of its own. */
@@ -689,6 +693,7 @@ struct zone_db_entry_s {
   _Atomic int snapshot_refs;
   _Atomic uint32_t fixed_charged; /* 0.7 (B1): what the entry itself costs (zone_entry_fixed_now()), counted in the zone memory totals with the first version that is resident (zone_publish_ex()) and given back when the entry is freed, or, evicted, moved to the retired total with the version (the writer's: the cache manager reads it) */
   _Atomic uint32_t ctr[ZCTR_N];   /* 0.7 S5: queries, the rcode classes, TCP, DO (zone_ctr_inc(), zone_ctr_get()) */
+  _Atomic bool data_follows;      /* 0.8: settings are in force that came with a version which is still being installed: with other rules the one before is given to nobody (zone_version_t.rules_before).  Not in the extension: a light entry whose settings change needs none */
   _Atomic(time_t) next_check;
   size_t evicted_bytes;           /* D1a step 5: the bytes of the version served that were moved to the retired total when the zone was evicted (0: not evicted) */
   ixfr_history_t ixfr_history;

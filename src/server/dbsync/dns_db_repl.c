@@ -101,7 +101,7 @@ static int body(const char *view, const char *zone, repl_db_body_t *b) {
   }
   if (!b->entry) b->entry = db_ingest_feed_await_zone(zone, view);      /* (without the store: the loader reads it) */
   /* (settings are in force that came with a version which is still being installed: the one that is there is of before) */
-  const bool later = b->entry && atomic_load_explicit(&zone_xr(b->entry)->data_follows, memory_order_acquire);
+  const bool later = b->entry && atomic_load_explicit(&b->entry->data_follows, memory_order_acquire);
   if (b->entry && !later && version_take(b)) return 1;
   const bool here = b->entry != NULL && !later;
   drop(b);
