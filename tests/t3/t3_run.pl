@@ -4,7 +4,7 @@
 # ==============================================================================
 # Usage: t3_run.pl topology SETUP        the servers and ways of a set-up, for tests/lib_t3.sh, which makes the directories and keys
 #        t3_run.pl run SETUP WORLD       WORLD: the file of lib_t3.sh that says where everything is
-# Environment: T3_SEED, T3_SECONDS (of faults, 40), T3_ROUND (so many of them between two times of rest, 60), T3_FAULTS (what is left out: "clock,full,expire"), T3_VERBOSE=1, T3_STOP=1 (the first round with a failure is the last one)
+# Environment: T3_SEED, T3_SECONDS (of faults, 40), T3_ROUND (so many of them between two times of rest, 60), T3_FAULTS (what is left out: "clock,full,expire,moves"), T3_VERBOSE=1, T3_STOP=1 (the first round with a failure is the last one)
 #              T3_ZONES=N: no faults, but the acceptance of the design (section 11): N zones that come, change in each way and go, and how long each takes with default limits
 #              T3_PLAN="..."  nothing at random, but these steps, for the shortest way to something that a random run has found:
 #                data ZONE,... | gone ZONE,... | broken ZONE | kill SERVER SECONDS | hold SERVER (kill -9, and it stays away) | release SERVER | cut WAY SECONDS | wait SECONDS | rest     with ";" between
@@ -16,6 +16,7 @@
 #   s0 ...  never edited         b0 ...  edited, also with the same serial or a lower one      big0  3000 records, one or all of them edited
 #   g0 ...  come and go          x0 ...  edited, with an EXPIRE of about a minute              m0 ... 200 zones that come and go together
 #   c0 ...  their file is broken, and repaired with the next edit
+#   v0 ...  with two feeds: go from one feed to the other (moves())
 use strict;
 use warnings;
 use File::Basename;
@@ -24,6 +25,7 @@ use IO::Socket::INET;
 use POSIX qw(WNOHANG);
 use Socket qw(SOL_SOCKET SO_RCVBUF MSG_DONTWAIT);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+use Time::Local qw(timegm);
 use lib dirname(__FILE__);
 use T3Groups;
 use T3Model;
@@ -202,11 +204,13 @@ sub edit_feed {
         $file{$name} = text($z);
         $sql .= sql_zone($z, $one);
     }
-    $catalog = catalog(cat_of((in_feed($f, @origins))[0]), 2, sort grep { $Z{$_}{there} && feed_of($_) eq $f } keys %Z) if $by_axfr;
+    $catalog = catalog(cat_of((in_feed($f, @origins))[0]), 2, members($f)) if $by_axfr;
     delete $cat_broken{$f};
     my $k = 0;
     push @{ $S{$_}{queue} }, { at => now() + ($k++ ? $wait : 0), begin => \@begin, file => \%file, has => \%has, sql => "${sql}COMMIT;\n", catalog => $catalog } for in_feed($f, @origins);
 }
+my %V;                                        # the zones that go from one feed to the other, see moves()
+sub members { my ($f) = @_; return sort((grep { $Z{$_}{there} && feed_of($_) eq $f } keys %Z), grep { $V{$_}{in}{$f} } keys %V) }
 # a version of the catalog zone that nobody can use, and without members: those that there are have to stay (RFC 9432 section 5.1), until the next edit brings a good one
 sub break_catalog {
     push @{ $S{$_}{queue} }, { at => now(), begin => [], file => {}, has => {}, catalog => catalog(cat_of($_), 77) } for @origins;
@@ -754,6 +758,115 @@ sub elsewhere {
     $ok ? pass(sprintf('%s has it from %s after %.0f s', $s->{name}, $s->{up}[1], now() - $t)) : fail("$s->{name} does not go to $s->{up}[1] within 130 s: " . tail($s));
     return rest(300, "$w is open again");
 }
+
+# ---- zones that go from one feed to the other, while each feed has zones that are older than it.  The model does not know them, because it has one origin for each zone: they are asked for here.  R and L give
+# them all the time, and at the end karictl says how old they are: a healthy one was confirmed lately, and one that its origin does not give any more was not, whatever feed it has come to
+sub now_gives {                               # one question by itself
+    my ($s, $z) = @_;
+    my $k = $s->{own} ||= IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $s->{port}, Proto => 'udp') or die "socket: $!\n";
+    my $id = $s->{own_id} = (($s->{own_id} // 0) + 1) % 65536;
+    return '' unless defined send($k, pack('n6', $id, 0, 1, 0, 0, 0) . wire($z) . pack('nn', 6, 1), 0);
+    my $sel = IO::Select->new($k);
+    while ($sel->can_read(1)) {
+        defined recv($k, my $d, 65535, MSG_DONTWAIT) or return '';
+        next if length $d < 12 || unpack('n', $d) != $id;
+        my ($what, $n) = understand($d, 1);
+        return $what eq 'data' ? "n$n" : $what eq 'bad' ? "bad: $n" : $what;
+    }
+    return '';
+}
+sub v_edit {                                  # [ zone, feed, what ]: open (it can be transferred), closed (not any more, so it gets older), gone
+    my (@do) = @_;
+    for my $f (qw(a b)) {
+        my (%file, %has);
+        for (grep { $_->[1] eq $f } @do) {
+            my ($z, undef, $what) = @$_;
+            if ($what eq 'gone') { delete $V{$z}{in}{$f}; $has{$z} = undef; next }
+            $V{$z}{in}{$f} = 1;
+            $has{$z} = $what eq 'open' ? 1 : 0;
+            $file{$z} = text({ name => $z, serial => 1, n => $V{$z}{n}, expire => 86400, rec => [] });
+        }
+        push @{ $S{$_}{queue} }, { at => now(), begin => [], file => \%file, has => \%has, catalog => catalog(cat_of($_), 2, members($f)) } for %has ? in_feed($f, @origins) : ();
+    }
+    talk('edit: ' . join(', ', map { "$_->[0] in $_->[1]: $_->[2]" } @do));
+}
+sub v_look {                                  # true: R and L give all of them
+    my $all = 1;
+    for my $s (@S{qw(R L)}) {
+        for my $z (sort keys %V) {
+            if (!$s->{answers}) { $all = 0; next }
+            my $is = now_gives($s, $z);
+            if ($is eq "n$V{$z}{n}") { $V{$z}{seen}{ $s->{name} } = 1; next }
+            $all = 0;
+            next if !$V{$z}{seen}{ $s->{name} } || $is eq '' || $V{$z}{said}{ $s->{name} }++;
+            fail("$s->{name}, $z: $is, and it only goes from one feed to the other");
+        }
+    }
+    return $all;
+}
+sub last_word {                               # what karictl zonestatus says of these zones: the time when they were known to be the present ones
+    my ($s, @z) = @_;
+    my ($busy, %is) = (0);
+    turns(60, sub {
+        return !@z if $busy || !@z;
+        my $z = shift @z;
+        $busy = 1;
+        karictl($s, [ 'zonestatus', $z ], sub { $busy = 0; $is{$z} = timegm($6, $5, $4, $3, $2 - 1, $1) if slurp("$s->{dir}/karictl.out") =~ /Last-refresh: (\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)Z/ });
+        return 0;
+    });
+    turns(5, sub { !$busy });
+    return \%is;
+}
+sub moves {
+    my @v = map { "v$_.test" } 0 .. 7;
+    my @old = map { "s$_.test" } 0 .. 3;
+    my %other = (a => 'b', b => 'a');
+    my %feed = map { $v[$_] => $_ < 4 ? 'a' : 'b' } 0 .. $#v;
+    my %closed;
+    my $close = sub { my ($is) = @_; for my $o (@S{@origins}) { $o->{has}{$_} = $is ? 0 : 1 for grep { exists $o->{has}{$_} } @old; conf($o); $o->{dirty} = 1 } };
+    said('zones go from one feed to the other, and there are zones that are older than their feed beside them');
+    $V{ $v[$_] } = { n => 9000000 + $_ } for 0 .. $#v;
+    v_edit(map { [ $_, $feed{$_}, 'open' ] } @v);
+    turns(60, \&v_look) or return fail('R and L do not get the zones that will move');
+    $close->(1);
+    @closed{@old} = (time) x @old;
+    for my $r (1 .. 3) {
+        v_edit(map { [ $_, $other{ $feed{$_} }, 'open' ] } @v);           # (a zone that goes to another feed is in both for a while: docs/karidns.md)
+        turns(20, sub { v_look(); 0 });
+        if ($r == 3) {
+            my @c = @v[ 0, 1, 4, 5 ];
+            v_edit(map { my $z = $_; map { [ $z, $_, 'closed' ] } qw(a b) } @c);
+            @closed{@c} = (time) x @c;
+            turns(12, sub { v_look(); 0 });
+        }
+        cut('L_R', 3);
+        kill_part($S{L}, 'karidns-ctrl');
+        kill_part($S{R}, 'karidns-ctrl') if $r == 2;
+        later(2.5, sub { halt($S{L}, 4) });
+        turns(5 * rand(), sub { v_look(); 0 });
+        v_edit(map { [ $_, $feed{$_}, 'gone' ] } @v);
+        $_ = $other{$_} for values %feed;
+        turns(20, sub { v_look(); 0 });
+    }
+    turns(120, sub { v_look(); 0 });              # (each server hears of its upstream every 30 s, and gives out another list once a minute)
+    my @wrong;
+    for my $s (@S{qw(R L)}) {
+        my $is = last_word($s, @v, @old, 'b2.test', 'b3.test');
+        for my $z (@v, @old, 'b2.test', 'b3.test') {
+            my $at = $is->{$z};
+            if (!defined $at) { push @wrong, "$s->{name} does not say how old $z is" }
+            elsif (!$closed{$z}) { push @wrong, sprintf('%s: %s is healthy, and was confirmed %d s ago', $s->{name}, $z, time - $at) if time - $at > 125 }
+            elsif ($at > $closed{$z} + $m->longest) { push @wrong, sprintf('%s: %s was confirmed %d s after its origin gave it for the last time', $s->{name}, $z, $at - $closed{$z}) }
+        }
+    }
+    @wrong ? fail(join('; ', @wrong[ 0 .. ($#wrong < 7 ? $#wrong : 7) ])) : pass('zones that went from one feed to the other are as old as they are');
+    $close->(0);
+    v_edit(map { [ $_, $feed{$_}, 'gone' ] } @v);
+    $_->{seen} = {} for values %V;
+    turns(60, sub { my ($z) = @v; return !grep { now_gives($_, $z) ne 'gone' } @S{qw(R L)} }) or fail("$v[0] does not go");
+    %V = ();
+    return rest(150, 'after the zones that moved');
+}
 # memory and descriptors of every process
 my @size;
 sub sizes {
@@ -873,6 +986,7 @@ if (!$without{expire} && !$set->{feeds}) {        # (with two feeds that would b
 }
 
 elsewhere() if !$without{elsewhere};
+moves() if $set->{feeds} && !$without{moves};
 outage() if !$without{expire};
 # the last zone leaves the feed: that is a whole list too
 if (!$without{empty}) {
