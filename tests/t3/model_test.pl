@@ -78,6 +78,26 @@ sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5)
     $m->alive('O', 300); run_to($m, 300, 302);
     is_kind($m->see('L', 'x', 301, 301.1, 'data', $a), 'right', "the origin is back, and so is the zone");
 }
+# the clock of the wall counts at a start alone: what was written when it was behind is older then, and nothing else is
+for ([ 'the clock was 4 hours behind until just before the start', 'right', sub { $_[0]->clock('L', 190, -14400) }, sub { $_[0]->clock('L', 208, 0) } ],
+     [ 'the clock is 4 hours ahead at the start', 'right', sub { }, sub { $_[0]->clock('L', 208, 14400) } ],
+     [ 'the clock was behind for a while, long before', 'early', sub { $_[0]->clock('L', 20, -14400); $_[0]->clock('L', 40, 0) }, sub { } ],
+     [ 'the clock was ahead until just before the start', 'early', sub { $_[0]->clock('L', 190, 14400) }, sub { $_[0]->clock('L', 208, 0) } ],
+     [ 'the clock is behind at the start', 'early', sub { }, sub { $_[0]->clock('L', 208, -14400) } ],
+     [ 'the clock was behind by 20 s', 'early', sub { $_[0]->clock('L', 190, -20) }, sub { $_[0]->clock('L', 208, 0) } ],
+     [ 'the clock was behind, and the server runs on', 'early', sub { $_[0]->clock('L', 190, -14400); $_[0]->clock('L', 208, 0) }, undef ]) {
+    my ($text, $kind, $before, $after) = @$_;
+    my $m = two();
+    my $a = put($m, 'x', 'data', 1, 170);
+    run_to($m, 0, 10);
+    $m->see('L', 'x', 9, 9.1, 'data', $a);
+    $before->($m);
+    run_to($m, 10, 200);
+    if ($after) { $m->ended('L', 200, 'kill -9'); $after->($m); $m->alive('L', 210) }
+    is_kind($m->see('L', 'x', 211, 211.1, 'expired'), $kind, "expired (EXPIRE 170), and $text");
+    run_to($m, 211, 400);
+    is_kind($m->see('L', 'x', 400, 400.1, 'expired'), 'early', "... and when it has heard of the origin again");
+}
 # behind a secondary the bound is another one: that of the secondary itself is not, and it does not grow with the way
 {
     my $m = T3Model->new(servers => [ ['P'], [ 'S', 'P', 'lazy' ], [ 'R', 'S' ], [ 'L', 'R' ] ]);

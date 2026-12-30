@@ -15,6 +15,8 @@
 #   At least: what the server gave last.  Two exceptions, both stated in the plan:
 #     - A server that ends without warning has its copies from the disk again, and those are written once a minute: it may go back to what it had `copy` seconds before, until it has heard of an
 #       upstream again.  While its disk is full no copy is written.
+#       The age of these copies is a time of the clock of the wall.  When that is later at the start than it was when they were written, they are older by the difference, or expired, until the server
+#       has heard of an upstream: a start needs the right time (docs/karidns.md, "A wrong clock").
 #     - Of two origins the one that is used next can be behind: it may go back to what that one had when the last version was seen, less `lag` seconds.
 package T3Model;
 use strict;
@@ -79,8 +81,19 @@ sub begun {
 
 sub alive {
     my ($m, $s, $t) = @_;
-    @{ $m->{S}{$s} }{qw(alive since start heard)} = (1, $t, $t, undef);
+    my $x = $m->{S}{$s};
+    @$x{qw(alive since start heard)} = (1, $t, $t, undef);
     $m->note($t, "$s starts");
+    return unless $x->{clock} && defined $x->{from};
+    my ($is, $least) = ($x->{clock}[-1][1]) x 2;      # from the last one that was set before the copies were written
+    for (reverse @{ $x->{clock} }) { $least = $_->[1] if $_->[1] < $least; last if $_->[0] <= $x->{from} }
+    $x->{ahead} = $is - $least;
+}
+# the clock of the wall of $s is wrong by $by seconds from now on
+sub clock {
+    my ($m, $s, $t, $by) = @_;
+    push @{ $m->{S}{$s}{clock} ||= [ [ -1e18, 0 ] ] }, [ $t, $by ];
+    $m->note($t, "$s: the clock is " . ($by ? "set by $by s" : "right again"));
 }
 # $s has ended: from its next start on it has what its disk has
 sub ended {
@@ -164,6 +177,7 @@ sub tick {
 sub settled {
     my ($m, $s, $t) = @_;
     my $top = delete($s->{reset})->{top};
+    delete $s->{ahead};
     for my $z (keys %$top) { my $r = $s->{seen}{$z} or next; push @$r, [ $t, $top->{$z} ] if $r->[-1][1] < $top->{$z} }
 }
 
@@ -232,6 +246,7 @@ sub see {
         return "early: it never had this zone" unless defined $e && defined $x->{first}{$z};
         my $sure = $x->{first}{$z} - 60;
         $sure = $x->{sure} if $x->{sure} > $sure;
+        $sure -= $x->{ahead} // 0;
         return $t1 >= $sure + $e - 3 ? undef : sprintf("early: expired, and its origin was heard of %.0f s ago; EXPIRE is %d s", $t1 - $sure, $e);
     }
 

@@ -521,8 +521,8 @@ sub jump {          # the wall clock of one server, for a while
     return 0 if !$clock || $s->{shifted} || $s->{kind} eq 'secondary';     # (a zone that came by AXFR expires by the clock of the wall, as ever: docs/karidns.md)
     $s->{shifted} = 1;
     set_clock($s, $by);
-    $m->note(now(), "$s->{name}: the clock is set by $by s");
-    later($for, sub { set_clock($s, 0); $s->{shifted} = 0; $m->note(now(), "$s->{name}: the clock is right again") });
+    $m->clock($s->{name}, now(), $by);
+    later($for, sub { set_clock($s, 0); $s->{shifted} = 0; $m->clock($s->{name}, now(), 0) });
     return 1;
 }
 
