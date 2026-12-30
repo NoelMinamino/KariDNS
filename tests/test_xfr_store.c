@@ -616,7 +616,7 @@ static void catalog_members(const char *const *names, const char *const *uids, i
   server_config_t *cfg = acquire_config_snapshot();
   const zone_config_t *cc = zone_entry_config(cfg, cat);
   rcu_aux_read_unlock();
-  CHECK(rebuild_zone_db_snapshot(NULL, "v1", cat, cc, m, n) != NULL);
+  CHECK(rebuild_catalog_members("v1", cat, cc, m, n, atomic_load(&cat->publish_order)) != NULL);       /* (as catalog_process_membership() does it) */
   release_config_snapshot(cfg);
 }
 

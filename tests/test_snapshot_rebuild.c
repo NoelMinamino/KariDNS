@@ -974,7 +974,6 @@ static void test_snapshot_low_l2_catalog_version(void) {
     zone_db_snapshot_t *s2 = acquire_retained_zone_snapshot();
     assert(snapshot_get_zone_in_view(s2, "__default__", "mv.example.") != NULL);
     assert(zone_xr(cat)->catalog_member_count == 1);
-
     /* a second version RR later: the update is refused and the members stay as they were */
     catv_write(3, "version IN TXT \"1\"\nversion IN TXT \"2\"\n");
     assert(reload_master_zone(cat, zcfg) == RELOAD_OK);
@@ -984,6 +983,14 @@ static void test_snapshot_low_l2_catalog_version(void) {
     assert(atomic_load(&zone_xr(cat)->catalog_made) == atomic_load(&cat->publish_order));      /* (it was looked at, and changes nothing) */
     release_zone_snapshot(s1);
     release_zone_snapshot(s2);
+
+    /* a version that a reload has read, and that is not in force yet: what it does not list goes, and nobody may say then which members there are (a feed with secondaries would take them for all) */
+    wfile("catv.zone", "$ORIGIN catv.example.\n$TTL 60\n@ IN SOA ns h 9 2 3 4 5\n@ IN NS invalid.\nversion IN TXT \"2\"\n");
+    assert(reload_master_zone(cat, zcfg) == RELOAD_OK);
+    catalog_process_membership_of(cat, atomic_load(&cat->rcu.active), zcfg, "__default__");
+    assert(zone_xr(cat)->catalog_member_count == 0 && atomic_load(&zone_xr(cat)->catalog_made) != atomic_load(&cat->publish_order));
+    catalog_process_membership(cat, zcfg, "__default__");
+    assert(atomic_load(&zone_xr(cat)->catalog_made) == atomic_load(&cat->publish_order));
 
     /* one without members that is none any more: of what comes meanwhile nobody makes members, so of no version they are made */
     wfile("cate.zone", "$ORIGIN cate.example.\n$TTL 60\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS invalid.\nversion IN TXT \"2\"\n");
