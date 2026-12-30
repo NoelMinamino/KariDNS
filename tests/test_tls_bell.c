@@ -1356,6 +1356,9 @@ static bool pair_run(const pair_t *p, long ms, bool threads, bool quiet) {
     for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) CHECK(atomic_load(&l.mem->x[i].rings.taken) == atomic_load(&l.mem->x[i].rings.rung));
   }
   const bool kept = atomic_load(&c->lost[0]) + atomic_load(&c->lost[1]) == 0;
+  if (st || atomic_load(&c->bad[0]) || atomic_load(&c->bad[1]) || atomic_load(&c->wrong) || !atomic_load(&c->answers))
+    printf("    the end of the Backend %#x (waitpid), links called broken: Backend \"%s\", karidns-tls \"%s\"; %u wrong contents, %llu answers in %.2f s\n", (unsigned)st, tls_broken_text((tls_broken_t)(atomic_load(&c->bad[0]) ? atomic_load(&c->bad[0]) - 1 : 0)),
+           tls_broken_text((tls_broken_t)(atomic_load(&c->bad[1]) ? atomic_load(&c->bad[1]) - 1 : 0)), atomic_load(&c->wrong), (unsigned long long)atomic_load(&c->answers), secs);
   CHECK(st == 0 && atomic_load(&c->bad[0]) == 0 && atomic_load(&c->bad[1]) == 0 && atomic_load(&c->wrong) == 0 && atomic_load(&c->answers) > 0);
   CHECK(atomic_load(&l.stats->memory_closes) == 0 && atomic_load(&l.stats->unanswered) == 0);
   if (!p->first_rule) {
