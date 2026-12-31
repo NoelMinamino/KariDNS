@@ -475,13 +475,18 @@ sub kill9 {         # the whole server, or one process of it whose end it does n
     return 1;
 }
 # an origin with a database gets a new disk for its store: it has to read everything again before it says what it has.  $long: and it cannot, for longer than a replica needs to ask it again
+sub has_all {       # after so long it has read everything; unless it has got another new disk meanwhile
+    my ($s, $wait) = @_;
+    my $of = ++$s->{disks};
+    later($wait, sub { $m->empty($s->{name}, 0) if $s->{disks} == $of });
+}
 sub new_disk {
     my ($s, $pause, $long) = @_;
     return 0 if $s->{away} || $s->{filled} || $s->{busy} || !kill9($s, 'all', $pause, 0);
     $m->empty($s->{name}, 1);
     $s->{wipe} = 1;
     away($s, $pause + 35) if $long;
-    later($pause + ($long ? 80 : 45), sub { $m->empty($s->{name}, 0) });
+    has_all($s, $pause + ($long ? 80 : 45));
     return 1;
 }
 sub kill_part {     # one that the server starts again
@@ -630,7 +635,7 @@ sub rest {
     my ($limit, $why) = @_;
     my $empty = grep { $m->is_empty($_) } @names;
     $_->[1]->() for splice @later;
-    if ($empty) { $m->empty($_, 1) for grep { $S{$_}{kind} eq 'db' } @origins; later(30, sub { $m->empty($_, 0) for @origins }) }
+    if ($empty) { $m->empty($_, 1) for grep { $S{$_}{kind} eq 'db' } @origins; has_all($_, 30) for @S{@origins} }
     mend($_) for keys %W;
     for my $s (@S{@names}) { empty($s); back($s); $s->{pause} = 0 if $s->{ending}; $s->{restart} = now() if defined $s->{restart} }
     my @ill = grep { made($_)->{broken} } @frail;
