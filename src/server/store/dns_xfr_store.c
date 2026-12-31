@@ -428,16 +428,19 @@ static int rec_get(store_t *st, uint16_t vid, const xinfo_t *xi, store_zone_t *z
  * its end is on disk, a copy written would be acknowledged and lost to the last bulk checkpoint on a crash: the write is put off (-EAGAIN), the end of the fill is asked for (the store's checkpoint
  * thread makes it; this thread does not wait), and the restore thread makes a pass once it is on disk (restore_thread(): the refreshes put off are written then, pass_run()).  The zone in memory
  * is served all the while; only its copy waits.  One line a minute at most. */
+/* 0.8: the same until the checkpoint of the start is over (store_start_pending()): the restore thread and the transfers do not wait for it */
+static bool writes_off(const store_t *st) { return store_start_pending(st) || store_bulk_pending(st); }
 static int xs_unbulk(store_t *st) {
-  if (!store_bulk_pending(st)) return 0;
-  (void)store_bulk_end(st, 0);
+  const bool start = store_start_pending(st);
+  if (!start && !store_bulk_pending(st)) return 0;
+  if (!start) (void)store_bulk_end(st, 0);
   atomic_fetch_add_explicit(&X.put_off, 1, memory_order_relaxed);
   if (!atomic_exchange_explicit(&X.retry_want, true, memory_order_acq_rel)) {       /* (the restore thread looks at it every second from now; X.mu is never held around a store write) */
     pthread_mutex_lock(&X.mu);
     pthread_cond_broadcast(&X.cv);
     pthread_mutex_unlock(&X.mu);
   }
-  if (dns_said_once_per(&X.unbulk_logged_ms, dns_mono_ms(), 60000))
+  if (!start && dns_said_once_per(&X.unbulk_logged_ms, dns_mono_ms(), 60000))
     syslog(LOG_NOTICE, "[Store] the copies of secondary zones are stored once the end of the unlogged fill of the store is on disk (%" PRIu64 " write(s) put off so far); the zones are served meanwhile",
            atomic_load_explicit(&X.put_off, memory_order_relaxed));
   return -EAGAIN;
@@ -926,10 +929,24 @@ static void after_refresh(zone_db_entry_t *e, int outcome, time_t attempt_at) {
   }
 }
 
+/* the write of this outcome is made by a pass of the restore thread */
+static void put_off(store_t *st, zone_db_entry_t *e, int outcome, time_t attempt_at) {
+  zone_x_t *const x = zone_x_need(e);                                    /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
+  if (x) {
+    atomic_store_explicit(&x->xfr_store_retry_at, attempt_at, memory_order_relaxed);
+    atomic_store_explicit(&x->xfr_store_retry, outcome, memory_order_release);
+  }
+  (void)xs_unbulk(st);
+}
+
 static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e, int outcome, time_t attempt_at) {
   const int vid = vid16;
   xinfo_t xi;
   if (!entry_info_now(e, &xi)) return;
+  if (outcome != XFR_OUT_NONE && store_start_pending(st)) {              /* (0.8: before the settings are looked at, whose text may be written) */
+    put_off(st, e, outcome, attempt_at);
+    return;
+  }
   if (xi.db) xi.settings = db_store_settings_id_of(e);  /* (P3: may append the text to settings.dat once; outside any read section, no lock held) */
   /* a zone of the database that was a primary (dns_db_store.c, "the order of the writes"): while the record keeps the image of the primary, no copy that a restart could not use (no id of its settings).  A record
    * that is the primary's needs no look here: an entry that a primary replaced writes nothing (copy_writer(), asked by each write below), and one that is still in the registry is about to be replaced (the record
@@ -937,12 +954,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
   const int hs = xi.db ? db_store_handover_state(zone_vname(e), e->domain) : HOS_NONE;
   if (hs == HOS_KEPT && xi.settings == 0) return;
   if (outcome != XFR_OUT_NONE && store_bulk_pending(st)) {              /* (0.7: put off until the end of the unlogged fill is on disk, xs_unbulk(); the restore thread's pass writes it) */
-    zone_x_t *const x = zone_x_need(e);                                  /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
-    if (x) {
-      atomic_store_explicit(&x->xfr_store_retry_at, attempt_at, memory_order_relaxed);
-      atomic_store_explicit(&x->xfr_store_retry, outcome, memory_order_release);
-    }
-    (void)xs_unbulk(st);
+    put_off(st, e, outcome, attempt_at);
     return;
   }
   store_zone_t z;
@@ -1809,7 +1821,9 @@ static void *restore_thread(void *arg) {
   while (!X.repl_known && !X.stop) pthread_cond_wait(&X.cv, &X.mu);
   const bool sweep = !X.stop && atomic_load_explicit(&X.repl_any, memory_order_relaxed);
   pthread_mutex_unlock(&X.mu);
-  if (st && vid >= 0 && sweep) repl_sweep(st, (uint16_t)vid);
+  bool sweep_later = st && vid >= 0 && sweep && store_start_pending(st);       /* (0.8: deletes: after the checkpoint of the start, before the first pass that writes) */
+  if (sweep_later) (void)xs_unbulk(st);
+  if (st && vid >= 0 && sweep && !sweep_later) repl_sweep(st, (uint16_t)vid);
 #ifdef KARIDNS_TEST_EVICT
   /* (the thread is stalled with entries pending, and makes no progress: the tick's skip of pending entries and the 30 s safety net are tested with it) */
   for (unsigned waited = 0; X.hold_ms && waited < X.hold_ms && !X.stop; waited += 50) usleep(50000);
@@ -1825,7 +1839,7 @@ static void *restore_thread(void *arg) {
     }
     if (X.req_gen == X.done_gen && atomic_load_explicit(&X.retry_want, memory_order_acquire)) {
       /* (0.7: writes were put off for the end of an unlogged fill: a pass once it is on disk, looked at every second) */
-      if (st && !store_bulk_pending(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
+      if (st && !writes_off(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
         atomic_store_explicit(&X.retry_want, false, memory_order_relaxed);
         X.req_gen++;
         continue;
@@ -1852,6 +1866,10 @@ static void *restore_thread(void *arg) {
     progress_stamp();
     bool snap_deferred = false;
     atomic_store_explicit(&X.del_failed, false, memory_order_relaxed);
+    if (sweep_later && !writes_off(st)) {
+      sweep_later = false;
+      repl_sweep(st, (uint16_t)vid);
+    }
     if (X.n_held && st && vid >= 0) db_start_scan(st, (uint16_t)vid, false);
     (void)pass_run(&snap_deferred);
     if (!snap_deferred && !atomic_load_explicit(&X.del_failed, memory_order_relaxed)) atomic_store_explicit(&X.del_fails, 0, memory_order_relaxed);
@@ -2215,7 +2233,7 @@ int xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(vo
 int xfr_store_replica_commit(void) {
   store_t *st;
   uint16_t vid;
-  return repl_store(&st, &vid) ? store_commit(st) : 0;
+  return !repl_store(&st, &vid) ? 0 : store_start_pending(st) ? -EAGAIN : store_commit(st);
 }
 
 bool xfr_store_replica_restore(zone_db_entry_t *e) { return xfr_store_active() && restore_do(e, false) == RS_RESTORED; }

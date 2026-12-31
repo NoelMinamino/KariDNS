@@ -381,6 +381,7 @@ static void rec_took(const char *site, int64_t w0) {
 }
 static void rec_lock_at(const char *site) {
   if (t_rec_depth++ != 0) return;
+  store_start_wait(atomic_load_explicit(&G.st, memory_order_acquire));      /* (0.8: the writers of the records wait for the checkpoint of the start here, with no lock held) */
   int64_t w0 = 0;
   if (pthread_mutex_trylock(&g_rec_mu) != 0) {
     w0 = dns_mono_ns();
@@ -632,9 +633,17 @@ static struct {
   pthread_mutex_t lock;
   int fd;
   off_t end;
+  bool fresh;                                              /* the file was empty at the start: its directory entry is synced with the first text (set_sync()) */
   _Atomic uint32_t n;                                      /* the ids in use are 1..n: written under the lock (or by the start, single threaded), read without it by set_get() */
   _Atomic(_Atomic(zone_ext_shared_t *) *) chunk[DBS_SET_CHUNKS];
 } SET = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
+/* (SET.lock) the text that was just written is durable, and the name of the file with the first one: a start without a text waits for no disk (0.8; best effort, the texts are re-sent by the database otherwise) */
+static bool set_sync(void) {
+  if (fsync(SET.fd) != 0) return false;
+  if (SET.fresh) (void)fsync(g_dir.dirfd);
+  SET.fresh = false;
+  return true;
+}
 
 static uint32_t set_crc(const uint8_t *p, size_t n) {            /* CRC-32C, bitwise (the texts are short and few) */
   uint32_t c = 0xFFFFFFFFu;
@@ -758,7 +767,7 @@ uint32_t db_store_rx_settings_id(zone_ext_shared_t *sh) {
         memcpy(buf, hd, 12);
         memcpy(buf + 12, sh->key, sh->key_len);
         /* (made durable before a copy names it, as the texts of the database zones; the record is in the index only when it is on disk) */
-        if (pwrite(SET.fd, buf, (size_t)rl, SET.end) == (ssize_t)rl && fsync(SET.fd) == 0 && rx_add(SET.end, (uint32_t)sh->key_len, SET.n + 1, h)) {
+        if (pwrite(SET.fd, buf, (size_t)rl, SET.end) == (ssize_t)rl && set_sync() && rx_add(SET.end, (uint32_t)sh->key_len, SET.n + 1, h)) {
           SET.end += (off_t)rl;
           SET.n++;
           RX.ids++;
@@ -900,7 +909,7 @@ static void set_load(int dirfd) {
   }
   struct stat st;
   if (fstat(SET.fd, &st) != 0) goto io_error;
-  if (st.st_size == 0) (void)fsync(dirfd);                   /* (a file that was just made: its directory entry is durable before the first text is; best effort, the texts are re-sent by the database otherwise) */
+  SET.fresh = st.st_size == 0;
   off_t off = 0;
   for (;;) {
     uint32_t h[3];
@@ -956,6 +965,7 @@ static uint32_t dir_settings_id(zone_ext_shared_t *sh) {
   if (!sh) return 0;
   uint32_t id = atomic_load_explicit(&sh->store_id, memory_order_acquire);
   if (id) return id;
+  store_start_wait(atomic_load_explicit(&G.st, memory_order_acquire));      /* (0.8: the text may be written to settings.dat) */
   pthread_mutex_lock(&SET.lock);
   id = atomic_load_explicit(&sh->store_id, memory_order_relaxed);
   /* (0.7 P4: a key of a database zone that reads as a received text, which a profile name beginning with a NUL could make, is not written: the next start would take it for the other
@@ -967,7 +977,7 @@ static uint32_t dir_settings_id(zone_ext_shared_t *sh) {
       uint32_t h[3] = { DBS_SET_MAGIC, (uint32_t)sh->key_len, set_crc((const uint8_t *)sh->key, sh->key_len) };
       memcpy(buf, h, 12);
       memcpy(buf + 12, sh->key, sh->key_len);
-      if (pwrite(SET.fd, buf, 12 + sh->key_len, SET.end) == (ssize_t)(12 + sh->key_len) && fsync(SET.fd) == 0 && set_put_slot(SET.n + 1, sh)) {
+      if (pwrite(SET.fd, buf, 12 + sh->key_len, SET.end) == (ssize_t)(12 + sh->key_len) && set_sync() && set_put_slot(SET.n + 1, sh)) {
         zone_ext_shared_ref(sh);                       /* (the table's reference: the object lives as long as the process) */
         SET.end += (off_t)(12 + sh->key_len);
         SET.n++;
@@ -2756,6 +2766,10 @@ static bool sz_is_zone(const store_zone_t *sz, uint16_t sview, const char *name,
 static bool attach_damaged(const char *view, const char *zone, uint32_t zid, const store_zone_t *sz, const att_built_t *b, store_zone_t *again) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   bool changed = false, gone = false;
+  if (store_start_pending(st)) {                       /* (0.8: the record cannot be changed yet, and the queries wait for this thread: read from the database, and marked by the next attach that fails) */
+    syslog(LOG_WARNING, "[Store] (store.damaged) the record of zone '%s' (view '%s') cannot be used (%s); the zone is read from the database again", zone, view, b->why);
+    return false;
+  }
   rec_lock();
   store_read_lock();
   const int r = store_zone_get(st, zid, again);
@@ -5920,6 +5934,7 @@ static store_t *core_start(const server_config_t *cfg, const char **made_out, bo
   o.room_again = room_again_hook;                           /* the store has room again: the zones it kept without an image are fetched again */
   o.room_again_ctx = dbz ? &G : NULL;
   o.create = true;
+  o.start_behind = true;                                    /* 0.8: the zones of the store are answered after the replay of its journal, not after the checkpoint behind it */
   o.log = store_log_cb;
 #ifdef KARIDNS_TEST_EVICT
   {

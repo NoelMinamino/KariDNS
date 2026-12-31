@@ -303,6 +303,9 @@ SELECT name FROM domains WHERE id NOT IN (SELECT domain_id FROM domainmetadata W
   Example: `[Zone] secondary-expired:` does not match `[Zone] (zone.expired) secondary-expired:`; match `secondary-expired:` alone. The codes are in
   [errors.md](errors.md); which of them should wake somebody, with ready rules, is in [monitoring.md](monitoring.md).
 - A failed authentication on the control channel is logged as an error now. A killed or crashed Backend is `proc.died`.
+- The server answers before the checkpoint that begins the session of the zone store is on disk. When that checkpoint fails with an I/O error the server keeps the
+  store: it answers with what the store has and takes no change of the database until a restart (`(store.write) store: the checkpoint of the start failed`, once a
+  minute). 0.7 ran without the store then and followed the database. See to the disk, or start with `store none;` or with another directory.
 - A new zone store that secondaries or a named store directory rely on is a WARNING (`store.new`), and so are more BIND options that do nothing here
   (`managed-keys`, `trusted-keys`, `auth-nxdomain yes`, ...).
 - A transfer over `transfers-out` is answered SERVFAIL (0.7: REFUSED). A rule that counts REFUSED for this has to follow.
