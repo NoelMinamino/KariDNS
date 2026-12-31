@@ -2155,7 +2155,7 @@ int xfr_store_replica_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, 
   return put_state(st, vid, e, &xi, serial, &s);
 }
 
-int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok) {
+int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok, const xfr_repl_list_t *list) {
   store_t *st;
   uint16_t vid;
   char k[XFR_KEY_MAX + 1];
@@ -2167,6 +2167,8 @@ int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok) {
     return r == -ENOENT ? 0 : r;
   }
   xfr_state_t s = { .kind = XFR_K_REPL_SUB };
+  if (list) memcpy(&s.identity, list->id, sizeof(s.identity));
+  if (list && list->ok > 0) s.last_attempt = (uint32_t)list->ok;
   store_meta_t m = { .flags = STORE_F_XFR, .stamp_time = (uint64_t)time(NULL) };
   xfr_state_set_times(&s, last_ok, 0);
   xfr_state_encode(&s, m.digest);
@@ -2250,7 +2252,8 @@ static bool rwalk_add(rwalk_t *w, uint32_t tag, char kc, const char *zone, const
       w->scap = w->scap ? w->scap * 2 : 16;
     }
     xfr_repl_sub_t *const o = &w->s[w->ns++];
-    *o = (xfr_repl_sub_t){ .tag = tag, .last_ok = (time_t)s->last_ok };
+    *o = (xfr_repl_sub_t){ .tag = tag, .last_ok = (time_t)s->last_ok, .list.ok = (time_t)s->last_attempt };
+    memcpy(o->list.id, &s->identity, sizeof(o->list.id));
     snprintf(o->feed, sizeof(o->feed), "%.*s", (int)strlen(zone) - 1, zone);
     return true;
   }

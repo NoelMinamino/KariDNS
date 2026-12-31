@@ -4,7 +4,8 @@
 #   1  karidns-ctrl of L stands still while 3000 zones change, and goes on; O is killed (-9) when L has some of them.  M has them all, and has heard of O before L did for the last time: L gets the rest there
 #   2  O is back, and the same once more; now L is killed too, and starts from its copies
 #   3  1500 zones are taken out at O by five reloads and come back by one.  M has not heard of the way back when O dies, but of what came after it: L goes on at M, and answers for every zone all the time
-# SKIP (exit 0, with the reason) without FreeBSD, root, perl or an OpenSSL with ML-KEM.  About 420 s.
+#   4  O dies when L has everything and has heard of it later than M; L starts again: M has the same list, and L goes on there, although what M knows is older
+# SKIP (exit 0, with the reason) without FreeBSD, root, perl or an OpenSSL with ML-KEM.  About 480 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
@@ -78,9 +79,18 @@ done
 start L
 comes M 120 $N 1 $N && comes L 120 $N 1 $N && pass "M and L have the $N zones of O" || { fail "not all zones: $(status L) / $(status M)"; exit 1; }
 
+# until L and M have heard of O once more (that is every 30 s), 40 s at most
+age() { status "$1" | sed -n 's/^take .* confirmed \([0-9]*\) s ago.*/\1/p'; }
+heard() {
+    _l=$(age L); _m=$(age M); _hl=no; _hm=no; _until=$(($(date +%s) + 40))
+    while [ $_hl$_hm != yesyes ] && [ "$(date +%s)" -lt $_until ]; do
+        sleep 1; _a=$(age L); [ "${_a:-0}" -lt "${_l:-0}" ] && _hl=yes; _l=$_a; _a=$(age M); [ "${_a:-0}" -lt "${_m:-0}" ] && _hm=yes; _m=$_a
+    done
+}
+
 # $CHANGED zones get the serial $1 while karidns-ctrl of L stands still; O dies when L has some of them
 dies() {
-    sleep 35                                   # (one FRESH more)
+    heard
     LC=$(at L ctrl_pid karidns-ctrl); kill -STOP "$LC"
     _g=0; while [ $_g -lt $CHANGED ]; do files $_g $((_g + 599)) "$1"; at O kc reload > /dev/null || fail "O does not reload"; _g=$((_g + 600)); sleep 1.5; done
     comes M 60 $CHANGED "$1" $CHANGED || { fail "M does not get them: $(status M)"; exit 1; }
@@ -107,7 +117,7 @@ comes L 150 $CHANGED 4 $CHANGED && pass "L has all of them from M, after a start
 echo "== 3: zones go and come back at O, and M has seen only the one half of that"
 start O; files 0 0 5; at O kc reload > /dev/null
 comes L 200 1 5 1 && comes M 60 1 5 1 || fail "O is back, and L or M has nothing from it: $(status L) / $(status M)"
-sleep 35
+heard
 for g in 300 600 900 1200 1500; do zones $g $((N - 1)); at O kc reconfig > /dev/null || fail "O does not take its configuration"; sleep 2; done
 gone() { _until=$(($(date +%s) + $2)); while [ "$(count "$1" 1500 4)" != "$3" ]; do [ "$(date +%s)" -lt $_until ] || { echo "  ($1: $(count "$1" 1500 4))"; return 1; }; sleep 1; done; }
 gone M 60 "0 1500" && gone L 60 "0 1500" || fail "the zones that O has no more are still there"
@@ -126,4 +136,20 @@ while [ "$(date +%s)" -lt $_until ]; do
 done
 [ $NEW = yes ] && pass "L goes on at M: it has the zone that came last" || fail "L does not go on at M: $(status L)"
 [ $LEAST = 1500 ] && pass "and it has answered for every zone all the time" || fail "L answered only for $LEAST of 1500 zones in between"
+
+echo "== 4: L starts again beside M, which has heard of O earlier"
+start O; files 0 0 6; at O kc reload > /dev/null
+comes L 200 1 6 1 && comes M 60 1 6 1 || fail "O is back, and L or M has nothing from it: $(status L) / $(status M)"
+heard
+LC=$(at L ctrl_pid karidns-ctrl); kill -STOP "$LC"
+files 0 0 7; at O kc reload > /dev/null; comes M 60 1 7 1 || fail "M does not get it: $(status M)"
+sleep 10; kill -CONT "$LC"
+comes L 60 1 7 1 || fail "L does not get it: $(status L)"
+sleep 4                                        # (it is in the store)
+echo "  L has heard of O $(age L) s ago, M $(age M) s ago"
+kill9 O; kill9 L; start L
+_until=$(($(date +%s) + 100)); while :; do
+    case "$(status L)" in *"from m (2 of 2), $((N + 1)) zones"*) pass "L goes on at M"; break ;; esac
+    [ "$(date +%s)" -lt $_until ] || { fail "L has no list, although M has the one that it had: $(status L)"; break; }; sleep 1
+done
 [ $FAILS = 0 ]

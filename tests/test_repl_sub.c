@@ -84,11 +84,15 @@ static void t_point(void) {
 }
 #define T_WRITE(type, call) do { t_point(); const type r_ = (call); t_point(); return r_; } while (0)
 static int t_put(zone_db_entry_t *e, bool still) { T_WRITE(int, xfr_store_replica_put(e, still)); }
-static int t_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) { T_WRITE(int, xfr_store_replica_mark(e, serial, last_ok, still)); }
+static _Atomic bool t_no_mark;                   /* ... nor what is said of a copy */
+static int t_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) {
+    if (atomic_load(&t_no_mark)) return -1;
+    T_WRITE(int, xfr_store_replica_mark(e, serial, last_ok, still));
+}
 static _Atomic bool t_no_sub;                    /* the record of a feed cannot be written */
-static int t_sub(const char *view, const char *feed, time_t last_ok) {
+static int t_sub(const char *view, const char *feed, time_t last_ok, const xfr_repl_list_t *list) {
     if (atomic_load(&t_no_sub)) return -1;
-    T_WRITE(int, xfr_store_replica_sub(view, feed, last_ok));
+    T_WRITE(int, xfr_store_replica_sub(view, feed, last_ok, list));
 }
 static int t_delete(const char *view, const char *zone, bool (*goes)(void *, const char *, bool), void *ud) { T_WRITE(int, xfr_store_replica_delete(view, zone, goes, ud)); }
 static int t_commit(void) { T_WRITE(int, xfr_store_replica_commit()); }
@@ -186,6 +190,7 @@ typedef struct {
     ctl_kca_up_t up[4];
     uint8_t state[48];
     uint32_t state_age, first_age;               /* of the last STATE, and of the first one */
+    bool first_had;                              /* the first one had the id of the manifest from before the start */
     unsigned states;
     up_t *from;                                  /* whose zones it has; NULL: nobody answers */
     want_t want[CTL_KCA_NEEDS];
@@ -286,7 +291,7 @@ static void take(void) {
             CHECK(s);
             memcpy(s->state, f->id, 48);
             s->state_age = f->age;
-            if (s->states == 0) s->first_age = f->age;
+            if (s->states == 0) s->first_age = f->age, s->first_had = f->had;
             s->states++;
             if (s->from && memcmp(s->state, s->from->id, 48) == 0 && g_age != CTL_AGE_NONE) fresh_age(s, g_age);      /* (as karidns-ctrl does it: it has the answer already) */
             break;
@@ -3484,7 +3489,7 @@ static void life_useful_again(void) {
     CHECK(served("big.test.", 7) && at_time(zone_is(VIEW, "big.test.").ok, 10000) && status_has("big.test.", "the feed has not said yet since the start whether this is its version"));
     csub_t *const s = upstream();
     UNTIL(s->states && about(s->state_age, 100));      /* (no manifest is in force, and what is here is so old) */
-    CHECK(ctl_is_zero(s->state, 48));
+    CHECK(s->first_had);
     U[0].n = 0;
     has(&U[0], "big.test.", 9, 70, NULL);
     manifest(&U[0]);
@@ -3646,6 +3651,38 @@ static void life_step(void) {
     s = upstream();
     UNTIL(s->states);
     CHECK(in_force(s) && about(s->first_age, 100) && about(time(NULL) - sub_time("one"), 1000) && about(time(NULL) - zone_is(VIEW, "n1.test.").ok, 1000));
+    s->from = &U[0];
+    fresh_age(s, 300);
+    UNTIL(about(time(NULL) - sub_time("one"), 300));      /* (only the record has that, not the copy) */
+}
+/* The server ends directly after a list has come into force, before any FRESH and before the next pass over the copies: the start knows which one that was, and how far it went.  And with the next list of an
+ * upstream that is the same one everything goes on */
+static void life_ends(void) {
+    atomic_store(&t_no_mark, true);              /* (the list comes before the first pass over the copies has ended: their time is in the record only) */
+    life(RS ONE);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "n1.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    g_age = CTL_AGE_NONE;
+    g_manifest.age = 50;
+    g_mode = HOLD;
+    g_only = "n1.test.";
+    root(s);
+    UNTIL(in_force(s));
+}
+static void life_had(void) {
+    life(RS ONE);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "n1.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    UNTIL(s->states && s->first_age != CTL_AGE_NONE);
+    CHECK(s->first_had && memcmp(s->state, U[0].id, CTL_KCA_HAD) == 0 && ctl_is_zero(s->state + CTL_KCA_HAD, 48 - CTL_KCA_HAD) && about(s->state_age, 50));
+    CHECK(served("n1.test.", 1) && about(time(NULL) - zone_is(VIEW, "n1.test.").ok, 300));          /* (the time in the record of the feed is not lost with the new list) */
+    g_age = g_zone.age = 50;
+    root(s);
+    UNTIL(in_force(s) && served("n1.test.", 2));
 }
 static void life_none(void) {                    /* no feed is taken any more: nothing of them stays in the store */
     life(RS "zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n");
@@ -3657,7 +3694,7 @@ static void stores(void) {
                                                                               { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
                                                                               { "none", life_none }, { "listed", life_listed }, { "listed, after that", life_listed_after }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
                                                                               { "after that", life_replaced_after }, { "useless and gone", life_useless_goes }, { "none", life_none }, { "ahead of its record", life_ahead }, { "after that", life_ahead_never }, { "ahead of an older one", life_ahead }, { "after that", life_ahead_older },
-                                                                              { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step } };
+                                                                              { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step }, { "ends after a list", life_ends }, { "had that list", life_had } };
     t_template(t_dir, sizeof(t_dir), "repl_sub_store");
     CHECK(mkdtemp(t_dir));
     zone_file();

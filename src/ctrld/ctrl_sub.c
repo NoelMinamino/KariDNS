@@ -183,6 +183,7 @@ typedef struct {
     /* how old it is (13.5, "The age") */
     ctl_when_t have;                             /* what the server has: of the last STATE, or a FRESH since then */
     ctl_when_t reach;                            /* ... and how far the manifest in force goes, which can be further than what was confirmed: only to compare with what others have */
+    uint8_t had[CTL_KCA_HAD];                    /* the server has no manifest since its start, and this is the beginning of the id of the one before; zeros: not known */
     ctl_when_t said;                             /* the latest `when` of the upstream in use, with whatever answer */
     bool leads;                                  /* REPL_CHANGES is asked for one thing only: do the changes of this upstream lead on from the manifest in force?  By its age alone it is not to be used */
     says_t leads_to;                             /* ... and this is what it has said */
@@ -1193,7 +1194,8 @@ static bool goal_known(const sub_t *x) { return x->named.any && (x->goal_later |
 static bool head_takes(const sub_t *x, const says_t *y, bool using) {
     const bool bare = ctl_is_zero(x->in_force, CTL_KCA_ID);
     if (y->any && x->part.any && memcmp(x->part.id, x->in_force, CTL_KCA_ID) == 0 && goal_known(x) && memcmp(y->id, x->named.id, CTL_KCA_ID) == 0) return true;
-    return ctl_when_takes(y->at, y->age, !bare && memcmp(y->id, x->in_force, CTL_KCA_ID) == 0, bare || using, using ? ctl_when_most(here(x), x->said) : here(x));
+    const bool same = bare ? !ctl_is_zero(x->had, CTL_KCA_HAD) && memcmp(y->id, x->had, CTL_KCA_HAD) == 0 : memcmp(y->id, x->in_force, CTL_KCA_ID) == 0;       /* (after a start too: its zones are here, or are missing) */
+    return ctl_when_takes(y->at, y->age, same, bare || using, using ? ctl_when_most(here(x), x->said) : here(x));
 }
 
 /* The moments of two servers can seem to be 3 s apart and be the same, or the other way round.  In that room the changes say which of two manifests is the later one: when those of this upstream lead
@@ -1704,7 +1706,7 @@ static bool server_turn(const ctrl_subs_t *s, const sub_t *x) {
 static bool behind_others(const ctrl_subs_t *s, const sub_t *x) {
     const peer_t *const p = x->up[x->cur];
     unsigned own = 0, want = 0;
-    if (s->now.mono - p->chunk_at >= LEAVE_US) return false;
+    if (!p->chunk_at || s->now.mono - p->chunk_at >= LEAVE_US) return false;                /* (none has: also on a host that was started less than that ago) */
     const fetch_t *const f[] = { &x->batch, &x->bucket[0].f, &x->bucket[1].f, &x->root.f };
     for (unsigned i = 0; i < 4; i++) {
         own += f[i]->state == F_RUN;
@@ -1989,7 +1991,11 @@ static void frame(ctrl_subs_t *s, const ctl_kca_t *f) {
     }
     sub_t *const x = sub_find(s, f->sub);
     if (!x) return broken(s, "a feed that is not there");
-    if (f->type == CTL_KCA_STATE) state_frame(s, x, f->id, f->age);
+    if (f->type == CTL_KCA_STATE) {
+        static const uint8_t none[CTL_KCA_ID];
+        memcpy(x->had, f->had ? f->id : none, CTL_KCA_HAD);
+        state_frame(s, x, f->had ? none : f->id, f->age);
+    }
     else need_frame(s, x, f);
 }
 

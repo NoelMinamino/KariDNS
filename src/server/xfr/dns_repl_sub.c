@@ -269,6 +269,7 @@ typedef struct {
   uint64_t turn;                           /* repl_relay_t.state (moment()): the last time when a zone, or its time against that of the others, became another one */
   time_t said;                             /* `when` by the clock of the wall: the time in the stored record of the feed.  0: no FRESH has come since the start */
   time_t pass_said, written;               /* when the pass began; what the record has */
+  xfr_repl_list_t list;                    /* of the manifest in force, or of the one before the start: the record has it as soon as that is in force, before any of its zones is stored */
   char hurdle[120];                        /* why the upstream could not confirm anything the last time: what it has given could not be used.  Empty: it could */
   bool stuck;                              /* ... and that was a newer list */
   size_t clash, odd;                       /* names of it that something else has here, and that no zone can have here */
@@ -806,6 +807,13 @@ static bool pass_due(int64_t now) {
   return now >= P.at || (P.want && (!unsaid || now - P.since >= 2 * REPL_SUB_TICK_MS));
 }
 
+/* The record of a feed.  Never without a time, which would delete it: 1 is long ago, and the copies have times of their own */
+static bool subrec_write(sub_t *s, time_t said) {
+  if (!subrec_add(s->view, s->feed) || xfr_store_replica_sub(s->view, s->feed, said ? said : 1, &s->list) != 0) return false;
+  s->written = said;
+  return true;
+}
+
 static void pass_begin(void) {
   P.on = P.ok = true;
   P.want = false;
@@ -819,11 +827,11 @@ static void pass_begin(void) {
 static void pass_end(void) {
   for (unsigned i = 0; P.ok && i < T.n; i++) {
     sub_t *const s = &S[T.order[i]];
-    if (s->pass_said != s->written && subrec_add(s->view, s->feed) && xfr_store_replica_sub(s->view, s->feed, s->pass_said) == 0) s->written = s->pass_said;
+    if (s->pass_said && s->pass_said != s->written) (void)subrec_write(s, s->pass_said);
     subrec_t *const r = subrec_find(s->view, s->feed);
     if (r) r->used = true;
   }
-  for (size_t i = P.nsub; P.ok && i-- > 0;) if (!P.sub[i].used && xfr_store_replica_sub(P.sub[i].view, P.sub[i].feed, 0) == 0) P.sub[i] = P.sub[--P.nsub];
+  for (size_t i = P.nsub; P.ok && i-- > 0;) if (!P.sub[i].used && xfr_store_replica_sub(P.sub[i].view, P.sub[i].feed, 0, NULL) == 0) P.sub[i] = P.sub[--P.nsub];
   size_t n = 0;
   for (size_t i = 0; i < P.nleft; i++) {
     const zone_t *const z = zone_find(P.left[i].view, P.left[i].name);
@@ -957,6 +965,11 @@ static void start_some(void) {
       (void)subrec_add(s->view, r[i].feed);
       if (strcasecmp(s->feed, r[i].feed) != 0 || s->nzones == 0) continue;
       s->when = ctl_when_later(s->when, ctl_when_stored(dns_mono_ms(), r[i].last_ok, time(NULL)));      /* (what is here is so old: no upstream with an older state takes its place) */
+      if (!s->now) {                       /* (its manifest goes as far as that, also when its zones had not come, or some had only gone; and an upstream that still has just this one is as good as before the start) */
+        s->when = ctl_when_later(s->when, ctl_when_stored(dns_mono_ms(), r[i].list.ok, time(NULL)));
+        s->list = r[i].list;
+        s->written = r[i].last_ok;
+      }
       s->state = true;
     }
   }
@@ -1937,6 +1950,9 @@ static void sub_apply(sub_t *s, int64_t now) {
   s->apply_tries = s->state_tries = 0;
   s->state = true;
   s->turn = moment();
+  s->list.ok = s->comes == CTL_WHEN_NEVER ? 0 : ctl_when_wall(dns_mono_ms(), s->comes, time(NULL));
+  memcpy(s->list.id, repl_manifest_id(s->now), sizeof(s->list.id));
+  (void)subrec_write(s, s->written);
   s->unsaid = true;
   s->heard = false;                        /* (it confirms nothing: FRESH does, which comes directly after the STATE) */
   spoke(s);
@@ -2108,7 +2124,8 @@ static void say(int64_t now) {
       s->state_at = 0;
     }
     if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(L.ob)) {
-      out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, sub_newest(s)));
+      if (s->now || ctl_is_zero(s->list.id, CTL_KCA_HAD)) out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, sub_newest(s)));
+      else out_put(ctl_kca_put_had(out_tail(), s->num, s->list.id, sub_newest(s)));
       s->state = false;
     }
     sub_ask(s, now);

@@ -88,7 +88,9 @@ static bool body_get(const uint8_t *p, size_t n, ctl_kca_t *f) {
         case CTL_KCA_FRESH:
             f->id = p + 8;
             f->age = ctl_get32(p + 4);
-            return f->sub != 0 && (f->type == CTL_KCA_STATE || f->age != CTL_AGE_NONE) && ctl_is_zero(p + 8 + CTL_KCA_ID, 4);
+            f->had = f->type == CTL_KCA_STATE && p[MANIFEST_LEN - 1] == 1;
+            if (f->had && (ctl_is_zero(f->id, CTL_KCA_HAD) || !ctl_is_zero(f->id + CTL_KCA_HAD, CTL_KCA_ID - CTL_KCA_HAD))) return false;
+            return f->sub != 0 && (f->type == CTL_KCA_STATE || f->age != CTL_AGE_NONE) && ctl_is_zero(p + 8 + CTL_KCA_ID, 3) && p[MANIFEST_LEN - 1] == f->had;
         case CTL_KCA_NEED:
             f->need = f->sub;
             f->sub = ctl_get32(p + 4);
@@ -210,6 +212,12 @@ static size_t put_manifest(uint8_t *out, uint8_t type, uint32_t sub, const uint8
 }
 
 size_t ctl_kca_put_state(uint8_t *out, uint32_t sub, const uint8_t *id, uint32_t age) { return put_manifest(out, CTL_KCA_STATE, sub, id, age); }
+size_t ctl_kca_put_had(uint8_t *out, uint32_t sub, const uint8_t id[CTL_KCA_HAD], uint32_t age) {
+    const size_t n = put_manifest(out, CTL_KCA_STATE, sub, NULL, age);
+    memcpy(out + CTL_KCA_HDR + 8, id, CTL_KCA_HAD);
+    out[n - 1] = 1;
+    return n;
+}
 size_t ctl_kca_put_fresh(uint8_t *out, uint32_t sub, const uint8_t id[CTL_KCA_ID], uint32_t age) { return put_manifest(out, CTL_KCA_FRESH, sub, id, age); }
 
 size_t ctl_kca_put_begin(uint8_t *out, uint64_t token, uint32_t sub, uint32_t need, uint8_t object, const ctl_kca_zone_t *z, const uint8_t id[CTL_KCA_ID], const uint8_t *zone, size_t zone_len) {

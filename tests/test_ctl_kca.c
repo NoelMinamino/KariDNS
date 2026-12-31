@@ -122,7 +122,14 @@ static void backend(void) {
     BAD(3, 0); BAD(56, 1); BAD(59, 1); BAD_LEN(59); BAD_LEN(61);
     n = ctl_kca_put_state(b, 2, NULL, CTL_AGE_NONE);                     /* no manifest yet */
     whole();
-    CHECK(ctl_is_zero(f.id, 48) && f.age == CTL_AGE_NONE);
+    CHECK(ctl_is_zero(f.id, 48) && f.age == CTL_AGE_NONE && !f.had);
+    n = ctl_kca_put_had(b, 2, g_id, 7);                                  /* none, and the one of before the start */
+    whole();
+    CHECK(f.type == CTL_KCA_STATE && f.had && f.sub == 2 && f.age == 7 && memcmp(f.id, g_id, CTL_KCA_HAD) == 0 && ctl_is_zero(f.id + CTL_KCA_HAD, 48 - CTL_KCA_HAD));
+    BAD(16, 1); BAD(55, 1); BAD(56, 1); BAD(58, 1); BAD(59, 2);
+    const uint8_t no[CTL_KCA_HAD] = { 0 };
+    n = ctl_kca_put_had(b, 2, no, 7);
+    CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
 }
 
 static void fetcher(void) {

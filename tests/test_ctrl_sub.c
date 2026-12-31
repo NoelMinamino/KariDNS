@@ -1028,7 +1028,61 @@ static void hear(const bsub_t *x, unsigned who, unsigned seconds) {
         if (x->link_state == 1 && (unsigned)x->link_up != g_last_up) g_moves++, g_last_up = (unsigned)x->link_up;
     }
 }
+/* The first server is gone, and this one starts.  The other one has heard of the first one 20 s earlier than this one has.  With the same manifest it is used, and gives what is missing here; with another one, or
+ * when the server does not know what it had, it is not */
+static void starts_beside(int how) {
+    bsub_t *const x = simple(2, 50, 300);
+    relay(&U[1], w_ms());
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    run(5 * CTL_SEC);
+    U[0].holds = true;
+    for (int i = 0; i < 2; i++) u_set(&U[i], 0, 7, 2, 60);
+    if (how == 1) u_set(&U[0], 0, 8, 2, 60);
+    const ctl_when_t t = U[1].f[0].when = w_ms();
+    for (int i = 0; i < 2; i++) u_told(&U[i]);
+    UNTIL(x->known > t + 10000, 100);
+    CHECK(x->zone_open[7]);
+    r_stop();
+    u_stop(&U[0]);
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) free(x->bucket[k]), x->bucket[k] = NULL;
+    x->have = false;
+    x->had = how != 2;
+    x->link_state = -1;
+    r_start();
+    m_socket(&U[0], true);
+    m_socket(&U[1], true);
+    b_begin();
+    if (how == 0) UNTIL(same(x, &U[1], 0) && x->link_up == 1 && x->link_state == 1, 100);       /* (after that it says that the other one has lost the first one) */
+    run(300 * CTL_SEC);
+    if (how == 0) CHECK(same(x, &U[1], 0) && x->link_up == 1 && x->deleted == 0);
+    else CHECK(!x->have && x->link_state == 0 && memcmp(x->id_of[7], U[1].f[0].z[7].id, 48) != 0);
+    world_end();
+}
+/* A host that was started a moment ago: "nothing has ever come from there" is not "something came a moment ago" */
+static void just_started(void) {
+    bsub_t *const x = simple(1, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    sub_t *const q = R->sub[0];
+    peer_t *const p = q->up[0];
+    const unsigned fetches = p->fetches;
+    const int state = (int)q->root.f.state;
+    p->fetches = FETCHES;                        /* (it wants a root, and others have the places) */
+    q->root.f.state = F_WANT;
+    q->root.f.again = 0;
+    const ctl_now_t was = R->now;
+    CHECK(p->chunk_at && behind_others(R, q));
+    p->chunk_at = 0;
+    CHECK(!behind_others(R, q));
+    R->now.mono = CTL_SEC;
+    CHECK(!behind_others(R, q));
+    R->now = was;
+    p->fetches = fetches;
+    q->root.f.state = state;
+    world_end();
+}
 static void lost_origin(void) {
+    just_started();
+    for (int how = 0; how < 3; how++) starts_beside(how);
     bsub_t *x = simple(2, 50, 300);              /* the first one is a relay, the second one the origin */
     relay(&U[0], w_ms());
     CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC));
