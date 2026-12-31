@@ -121,6 +121,24 @@ for ([ 'the clock was 4 hours behind until just before the start', 'right', sub 
     $m->clock('L', 268, 0);
     is_kind($m->see('L', 'x', 268.5, 268.6, 'data', $n{x}), 'right', "it was ahead and is right again: that is set back too");
 }
+# the origin was away for longer than the EXPIRE and is back, and the server ends before its copies have the new time: they are expired at the start
+for my $wait (20, 200) {
+    my $m = two();
+    my $a = put($m, 'x', 'data', 1, 170);
+    run_to($m, 0, 200);
+    $m->see('L', 'x', 199, 199.1, 'data', $a);
+    $m->ended('O', 200, 'kill -9');
+    run_to($m, 200, 420);
+    is_kind($m->see('L', 'x', 419, 419.1, 'expired'), 'right', "expired without the origin");
+    $m->alive('O', 420);
+    run_to($m, 420, 425);
+    is_kind($m->see('L', 'x', 425, 425.1, 'data', $a), 'right', "the origin is back, and so is the zone");
+    $m->all_equal(425);
+    run_to($m, 425, 425 + $wait);
+    $m->ended('L', 425 + $wait, 'kill -9');
+    $m->alive('L', 430 + $wait);
+    is_kind($m->see('L', 'x', 431 + $wait, 431.1 + $wait, 'expired'), $wait == 20 ? 'right' : 'early', "it starts again ${wait} s later, and has it expired");
+}
 # a zone is back as it was, with the number that it had
 {
     my $m = two();

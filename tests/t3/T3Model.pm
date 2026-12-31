@@ -113,7 +113,11 @@ sub ended {
     my %top = $x->{reset} ? %{ $x->{reset}{top} } : ();
     for my $z (keys %{ $x->{seen} }) { my $i = $x->{seen}{$z}[-1][1]; $top{$z} = $i unless defined $top{$z} && $top{$z} > $i }
     $x->{reset} = { from => $from, top => \%top };
-    $x->{sure} = $from if $x->{sure} > $from;
+    # what the copies say is not later than what was known when they were written: that can be from before a long time without an origin
+    my $was = -1e18;
+    for (reverse @{ $x->{sures} || [] }) { if ($_->[0] <= $from) { $was = $_->[1]; last } }
+    $was = $from if $was > $from;
+    $x->{sure} = $was if $x->{sure} > $was;
 }
 # somebody has looked: the disk of $s has a copy of all that $s had at $t, or a later one
 sub copied { my ($m, $s, $t) = @_; my $x = $m->{S}{$s}; $x->{disk} = { map { $_ => at($x, $_, $t) } keys %{ $x->{seen} } } }
@@ -174,6 +178,11 @@ sub tick {
             }
         }
         last unless $moved;
+    }
+    for my $s (grep { @{ $_->{up} } } values %$S) {
+        my $l = $s->{sures} ||= [];
+        push @$l, [ $t, $s->{sure} ] if !@$l || $l->[-1][1] != $s->{sure};
+        shift @$l while @$l > 1 && $l->[1][0] < $t - 900;
     }
     for my $s (values %$S) { delete @$s{qw(full full_end)} if defined $s->{full_end} && $t - $s->{full_end} > $m->{copy} }
 }
