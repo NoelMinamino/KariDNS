@@ -8,6 +8,8 @@
 #   known: z<i>.test SOA, i uniform over every zone (most are not filled yet: read for the query, or attached when the fill has stored them)
 #   late:  z<i>.test SOA, i in the last tenth (zones the first pass lists last: looked up by name while it runs)
 #   nx:    nx<i>.test SOA (no such zone: REFUSED)
+# A fill whose queries were lost or late while other processes took the CPUs of the host (host_cpu_taken: seen in the samples of that time) says nothing about the server: it is made again, up to 3 times in all, and
+# the last one counts whatever the host does.
 # It fails on any query lost at 1 s (but for those that the host's loopback queue dropped: lost_by_host), on any SERVFAIL, and on any store.park.drop.* / store.lookup.drop.* (the server's own count of what it did not answer).  The time from the start
 # of the server to the first answer (the sockets are made before the fill, item 4 of the plan) is printed, not gated.  After the fill: the zones of a read of the fill
 # ("fetch reads ... zones a read", the loader's line) with no query load, at least 32 (W5: the fill reads whole IN statements, not 2 zones a statement).
@@ -74,6 +76,8 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
+# a query was lost, or late: the fill is made again when the host had no CPU for the server then (fill_run), else it is a failure
+lossfail() { if [ -n "$AGAIN" ]; then echo "  [ -- ] $1"; else fail "$1"; fi; }
 PA=$(kari_port 0 $((23000 + $$ % 15000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"      # (the evict command leaks what it takes out of memory on purpose)
@@ -286,7 +290,7 @@ EOF
     PAIRS_PIDS="$!"
     tcpdump -p -i lo0 -n -l -tt -s 128 -T domain udp port "$PA" > "$T/pairs.fifo" 2> "$T/pairs.err" &
     PAIRS_PIDS="$! $PAIRS_PIDS"
-    waitfor 10 grep -q 'listening on' "$T/pairs.err" || true
+    waitfor 10 grep -qs 'listening on' "$T/pairs.err" || true
     READ0=$(server_read)
     kari_drops "$KA" > "$T/ipcd"; sysctl -n net.inet.ip.intr_queue_drops > "$T/iqd" 2>/dev/null
 }
@@ -328,6 +332,8 @@ diag_start() {
                 v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)
                 [ -n "$v" ] && line="$line ${k#store.}=$v"
             done
+            line="$line own=$(ps -axww -o pid= -o time= -o command= 2>/dev/null | awk -v t="$T" 'index($0, t) { n = split($2, a, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + a[i]; printf "%s:%d,", $1, s * 100 }')"
+            line="$line top=$(ps -ax -o %cpu= -o comm= 2>/dev/null | grep -v ' idle$' | sort -rn | head -5 | awk '{ c = $1; sub(/^[ ]*[0-9.]+[ ]*/, ""); gsub(/[ ]/, "_"); printf "%s:%s,", $0, c }')"
             line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) free_reserved=$(sysctl -n vm.stats.vm.v_free_reserved 2>/dev/null) free_target=$(sysctl -n vm.stats.vm.v_free_target 2>/dev/null) active=$(sysctl -n vm.stats.vm.v_active_count 2>/dev/null) inactive=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null) wired=$(sysctl -n vm.stats.vm.v_wire_count 2>/dev/null) ip_qdrops=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) udp_full=$(netstat -s -p udp 2>/dev/null | awk '/full socket buffers/ { print $1 }') recv_q=$(netstat -an -p udp 2>/dev/null | awk -v a="127.0.0.1.$PA" '$4 == a { s += $2 } END { print s + 0 }') srv_rss_kb=$(ps -ax -o rss= -o command= 2>/dev/null | awk -v c="$T/a.conf" 'index($0, c) { s += $1 } END { print s + 0 }') pv_entries=$(sysctl -n vm.pmap.pv_entry_count 2>/dev/null) pv_pages=$(sysctl -n vm.pmap.pv_page_count 2>/dev/null) pc_tryfail=$(sysctl -n vm.pmap.pc_chunk_tryfail 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
             echo "$line" >> "$T/diag.samp"
             p=$(pgrep -f "$T/a.conf" | tr '\n' ',')
@@ -472,6 +478,38 @@ diag_host_reclaim() {
     done
     return $rc
 }
+# host_cpu_taken T...: true when, for every slice that ended at T, the samples show a time in which the CPUs of the host had nothing left (under 15 percent idle; a sample can be of 5 s, the end of the load in it) and processes that are not of this test had a quarter of them or
+# more.  The ingest thread, which brings every zone, needs most of a CPU while a fill runs with queries; without it they run into their time.  Seen 2026-12-27 and 2026-12-31 on a build host (219 and 1294 queries: idle 4
+# and 0 percent for 2 s, that thread runnable, with a quarter and an eighth of its CPU time of before), and made: 0 of 3 fills without other load, 6 of 6 with 6 or 12 busy loops for 5 s.  Prints what each sample says
+CPU_IDLE=${FFL_CPU_IDLE:-15}; CPU_OTHER=${FFL_CPU_OTHER:-25}
+host_cpu_taken() {
+    perl -e '
+        use strict; use warnings;
+        my ($file, $slice, $imax, $omin, @t) = @ARGV; my (@s, $all);
+        open(my $h, "<", $file) or exit 1;
+        while (<$h>) {
+            next unless /^t=(-?\d+) / && !/ threads \(/; my $t = $1;
+            my ($cp) = / cp_time=([\d,]+)/ or next; my ($own) = / own=(\S*)/; my ($top) = / top=(\S*)/;
+            push @s, { t => $t, cp => [split /,/, $cp], own => { map { split /:/ } grep { /:/ } split /,/, $own // "" }, top => $top // "" };
+        }
+        my $ncpu = `sysctl -n hw.ncpu` || 1; my $hz = `sysctl -n kern.clockrate` =~ /stathz = (\d+)/ ? $1 : 127;
+        $all = @t > 0;
+        for my $e (@t) {
+            my $hit = 0;
+            for my $i (1 .. $#s) {
+                my ($a, $b) = @s[$i - 1, $i]; next if $b->{t} < $e - $slice - 1 || $a->{t} > $e + 1;
+                my @d = map { $b->{cp}[$_] - $a->{cp}[$_] } 0 .. 4; my $tot = 0; $tot += $_ for @d; next unless $tot > 0;
+                my $own = 0;
+                for my $p (keys %{$b->{own}}) { my $was = $a->{own}{$p} // 0; $own += $b->{own}{$p} - $was if $b->{own}{$p} > $was }
+                my $idle = 100 * $d[4] / $tot; my $o = 100 * $own / 100 * $hz / $tot; my $oth = 100 - $idle - $o; $oth = 0 if $oth < 0;
+                my $x = $idle < $imax && $oth >= $omin; $hit ||= $x;
+                printf "  the CPUs from t=%ds to t=%ds: idle %.0f%%, this test %.0f%%, others %.0f%%%s (%s)\n", $a->{t}, $b->{t}, $idle, $o, $oth, $x ? ": nothing left" : "", $b->{top};
+            }
+            $all = 0 unless $hit;
+        }
+        exit($all ? 0 : 1);
+    ' "$T/diag.samp" "$SLICE" "$CPU_IDLE" "$CPU_OTHER" "$@"
+}
 diag_report() {   # diag_report T...: the slices that lost ended at T (a slice covers [T - SLICE, T])
     for t in "$@"; do
         lo=$((t - SLICE - 4)); hi=$((t + 4))
@@ -487,7 +525,17 @@ diag_report() {   # diag_report T...: the slices that lost ended at T (a slice c
     :
 }
 
-fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads LT under the three loads (NAME: a variant whose loads end after SECS s, the server started with ENV)
+fill_run() {   # (fill_try(), again while the host had no CPU for it)
+    TRY=1; AGAIN=1
+    while :; do
+        [ $TRY = 3 ] && AGAIN=""
+        TAKEN=""; fill_try "$@"
+        [ -n "$TAKEN" ] && [ -n "$AGAIN" ] || break
+        echo "  other processes took the CPUs of the host while queries were lost: this fill says nothing about the server, and is made again (try $((TRY + 1)) of 3)"
+        TRY=$((TRY + 1))
+    done
+}
+fill_try() {   # fill_try LT [NAME SECS ENV]: a first fill with loader-threads LT under the three loads (NAME: a variant whose loads end after SECS s, the server started with ENV)
     lt=$1
     lab="lt=$lt${2:+ $2}"
     echo "== the first fill, loader-threads $lt${2:+ ($2)}, with queries from the start"
@@ -548,14 +596,17 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
     if [ "$lost" != 0 ] || [ "$late" != 0 ]; then
         diag_host_reclaim $(for x in $LOSS_T; do echo "$x"; done | sort -nu) && RECL=" (diagnosis: host page reclaim, above)"
     fi
+    TAKEN=""
+    if [ "$lost" != 0 ] || [ "$late" != 0 ]; then host_cpu_taken $(for x in $LOSS_T; do echo "$x"; done | sort -nu) && TAKEN=1; fi
+    [ -n "$TAKEN" ] || AGAIN=""
     if [ "$lost" = 0 ]; then pass "$lab: no query lost at 1 s"
     elif lost_by_host; then pass "$lab: the server lost no query ($lost of $sent were dropped in the loopback queue of the host)"
-    else fail "$lab: $lost queries lost at 1 s$RECL"; fi
-    [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || fail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)$RECL"
+    else lossfail "$lab: $lost queries lost at 1 s$RECL"; fi
+    [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || lossfail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)$RECL"
     [ "$sfail" = 0 ] && pass "$lab: no SERVFAIL" || fail "$lab: $sfail SERVFAIL"
     DROPS=$($KA store -k 2>/dev/null | grep -E '^store\.(park|lookup)\.drop\.' | tr '\n' ' ')
     NZD=$(echo "$DROPS" | tr ' ' '\n' | grep -v '=0$' | grep -c .)
-    [ "$NZD" = 0 ] && pass "$lab: the server dropped nothing (store.park.drop.*, store.lookup.drop.* all 0)" || fail "$lab: drops: $DROPS"
+    [ "$NZD" = 0 ] && pass "$lab: the server dropped nothing (store.park.drop.*, store.lookup.drop.* all 0)" || lossfail "$lab: drops: $DROPS"
     if [ "$lost" != 0 ] || [ "$late" != 0 ] || [ "$sfail" != 0 ] || [ "$NZD" != 0 ]; then
         echo "  $($KA dbstatus 2>/dev/null | grep -E '^(fetchq|lookup of names)' | sed 's/ hist=.*//')"
         echo "  store.lookup.rtt.p99_us=$(sf store.lookup.rtt.p99_us) store.cold.p99=$(sf store.cold.p99_us) journal_wait_slices=$(sf store.ingest.journal_wait_slices)"
