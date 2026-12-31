@@ -93,7 +93,10 @@ sub alive {
 # the clock of the wall of $s is wrong by $by seconds from now on
 sub clock {
     my ($m, $s, $t, $by) = @_;
-    push @{ $m->{S}{$s}{clock} ||= [ [ -1e18, 0 ] ] }, [ $t, $by ];
+    my $x = $m->{S}{$s};
+    push @{ $x->{clock} ||= [ [ -1e18, 0 ] ] }, [ $t, $by ];
+    # set back: a zone that has expired already can be answered until the server has made its times anew, about a second (docs/karidns.md, "A wrong clock")
+    $x->{set_back} = { t => $t, expired => { map { $_ => 1 } grep { @{ $x->{obs}{$_} } && $x->{obs}{$_}[-1][2] eq 'expired' } keys %{ $x->{obs} } } } if $by < $x->{clock}[-2][1];
     $m->note($t, "$s: the clock is " . ($by ? "set by $by s" : "right again"));
 }
 # $s has ended: from its next start on it has what its disk has
@@ -270,7 +273,8 @@ sub see {
             $x->{heard} = $made if $x->{alive} && $made > ($x->{heard} // -1e18);
             $m->tick($t1) if $x->{conf} < $t0 - 1;
             my $over = $t0 - $x->{conf} - $v->[$i]{expire};
-            return sprintf("late: answered %.0f s after the last word of its origin; EXPIRE is %d s", $t0 - $x->{conf}, $v->[$i]{expire}) if $over > $x->{over};
+            return sprintf("late: answered %.0f s after the last word of its origin; EXPIRE is %d s", $t0 - $x->{conf}, $v->[$i]{expire})
+                if $over > $x->{over} && !($x->{set_back} && $x->{set_back}{expired}{$z} && $t0 <= $x->{set_back}{t} + 2);
         }
     }
     my $r = $x->{seen}{$z} ||= [];

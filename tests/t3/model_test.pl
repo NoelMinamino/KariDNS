@@ -98,6 +98,29 @@ for ([ 'the clock was 4 hours behind until just before the start', 'right', sub 
     run_to($m, 211, 400);
     is_kind($m->see('L', 'x', 400, 400.1, 'expired'), 'early', "... and when it has heard of the origin again");
 }
+# the clock is set back: for 2 s a zone may be answered that had expired before that, at this server, and nothing else
+{
+    my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ], [ 'K', 'O' ] ]);
+    $m->alive($_, 0) for qw(O L K);
+    my %n = map { $_ => put($m, $_, 'data', 1, 45) } qw(x y);
+    run_to($m, 0, 200);
+    for my $s (qw(L K)) { $m->see($s, $_, 199, 199.1, 'data', $n{$_}) for qw(x y) }
+    $m->ended('O', 200, 'kill -9');
+    run_to($m, 200, 262);
+    for my $s (qw(L K)) { is_kind($m->see($s, 'x', 260, 260.1, 'expired'), 'right', "$s: expired") }
+    $m->clock('L', 262, -900);
+    is_kind($m->see('L', 'x', 263.5, 263.6, 'data', $n{x}), 'right', "it had expired, and is answered 1.5 s after the clock was set back");
+    is_kind($m->see('L', 'y', 263.5, 263.6, 'data', $n{y}), 'late', "... but not one that nobody has seen expired");
+    is_kind($m->see('K', 'x', 263.5, 263.6, 'data', $n{x}), 'late', "... nor at a server whose clock it was not");
+    is_kind($m->see('L', 'x', 264.5, 264.6, 'data', $n{x}), 'late', "... nor 2.5 s after it");
+    $m->see('L', 'x', 265, 265.1, 'expired');
+    $m->clock('L', 266, 0);
+    is_kind($m->see('L', 'x', 266.5, 266.6, 'data', $n{x}), 'late', "... nor when it is set forward");
+    $m->clock('L', 267, 5000);
+    $m->see('L', 'x', 267.5, 267.6, 'expired');
+    $m->clock('L', 268, 0);
+    is_kind($m->see('L', 'x', 268.5, 268.6, 'data', $n{x}), 'right', "it was ahead and is right again: that is set back too");
+}
 # a zone is back as it was, with the number that it had
 {
     my $m = two();
