@@ -1366,7 +1366,7 @@ test_repl_pub-tsan: $(TEST_REPL_PUB_SRCS) src/server/xfr/dns_repl_pub.c src/serv
 repl_pub_test: test_repl_pub
 	./test_repl_pub
 
-test_repl_sub: $(TEST_REPL_SUB_SRCS) src/server/xfr/dns_repl_sub.c src/server/xfr/dns_repl_sub.h tests/ctl_test.h
+test_repl_sub: $(TEST_REPL_SUB_SRCS) src/server/xfr/dns_repl_sub.c src/server/xfr/dns_repl_sub.h tests/ctl_test.h tests/no_fsync.h
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_REPL_SUB_SRCS) -o test_repl_sub $(LDFLAGS) -lcrypto -lpthread -lm
 
 test_repl_sub-tsan: $(TEST_REPL_SUB_SRCS) src/server/xfr/dns_repl_sub.c src/server/xfr/dns_repl_sub.h tests/ctl_test.h
