@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -308,6 +309,8 @@ static void ups_open(void) {
 /* a word has come to the i-th one, and nothing more */
 static bool up_heard(int i) {
   char b[10];
+  struct pollfd p = { g_up[i], POLLIN, 0 };
+  (void)poll(&p, 1, 1000);   /* (sent before the note; the loopback's queue may deliver it after the note) */
   const ssize_t n = recv(g_up[i], b, sizeof(b), MSG_DONTWAIT), more = recv(g_up[i], b, sizeof(b), MSG_DONTWAIT);
   return n == 5 && more == -1;
 }
@@ -562,9 +565,13 @@ static void ends(void) {
     char b[8] = "";
     to.sin_port = htons((uint16_t)g_port[0]);
     to6.sin6_port = htons((uint16_t)g_port[1]);
-    CHECK(sendto(c, "hello", 5, 0, k ? (struct sockaddr *)&to6 : (struct sockaddr *)&to, k ? sizeof(to6) : sizeof(to)) == 5);
-    usleep(100000);
-    CHECK(recv(S.udp[k], b, sizeof(b), MSG_DONTWAIT) == 5);
+    struct pollfd p = { S.udp[k], POLLIN, 0 };
+    bool there = false;
+    for (int round = 0; round < 5 && !there; round++) {   /* (again: the loopback's input queue is the host's and drops when it is full) */
+      CHECK(sendto(c, "hello", 5, 0, k ? (struct sockaddr *)&to6 : (struct sockaddr *)&to, k ? sizeof(to6) : sizeof(to)) == 5);
+      there = poll(&p, 1, 1000) == 1;
+    }
+    CHECK(there && recv(S.udp[k], b, sizeof(b), MSG_DONTWAIT) == 5);
     to.sin_port = htons(9);
     to6.sin6_port = htons(9);
     close(c);
