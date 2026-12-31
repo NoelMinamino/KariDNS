@@ -2244,6 +2244,8 @@ static int del_in_put(const char *op, uint32_t zid) {
   t_del_in_put = NULL;
   t_del_rc = dbreg_delete("v1", zn, 0);
   xfr_store_wait_start(5000);
+  gc_hold_arm();                                                           /* (a later pass can be asked for at any time: its GC would delete the copy as well, and rightly, so it waits for the refresh) */
+  atomic_store(&xfr_store_test_gc_hook, gc_hold_hook);
   return 0;
 }
 
@@ -2283,6 +2285,8 @@ static int lifed1(void) {
   CHECK_EQ(c1.orphans_deleted, c0.orphans_deleted + 1);
   CHECK_EQ(c1.gc_deleted, c0.gc_deleted);
   CHECK(!drec("v1", XFR_K_DB_SLAVE, "orph.test.", &z, NULL));
+  atomic_store(&g_gc_go, 1);
+  atomic_store(&xfr_store_test_gc_hook, NULL);
   /* left.test left it before: nothing is written, so nothing is there to be deleted (whatever the refresh ended with), and it is no error */
   install(left, 31, XFR_ORIGIN_XFR, now - 10, 0);
   CHECK_EQ(dbreg_delete("v1", "left.test.", 520), 1);
