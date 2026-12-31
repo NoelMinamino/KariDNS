@@ -838,20 +838,23 @@ static inline const char *zone_entry_catalog_owner(const zone_db_entry_t *e) {
   return o ? o : "";
 }
 
-/* セカンダリゾーンが期限切れになる時刻。期限が無い (プライマリ、未転送) なら 0。 */
-static inline time_t zone_expire_deadline(zone_db_entry_t *e) {
+/* The deadline of a zone of a feed.  0.8 B3: it goes by a clock that nobody sets.  kd-repl-in makes the times of the wall anew within a second when that clock was set; until then a zone that seems to be over is
+ * looked at once more */
+static __attribute__((noinline, unused)) time_t zone_replica_deadline(const zone_db_entry_t *e, time_t deadline, uint32_t expire) {
+  const time_t now = time(NULL);
+  const int64_t confirmed = deadline < now ? atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire) : 0;
+  const uint32_t age = confirmed ? ctl_age(dns_mono_ms(), confirmed) : CTL_AGE_NONE;
+  return age != CTL_AGE_NONE && age <= expire ? now + (time_t)(expire - age) : deadline;
+}
+/* セカンダリゾーンが期限切れになる時刻。期限が無い (プライマリ、未転送) なら 0。  (Every query asks: what only a zone of a feed needs is not part of it) */
+static inline __attribute__((always_inline)) time_t zone_expire_deadline(zone_db_entry_t *e) {
   time_t at = atomic_load_explicit(&e->expire_at, memory_order_acquire);
   if (at > 0) return at;
   time_t last_ok = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire);
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
   if (last_ok <= 0 || expire == 0) return 0;
   const time_t deadline = last_ok + (time_t)expire;
-  if (e->source != ZONE_SRC_REPLICA) return deadline;
-  /* 0.8 B3: a zone of a feed goes by a clock that nobody sets.  kd-repl-in makes the times of the wall anew within a second when that clock was set; until then a zone that seems to be over is looked at once more */
-  const time_t now = time(NULL);
-  const int64_t confirmed = deadline < now ? atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire) : 0;
-  const uint32_t age = confirmed ? ctl_age(dns_mono_ms(), confirmed) : CTL_AGE_NONE;
-  return age != CTL_AGE_NONE && age <= expire ? now + (time_t)(expire - age) : deadline;
+  return e->source != ZONE_SRC_REPLICA ? deadline : zone_replica_deadline(e, deadline, expire);
 }
 
 /* 0.8 B3, a secondary zone: when the server where it begins was last known to have the version that is served, as the refreshes of its primaries have said (zone_x_t.xfr_confirmed).  Without a refresh since
@@ -1243,9 +1246,15 @@ bool zref_store_walk(int sid, const char *qname, zref_t *out);      /* 0.7: a st
 bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *out);
 /* the store's id of the view (looked up once and kept in the view of the snapshot): -1 none */
 int zref_view_sid(const view_snapshot_t *view);
+/* The rest of find_zone_for_query_zref() for a question that the parent of a zone cut answers: *z is the zone that has qname, and becomes the one that answers */
+zone_db_entry_t *find_zone_of_parent(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *z);
 /* find_zone_for_query_ex() with a zref_t; the DS rule of R-32 as there.  qtype: dns_type_for_route() of the QTYPE (43 also stands for a Delegation Type that a client asks for with DE).
  * cfg: the configuration of the request, for zone_version_for(); NULL: the versions that are published now */
-zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *out);
+static inline zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *z) {
+  (void)zref_find_suffix(view, qname, z);
+  if (__builtin_expect(qtype < 43, 1) || (qtype != 43 && qtype != DNS_TYPE_DELEG)) return z->entry;      /* (every query comes here: one comparison for the types that are asked for most) */
+  return find_zone_of_parent(view, cfg, qname, qtype, z);
+}
 
 /* The view that holds the zone of an element a lookup in `view` returned: the view's own name, or -- for a zone shared by in-view from the database of another view -- the owner
  * view's.  It is the name the registry knows the zone by (a request to read a zone, a wake-up, a NOTIFY, the table of transfers). */

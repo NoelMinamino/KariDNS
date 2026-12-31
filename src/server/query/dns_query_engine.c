@@ -1642,7 +1642,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     const char *cut = NULL;
     resolve_checkpoint_t deleg_cp = save_checkpoint(offset, ancount, nscount, arcount);
     const uint8_t chain_aa = depth > 0 ? (uint8_t)(res[2] & 0x04) : 0;
-    const cut_result_t cut_does = find_delegation(img, current_qname, db_entry->domain, res,
+    /* (find_delegation() begins with the same test: a zone without a cut is not made to pass it all of this) */
+    const cut_result_t cut_does = !(img->flags & (ZONE_IMAGE_F_CUT | ZONE_IMAGE_F_DELEG)) ? CUT_NONE : find_delegation(img, current_qname, db_entry->domain, res,
                         max_res_len, offset, comp_ctx, nscount, arcount, qtypes[0], de, &cut, client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry);
     if (cut_does == CUT_REFERS) {
       /* RFC 1035 §4.1.1: with aliases the AA bit "corresponds to the name which matches the query name, or the first owner name in the answer section", and RFC 2181 §5.4.1: of an alias
@@ -1670,8 +1671,12 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     }
     /* A cut of a Delegation Type alone, and a client that does not know it (deleg-13 §5.2.2.1): the zone has the name of the cut, with the types of zone_cut_holds(), and nothing below it, whatever
      * records are there */
-    const bool cut_here = cut_does == CUT_HIDES && cut == current_qname;
-    const char *cut_above = cut_does == CUT_HIDES && !cut_here ? cut : NULL;
+    bool cut_here = false;
+    const char *cut_above = NULL;
+    if (__builtin_expect(cut_does == CUT_HIDES, 0)) {
+      cut_here = cut == current_qname;
+      if (!cut_here) cut_above = cut;
+    }
 
     // ==== フェーズ2: QNAME完全一致検索 ====
     bool found = false, type_matched = false, cname_followed = false, wc_found = false;
@@ -1737,7 +1742,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       if (!class_matches) continue;
       // RFC 5155 §7.2.8: NSEC3 チェーンのレコードは QTYPE NSEC3/RRSIG/ANY でも答えず、名前の存在にも数えない
       if (rr_not_served(img, k)) continue;
-      if (cut_here && !zone_cut_holds(img_rrs[k].type)) continue;
+      if (__builtin_expect(cut_here, 0) && !zone_cut_holds(img_rrs[k].type)) continue;
       uint32_t eff_ttl;
       note_ecs_variant(img, k, qtypes[0], zone_scope, answer_scope);
       if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &eff_ttl)) continue;
@@ -5653,7 +5658,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * data answer differently is the response variant: here the minimal-responses mode the client's view and its RD bit select (the high bits of
      * the class slot, which is 1 here), and the DO bit where it changes the answers of the zone (these have sets of their own, too).  Two views with the same mode share entries; the generation of the configuration covers every other
      * setting. */
-    const bool rc_de = edns.delegation_ext && (current_zone->image->flags & ZONE_IMAGE_F_DELEG);   /* (no other zone answers a query with DE from what is stored otherwise than one without) */
+    const bool rc_de = __builtin_expect(edns.delegation_ext, 0) && (current_zone->image->flags & ZONE_IMAGE_F_DELEG);   /* (no other zone answers a query with DE from what is stored otherwise than one without) */
     rc_tag = rcache_tag(current_qname_lc, qtype, (uint16_t)(qclass | (mr_mode << 12) | (rc_do ? 0x800 : 0) | (rc_de ? 0x400 : 0)), rc_gen, cfg ? cfg->generation : 0);
     uint16_t c_an, c_ns, c_ar;
     unsigned c_marks;

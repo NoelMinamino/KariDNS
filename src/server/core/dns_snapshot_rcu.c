@@ -1077,13 +1077,10 @@ static bool parent_has_deleg(const zone_db_entry_t *p, const server_config_t *cf
  * 子の頂点から権威のある NODATA を返す (§3.1.4.1 がこの場合に定める応答)。QUERY 以外は qtype に 0 を渡す。
  * QTYPE DELEG of a client without DE (with it the callers pass 43, dns_route_type()): the zone above answers when it delegates the name with DELEG (draft-ietf-deleg-13 §5.2.2.2: its rules
  * apply also to a server that serves both the parent and the child zone), else the child does, as for any type it does not know. */
-zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *out) {
-  zref_t own;
-  zref_t *z = out ? out : &own;
-  (void)zref_find_suffix(view, qname, z);
+zone_db_entry_t *find_zone_of_parent(view_snapshot_t *view, const server_config_t *cfg, const char *qname, uint16_t qtype, zref_t *z) {
   zone_db_entry_t *entry = z->entry;
   const char *zn = entry ? entry->domain : zref_present(z) && !z->busy ? zref_name(z) : NULL;      /* (a child whose data is not here is no reason to wait: the answer is the parent's) */
-  if (z->cold || (qtype != 43 && qtype != DNS_TYPE_DELEG) || !zn || !domain_names_match_ci(zn, qname)) return entry;
+  if (z->cold || !zn || !domain_names_match_ci(zn, qname)) return entry;
   size_t q_len = zone_key_len(qname);
   if (q_len == 0) return entry; // ルート自身の DS は親を持たない
   const char *dot = strchr_unescaped(qname, '.');
