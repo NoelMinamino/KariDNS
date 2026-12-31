@@ -618,7 +618,15 @@ struct store {
   _Atomic int start_st;
   _Atomic bool start_leave;
   _Atomic bool start_failed;                          /* ... it failed: why the journal is JW_FAILED */
-  bool start_joinable, start_inline;
+  _Atomic bool start_joinable;                        /* (taken by an exchange: the commit thread of the flusher, when it begins, or start_join()) */
+  bool start_inline;
+  _Atomic uint64_t start_t0_ms;                       /* when it began (0: it does not run) */
+  _Atomic int64_t start_said_ms;                      /* the last WARNING that it is still running */
+  /* what the replay of the open took from an earlier process, which wrote it and perhaps did not sync it (replay_sync()): the segments its records name, the journal files, the superblock */
+  bool replaying, rep_owed;
+  uint8_t rep_seg[ST_MAXSEG + 1];
+  uint32_t rep_first, rep_last;
+  int rep_sb;
   bool start_mine;                                    /* (the writer mutex) the checkpoint that is being made is that one */
   pthread_t start_thr;
   pthread_t fl_thr, fl_thr2;
@@ -3133,6 +3141,7 @@ static int apply_ops(store_t *s, const uint8_t *ops, size_t len) {
         memcpy(&val, p + 8 + i * 16 + 8, 8);
         if (!v_value_ok(s, fid, val)) { bad = -EINVAL; continue; }       /* (the value is used as an index or a size: not taken in) */
         VS(s, fid, val);
+        if (s->replaying && fid >= V_SEG(1, 0) && fid < V_SEG(ST_MAXSEG + 1, 0)) s->rep_seg[(fid - V_SEG(0, 0)) / 2] = 1;
       }
       break;
     }
@@ -3703,10 +3712,11 @@ static void start_set(store_t *s, int st) {
 }
 /* (the thread of that checkpoint, between two of its steps) */
 static bool start_left(const store_t *s) { return (start_state(s) == SG_RUN || start_state(s) == SG_FULL) && s->start_mine && atomic_load_explicit(&s->start_leave, memory_order_acquire); }
-/* (the writer mutex held, not by that thread) the session was not begun: no room for its checkpoint, or the store stops: no change is taken, and nothing is written ahead of one */
+/* (the writer mutex held, not by that thread) the session was not begun: no room for its checkpoint, it failed, or the store stops: no change is taken, and nothing is written ahead of one */
 static int start_refuses(const store_t *s) {
+  if (atomic_load_explicit(&s->start_failed, memory_order_acquire)) return -EIO;
   const int st = start_state(s);
-  return st == SG_OFF ? 0 : st == SG_FULL ? -ENOSPC : -ECANCELED;
+  return st == SG_FULL ? -ENOSPC : st == SG_LEFT ? -ECANCELED : 0;
 }
 bool store_start_pending(const store_t *s) { return s && start_state(s) != SG_OFF; }
 void store_start_wait(store_t *s) {
@@ -3891,6 +3901,7 @@ static bool commit_switches(const store_t *s) {
  * need_gen (not 0): the journal file of that generation is to be durable (a fuzzy checkpoint's, before its superblock names it: ck_io_super()); when it is the one the writers append to,
  * the commit switches the journal on even with no record in it (if it can), so that the sync is of a file that nobody appends to. */
 static int st_commit_ex(store_t *s, uint64_t target, uint32_t need_gen) {
+  if (start_refuses(s) < 0) return start_refuses(s);      /* (0.8: also when nothing is to be committed: the batch whose changes were refused was not recorded) */
   if (!need_gen && atomic_load_explicit(&s->committed_lsn, memory_order_acquire) >= target) return 0;
   const bool may_stop = !need_gen && s->o.sync_policy == STORE_SYNC_BATCH;
   if (may_stop && commit_off(s)) return -ECANCELED;
@@ -4758,10 +4769,49 @@ static int unclean_now_locked(store_t *s) {
 
 /* A checkpoint with the writers kept out for all of it (writer mutex, ck_busy and the baton held): the clean one (the flag must name a state that no record follows), the first one of an
  * open, the one of a repair, and the rare one a writer needs at once (the emergency cleaning, the nx pass).  The steps of the fuzzy one, in the same order. */
+/* What an earlier process wrote and did not sync is in the page cache of this boot, where the open read it: a kill -9 before a commit, or in the middle of a checkpoint.  A checkpoint of this session writes tables that hold
+ * the replayed records, over pages that hold older ones: after a power loss in the middle of that only those records can make the tables whole (a zt cell without its zc cell is a zone that is gone).  So before the
+ * first table page, in the order of a commit: the segments that the records name, the directory, the journal files.  And first the superblock copy that the open took: its writer may have ended between the write and the
+ * sync, and the next one goes over the other copy.  Each checkpoint of the session that may be its first goes through here (the start, the clean one of a stop or a close); what failed is owed to the next */
+static int sync_once(int fd) { return fsync(fd) == 0 || errno == EINVAL || errno == ENOTSUP ? 0 : -errno; }
+static int replay_sync(store_t *s) {
+  if (!s->rep_owed) return 0;
+  int r = s->rep_sb >= 0 ? sync_once(s->sb_fd[s->rep_sb]) : 0;
+  CRASH_POINT();
+  /* the texts of settings.dat (dns_db_store.c) that the owner reads now: a record of this session may name one that was never synced */
+  const int sfd = r == 0 ? st_openat(s, "settings.dat", O_RDWR) : -1;
+  if (sfd >= 0) {
+    struct stat st;
+    if (fstat(sfd, &st) != 0) r = -errno;
+    else if (st.st_size > 0 && (r = sync_once(sfd)) == 0) r = sync_once(s->dirfd);
+    close(sfd);
+  }
+  for (uint32_t n = 1; n <= ST_MAXSEG && r == 0 && s->rep_last; n++) {
+    seg_t *const g = s->rep_seg[n] && VG(s, V_SEG(n, 0)) != 0 ? seg_get(s, n) : NULL;      /* (one that is gone since, or cannot be opened: its records are of no use) */
+    if (g) r = sync_once(g->fd);
+    if (start_left(s)) return -ECANCELED;
+  }
+  CRASH_POINT();
+  if (r == 0 && s->rep_last) r = sync_once(s->dirfd);
+  for (uint32_t gen = s->rep_first; r == 0 && s->rep_last && gen <= s->rep_last; gen++) {
+    char name[32];
+    st_name_ix(name, sizeof(name), "jrn", gen);
+    const int fd = st_openat(s, name, O_RDWR);
+    if (fd < 0) { r = fd; break; }
+    r = sync_once(fd);
+    close(fd);
+    if (r == 0 && start_left(s)) return -ECANCELED;
+  }
+  CRASH_POINT();
+  if (r == 0) s->rep_owed = false;
+  return r;
+}
+
 static int ck_full_locked(store_t *s, bool clean) {
   if (start_state(s) != SG_OFF && atomic_load_explicit(&s->jw_state, memory_order_acquire) == JW_NOSPACE) atomic_store_explicit(&s->jw_state, JW_OK, memory_order_release);      /* (0.8: the session is not begun, nobody
                                                                                               * else writes: this is the try whether there is room again) */
   int r = jw_drain_locked(s);                         /* (the ring first: in the states that write nothing this fails, and no table page is written: N1) */
+  if (r == 0) r = replay_sync(s);
   if (r == 0) r = jold_sync(s, true);
   if (r == 0) r = ck_begin_locked(s, clean, false);
   if (r < 0) { atomic_store_explicit(&s->ck_left, 0, memory_order_relaxed); return r; }
@@ -9154,8 +9204,28 @@ int store_commit(store_t *s) {
   return st_commit(s, atomic_load_explicit(&s->lsn, memory_order_acquire));
 }
 /* the tick: the commit that is due is made here (a short sync, no lock held while it waits), the checkpoint is the flusher's (without one the tick makes it), then the background work */
+bool store_journal_failed(const store_t *s) { return s && atomic_load_explicit(&s->jw_state, memory_order_acquire) == JW_FAILED; }
+int64_t store_start_running_ms(const store_t *s) {
+  if (!s || start_state(s) != SG_RUN) return -1;
+  const uint64_t t0 = atomic_load_explicit(&s->start_t0_ms, memory_order_relaxed), now = st_now_ms();
+  return now > t0 ? (int64_t)(now - t0) : 0;
+}
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t store_test_start_say_ms = 0;
+bool store_test_start_joinable(const store_t *s) { return atomic_load(&s->start_joinable); }
+#define START_SAY_MS() (atomic_load(&store_test_start_say_ms) ? atomic_load(&store_test_start_say_ms) : 10000u)
+#else
+#define START_SAY_MS() 10000u
+#endif
+/* (the tick, the only thread of the store that does not wait for the disk then) that checkpoint has run for 10 s: said, and once a minute; its end is said by start_main() */
+static void start_watch(store_t *s) {
+  const int64_t ms = store_start_running_ms(s);
+  if (ms < (int64_t)START_SAY_MS() || !dns_said_once_per(&s->start_said_ms, (int64_t)st_now_ms(), 6 * (int64_t)START_SAY_MS())) return;
+  st_log(s, 4, "store: the checkpoint of the start has been running for %" PRId64 " s: the disk of the store is slow, or hangs; the zones of the store are answered, and no change is stored or served before it is over", ms / 1000);
+}
 int store_tick(store_t *s) {
   if (!s) return -EINVAL;
+  start_watch(s);
   if (start_state(s) != SG_OFF) return 0;             /* (nothing is due before the session has begun) */
   int r = 0;
   wr_lock_raw(s);
@@ -9894,6 +9964,7 @@ void store_stats(const store_t *s, store_stats_t *o) {
     o2->max_us = atomic_load_explicit(&w->max_us, memory_order_relaxed);
   }
   o->growths_background = atomic_load_explicit(&s->n_growths_bg, memory_order_relaxed);
+  o->start_running_ms = store_start_running_ms(s) > 0 ? (uint64_t)store_start_running_ms(s) : 0;
   o->journal_state = atomic_load_explicit(&s->jw_state, memory_order_acquire);
   o->journal_error = atomic_load_explicit(&s->jw_last_err, memory_order_relaxed);
   o->journal_failed_unix = atomic_load_explicit(&s->jw_fail_unix, memory_order_relaxed);
@@ -10727,7 +10798,9 @@ static int journal_replay(store_t *s, uint32_t first_gen, bool *anomaly) {
       if (calc != crc) { torn = true; break; }
       if (r.lsn < expected) { off += r.len; continue; }          /* already in the checkpoint */
       if (r.lsn != expected) { torn = true; break; }
+      s->replaying = true;
       if (apply_ops(s, m + off + ST_JREC_HDR, r.len - ST_JREC_HDR) < 0) *anomaly = true;
+      s->replaying = false;
       expected++;
       s->rec.records_replayed++;
       off += r.len;
@@ -10740,6 +10813,8 @@ static int journal_replay(store_t *s, uint32_t first_gen, bool *anomaly) {
   s->rec.replay_to_lsn = expected - 1;
   s->lsn = expected - 1;
   s->jrn_gen = last_gen;      /* the new journal will be last_gen + 1 */
+  s->rep_first = first_gen;
+  s->rep_last = s->rec.records_replayed ? last_gen : 0;
   return 0;
 }
 
@@ -11157,18 +11232,21 @@ static void *fl_ckpt_main(void *arg) {
 }
 #define FL_THREADS 4
 static void *(*const g_fl_mains[FL_THREADS])(void *) = { fl_ckpt_main, fl_commit_main, fl_tab_main, fl_seg_main };
-/* the flusher begins with the session: its threads wait for the checkpoint of the start.  false: the store closes before that */
-static bool fl_begin(store_t *s) {
+static void start_join(store_t *s) { if (atomic_exchange_explicit(&s->start_joinable, false, memory_order_acq_rel)) pthread_join(s->start_thr, NULL); }
+/* the flusher begins with the session: its threads wait for the checkpoint of the start.  false: the store closes before that, or that checkpoint failed: nothing may be written then, no segment made ahead, no blocks, no
+ * checkpoint; the commit thread alone runs, which says once a minute that the journal is failed */
+static bool fl_begin(store_t *s, bool commit) {
   pthread_mutex_lock(&s->bg_mu);
   while (start_state(s) != SG_OFF && !s->bg_stop) pthread_cond_wait(&s->bg_cv, &s->bg_mu);
   const bool go = start_state(s) == SG_OFF;
   pthread_mutex_unlock(&s->bg_mu);
-  return go;
+  if (go && commit) start_join(s);
+  return go && (commit || !atomic_load_explicit(&s->start_failed, memory_order_acquire));
 }
-static void *fl_main0(void *s) { return fl_begin(s) ? g_fl_mains[0](s) : NULL; }
-static void *fl_main1(void *s) { return fl_begin(s) ? g_fl_mains[1](s) : NULL; }
-static void *fl_main2(void *s) { return fl_begin(s) ? g_fl_mains[2](s) : NULL; }
-static void *fl_main3(void *s) { return fl_begin(s) ? g_fl_mains[3](s) : NULL; }
+static void *fl_main0(void *s) { return fl_begin(s, false) ? g_fl_mains[0](s) : NULL; }
+static void *fl_main1(void *s) { return fl_begin(s, true) ? g_fl_mains[1](s) : NULL; }
+static void *fl_main2(void *s) { return fl_begin(s, false) ? g_fl_mains[2](s) : NULL; }
+static void *fl_main3(void *s) { return fl_begin(s, false) ? g_fl_mains[3](s) : NULL; }
 /* stop the first n flusher threads (the checkpoint thread, the commit thread, the thread of the blocks ahead, the thread of the segment ahead) and wait for them */
 static void bg_stop_n(store_t *s, int n) {
   pthread_t *const thr[FL_THREADS] = { &s->fl_thr, &s->fl_thr2, &s->fl_thr3, &s->fl_thr4 };
@@ -11226,7 +11304,11 @@ static void *start_main(void *arg) {
   uint64_t nap = START_NAP_MS(), t0 = 0;
   for (bool first = true;; first = false) {
     wr_lock_ck_at(s, "store_open");
-    if (first) { start_set(s, SG_RUN); t0 = st_now_ms(); }
+    if (first) {
+      t0 = st_now_ms();
+      atomic_store_explicit(&s->start_t0_ms, t0, memory_order_relaxed);
+      start_set(s, SG_RUN);
+    }
     START_HOOK(s, 1);
     s->start_mine = true;
     int r = start_left(s) ? -ECANCELED : ck_full_locked(s, false);
@@ -11250,7 +11332,7 @@ static void *start_main(void *arg) {
       atomic_store_explicit(&s->jw_last_err, -r, memory_order_relaxed);
       if (!full) {
         atomic_store_explicit(&s->jw_fail_unix, (uint64_t)time(NULL), memory_order_relaxed);
-        atomic_store_explicit(&s->start_failed, true, memory_order_relaxed);
+        atomic_store_explicit(&s->start_failed, true, memory_order_release);
       }
       atomic_store_explicit(&s->jw_state, full ? JW_NOSPACE : JW_FAILED, memory_order_release);
       jw_log_state(s, full ? JW_NOSPACE : JW_FAILED, -r);
@@ -11273,12 +11355,6 @@ static void *start_main(void *arg) {
     if (leave) { start_set(s, SG_LEFT); return NULL; }
   }
 }
-static void start_join(store_t *s) {
-  atomic_store_explicit(&s->start_leave, true, memory_order_release);
-  if (s->start_joinable) pthread_join(s->start_thr, NULL);
-  s->start_joinable = false;
-}
-
 int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
   uint64_t t0 = st_now_us();
   if (!out) return -EINVAL;
@@ -11390,6 +11466,8 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
     if (r < 0) goto fail;
     s->rec.created = true;
     s->rec.was_clean = true;
+    s->rep_owed = true;
+    s->rep_sb = -1;
   } else {
     /* the newest valid copy whose table files check out; the other one when that fails */
     int order[2] = { 0, 1 };
@@ -11426,6 +11504,8 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
       s->slot_sx[i] = c->f.sx_gen;
     }
     s->jrn_gone = jrn_low_scan(s, s->slot_jrn[0] < s->slot_jrn[1] ? s->slot_jrn[0] : s->slot_jrn[1]);
+    s->rep_owed = true;
+    s->rep_sb = used;
     uint64_t was_boot = cand[used]->f.boot_id;
     bool unclean = !s->rec.was_clean;
     bool anomaly = false;
@@ -11505,8 +11585,11 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
     st_log(s, 4, "store: recovered: %" PRIu64 " journal records, rebuilt=%d, older superblock=%d", s->rec.records_replayed,
            s->rec.rebuilt, s->rec.used_older_super);
   if (behind) {                                       /* (last: what the open sets up is there before the thread) */
-    s->start_joinable = pthread_create(&s->start_thr, NULL, start_main, s) == 0;
-    if (!s->start_joinable) {                         /* (no thread: here, as before 0.8) */
+    pthread_mutex_lock(&s->bg_mu);                    /* (the flusher looks when the state is set, which needs this lock) */
+    const bool made = pthread_create(&s->start_thr, NULL, start_main, s) == 0;
+    atomic_store_explicit(&s->start_joinable, made, memory_order_release);
+    pthread_mutex_unlock(&s->bg_mu);
+    if (!made) {                         /* (no thread: here, as before 0.8) */
       s->start_inline = true;
       (void)start_main(s);
     }
@@ -11546,6 +11629,7 @@ fail:
 
 int store_close(store_t *s) {
   if (!s) return -EINVAL;
+  atomic_store_explicit(&s->start_leave, true, memory_order_release);
   start_join(s);                                      /* (what it has not written the clean checkpoint below writes) */
   st_res_stop(s);
   ra_stop_join(s);

@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-31" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2027-01-01" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -1465,6 +1465,10 @@ last try (\fBnone\fR: it was not tried yet or is being written), the free bytes
 it needs when there is no room for it, and the failed tries since the start. The
 log has a line at the first failure and every 10 minutes while it lasts
 (\fBstore.full\fR, \fBstore.write\fR)
+.TP 8
+\fBstore.checkpoint.start_running_ms\fR
+0.8: the checkpoint of the start runs, for so many milliseconds: the zones of
+the store are answered, no change is taken yet (0: it is over)
 .TP 8
 \fBstore.checkpoint.count\fR, \fB.last_unix\fR, \fB.last_us\fR, \fB.max_us\fR, \fB.cancelled\fR
 Checkpoints since the open, when the last one ended, how long it took, the

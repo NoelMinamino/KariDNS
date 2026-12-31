@@ -405,6 +405,7 @@ typedef struct store_stats {
   /* ---- 0.7: the journal ring (the record is written after the writer mutex) ---- */
   int      journal_state;           /* STORE_JOURNAL_* */
   int      journal_error;           /* the errno of the last write that failed (0: none since the state was ok) */
+  uint64_t start_running_ms;        /* 0.8: the checkpoint of the start runs, for so long (0: it does not) */
   uint64_t journal_failed_unix;     /* when the state became STORE_JOURNAL_FAILED (0: never) */
   uint64_t ring_bytes;              /* the ring's memory in use: the pages it has touched (at most 64 MiB; counted in memory-limit) */
   uint64_t ring_unwritten_bytes;    /* reserved and not yet in the kernel, now */
@@ -639,6 +640,8 @@ void store_stop_commits(store_t *s);
 /* 0.8 (store_opts_t.start_behind): the checkpoint of the start is not on disk yet: a write would wait for it, or (no room for it; a stop) be refused.  store_start_wait(): waits for the end of its first try, with no
  * lock held */
 bool store_start_pending(const store_t *s);
+bool store_journal_failed(const store_t *s);           /* STORE_JOURNAL_FAILED */
+int64_t store_start_running_ms(const store_t *s);      /* that checkpoint runs, for so long; -1: it does not */
 void store_start_wait(store_t *s);
 /* 0.7: the bound of the journal.  A writer that holds no lock of its own (the caller's locks: a thread that waits for one of them would wait with it) calls this between its writes:
  * while the journal is at factor x journal_max_bytes or more, it wakes the flusher and waits until the journal was switched or a checkpoint ended (one that failed too), and returns
@@ -788,6 +791,8 @@ extern void (*_Atomic store_test_prewrite_hook)(store_t *s);
 /* the stores opened while this is set start no flusher thread (the writers make the due commits and checkpoints after the mutex) */
 extern _Atomic bool store_test_no_flusher;
 extern void (*_Atomic store_test_start_hook)(store_t *s, int step);      /* unit tests: the thread of the checkpoint of the start: 1: before each try, 2: after it (the writer mutex is held at both) */
+bool store_test_start_joinable(const store_t *s);
+extern _Atomic uint32_t store_test_start_say_ms;    /* ... how long it has run when that is said (0: 10 s), and a sixth of the time to the next line */
 extern _Atomic uint32_t store_test_start_nap_ms;    /* ... and the first wait before it tries again on a full disk (0: 1 s) */
 /* the record size the stores opened while this is set align their images to (0.7 attach-align): 0 = by the file system (ZFS in COPY mode), UINT32_MAX = no alignment */
 extern _Atomic uint32_t store_test_align_rs;

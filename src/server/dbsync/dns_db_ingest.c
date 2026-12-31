@@ -5262,6 +5262,10 @@ static void request_clause(ing_t *g, int i, char *out, size_t cap, bool *ok, boo
              n > 0 ? "" : " here");
     break;
   default: /* nothing was sent for the zone: the loader found it unchanged, or the database does not have it */
+    if (db_store_no_changes(out, cap)) {                   /* (0.8: ... or the store could not record it, and nothing was asked for) */
+      *ok = false;
+      break;
+    }
     /* (a zone out of memory is a zone of the database too: the directory knows its version, a summary; only a zone the registry has no usable version of, or that is deleted, is not) */
     if (n > 0 && !(info.flags & ZDIR_F_DELETED) && (info.has_entry || info.last_result == DBREG_APPLIED)) {
       snprintf(out, cap, "unchanged, serial %u%s%s", info.serial, info.has_entry ? "" : " (not in memory)", info.shadowed ? " (hidden by another zone of the same name)" : "");
@@ -8389,6 +8393,12 @@ static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   return true;
 }
 
+/* 0.8: what is said of a zone of the store that takes no changes is not what the database says */
+static void status_no_changes(status_ctx_t *c) {
+  char why[160];
+  if (db_store_no_changes(why, sizeof(why))) st_append(c, "  the database may have a newer version: %s\n", why);
+}
+
 static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z) {
   const bool rejected = dbreg_rejected_locked(view, z);
   const char *st = z->shadowed ? "shadowed" : rejected ? "rejected" : "applied";
@@ -8419,6 +8429,7 @@ static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z
     st_append(c, "  previous version kept for rollback: serial %u, %llu bytes\n", atomic_load_explicit(&zone_xr(zdir_entry(z))->prev_serial, memory_order_relaxed),
               (unsigned long long)atomic_load_explicit(&zone_xr(zdir_entry(z))->prev_bytes, memory_order_relaxed));
   if (zdir_entry(z)) settings_status(c, zdir_entry(z));
+  status_no_changes(c);
 }
 
 /* a zone that the view has in the zone store only (no registry element: it is not in memory) */
@@ -8439,6 +8450,7 @@ static void status_stored(status_ctx_t *c, const char *zone, const dbreg_info_t 
               i->error[0] ? ", last error: " : "", i->error);
   }
   if (has_rr) signer_status(c, rr.state == STORE_STATE_KNOWN ? rr.flags : (uint16_t)(rr.flags & STORE_F_SIGNER_UNSIGNED), false);      /* (the stored line says the hold already) */
+  status_no_changes(c);
 }
 
 /* karictl dbstatus is polled by scripts and operators; the count of the zones in memory walks the whole registry under its lock (O(N)), so it is done at most once
@@ -8621,6 +8633,8 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
                   ss->journal_error, (unsigned long long)ss->journal_failed_unix, (unsigned long long)ss->ring_unwritten_bytes, (unsigned long long)rs.batch_store_errors,
                   ss->journal_state == STORE_JOURNAL_FAILED ? " (the store takes no more changes; restart the server: the open replays what was written)" :
                   ss->journal_state == STORE_JOURNAL_NOSPACE ? " (no room for the journal: changes are refused until there is room)" : "");
+        if (ss->start_running_ms >= 1000)
+          st_append(&c, "store: the checkpoint of the start has run for %llu s: the zones of the store are answered, and no change is taken before it is over\n", (unsigned long long)(ss->start_running_ms / 1000));
         free(ss);
       }
     }

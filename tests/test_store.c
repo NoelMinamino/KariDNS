@@ -12381,9 +12381,25 @@ static void io_step(void) {
   if (atomic_fetch_sub(&g_io_kill, 1) == 1) kill(getpid(), SIGKILL);
 }
 #define IO_REAL(name) static __typeof__(name) *_Atomic real_; if (!atomic_load_explicit(&real_, memory_order_acquire)) atomic_store_explicit(&real_, (__typeof__(name) *)dlsym(RTLD_NEXT, #name), memory_order_release)
+/* the writes and syncs of files of the store, by name, while g_tr_on (test_start_order()) */
+static struct { bool sync; char name[24]; } g_tr[4096];
+static char g_trdir[700];
+static int g_ntr;
+static _Atomic bool g_tr_on;
+static pthread_mutex_t g_trmu = PTHREAD_MUTEX_INITIALIZER;
+static void io_trace(int fd, bool sync);
 #define IO_FAIL() do { const int e_ = atomic_load_explicit(&g_io_err, memory_order_relaxed); if (e_) { errno = e_; return -1; } } while (0)
-int fsync(int fd) { IO_REAL(fsync); io_step(); IO_FAIL(); return real_(fd); }
-ssize_t pwrite(int fd, const void *b, size_t n, off_t o) { IO_REAL(pwrite); io_step(); IO_FAIL(); return real_(fd, b, n, o); }
+static void sh_sync(int fd);                               /* (what is durable: "a power loss" below) */
+int fsync(int fd) {
+  IO_REAL(fsync);
+  io_step();
+  IO_FAIL();
+  io_trace(fd, true);
+  const int r = real_(fd);
+  if (r == 0) sh_sync(fd);
+  return r;
+}
+ssize_t pwrite(int fd, const void *b, size_t n, off_t o) { IO_REAL(pwrite); io_step(); IO_FAIL(); io_trace(fd, false); return real_(fd, b, n, o); }
 ssize_t pwritev(int fd, const struct iovec *v, int n, off_t o) { IO_REAL(pwritev); io_step(); IO_FAIL(); return real_(fd, v, n, o); }
 int ftruncate(int fd, off_t o) { IO_REAL(ftruncate); io_step(); return real_(fd, o); }
 int unlinkat(int fd, const char *p, int fl) {
@@ -12394,6 +12410,10 @@ int unlinkat(int fd, const char *p, int fl) {
 }
 #else
 #define IO_STEPS 0
+static struct { bool sync; char name[24]; } g_tr[1];
+static char g_trdir[700];
+static int g_ntr;
+static _Atomic bool g_tr_on;
 #endif
 
 #define SB_N 300u
@@ -12413,6 +12433,7 @@ static void sb_opts(store_opts_t *o) {
   o->start_behind = true;
 }
 /* a store with SB_N zones in version 1 or 2 (the odd ones, after the last checkpoint), two views and a cursor; clean: closed, else its process ends as in a crash */
+static bool g_sb_fill;                                       /* ... and so many more that the open segment is more than half full: the next one would be made ahead */
 static void sb_make(const char *path, bool clean) {
   fflush(stdout);
   const pid_t pid = fork();
@@ -12425,6 +12446,8 @@ static void sb_make(const char *path, bool clean) {
     store_t *s = NULL;
     if (fd < 0 || store_open(fd, &o, &s) != 0 || store_view_add(s, "default") != 0 || store_view_add(s, "other") != 1) _exit(10);
     for (uint32_t i = 0; i < SB_N; i++) if (put_i(s, 0, i, 1, NULL) != 0) _exit(11);
+    store_seg_info_t si = { 0 };
+    for (uint32_t i = 1000; g_sb_fill && (store_seg_info(s, 1, &si) != 0 || si.used < o.seg_size * 6 / 10); i++) if (put_i(s, 0, i, 1, NULL) != 0) _exit(16);
     if (store_checkpoint(s) != 0) _exit(12);
     for (uint32_t i = 1; i < SB_N; i += 2) if (put_i(s, 0, i, 2, NULL) != 0) _exit(13);
     if (store_set_cursor(s, 3, 77, "id", 2) != 0 || store_commit(s) != 0) _exit(14);
@@ -12577,7 +12600,9 @@ static void test_start_fails(bool clean) {
   printf("[the checkpoint of the start fails: %s]\n", clean ? "after a clean stop" : "after a crash");
   tdir_t d;
   tdir_new(&d, "sbfail");
+  g_sb_fill = true;
   sb_make(d.path, clean);
+  g_sb_fill = false;
   store_opts_t o;
   sb_opts(&o);
   o.log = log_cb;
@@ -12613,6 +12638,13 @@ static void test_start_fails(bool clean) {
     CHECK(sb_whole(s, 0));
     (void)store_tick(s);
     CHECK(sb_whole(s, 0));
+    CHECK_EQ(store_commit(s), -EIO);                         /* (also with nothing to commit: the loader hears that its batch was not recorded) */
+    atomic_store(&g_io_err, 0);                              /* (the disk works again: nothing is written all the same, no segment made ahead, no blocks, no journal file) */
+    const uint64_t sum = dir_sum(d.path);
+    usleep(2300000);
+    CHECK_EQ(put_i(s, 0, 8, 5, NULL), -EIO);
+    CHECK_EQ(store_checkpoint(s), -EIO);
+    CHECK(dir_sum(d.path) == sum);
     CHECK(store_close(s) < 0);                               /* (no clean checkpoint) */
   }
   atomic_store(&g_io_err, 0);
@@ -12838,6 +12870,362 @@ static void test_start_kill(bool clean, bool io) {
   munmap((void *)acked, sizeof(*acked));
 }
 
+/* ---- a power loss (0.8) ----
+ * Every successful fsync() of the process keeps what is durable then: the bytes of a file, the names of the directory (sh_sync()).  A store that was closed, or whose process ended without a close, is started once or
+ * twice on the same boot, and each process is killed before a random write, sync, truncate or unlink: of the start, of the first writes, of a checkpoint that runs beside them, or of the one of a close.  (In the last
+ * parts every write and sync of the last start fails instead.)  Then the power goes: the image has what was durable, and of what was written since each page of 4 KiB, each name and each removal with a chance of 0, 10, 50,
+ * 90 or 100 percent.  It is opened as after a boot: every acknowledged write, the cursor and every zone have to be there.  A zone whose last write was not acknowledged may lose its image, not be gone.
+ * A seed fixes the choices, not the times of the threads: a fault shows in a share of the runs, not always in the same one.  KARIDNS_STORE_POWER_RUNS: the runs of the first part (the others a half), KARIDNS_STORE_POWER_SEED:
+ * the first seed */
+#if IO_STEPS
+static char g_sh[700], g_shdir[700];                       /* where the durable bytes are kept, and of which directory ("": nothing is kept) */
+static pthread_mutex_t g_shmu = PTHREAD_MUTEX_INITIALIZER;
+static void io_trace(int fd, bool sync) {
+  struct stat st, s2;
+  if (!atomic_load(&g_tr_on) || fstat(fd, &st) != 0) return;
+  pthread_mutex_lock(&g_trmu);
+  if (g_ntr < (int)(sizeof(g_tr) / sizeof(g_tr[0]))) {
+    g_tr[g_ntr].sync = sync;
+    snprintf(g_tr[g_ntr].name, sizeof(g_tr[0].name), "%s", S_ISDIR(st.st_mode) ? "." : "?");
+    DIR *d = S_ISDIR(st.st_mode) ? NULL : opendir(g_trdir);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;)
+      if (fstatat(dirfd(d), e->d_name, &s2, 0) == 0 && s2.st_ino == st.st_ino) snprintf(g_tr[g_ntr].name, sizeof(g_tr[0].name), "%.23s", e->d_name);
+    if (d) closedir(d);
+    g_ntr++;
+  }
+  pthread_mutex_unlock(&g_trmu);
+}
+static void sh_copy(const char *from, const char *to) {
+  const int a = open(from, O_RDONLY), b = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  static char buf[65536];
+  for (ssize_t n; a >= 0 && b >= 0 && (n = read(a, buf, sizeof(buf))) > 0;) if (write(b, buf, (size_t)n) != n) abort();
+  if (a >= 0) close(a);
+  if (b >= 0) close(b);
+}
+static void sh_sync(int fd) {
+  struct stat st, s2;
+  if (!g_sh[0] || fstat(fd, &st) != 0) return;
+  char p[1024], q[1024];
+  pthread_mutex_lock(&g_shmu);
+  DIR *d = opendir(g_shdir);
+  if (d && S_ISDIR(st.st_mode)) {
+    snprintf(q, sizeof(q), "%s/list.new", g_sh);
+    FILE *f = fopen(q, "w");
+    for (struct dirent *e; f && (e = readdir(d)) != NULL;) {
+      snprintf(p, sizeof(p), "%s/%s", g_shdir, e->d_name);
+      if (e->d_name[0] == '.' || lstat(p, &s2) != 0) continue;
+      fprintf(f, "%llu %s\n", (unsigned long long)s2.st_ino, e->d_name);
+      snprintf(q, sizeof(q), "%s/cur.%llu", g_sh, (unsigned long long)s2.st_ino);
+      (void)!link(p, q);
+    }
+    if (f) fclose(f);
+    snprintf(q, sizeof(q), "%s/list.new", g_sh);
+    snprintf(p, sizeof(p), "%s/list", g_sh);
+    (void)rename(q, p);
+  } else if (d) {
+    snprintf(q, sizeof(q), "%s/cur.%llu", g_sh, (unsigned long long)st.st_ino);      /* (a link of the file: it may have lost its name) */
+    bool have = lstat(q, &s2) == 0;
+    for (struct dirent *e; !have && (e = readdir(d)) != NULL;) {
+      snprintf(p, sizeof(p), "%s/%s", g_shdir, e->d_name);
+      if (lstat(p, &s2) == 0 && s2.st_ino == st.st_ino) have = link(p, q) == 0;
+    }
+    if (have) {
+      snprintf(p, sizeof(p), "%s/syn.new", g_sh);
+      sh_copy(q, p);
+      snprintf(q, sizeof(q), "%s/syn.%llu", g_sh, (unsigned long long)st.st_ino);
+      (void)rename(p, q);
+    }
+  }
+  if (d) closedir(d);
+  pthread_mutex_unlock(&g_shmu);
+}
+/* one file of the image: its durable bytes, and each page that was written since with a chance of pct */
+static void sh_mix(uint64_t ino, const char *cur, const char *to, int pct) {
+  char p[1024];
+  snprintf(p, sizeof(p), "%s/syn.%llu", g_sh, (unsigned long long)ino);
+  const int a = open(p, O_RDONLY), c = open(cur, O_RDONLY), b = open(to, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  struct stat sa = { 0 }, sc = { 0 };
+  if (a >= 0) fstat(a, &sa);
+  if (c >= 0) fstat(c, &sc);
+  const off_t n = c >= 0 && (pct == 100 || rand() % 100 < (a < 0 ? pct : 50)) ? sc.st_size : sa.st_size;
+  for (off_t o = 0; o < n; o += 4096) {
+    char x[4096] = { 0 }, y[4096] = { 0 };
+    if (a >= 0) (void)!pread(a, x, sizeof(x), o);
+    if (c >= 0 && o < sc.st_size) (void)!pread(c, y, sizeof(y), o);
+    else memcpy(y, x, sizeof(y));
+    const size_t k = n - o < 4096 ? (size_t)(n - o) : sizeof(x);
+    if (write(b, memcmp(x, y, sizeof(x)) != 0 && rand() % 100 < pct ? y : x, k) != (ssize_t)k) abort();
+  }
+  if (a >= 0) close(a);
+  if (c >= 0) close(c);
+  close(b);
+}
+static void sh_image(const char *out, int pct) {
+  char p[1024], q[1024], line[600], nm[500];
+  unsigned long long ino;
+  struct stat s2;
+  mkdir(out, 0700);
+  snprintf(p, sizeof(p), "%s/list", g_sh);
+  FILE *f = fopen(p, "r");
+  while (f && fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "%llu %499s", &ino, nm) != 2) continue;
+    snprintf(q, sizeof(q), "%s/%s", g_shdir, nm);
+    if (!(lstat(q, &s2) == 0 && s2.st_ino == ino) && rand() % 100 < pct) continue;      /* (removed, or made anew, and that is on the disk) */
+    snprintf(p, sizeof(p), "%s/cur.%llu", g_sh, ino);
+    snprintf(q, sizeof(q), "%s/%s", out, nm);
+    sh_mix(ino, p, q, pct);
+  }
+  if (f) fclose(f);
+  DIR *d = opendir(g_shdir);                                          /* (the names made since) */
+  for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+    if (e->d_name[0] == '.' || rand() % 100 >= pct) continue;
+    snprintf(p, sizeof(p), "%s/%s", g_shdir, e->d_name);
+    snprintf(q, sizeof(q), "%s/%s", out, e->d_name);
+    if (access(q, F_OK) != 0 && lstat(p, &s2) == 0) sh_mix(s2.st_ino, p, q, pct);
+  }
+  if (d) closedir(d);
+}
+enum { PW_SHIFT = 40 };                                    /* zones beyond SB_N that are written again and again: the segments fill, and the cleaner has work */
+typedef struct {
+  _Atomic uint32_t acked;                                  /* the zones below have version 5, and that was acknowledged */
+  _Atomic uint32_t cur;                                    /* the zone that was being written last (of this start) */
+  _Atomic bool started;                                    /* the checkpoint of this start was over: what it replayed is durable, with its images */
+  _Atomic bool open_puts;                                  /* zones got a version since that nobody committed */
+} pw_shm_t;
+/* zones that are whole get another version, which nobody commits */
+static void pw_puts(store_t *s, pw_shm_t *m) {
+  atomic_store(&m->open_puts, true);
+  for (uint32_t i = 8; i < 48; i++) if (put_i(s, 0, i, 9, NULL) != 0) _exit(15);
+}
+static void pw_child(const char *path, bool behind, int err, long step, bool brief, long late, pw_shm_t *m) {
+  const int fd = open(path, O_RDONLY | O_DIRECTORY);
+  store_opts_t o;
+  sb_opts(&o);
+  o.start_behind = behind;
+  if (brief) o.sync_interval_ms = 3600000;                   /* (no commit but the one of a checkpoint) */
+  else o.checkpoint_interval_ms = 30;
+  store_t *s = NULL;
+  if (err) { atomic_store(&g_io_err, err); alarm(20); }
+  else if (!late) atomic_store(&g_io_kill, step);
+  if (store_open(fd, &o, &s) != 0) _exit(err ? 0 : 10);
+  if (err) {
+    usleep(1000 * (100 + (useconds_t)(rand() % 1500)));
+    for (uint32_t i = 0; i < 4; i++) (void)put_i(s, 0, i, 5, NULL);
+    (void)store_tick(s);
+    for (uint32_t i = 0; i < SB_N; i++) if (!verify_i(s, 0, i, UINT64_MAX)) _exit(11);
+    kill(getpid(), SIGKILL);
+  }
+  store_start_wait(s);
+  atomic_store(&m->started, true);
+  for (uint32_t i = 0; i < 8 && !brief; i++) {
+    atomic_store(&m->cur, i);
+    if (put_i(s, 0, i, 5, NULL) != 0) _exit(12);
+    for (uint32_t x = 0; x < 12; x++) if (put_i(s, 0, SB_N + (i * 12 + x) % PW_SHIFT, 3 + i, NULL) != 0) _exit(13);
+    if (i % 3 == 1) (void)store_compact(s, UINT64_MAX, false, NULL);
+    if (store_commit(s) != 0) _exit(14);
+    if (atomic_load(&m->acked) < i + 1) atomic_store(&m->acked, i + 1);
+  }
+  /* ... and then a checkpoint takes them: a fuzzy one, or that of the close */
+  pw_puts(s, m);
+  if (late) atomic_store(&g_io_kill, late);
+  if (step % 2) (void)store_checkpoint(s);
+  (void)store_close(s);
+  _exit(0);
+}
+static bool pw_whole(const char *dir, pw_shm_t *m, const char **why) {
+  const uint32_t acked = atomic_load(&m->acked), cur = atomic_load(&m->cur);
+  const bool images = atomic_load(&m->started) && !atomic_load(&m->open_puts);
+  const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+  store_opts_t o;
+  sb_opts(&o);
+  o.boot_id = 43;
+  store_t *s = NULL;
+  bool ok = store_open(fd, &o, &s) == 0 && s, v = false;
+  uint64_t c = 0;
+  *why = "it does not open";
+  for (uint32_t i = 0; ok && i < SB_N; i++) {
+    *why = "an acknowledged write";
+    if (i < acked) ok = verify_i(s, 0, i, 5);
+    else { *why = "a zone is gone"; ok = find_i(s, 0, i) != STORE_NONE; }
+    if (ok && images && i != cur) { *why = "an image that the start had taken over"; ok = verify_i(s, 0, i, UINT64_MAX); }
+  }
+  if (ok) { *why = "the cursor"; ok = store_get_cursor(s, 3, &v, &c, NULL, NULL) == 0 && v && c == 77; }
+  if (ok) { *why = "store_check"; store_check_report_t rep; ok = store_check(s, &rep) == 0 || strstr(rep.first_error, "image read"); }      /* (an image that was not acknowledged) */
+  if (s) (void)store_close(s);
+  close(fd);
+  return ok;
+}
+static void test_power_loss(bool behind, int err, int runs) {
+  const char *const from = getenv("KARIDNS_STORE_POWER_SEED");
+  pw_shm_t *const m = mmap(NULL, sizeof(*m), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+  CHECK(m != MAP_FAILED);
+  if (m == MAP_FAILED) return;
+  int bad = 0, kills = 0, wrote = 0;
+  for (int k = 0; k < runs; k++) {
+    const unsigned seed = (unsigned)k + (from ? (unsigned)atoi(from) : 0);
+    srand(seed * 7919u + (unsigned)err * 3u + 1u);
+    tdir_t d, sh, im;
+    tdir_new(&d, "pwd");
+    tdir_new(&sh, "pws");
+    tdir_new(&im, "pwi");
+    snprintf(g_shdir, sizeof(g_shdir), "%s", d.path);
+    snprintf(g_sh, sizeof(g_sh), "%s", sh.path);
+    const bool clean = rand() % 4 == 0;
+    sb_make(d.path, clean);
+    atomic_store(&m->acked, 0);
+    if (!clean && rand() % 2) {                              /* (the process that ends without a close leaves changes that it did not commit) */
+      fflush(stdout);
+      const pid_t pid = fork();
+      if (pid == 0) {
+        const int fd = open(d.path, O_RDONLY | O_DIRECTORY);
+        store_opts_t o;
+        sb_opts(&o);
+        o.start_behind = false;
+        o.sync_interval_ms = 3600000;
+        store_t *s = NULL;
+        if (store_open(fd, &o, &s) != 0) _exit(10);
+        pw_puts(s, m);
+        _exit(0);
+      }
+      int st = 0;
+      CHECK(waitpid(pid, &st, 0) == pid && st == 0);
+    }
+    const int starts = 1 + (rand() % 4 != 0);
+    for (int n = 0; n < starts; n++) {
+      const bool last = n == starts - 1;
+      const bool brief = rand() % 2;
+      const long step = 1 + rand() % (n ? 24 : brief ? 220 : 90), late = brief && last && rand() % 2 ? 1 + rand() % 18 : 0;      /* (late: in the checkpoint at the end) */
+      atomic_store(&m->started, false);
+      atomic_store(&m->open_puts, false);
+      atomic_store(&m->cur, UINT32_MAX);
+      const unsigned r = (unsigned)rand();
+      fflush(stdout);
+      const pid_t pid = fork();
+      if (pid == 0) { srand(r); pw_child(d.path, behind, last ? err : 0, step, brief, late, m); }
+      int st = 0;
+      CHECK(waitpid(pid, &st, 0) == pid);
+      if (WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL) kills++;
+      else if (st != 0) { printf("  [FAIL] seed %u, start %d ended with %x\n", seed, n, st); g_failed++; }
+    }
+    wrote += atomic_load(&m->acked) != 0;
+    const int pct = (const int[]){ 0, 100, 50, 10, 90 }[rand() % 5];
+    char out[700];
+    snprintf(out, sizeof(out), "%s/x", im.path);
+    sh_image(out, pct);
+    g_sh[0] = '\0';
+    const char *why;
+    g_checks++;
+    if (!pw_whole(out, m, &why)) {
+      bad++;
+      if (bad <= 5) printf("  [FAIL] seed %u (%s, %d start(s), %d percent of what was not synced, %u acknowledged): %s\n", seed, clean ? "closed" : "ended without a close", starts, pct, atomic_load(&m->acked), why);
+    }
+    tdir_free(&d);
+    tdir_free(&sh);
+    rm_rf(out);
+    tdir_free(&im);
+  }
+  printf("[a power loss after a kill -9, %s%s: %d runs, %d kills, %d after a write was acknowledged, %d stores that are not whole]\n", behind ? "the checkpoint of the start behind the open" : "in the open",
+         err == EIO ? ", EIO in the last start" : err == ENOSPC ? ", a full disk in the last start" : "", runs, kills, wrote, bad);
+  g_failed += bad;
+  munmap((void *)m, sizeof(*m));
+}
+#else
+static void test_power_loss(bool behind, int err, int runs) { (void)behind; (void)err; (void)runs; }
+#endif
+
+/* The same as an order: before the first page of a table, the start syncs what the process before it left: the superblock copy that is in force, settings.dat, the segments and the journal files, and the directory between
+ * them (replay_sync()).  By the thread, in the open, or, when a stop comes during the start, by the clean checkpoint */
+static void test_start_order(int how) {
+  if (!IO_STEPS) return;
+  static const char *const names[] = { "behind the open", "in the open", "left by a stop: the clean checkpoint" };
+  printf("[what an earlier process did not sync is synced before the tables are written: %s]\n", names[how]);
+  tdir_t d;
+  tdir_new(&d, "sbord");
+  sb_make(d.path, false);
+  char p[700];
+  snprintf(p, sizeof(p), "%s/settings.dat", d.path);
+  const int f = open(p, O_WRONLY | O_CREAT, 0600);
+  CHECK(f >= 0 && write(f, "text", 4) == 4 && close(f) == 0);
+  store_opts_t o;
+  sb_opts(&o);
+  o.start_behind = how != 1;
+  store_t *s = NULL;
+  atomic_store(&g_sb_step, 0);
+  atomic_store(&g_sb_hold, how == 2);
+  atomic_store(&store_test_start_hook, sb_hook);
+  g_ntr = 0;
+  snprintf(g_trdir, sizeof(g_trdir), "%s", d.path);
+  atomic_store(&g_tr_on, true);
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s && how == 2) {
+    store_stop_commits(s);
+    atomic_store(&g_sb_hold, false);
+    CHECK_EQ(store_checkpoint_clean(s), 0);
+  }
+  store_start_wait(s);
+  atomic_store(&g_tr_on, false);
+  int table = -1, dirs = -1, last_seg = -1, first_jrn = -1, njrn = 0, super = -1, sets = -1;
+  for (int i = 0; i < g_ntr && table < 0; i++) {
+    const char *const n = g_tr[i].name;
+    if (!g_tr[i].sync) {
+      if (strncmp(n, "zt.", 3) == 0 || strncmp(n, "zc.", 3) == 0 || strncmp(n, "nx.", 3) == 0 || strncmp(n, "ix.", 3) == 0 || strncmp(n, "sx.", 3) == 0) table = i;
+      continue;
+    }
+    if (strcmp(n, ".") == 0) { if (last_seg >= 0 && first_jrn < 0) dirs = i; }
+    else if (strncmp(n, "seg.", 4) == 0) last_seg = i;
+    else if (strncmp(n, "jrn.", 4) == 0) { if (first_jrn < 0) first_jrn = i; njrn++; }
+    else if (strncmp(n, "super.", 6) == 0) super = i;
+    else if (strcmp(n, "settings.dat") == 0) sets = i;
+  }
+  CHECK(super >= 0 && sets >= 0 && last_seg >= 0 && dirs > last_seg && first_jrn > dirs && njrn >= 2 && table > first_jrn);      /* (the journal that was replayed, and the one of this session) */
+  if (g_failed) for (int i = 0; i < g_ntr && i < 40; i++) printf("    %s %s\n", g_tr[i].sync ? "sync " : "write", g_tr[i].name);
+  atomic_store(&store_test_start_hook, NULL);
+  if (s) CHECK_EQ(store_close(s), 0);
+  tdir_free(&d);
+}
+
+/* ---- the thread of the checkpoint of the start, and what an operator is told ---- */
+static void test_start_told(void) {
+  printf("[the checkpoint of the start that takes long is said, and its thread is joined]\n");
+  tdir_t d;
+  tdir_new(&d, "sbtold");
+  sb_make(d.path, true);
+  store_opts_t o;
+  sb_opts(&o);
+  o.log = log_cb;
+  log_clear();
+  store_t *s = NULL;
+  atomic_store(&store_test_start_say_ms, 200);
+  atomic_store(&g_sb_step, 0);
+  atomic_store(&g_sb_hold, true);
+  atomic_store(&store_test_start_hook, sb_hook);
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s) {
+    CHECK_EQ(store_tick(s), 0);
+    CHECK_EQ(log_count(4, "has been running for"), 0);
+    usleep(300000);
+    for (int i = 0; i < 5; i++) CHECK_EQ(store_tick(s), 0);
+    CHECK_EQ(log_count(4, "has been running for"), 1);
+    store_stats_t st;
+    store_stats(s, &st);
+    CHECK(store_start_running_ms(s) >= 300 && st.start_running_ms >= 300);
+    usleep(1200000);
+    for (int i = 0; i < 5; i++) CHECK_EQ(store_tick(s), 0);
+    CHECK_EQ(log_count(4, "has been running for"), 2);
+    atomic_store(&g_sb_hold, false);
+    store_start_wait(s);
+    CHECK(store_start_running_ms(s) == -1);
+    for (int i = 0; i < 2000 && store_test_start_joinable(s); i++) usleep(1000);
+    CHECK(!store_test_start_joinable(s));                     /* (by the commit thread, not at the close) */
+    store_stats(s, &st);
+    CHECK(st.start_running_ms == 0 && log_count(5, "the checkpoint of the start took") == 1);
+    CHECK_EQ(store_close(s), 0);
+  }
+  atomic_store(&store_test_start_say_ms, 0);
+  atomic_store(&store_test_start_hook, NULL);
+  tdir_free(&d);
+}
+
 /* readers and writers while it runs (for TSan), and an open and close at once */
 static _Atomic bool g_sb_stop;
 static _Atomic int g_sb_nr;
@@ -12927,9 +13315,18 @@ int main(void) {
     test_start_fails(true); test_start_fails(false);
     for (int m = 0; m < 4; m++) test_start_full(m);
     test_start_stop();
+    test_start_told();
+    for (int how = 0; how < 3; how++) test_start_order(how);
     test_start_kill(true, false); test_start_kill(false, false);
     if (IO_STEPS) { test_start_kill(true, true); test_start_kill(false, true); }
     test_start_conc();
+  }
+  if (WANT("start") || WANT("power")) {
+    const int runs = getenv("KARIDNS_STORE_POWER_RUNS") ? atoi(getenv("KARIDNS_STORE_POWER_RUNS")) : store_long() ? 400 : 120;
+    test_power_loss(true, 0, runs);
+    test_power_loss(false, 0, runs / 2);
+    test_power_loss(true, EIO, runs / 4);
+    test_power_loss(true, ENOSPC, runs / 4);
   }
   if (WANT("forge")) { test_forged_superblock(); test_forged_journal(); test_free_list_head(); }
   if (WANT("vis")) test_visibility();

@@ -5,6 +5,7 @@
 # from before the start on; the primary of the secondary zone is away:
 #   1  after kill -9 and after a clean stop: a zone of the database and the stored copy of a secondary are answered within a second (2.5 s are allowed: less than one fsync())
 #   2  a zone that changed and one that came while the server was down: served later, and stored (the next start has them with the database away)
+#   2b every fsync() takes 15 s: a WARNING after 10 s, `karictl store`, `dbstatus` and `reload` say that the checkpoint of the start runs, and its end is said
 #   3  SIGTERM during the checkpoint: the server ends by itself, the next start finds a store that was closed clean; two SIGTERMs: it ends at once, and nothing is lost
 #   4  kill -9 at any time of the start, again and again: the store is whole
 #   5  the checkpoint fails (EIO), as when a write of the journal fails: an ERROR, the zones of the store go on answering with what they have, `karictl store` says `failed`; the next start follows the database again
@@ -65,7 +66,7 @@ zone "sec.test" { type primary; file "$T/sec.zone"; };
 EOT
 cat > "$T/k.conf" <<EOT
 options { user "$ME"; group "$GR"; pid-file "none"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; port $PORT; notify no;
-    database { driver sqlite3; database-file "$DB"; loader-user "$ME"; loader-path "$T/karidns-dbloader"; auto-reload yes; poll-interval 1; coalesce 0; store "$T/st/store"; store-hot-list no; }; };
+    database { driver sqlite3; database-file "$DB"; loader-user "$ME"; loader-path "$T/karidns-dbloader"; auto-reload yes; poll-interval 1; coalesce 0; db-reload-timeout 3; store "$T/st/store"; store-hot-list no; }; };
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
 zone "sec.test" { type secondary; primaries port $PORT2 { 127.0.0.1; }; };
 EOT
@@ -122,6 +123,21 @@ T0=$(now); ok=1; within 30 a $V || ok=0; for n in $NEW; do within 30 "$n" 1 || o
 [ $ok = 1 ] && pass "2: a start with the database away has all of it" || fail "2: with the database away: a $(q a), $(for n in $NEW; do echo "$n $(q "$n")"; done)"
 crash; back
 
+echo "== 2b: a disk that hangs is said"
+K="./karictl -c $T/karictl.conf"
+V=$((V + 1)); version a $V; slow 15000; start
+within 20 b 1 && pass "a zone of the store is answered after $W ms" || fail "no answer"
+R=$($K reload b.test 2>&1); echo "$R" | grep -q "^ERROR timeout: the zone store takes no changes yet: the checkpoint of its start has run for" && pass "karictl reload: $R" || fail "karictl reload: $R"
+kari_wait_log "$T/k.log" "store: the checkpoint of the start has been running for 1[0-9] s" 20 && pass "a WARNING after 10 s" || fail "no WARNING after 10 s"
+R=$($K store -k 2>/dev/null | sed -n "s/^store.checkpoint.start_running_ms=//p"); [ "${R:-0}" -ge 10000 ] && pass "karictl store: it has run for $R ms" || fail "karictl store: start_running_ms '$R'"
+$K dbstatus 2>&1 | grep -q "the checkpoint of the start has run for [0-9]* s" && pass "karictl dbstatus says it" || fail "karictl dbstatus does not say it"
+$K dbstatus b.test 2>&1 | grep -q "the database may have a newer version: the zone store takes no changes yet" && pass "karictl dbstatus <zone> says it" || { fail "karictl dbstatus b.test"; $K dbstatus b.test | head -5; }
+slow 0; kari_wait_log "$T/k.log" "the checkpoint of the start took [0-9]* ms" 60 && pass "its end is said" || fail "its end is not said"
+T0=$(now); within 60 a $V && pass "the change is served" || fail "the change is not served: $(q a)"
+R=$($K reload b.test 2>&1); case $R in OK*) pass "karictl reload: $R";; *) fail "karictl reload: $R";; esac
+[ "$($K store -k 2>/dev/null | sed -n "s/^store.checkpoint.start_running_ms=//p")" = 0 ] || fail "karictl store: start_running_ms is not 0"
+sleep 3; stop
+
 echo "== 3: SIGTERM during the checkpoint of the start"
 for n in 1 2; do
     slow 3000; start; within 60 b 1 || fail "no answer"
@@ -155,7 +171,10 @@ slow 300 1; start
 all "the zones of the store are answered" $((V - 1))
 kari_wait_log "$T/k.log" "the checkpoint of the start failed" 20 && pass "an ERROR says so" || fail "no ERROR"
 [ "$(state)" = failed ] && pass "karictl store: the journal is failed" || { fail "karictl store: the state is '$(state)'"; head -30 "$T/ks"; }
-sleep 4; all "... and later" $((V - 1))
+R=$($K reload a.test 2>&1); case $R in ERROR*"the zone store takes no changes: a write to its disk failed"*) pass "karictl reload: $R";; *) fail "karictl reload: $R";; esac
+$K dbstatus a.test 2>&1 | grep -q "the database may have a newer version: the zone store takes no changes: a write to its disk failed" && pass "karictl dbstatus <zone> says it" || { fail "karictl dbstatus a.test"; $K dbstatus a.test | head -5; }
+sleep 45; all "... and later" $((V - 1))
+n=$(grep -c "batch [0-9]* ([a-z]*) sent" "$T/k.log"); [ "$n" -ge 2 ] && [ "$n" -le 9 ] && pass "the loader reads the database again after growing pauses: $n times in 45 s" || fail "the loader read the database $n times in 45 s"
 stop; slow 0; start
 within 30 a $V && within 30 late 1 && pass "the next start follows the database" || fail "the next start: a $(q a), late $(q late)"
 sleep 3; stop

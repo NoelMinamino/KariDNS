@@ -6049,6 +6049,14 @@ static void bulk_begin_early(store_t *st) {
 }
 
 bool db_store_ck_running(void) { return store_ck_running(atomic_load_explicit(&G.st, memory_order_acquire)); }
+bool db_store_no_changes(char *buf, size_t cap) {
+  const store_t *const st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int64_t ms = store_start_running_ms(st);
+  if (ms >= 1000) snprintf(buf, cap, "the zone store takes no changes yet: the checkpoint of its start has run for %lld s (is its disk slow?)", (long long)(ms / 1000));
+  else if (store_journal_failed(st)) snprintf(buf, cap, "the zone store takes no changes: a write to its disk failed; see to the disk and restart the server");
+  else return false;
+  return true;
+}
 bool db_store_full(void) { return store_space_degraded(atomic_load_explicit(&G.st, memory_order_acquire)); }
 
 /* a loader without the store protocol makes no pass (its startup batch installs the zones as before 0.7): the fill begun at the start is ended, and the end is on disk before the batch writes */
