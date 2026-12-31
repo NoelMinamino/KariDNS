@@ -396,7 +396,7 @@ karidns-tls-tsan: $(TLS_SRCS) $(TLS_HDRS)
 	$(CC_DEPS) $(TSAN_CFLAGS) $(TLS_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lssl -lcrypto
 
 $(CTRL_TARGET): $(CTRL_SRCS) $(CTRL_HDRS)
-	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) $(CTRL_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) $(CTRL_SERVE_LIBS)
+	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) $(CTRL_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) $(CTRL_SERVE_LIBS) $(CTRL_PROFILE)
 
 $(CTRL_TARGET)-test: $(CTRL_SRCS) $(CTRL_HDRS)
 	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) -DKARIDNS_CTRL_TEST '-DSHUN_US=(90*CTL_SEC)' $(CTRL_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) $(CTRL_SERVE_LIBS)
@@ -424,7 +424,7 @@ ctrl_repl_client: $(CTRL_REPL_CLIENT_SRCS) $(CTRL_HDRS)
 	$(CC_DEPS) $(CTRL_SSL_CFLAGS) $(CFLAGS) $(CTRL_REPL_CLIENT_SRCS) -o $@ $(LDFLAGS) $(CTRL_SSL_LIBS) -lz
 
 $(CTRL_TX_TARGET): $(CTRL_TX_SRCS) $(CTRL_HDRS)
-	$(CC_DEPS) $(CFLAGS) $(CTRL_TX_SRCS) -o $@ $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) $(CTRL_TX_SRCS) -o $@ $(LDFLAGS) $(CTRL_PROFILE)
 
 # the same with the test hooks of docs/kdctl1-spec.md 18.1 (K2), for tests/run_ctrl_*_test.sh; never installed
 $(CTRL_TX_TARGET)-test: $(CTRL_TX_SRCS) $(CTRL_HDRS)
@@ -2052,6 +2052,12 @@ COV_PROFILE_PAT_0 = karidns_%p_%m.profraw
 # loader runs as other users than root, which cannot write a file another user created.
 COV_DBL_PAT_1 = cov_dbloader_%p%c.profraw
 COV_DBL_PAT_0 = karidns_dbloader_%p_%m.profraw
+# The same for karidns-ctrl and karidns-ctrl-tx, which the manager starts without an environment and in "/" (src/server/core/dns_child_sup.c).  Without a name of its own
+# their profile was lost: it was to be written at the end, in capability mode, where no file can be opened, and the runtime said so in the log of the server.
+# CTRL_PROFILE stands behind LDFLAGS in their rules, because the last of these options counts; it is empty in every other build
+COV_CTRL_PAT_1 = cov_ctrl_%p%c.profraw
+COV_CTRL_PAT_0 = karidns_ctrl_%p_%m.profraw
+COV_CTRL_PROFILE = CTRL_PROFILE="-fprofile-instr-generate=$$(pwd)/$(COV_DIR)/$(COV_CTRL_PAT_$(COV_CONTINUOUS))"
 # COV_CFLAGS reaches the inner make inside double quotes (CFLAGS="$(COV_CFLAGS)" below), which eat one level of backslashes
 COV_VERSION_DEF = -DKARIDNS_VERSION=\\\"$(VERSION)\\\"
 COV_CFLAGS  = $(COV_CONT_CFLAGS_$(COV_CONTINUOUS)) -Wno-unused-command-line-argument -fprofile-instr-generate -fcoverage-mapping -DKARIDNS_COVERAGE_LINKAGE -DKARIDNS_TEST_EVICT -O0 -g -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -Wall -Wextra -std=c11 -fPIE $(COV_VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS) $(SRC_INC_FLAGS)
@@ -2402,7 +2408,7 @@ coverage-clean:
 coverage-build:
 	@echo "=== Building KariDNS & Test Suite with Profile Coverage ==="
 	$(MAKE) clean
-	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS)" LDFLAGS="$(COV_LDFLAGS)" all karicheck karidns-signzone karicheck-codelog test_coverage_sweep_tools-codelog karidns-childtest
+	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS)" LDFLAGS="$(COV_LDFLAGS)" $(COV_CTRL_PROFILE) all karicheck karidns-signzone karicheck-codelog test_coverage_sweep_tools-codelog karidns-childtest
 	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS)" LDFLAGS="$(COV_LDFLAGS)" test_dns_diag test_child_sup test_tls test_tls_link test_tls_bell test_tls_peer test_tls_client test_tls_proxy test_tls_msg test_dq_plat test_mem_advice test_said_once test_cidr test_tinydns_parser test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_krs test_zone_sign test_snapshot_rebuild test_repl_pub test_repl_sub test_dnssec_proofs test_deleg test_query_engine_protocol test_dag_format test_dag_iter test_dnsqps test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_coverage_sweep test_coverage_sweep_dag test_coverage_sweep_net test_coverage_sweep_tools test_db_pgsql test_db_sqlite3 test_db_stream test_db_registry test_zone_dir test_park test_db_fetch test_park_worker test_store test_db_store test_xfr_store test_store_status test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_remote test_ctrl_sup test_ctrl_serve test_ctrl_repl test_ctrl_sub test_ctrl_kcw test_ctrl_enc test_ctrl_client test_ctrl_tx test_ctrl_json test_ctrl_state test_ctl_txrec test_ctl_kcw test_ctl_kcr test_ctl_kca test_repl_manifest test_ctrl_feed test_ctrl_ages test_ctrl_bulk test_karictl_report test_error_codes test_dnsswarm test_crash_record dns_tls_mock test_update_queue
 	@# B11c: the loader the integration tests start, instrumented, with the sqlite3 and (when libpq is there) the postgresql driver
 	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS) -fprofile-instr-generate=$$(pwd)/$(COV_DIR)/$(COV_DBL_PAT_$(COV_CONTINUOUS))" LDFLAGS="$(COV_LDFLAGS) -fprofile-instr-generate=$$(pwd)/$(COV_DIR)/$(COV_DBL_PAT_$(COV_CONTINUOUS))" DB_DRIVERS="$(COV_DB_DRIVERS)" karidns-dbloader
