@@ -111,8 +111,8 @@ dump > "$T/after"
 same "the answers of this tree on the old schema are those of the previous release" "$T/before" "$T/after"
 change "$NEW" 3 "old schema"
 if answers e.eui.test EUI48 00-11-22-33-44-55; then ok "text that this tree refuses: the version in the store is served"; else bad "eui.test is not served from the store" "$(tail -8 "$T/log")"; fi
-O=$("$DAG" -r @127.0.0.1 -p "$PORT" ns1.cn.test A +norecurse +nohexdump +time=1 +tries=1 2>&1)
-case $O in *status:*) bad "a CNAME beside an A: the zone is answered" "$O" ;; *) ok "a CNAME beside an A: the version in the store is not used, no answer" ;; esac
+O=$("$DAG" -r @127.0.0.1 -p "$PORT" ns1.cn.test A +norecurse +nohexdump +time=5 +tries=2 2>&1)
+case $O in *status:\ SERVFAIL*) ok "a CNAME beside an A: the version in the store is not used, SERVFAIL" ;; *) bad "a CNAME beside an A: not SERVFAIL" "$O" ;; esac
 grep -q '(store\.damaged).*cn\.test.*CNAME and other data' "$T/log" && grep -q '(db\.zone\.rejected).*cn\.test.*CNAME and other data' "$T/log" && ok "...and the log says so: store.damaged, db.zone.rejected" || bad "the log of cn.test" "$(grep cn.test "$T/log")"
 addrow eui.test late A 192.0.2.77
 "$NEW/karictl" -c "$T/karictl.conf" reload eui.test > "$T/ctl.out" 2>&1 && bad "a later change of eui.test is taken" "$(cat "$T/ctl.out")"

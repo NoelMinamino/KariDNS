@@ -835,6 +835,16 @@ static void test_backend_direction_rejects(void) {
     kdb_enc_reset(&e); m_reload_req(&e, true);
     CHECK_RC("reload view 1 of 1", decode_backend(&e, 1), KDB_E_RANGE);
     CHECK_RC("reload view 1 of 2", decode_backend(&e, 2), KDB_OK);
+    /* 0.8: force 2 (the Backend refused the zone) is for one zone */
+    for (int sc = 0; sc < 2; sc++) {
+        for (uint8_t fo = 2; fo < 4; fo++) {
+            kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_RELOAD_REQ);
+            kdb_enc_u64(&e, 1, 1); kdb_enc_u8(&e, 2, (uint8_t)sc);
+            if (sc) { kdb_enc_u16(&e, 3, 1); kdb_enc_name(&e, 4, ZN); }
+            kdb_enc_u8(&e, 5, fo); kdb_enc_end(&e);
+            CHECK_RC("reload force 2, 3", decode_backend(&e, 2), sc == 1 && fo == 2 ? KDB_OK : KDB_E_RANGE);
+        }
+    }
     /* INVENTORY entry: bad name, view out of range, digest length */
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_INVENTORY);
     kdb_enc_nest_begin(&e, 1); kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "rel"); kdb_enc_i64(&e, 3, 1); kdb_enc_u32(&e, 4, 1);
@@ -2714,6 +2724,13 @@ static void test_store_proto(void) {
         kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "f.test."); kdb_enc_i64(&e, 3, 0); kdb_enc_str(&e, 4, "x"); kdb_enc_u64(&e, 5, 7); if (v >= 0) kdb_enc_u8(&e, 6, (uint8_t)v); kdb_enc_end(&e);
         CHECK_RC("ZONE_FAILED not_read", dec_loader(&e, &m, why), v > 1 ? KDB_E_RANGE : KDB_OK);
         if (v <= 1) CHECK(m.u.zone_failed.not_read == (v == 1) && m.u.zone_failed.request_id == 7);
+    }
+    /* ZONE_FAILED tag 7 (0.8): the zone is a secondary or a catalog consumer; without it a primary */
+    for (int v = -1; v <= 3; v++) {
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_FAILED);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "f.test."); kdb_enc_i64(&e, 3, 5); kdb_enc_str(&e, 4, "x"); if (v >= 0) kdb_enc_u8(&e, 7, (uint8_t)v); kdb_enc_end(&e);
+        CHECK_RC("ZONE_FAILED zone_kind", dec_loader(&e, &m, why), v > 2 ? KDB_E_RANGE : KDB_OK);
+        if (v <= 2) CHECK(m.u.zone_failed.zone_kind == (v < 0 ? KDB_ZK_PRIMARY : v) && !m.u.zone_failed.not_read);
     }
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CONFIG); kdb_enc_u64(&e, 1, 8); kdb_enc_str(&e, 2, "sqlite3");
     kdb_enc_nest_begin(&e, 4);

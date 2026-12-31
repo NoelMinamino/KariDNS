@@ -96,6 +96,7 @@ DB="$T/db/s.db"
 
 # ---- the database, either driver
 if [ "$SIGNER_DB" = pg ]; then
+    PGOPTIONS="$PGOPTIONS -c synchronous_commit=off"; export PGOPTIONS
     sq() { pq "$1" > /dev/null; }
     sqv() { pq "$1"; }
     newdb() { pq "DROP SCHEMA public CASCADE; CREATE SCHEMA public" > /dev/null; pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null; }
@@ -108,12 +109,14 @@ if [ "$SIGNER_DB" = pg ]; then
     pg_conninfo_file "$T/ci"
     DBSTMT() { printf 'driver postgresql; conninfo-file "%s"; loader-user "%s";' "$T/ci" "$PG_AS"; }
 else
-    sq() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; chmod 666 "$DB"* 2>/dev/null; }
+    # (no fsync() for the writes of the test: it is about the time between a change and its signature, see start_server())
+    NOSYNC="PRAGMA synchronous=OFF"
+    sq() { sqlite3 -cmd ".timeout 10000" -cmd "$NOSYNC" "$DB" "$1"; chmod 666 "$DB"* 2>/dev/null; }
     sqv() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; }
     newdb() { rm -f "$DB" "$DB-wal" "$DB-shm"; sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$DB" < db/karidns_ext.sqlite3.sql; chmod 666 "$DB"; }
     zsql() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null; }
-    sqf() { sqlite3 -bail -cmd ".timeout 10000" "$DB" < "$1"; chmod 666 "$DB"*; }
-    loadz() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 -cmd ".timeout 10000" "$DB"; chmod 666 "$DB"*; }
+    sqf() { { echo "$NOSYNC;"; cat "$1"; } | sqlite3 -bail -cmd ".timeout 10000" "$DB"; chmod 666 "$DB"*; }
+    loadz() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 -cmd ".timeout 10000" -cmd "$NOSYNC" "$DB"; chmod 666 "$DB"*; }
     NOW="CAST(strftime('%s','now') AS INTEGER)"
     TS() { printf '%s' "$1"; }
     SERIES() { printf 'WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < %s) SELECT i FROM n' "$(($1 - 1))"; }
@@ -207,9 +210,16 @@ control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
 EOF
 }
 LOG="$T/srv.log"
+# The seconds that a zone waits, or is behind, are what these tests are about, and an fsync() beside other jobs was seen to take 15 s: the server makes none (slow_fsync.c), nor does the database for the writes of the
+# test.  SIGRST_FSYNC_MS: the milliseconds that each one of the server takes longer instead (to see what a slow disk does)
+PRELOAD=""
+if command -v cc > /dev/null 2>&1 && cc -shared -fPIC -o "$T/slow_fsync.so" tests/slow_fsync.c > /dev/null 2>&1; then
+    perl -e 'print pack("i2", $ARGV[0], 0)' -- "${SIGRST_FSYNC_MS:--1}" > "$T/fsync.ms"; chmod 644 "$T/fsync.ms"
+    PRELOAD="env SLOW_FSYNC=$T/fsync.ms LD_PRELOAD=$T/slow_fsync.so"
+fi
 start_server() {
     : > "$LOG"
-    "$KARIDNS" -c "$T/s.conf" -f > "$LOG" 2>&1 &
+    $PRELOAD "$KARIDNS" -c "$T/s.conf" -f > "$LOG" 2>&1 &
     SRV=$!
     if kari_wait_log "$LOG" "\[DB\] initial load complete" 30; then pass "the startup batch is complete"; else fail "no 'initial load complete' line"; sed 's/^/         /' "$LOG" | tail -20; fi
 }
@@ -536,6 +546,13 @@ run_bodies() {
         [ ! -s "$T/kc.out" ] && kill -0 $K 2>/dev/null && pass "karictl reload does not answer before the body is here" || fail "karictl reload answered: $(cat "$T/kc.out")"
         rm -f "$FHOLD"; wait $K
         grep -q "^OK zone sg.test.*applied" "$T/kc.out" && [ "$(qa www.sg.test)" = 192.0.2.50 ] && pass "...then it says applied, and the version is served" || fail "karictl reload: '$(cat "$T/kc.out")', served '$(qa www.sg.test)'"
+        echo "== bodies, karictl: P6 the body of the version before is being read when the reload comes"
+        stop_reads "$FHOLD"; next_sg 192.0.2.48
+        i=0; while [ $i -lt 200 ] && [ ! -e "$FHOLD.on" ]; do sleep 0.1; i=$((i + 1)); done      # (the loader has seen the signature by itself)
+        next_sg 192.0.2.50; sleep 1
+        $KCTL reload sg.test > "$T/kc.out" 2>&1 & K=$!
+        sleep 2; rm -f "$FHOLD"; wait $K
+        grep -q "^OK zone sg.test" "$T/kc.out" && [ "$(qa www.sg.test)" = 192.0.2.50 ] && pass "karictl reload waits for the version that was asked for: $(cat "$T/kc.out")" || fail "karictl reload: '$(cat "$T/kc.out")', served '$(qa www.sg.test)'"
         for p in "P1 $FPAUSE before" "P2 $FHOLD after"; do
             set -- $p
             echo "== bodies, karictl: $1 a change $3 the body is read"

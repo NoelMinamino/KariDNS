@@ -1364,7 +1364,7 @@ static bool notify_sibling_out(const view_snapshot_t *view, const zref_t *sz, co
   if (sz->el && notify_add_sibling_apex(sz->el, name, targets, count, max, tkey, port)) return false;
   if (sz->busy) return true;
   const uint8_t st = zref_state(sz);
-  if (st == ZDIR_ST_ERROR) return false;
+  if (zdir_st_failed(st) || sz->refused) return false;
   if (st == ZDIR_ST_ABSENT && !g_again) {
     const char *hv = sz->hview ? sz->hview : view->name;
     if (!sz->el && sz->zstate == ZREF_ST_ABSENT) {
@@ -1697,7 +1697,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
        * query reads it, and the NOTIFY waits for it (the next look finds it in memory and sends from it); the also-notify list goes now */
       const uint8_t st = atomic_load_explicit(&((zdir_elem_t *)el)->state, memory_order_acquire);
       if (st == ZDIR_ST_ABSENT && g_query_bg_fetch && !g_again) g_query_bg_fetch(wview, el->name);
-      if (st != ZDIR_ST_ERROR) sib_wait = true;
+      if (!zdir_st_failed(st)) sib_wait = true;
     }
   }
 

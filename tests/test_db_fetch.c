@@ -222,12 +222,14 @@ static void send_notify_zone(int fd, kdb_enc_t *e, uint16_t view, const char *zo
     ch_send(fd, e);
 }
 
-static void send_failed_why(int fd, kdb_enc_t *e, uint16_t view, const char *zone, uint64_t req, const char *why) {
+static void send_failed_id(int fd, kdb_enc_t *e, uint16_t view, const char *zone, uint64_t req, int64_t id, const char *why) {
     kdb_enc_begin(e, KDB_T_ZONE_FAILED);
-    kdb_enc_u16(e, 1, view); kdb_enc_name(e, 2, zone); kdb_enc_i64(e, 3, 0); kdb_enc_str(e, 4, why); kdb_enc_u64(e, 5, req);
+    kdb_enc_u16(e, 1, view); kdb_enc_name(e, 2, zone); kdb_enc_i64(e, 3, id); kdb_enc_str(e, 4, why); kdb_enc_u64(e, 5, req);
     kdb_enc_end(e);
     ch_send(fd, e);
 }
+
+static void send_failed_why(int fd, kdb_enc_t *e, uint16_t view, const char *zone, uint64_t req, const char *why) { send_failed_id(fd, e, view, zone, req, 0, why); }
 
 /* a number of the "fetchq:" line of dbstatus (B2 W3); name "hist" with idx picks one of the five bucket counts; ~0 when the line or field is missing */
 static unsigned long long fq_field(const char *name, int idx) {
@@ -2243,6 +2245,18 @@ int main(void) {
     send_failed(f[0], &e, 0, "r.test.", m.u.fetch_req.request_id);
     CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && k.failed);
     CHECK(zdir_entry(elem_of("default", "r.test.")) == NULL && atomic_load(&elem_of("default", "r.test.")->state) == ZDIR_ST_ABSENT);
+    /* 0.8: "no such zone" (source id 0) says nothing of its data; with the id of the zone it was read and refused: refused, until a body comes that is good */
+    CHECK(!dbreg_is_refused("default", "r.test."));
+    CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+    CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
+    send_failed_id(f[0], &e, 0, "r.test.", m.u.fetch_req.request_id, 11, "CNAME and other data");
+    CHECK(wake_next(&k, 5000) && k.failed);
+    CHECK(dbreg_is_refused("default", "r.test.") && atomic_load(&elem_of("default", "r.test.")->state) == ZDIR_ST_REFUSED);
+    CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_FULL));
+    CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
+    send_zone(f[0], &e, 0, "r.test.", 7, m.u.fetch_req.request_id, 11);
+    CHECK(wake_next(&k, 5000) && !k.failed && zdir_entry(elem_of("default", "r.test.")) != NULL && !dbreg_is_refused("default", "r.test."));
+    evict("r.test.");
 
     /* -- B2 W3, dbstatus "fetchq:": the loader's "busy" reply is told from other failures; a fetch that is installed lands in the histogram; none is in flight at rest */
     {
@@ -3221,6 +3235,52 @@ int main(void) {
             for (int i = 0; i < 3; i++) send_failed(f5[0], &e, 0, got[i].u.fetch_req.name, got[i].u.fetch_req.request_id);
             CHECK(wait_places(0, 5000));
             drain_wakes_settled();
+        }
+
+        /* ---- 0.8: the reads behind the answers for refused zones (park_refused_fetch()) take two places of fetch-concurrency at the most, one of two (the least there is): a query
+         * for another zone finds a place */
+        {
+            printf("[0.8: the reads of refused zones leave the places to the queries]\n");
+            static const struct { unsigned conc, reads; } rc[] = { { 4, 2 }, { 2, 1 } };
+            for (size_t c = 0; c < sizeof(rc) / sizeof(rc[0]); c++) {
+                char conf[96];
+                snprintf(conf, sizeof(conf), "fetch-concurrency %u; park-timeout 5000; memory-limit 1024g;", rc[c].conc);
+                gate_cfg(conf, rc[c].conc, 0, 0);
+                drain_wakes();
+                static kdb_msg_t rr[8];
+                unsigned n = 0;
+                const int b = 100 + (int)c * 10;
+                for (int i = 0; i < 8; i++) { CHECK(IS_COLD(b + i)); park_refused_fetch("default", cz[b + i]); }
+                while (n < 8 && req_next(&fetch5, &rr[n], 400)) n++;
+                CHECK_MSG(n == rc[c].reads && park_places_used() == rc[c].reads, "fetch-concurrency %u: %u reads of refused zones at a time, %u places", rc[c].conc, n, (unsigned)park_places_used());
+                {                                            /* a query for a good zone goes out at once; while it holds the last place but one no other read of a refused zone begins */
+                    const int64_t t0 = mono_ms();
+                    CHECK(worker_ask(0, COLD_EL(b + 8), "default", cz[b + 8], KDB_FETCH_FULL) == 1);
+                    CHECK(req_next(&fetch5, &m, 2000) && strcmp(m.u.fetch_req.name, cz[b + 8]) == 0 && mono_ms() - t0 < 1500);
+                    if (rc[c].conc == 2) {
+                        send_failed_id(f5[0], &e, 0, rr[0].u.fetch_req.name, rr[0].u.fetch_req.request_id, 0, "refused");
+                        CHECK(wait_places(1, 3000));
+                        park_refused_fetch("default", cz[b + 9]);
+                        CHECK(!ch_next(&fetch5, &m2, 300) && park_places_used() == 1);
+                        n = 0;
+                    }
+                    send_failed(f5[0], &e, 0, cz[b + 8], m.u.fetch_req.request_id);
+                }
+                /* one that was passed over is read when it is asked for again a second later */
+                for (unsigned i = 0; i < n; i++) send_failed_id(f5[0], &e, 0, rr[i].u.fetch_req.name, rr[i].u.fetch_req.request_id, 0, "refused");
+                CHECK(wait_places(0, 5000));
+                drain_wakes_settled();
+                usleep(1100000);
+                for (int i = 0; i < 8; i++) park_refused_fetch("default", cz[b + i]);
+                CHECK(req_next(&fetch5, &m, 2000));
+                bool before = false;
+                for (unsigned i = 0; i < rc[c].reads; i++) before |= strcmp(rr[i].u.fetch_req.name, m.u.fetch_req.name) == 0;
+                CHECK(!before);
+                send_failed(f5[0], &e, 0, m.u.fetch_req.name, m.u.fetch_req.request_id);
+                while (req_next(&fetch5, &m, 300)) send_failed(f5[0], &e, 0, m.u.fetch_req.name, m.u.fetch_req.request_id);
+                CHECK(wait_places(0, 5000));
+                drain_wakes_settled();
+            }
         }
 
         /* ---- the queue is bounded (ING_WQ_MAX = 8192 in dns_db_ingest.c): with the places taken, 8292 requests for as many zones: 8192 wait, 100 are refused (the only refusal that

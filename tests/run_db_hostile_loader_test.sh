@@ -6,7 +6,7 @@
 #   - an image that fails the checks of the Backend (zone_image_validate_ex(): an owner outside the zone, an SOA that is not at the
 #     apex, two SOAs without the extended flag, the image of another zone, a class other than IN, a serial that is not the one ZONE_BEGIN
 #     declared, the tinydns flag, noise inside the image), a secondary or extended zone: only that zone is rejected (ZONE_RESULT "rejected"),
-#     the stream stays open, the zones around it are installed and answer, the bad zone does not exist (REFUSED), `karictl dbstatus` names the reason;
+#     the stream stays open, the zones around it are installed and answer, the bad zone is answered SERVFAIL (a secondary zone REFUSED), `karictl dbstatus` names the reason;
 #   - a stream that breaks the protocol (an oversize frame, ZONE_END with another count, a count the header of the image does not carry, a
 #     message of the old type ZONE_DATA, a zone that is not an image, a HELLO without the image feature or with another image version, an image
 #     that is shorter or longer than announced, a damaged header, an unknown TLV tag): one protocol-error line, the stream is
@@ -84,7 +84,8 @@ wait_ans() {   # wait_ans EXPECTED QNAME QTYPE: answers within 5 s
     done
     return 1
 }
-refused() { $DAG "$1" SOA +nohexdump 2>/dev/null | grep -q "status: REFUSED"; }
+# a refused zone is answered as one whose file could not be loaded; a secondary (its settings were refused) is no zone
+refused() { case $mode in secondary-kind|secondary-flag|secondary-host) RC=REFUSED ;; *) RC=SERVFAIL ;; esac; $DAG "$1" SOA +nohexdump 2>/dev/null | grep -q "status: $RC"; }
 file_answers() { [ "$(ans www.file.test A)" = "192.0.2.80" ]; }
 
 # run MODE KIND PATTERN [BATCH-LINE-PATTERN]
@@ -110,7 +111,7 @@ run_mode() {
         wait_ans 192.0.2.25 mail.ok2.test A && pass "$mode: mail.ok2.test (after the bad zone) answers" || fail "$mode: mail.ok2.test does not answer"
         if [ "$kind" = reject ]; then
             grep -Eq "zone 'bad.test.' \(view '[_a-z]*'\) rejected: .*($pat)" "$L" && pass "$mode: bad.test rejected: $pat" || { fail "$mode: no rejection with '$pat'"; grep "rejected" "$L" | sed 's/^/         /'; }
-            refused bad.test && pass "$mode: bad.test does not exist (REFUSED)" || fail "$mode: bad.test answers"
+            refused bad.test && pass "$mode: bad.test is not served ($RC)" || fail "$mode: bad.test answers"
             $KCTL dbstatus bad.test 2>&1 | grep -Eq "status rejected \(no version loaded\), last error: .*($pat)" && pass "$mode: dbstatus names the reason" || { fail "$mode: dbstatus"; $KCTL dbstatus bad.test 2>&1 | sed 's/^/         /'; }
             $KCTL dbstatus 2>&1 | grep -q "^last batch: id 1, kind startup, finished .*: 2 applied, 1 rejected" && pass "$mode: dbstatus: 2 applied, 1 rejected" || fail "$mode: dbstatus summary"
         fi

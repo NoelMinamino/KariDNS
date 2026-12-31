@@ -65,7 +65,7 @@ static const kdb_tspec_t sp_zone_begin[] = {
     S(KT_U64, 0, 0) };
 static const kdb_tspec_t sp_zone_end[] = { S(KT_U64, KS_REQ, 0) };
 static const kdb_tspec_t sp_zone_abort[] = { S(KT_STR, KS_REQ, 255) };
-static const kdb_tspec_t sp_zone_failed[] = { S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_STR, KS_REQ, 255), S(KT_U64, 0, 0), S(KT_U8, KS_MAXV, 1) };
+static const kdb_tspec_t sp_zone_failed[] = { S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_STR, KS_REQ, 255), S(KT_U64, 0, 0), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, KDB_ZK_CATALOG) };
 static const kdb_tspec_t sp_zone_delete[] = { S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0) };
 static const kdb_tspec_t sp_profile[] = { S(KT_STR, KS_REQ | KS_NE, 255), S(KT_TEXT, KS_REQ, 65535) };
 static const kdb_tspec_t sp_batch_end[] = { S(KT_U64, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U8, KS_MAXV, KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR), S(KT_BYTES, 0, KDB_VIEW_MASK_MAX) };
@@ -102,7 +102,7 @@ static const kdb_tspec_t sp_config[] = {
     S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1) };
 TDEF(td_config, "CONFIG", sp_config);
 static const kdb_tspec_t sp_reload_req[] = {
-    S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U16, KS_VIEW, 0), S(KT_NAME, 0, 0), S(KT_U8, KS_REQ | KS_MAXV, 1) };
+    S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U16, KS_VIEW, 0), S(KT_NAME, 0, 0), S(KT_U8, KS_REQ | KS_MAXV, 2) };
 TDEF(td_reload_req, "RELOAD_REQ", sp_reload_req);
 static const kdb_tspec_t sp_inv_entry[] = {
     S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_U32, KS_REQ, 0),
@@ -552,6 +552,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
             m->u.zone_failed.request_id = V(5).u;
         }
         m->u.zone_failed.not_read = V(6).present && V(6).u != 0;
+        m->u.zone_failed.zone_kind = V(7).present ? (uint8_t)V(7).u : KDB_ZK_PRIMARY;
         break;
     case KDB_T_ZONE_DELETE:
         m->u.zone_delete.view = (uint16_t)V(1).u;
@@ -651,6 +652,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         r->scope = (uint8_t)V(2).u;
         r->force = (uint8_t)V(5).u;
         bool hv = V(3).present, hz = V(4).present;
+        if (r->scope == 0 && r->force > 1) FAIL(why, wl, KDB_E_RANGE, "RELOAD_REQ: force 2 is for one zone");
         if (r->scope == 1 && !(hv && hz)) FAIL(why, wl, KDB_E_TLV_MISSING, "RELOAD_REQ: scope 1 needs view and zone");
         if (r->scope == 0 && (hv || hz)) FAIL(why, wl, KDB_E_RANGE, "RELOAD_REQ: scope 0 takes no view or zone");
         if (hv) r->view = (uint16_t)V(3).u;

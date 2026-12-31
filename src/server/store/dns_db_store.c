@@ -381,6 +381,7 @@ static void rec_took(const char *site, int64_t w0) {
 }
 static void rec_lock_at(const char *site) {
   if (t_rec_depth++ != 0) return;
+  store_start_wait(atomic_load_explicit(&G.st, memory_order_acquire));      /* (0.8: the writers of the records wait for the checkpoint of the start here, with no lock held) */
   int64_t w0 = 0;
   if (pthread_mutex_trylock(&g_rec_mu) != 0) {
     w0 = dns_mono_ns();
@@ -632,9 +633,17 @@ static struct {
   pthread_mutex_t lock;
   int fd;
   off_t end;
+  bool fresh;                                              /* the file was empty at the start: its directory entry is synced with the first text (set_sync()) */
   _Atomic uint32_t n;                                      /* the ids in use are 1..n: written under the lock (or by the start, single threaded), read without it by set_get() */
   _Atomic(_Atomic(zone_ext_shared_t *) *) chunk[DBS_SET_CHUNKS];
 } SET = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
+/* (SET.lock) the text that was just written is durable, and the name of the file with the first one: a start without a text waits for no disk (0.8; best effort, the texts are re-sent by the database otherwise) */
+static bool set_sync(void) {
+  if (fsync(SET.fd) != 0) return false;
+  if (SET.fresh) (void)fsync(g_dir.dirfd);
+  SET.fresh = false;
+  return true;
+}
 
 static uint32_t set_crc(const uint8_t *p, size_t n) {            /* CRC-32C, bitwise (the texts are short and few) */
   uint32_t c = 0xFFFFFFFFu;
@@ -758,7 +767,7 @@ uint32_t db_store_rx_settings_id(zone_ext_shared_t *sh) {
         memcpy(buf, hd, 12);
         memcpy(buf + 12, sh->key, sh->key_len);
         /* (made durable before a copy names it, as the texts of the database zones; the record is in the index only when it is on disk) */
-        if (pwrite(SET.fd, buf, (size_t)rl, SET.end) == (ssize_t)rl && fsync(SET.fd) == 0 && rx_add(SET.end, (uint32_t)sh->key_len, SET.n + 1, h)) {
+        if (pwrite(SET.fd, buf, (size_t)rl, SET.end) == (ssize_t)rl && set_sync() && rx_add(SET.end, (uint32_t)sh->key_len, SET.n + 1, h)) {
           SET.end += (off_t)rl;
           SET.n++;
           RX.ids++;
@@ -900,7 +909,7 @@ static void set_load(int dirfd) {
   }
   struct stat st;
   if (fstat(SET.fd, &st) != 0) goto io_error;
-  if (st.st_size == 0) (void)fsync(dirfd);                   /* (a file that was just made: its directory entry is durable before the first text is; best effort, the texts are re-sent by the database otherwise) */
+  SET.fresh = st.st_size == 0;
   off_t off = 0;
   for (;;) {
     uint32_t h[3];
@@ -956,6 +965,7 @@ static uint32_t dir_settings_id(zone_ext_shared_t *sh) {
   if (!sh) return 0;
   uint32_t id = atomic_load_explicit(&sh->store_id, memory_order_acquire);
   if (id) return id;
+  store_start_wait(atomic_load_explicit(&G.st, memory_order_acquire));      /* (0.8: the text may be written to settings.dat) */
   pthread_mutex_lock(&SET.lock);
   id = atomic_load_explicit(&sh->store_id, memory_order_relaxed);
   /* (0.7 P4: a key of a database zone that reads as a received text, which a profile name beginning with a NUL could make, is not written: the next start would take it for the other
@@ -967,7 +977,7 @@ static uint32_t dir_settings_id(zone_ext_shared_t *sh) {
       uint32_t h[3] = { DBS_SET_MAGIC, (uint32_t)sh->key_len, set_crc((const uint8_t *)sh->key, sh->key_len) };
       memcpy(buf, h, 12);
       memcpy(buf + 12, sh->key, sh->key_len);
-      if (pwrite(SET.fd, buf, 12 + sh->key_len, SET.end) == (ssize_t)(12 + sh->key_len) && fsync(SET.fd) == 0 && set_put_slot(SET.n + 1, sh)) {
+      if (pwrite(SET.fd, buf, 12 + sh->key_len, SET.end) == (ssize_t)(12 + sh->key_len) && set_sync() && set_put_slot(SET.n + 1, sh)) {
         zone_ext_shared_ref(sh);                       /* (the table's reference: the object lives as long as the process) */
         SET.end += (off_t)(12 + sh->key_len);
         SET.n++;
@@ -1618,13 +1628,16 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
      * (db_store_secondaries_came()) such a zone is known and not ready, and the query gets what not-ready-answer says.  (It was passed over: a zone of the store above it answered NXDOMAIN for its names, as long
      * as the database could not be read.)  Later, one without an entry is a zone whose settings were refused, which is no zone here */
     const bool heap_zone = (z.flags & STORE_F_NONSTORE) != 0;
-    if (heap_zone && ((z.flags & STORE_F_REJECTED_NEW) || (atomic_load_explicit(&g_sec_came, memory_order_acquire) & 1))) continue;
+    const bool rej = (z.flags & STORE_F_REJECTED_NEW) != 0;
+    if (heap_zone && (rej ? rec_np(z.flags) : (atomic_load_explicit(&g_sec_came, memory_order_acquire) & 1))) continue;
     out->zid = z.zid;
     out->sview = (int16_t)sid;
     out->serial = z.serial;
     out->settings = z.settings;
     out->flags = z.flags;
     out->zstate = z.state == STORE_STATE_STORED && !heap_zone ? ZREF_ST_ABSENT : ZREF_ST_KNOWN;
+    /* 0.8: the version that the database has was refused for its data, and there is no older one here.  (Not the settings of a secondary; nor a version that waits for the signer) */
+    out->refused = rej && out->zstate == ZREF_ST_KNOWN && !rec_np(z.flags) && !(z.flags & STORE_F_SIGNER_HELD);
     memcpy(out->name, fname, len);
     out->name[len] = '.';
     out->name[len + 1] = '\0';
@@ -2019,8 +2032,10 @@ static void set_known_by_name_locked(const char *view, const char *zone, int64_t
   if (store_set_known(st, (uint16_t)vid, name, nlen, &m, NULL) == 0) atomic_fetch_add(&G.wt_invalidated, 1);
 }
 
+static void ref_read_note(uint32_t zid);
 static void dir_note_flags(uint32_t zid, uint16_t set, uint16_t clear) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (st && (set & STORE_F_REJECTED_NEW)) ref_read_note(zid);
   if (st) (void)store_set_flags(st, zid, set, clear);
 }
 
@@ -2751,6 +2766,10 @@ static bool sz_is_zone(const store_zone_t *sz, uint16_t sview, const char *name,
 static bool attach_damaged(const char *view, const char *zone, uint32_t zid, const store_zone_t *sz, const att_built_t *b, store_zone_t *again) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   bool changed = false, gone = false;
+  if (store_start_pending(st)) {                       /* (0.8: the record cannot be changed yet, and the queries wait for this thread: read from the database, and marked by the next attach that fails) */
+    syslog(LOG_WARNING, "[Store] (store.damaged) the record of zone '%s' (view '%s') cannot be used (%s); the zone is read from the database again", zone, view, b->why);
+    return false;
+  }
   rec_lock();
   store_read_lock();
   const int r = store_zone_get(st, zid, again);
@@ -3673,6 +3692,7 @@ static struct {
   bits_t sec_hold;                 /* the zones whose settings were refused, or whose body or settings could not be had and are asked for at a time of their own (db_recon_hold()): the scan passes them over */
   bits_t np_have;                  /* 0.8: ... whose settings were taken as the record wants them (db_recon_took()); cleared with np_done */
   bits_t sec_ref;                  /* 0.8: of the zones of sec_hold: refused, not only put off */
+  bits_t ref_read;                 /* 0.8: the refused primaries without a version that were read since the start: the scan asks for the others once (what refused them may be over: a tinydns end, an older KariDNS) */
   bits_t rec_fail;                 /* 0.8: the last entry of the zone could not be recorded: the record is not what the database has (db_store_served()) */
   bits_t wr_hold;                  /* the zones whose version the store did not take (db_recon_write_hold()): the scan passes them over until a write works */
   /* signer-wait: the records held for the signer (DBR_HELD) since the loader connected (db_recon_held_reset()) */
@@ -4238,6 +4258,11 @@ static void rec_fail_mark(uint32_t zid, bool on) {
   rc_lock();
   if (on) (void)bits_set(&RC.rec_fail, zid);
   else bits_clear(&RC.rec_fail, zid);
+  rc_unlock();
+}
+static void ref_read_note(uint32_t zid) {
+  rc_lock();
+  (void)bits_set(&RC.ref_read, zid);
   rc_unlock();
 }
 static void np_clear(uint32_t zid) {
@@ -5245,13 +5270,14 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, bool full, db_scan_item_t *
         }
       }
     }
-    else if (z.flags & STORE_F_REJECTED_NEW) want = (z.flags & STORE_F_REJ_LIMIT) != 0;      /* (over a limit: it is held, below, until the configuration changes) */
+    else if (z.flags & STORE_F_REJECTED_NEW) want = (z.flags & STORE_F_REJ_LIMIT) || (z.state == STORE_STATE_KNOWN && !rec_np(z.flags) && !(z.flags & STORE_F_SIGNER_HELD));      /* (over a limit: it is held, below, until the configuration changes.  0.8: without a version it is read once after a start, ref_read below) */
     else if ((z.flags & STORE_F_SIGNER_HELD) && sig_held_now(z.zid)) want = false;      /* (held for this loader, or for the one before until this one has said which zones wait: the image or the version in memory keeps serving, KNOWN or not; a query for a zone that has neither reads it, and says so: db_store_signer_commit()) */
     else want = z.state == STORE_STATE_KNOWN || (z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) != 0;      /* (a held record of an earlier loader is read as it is) */
     if (full && !np && !rec_np(z.flags)) want = false;      /* (the body of a primary waits for the room) */
     if (want && !np) {
       rc_lock();
       want = !bits_get(&RC.sec_hold, z.zid) && !bits_get(&RC.wr_hold, z.zid);
+      if (want && vn && (z.flags & STORE_F_REJECTED_NEW) && !(z.flags & STORE_F_REJ_LIMIT)) want = !bits_get(&RC.ref_read, z.zid) && bits_set(&RC.ref_read, z.zid);
       rc_unlock();
     }
     if (!want || !vn) continue;
@@ -5285,6 +5311,9 @@ void db_recon_scan_retry(uint32_t zid) {
     return;
   }
   np_clear(zid);
+  rc_lock();
+  bits_clear(&RC.ref_read, zid);
+  rc_unlock();
 }
 
 /* ---- a fetched body is installed only for the stamp it was asked for ---- */
@@ -5808,7 +5837,9 @@ int db_store_bring(const char *view, const char *zone, bool last) {
 void db_store_mark_refused(const char *view, const char *zone, uint16_t set, uint16_t clear) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   store_zone_t z;
-  if (ho_look(st, view, zone, &z)) (void)store_set_flags(st, z.zid, set, clear);
+  if (!ho_look(st, view, zone, &z)) return;
+  if (set & STORE_F_REJECTED_NEW) ref_read_note(z.zid);
+  (void)store_set_flags(st, z.zid, set, clear);
 }
 
 /* inside db_store_commit_begin() .. _end() (or with the records lock taken here): the record is marked.  *made: it was not before.  false: it could not be written */
@@ -5903,6 +5934,7 @@ static store_t *core_start(const server_config_t *cfg, const char **made_out, bo
   o.room_again = room_again_hook;                           /* the store has room again: the zones it kept without an image are fetched again */
   o.room_again_ctx = dbz ? &G : NULL;
   o.create = true;
+  o.start_behind = true;                                    /* 0.8: the zones of the store are answered after the replay of its journal, not after the checkpoint behind it */
   o.log = store_log_cb;
 #ifdef KARIDNS_TEST_EVICT
   {
@@ -6017,6 +6049,14 @@ static void bulk_begin_early(store_t *st) {
 }
 
 bool db_store_ck_running(void) { return store_ck_running(atomic_load_explicit(&G.st, memory_order_acquire)); }
+bool db_store_no_changes(char *buf, size_t cap) {
+  const store_t *const st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int64_t ms = store_start_running_ms(st);
+  if (ms >= 1000) snprintf(buf, cap, "the zone store takes no changes yet: the checkpoint of its start has run for %lld s (is its disk slow?)", (long long)(ms / 1000));
+  else if (store_journal_failed(st)) snprintf(buf, cap, "the zone store takes no changes: a write to its disk failed; see to the disk and restart the server");
+  else return false;
+  return true;
+}
 bool db_store_full(void) { return store_space_degraded(atomic_load_explicit(&G.st, memory_order_acquire)); }
 
 /* a loader without the store protocol makes no pass (its startup batch installs the zones as before 0.7): the fill begun at the start is ended, and the end is on disk before the batch writes */

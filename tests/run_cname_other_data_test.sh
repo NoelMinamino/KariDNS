@@ -142,8 +142,7 @@ part_db() { # part_db DRIVER on|none
     { echo "options { $USR port $P; listen-on { 127.0.0.1; }; pid-file \"none\"; notify no; database { $DS loader-path \"$T/karidns-dbloader\"; $ST auto-reload yes; poll-interval 1; coalesce 100; acl-ceiling { any; }; }; }; $CTL"; } > "$T/s.conf"
     start; kari_wait_log "$LOG" "\[DB\] initial load complete" 30 || fail "no initial load"
     wait_ask w.dgood.test A "NOERROR CNAME good.dgood.test. A 192.0.2.9" && pass "the good zone is served" || fail "dgood.test"
-    # (as any refused zone of the database: without the store it is not there; with it the query waits for the zone and is dropped, not-ready-answer)
-    is "the other one is not" "$(ask good.dbad.test A)" "$([ "$2" = on ] || echo REFUSED)"
+    is "the other one is not" "$(ask good.dbad.test A)" SERVFAIL       # (as the zone file; run_db_refused_zone_test.sh)
     said "dbad.test.*CNAME and other data: 'w.dbad.test.' has a CNAME and a record of type TXT " "the log says why"
     $KCTL dbstatus dbad.test > "$T/dbst" 2>&1; grep -q "CNAME and other data" "$T/dbst" && pass "dbstatus says why" || { fail "dbstatus dbad.test"; sed 's/^/         /' "$T/dbst" | cut -c1-250; }
     is "an A that is over beside the CNAME" "$(ask w.dend.test A)" "NOERROR CNAME good.dend.test. A 192.0.2.9"

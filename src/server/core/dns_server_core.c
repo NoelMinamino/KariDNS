@@ -4078,6 +4078,7 @@ static bool blackhole_drops(worker_ctx_t *ctx, const void *sa) {
 /* D1a step 8: the engine asks for a zone in the background (a CNAME or the glue of an NS host leads into a zone that is not in memory) */
 static void __attribute__((constructor)) bg_fetch_hook_init(void) {
   g_query_bg_fetch = park_bg_fetch;
+  g_query_refused = park_refused_fetch;
   g_query_bg_attach = park_bg_attach;           /* 0.7 S3: a zone of the store that is not in memory is attached, not fetched */
 }
 

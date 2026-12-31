@@ -56,6 +56,8 @@ static _Thread_local bool t_resolve_referral;
  * chain up to there to one with RD=0 (as BIND 9.20 does, measured; see there).  xzone_stale: data of such a zone that serves stale is in the answer: EDE 3
  * (RFC 8767 §4, RFC 8914 §4.4); a chain sets the flag, and so does the glue of a sibling zone as soon as one of its records is written (also when the rest did not fit). */
 static _Thread_local bool t_resolve_xzone_expired;
+/* The CNAME / DNAME chain led into a zone of the view that has no data and will not get any by waiting: a zone file that could not be loaded (set with the chain cut there) */
+static _Thread_local bool t_resolve_xzone_nodata;
 static _Thread_local bool t_resolve_xzone_stale;
 /* The query has the DE flag (draft-ietf-dnsop-delext-14 §2.3): set by process_query_body() around resolve_name(), whose other callers have no client that knows Delegation Types */
 static _Thread_local bool t_resolve_de;
@@ -72,8 +74,13 @@ static _Thread_local bool t_resolve_deleg_only;
  * (the engine on its own, a tool). */
 void (*g_query_bg_fetch)(const char *view_name, const char *zone) = NULL;
 void (*g_query_bg_attach)(const char *view_name, const char *zone) = NULL;
+void (*g_query_refused)(const char *view_name, const char *zone) = NULL;
 static void bg_fetch_nonresident(const view_snapshot_t *view, const zref_t *pel) {
   if (!pel || !view || !view->name || pel->entry || !zref_present(pel) || pel->busy) return;
+  if (pel->refused) {                                /* (what refused it may be over: read again behind the answer, not more often than park_refused_fetch() says) */
+    if (g_query_refused) g_query_refused(pel->hview ? pel->hview : view->name, zref_name(pel));
+    return;
+  }
   if (zref_state(pel) != ZDIR_ST_ABSENT) return;     /* (LOADING: on its way; ERROR: nothing to read) */
   const char *hv = pel->hview ? pel->hview : view->name;
   if (!pel->el && pel->zstate == ZREF_ST_ABSENT) {     /* 0.7 S3: a zone of the store with its image: a store thread attaches it */
@@ -97,6 +104,7 @@ static _Thread_local struct {
   const char *key;
 } t_qacl;
 
+static bool refused_zone_denies(const server_config_t *cfg, const view_snapshot_t *view, const zref_t *z, const char *client_ip);
 static bool qacl_copy_addr(struct sockaddr_storage *dst, const void *sa) {
   if (!sa) return false;
   sa_family_t fam = ((const struct sockaddr *)sa)->sa_family;
@@ -2083,6 +2091,14 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         }
         new_db_entry = db_entry;
       }
+      if (!new_db_entry && new_pel.refused) {
+        /* a database zone that was refused and has no version to answer with: as a zone whose file could not be loaded (below), its allow-query first */
+        t_resolve_crossed_zone = true;
+        t_resolve_xzone_nodata = !refused_zone_denies(cfg, view, &new_pel, client_ip);
+        bg_fetch_nonresident(view, &new_pel);
+        WC_PROOFS_AT_STOP();
+        return;
+      }
       if (!new_db_entry && zref_present(&new_pel)) {
         /* the zone the chain leads into is in the directory and not in memory (D1a): the chain stops here, the answer is not stored (the zone may be
          * resident the next time), and the zone is asked for in the background */
@@ -2119,9 +2135,18 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           WC_PROOFS_AT_STOP();
           return;
         }
+        zone_version_t *const nzv = zone_version_for(new_db_entry, cfg);
+        /* The zone has no data (its file could not be loaded; a secondary before its first transfer).  As for an expired one, and as BIND 9.20.32 (measured: a CNAME, a DNAME and a wildcard CNAME into a
+         * zone whose file named refused): RD=0, the chain up to here, NOERROR; RD=1, SERVFAIL (process_query_body()) */
+        if (!nzv || !nzv->image || nzv->image->n_rrs == 0) {
+          t_resolve_xzone_nodata = true;
+          t_resolve_crossed_zone = true;
+          WC_PROOFS_AT_STOP();
+          return;
+        }
         if (zx == ZX_STALE) t_resolve_xzone_stale = true;
         *db_entry_ptr = new_db_entry;
-        *current_zone_ptr = zone_version_for(new_db_entry, cfg);
+        *current_zone_ptr = nzv;
         t_resolve_crossed_zone = true;
         /* whether the client's ECS counts is said by ecs-trusted-resolvers of the zone that answers, as if it had been asked for by name (RFC 7871 §7.1.3 leaves whom to trust to the operator) */
         const zone_version_t *const nv = *current_zone_ptr;
@@ -4440,7 +4465,7 @@ static void qe_own_route(zone_db_snapshot_t *snap, server_config_t *cfg, const u
      * next query finds it in memory) */
     if (!route->entry && zref_present(pel) && !*not_ready_zone) {
       *not_ready_zone = pel;
-      bg_fetch_nonresident(route->view, pel);
+      if (!pel->refused) bg_fetch_nonresident(route->view, pel);      /* (a refused one: after its allow-query, process_query_body()) */
     }
     route->tsig = done ? tsig : NULL;
     route->pre = NULL;                                     /* (C1-c: the caller of the transport parsed no question) */
@@ -4525,6 +4550,24 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   if (res_cap != 0 && limit > res_cap) limit = res_cap;
   t_query_tsig = tsig;
   return tsig_finish_response(res, is_tcp ? edns_resp_pad_signed(res, (size_t)ret, limit, &tsig) : (size_t)ret, limit, &tsig);   /* (the TSIG RR stays the last one, RFC 8945 §5.1) */
+}
+
+/* the settings of a zone that is not in memory, as the ACL levels read them: the interned block that its element or its record in the store has; *seen: they are known (NULL then: it has none) */
+static zone_config_t not_ready_config(const zref_t *z, bool *seen) {
+  zone_config_t zc;
+  memset(&zc, 0, sizeof(zc));
+  zc.domain = (char *)zref_name(z);
+  zone_ext_shared_t *const sh = zref_settings(z, seen);
+  zc.ext = sh ? &sh->ext : NULL;
+  zc.db = *seen ? ZONE_DB_YES : ZONE_DB_UNSEEN;
+  return zc;
+}
+/* may the client not ask the refused zone that a chain leads into? */
+static __attribute__((noinline)) bool refused_zone_denies(const server_config_t *cfg, const view_snapshot_t *view, const zref_t *z, const char *client_ip) {
+  if (!cfg || !view || !cfg_acl_query_active(cfg)) return false;
+  bool seen;
+  const zone_config_t zc = not_ready_config(z, &seen);
+  return !zone_query_permitted(cfg, &zc, view->name, client_ip);
 }
 
 /* The rate-limit that applies: the zone's, else the one of the client's view (BIND: client->view->rrl), else options'.  Each replaces the next as a whole.  The view is
@@ -4851,13 +4894,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       t_query_rrl_info.zone = nr_name;
     }
     /* the zone's own settings come from the interned block the element kept when its data left memory (zdir_elem_t.sh); only the ACL levels read them */
-    zone_config_t zc;
-    memset(&zc, 0, sizeof(zc));
-    zc.domain = (char *)zref_name(not_ready_zone);
     bool nr_seen;
-    zone_ext_shared_t *nrsh = zref_settings(not_ready_zone, &nr_seen);
-    zc.ext = nrsh ? &nrsh->ext : NULL;
-    zc.db = nr_seen ? ZONE_DB_YES : ZONE_DB_UNSEEN;
+    const zone_config_t zc = not_ready_config(not_ready_zone, &nr_seen);
     tsig_key_t *nr_tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
     if (opcode == 4) {
       /* NOTIFY: the zone is a primary (a zone that is a secondary is never taken out of memory), so as for a primary zone in memory (below, BIND
@@ -4903,9 +4941,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
           /* D1a milestone 4 (design 7, 12-8): an UPDATE that may be made waits for the zone like a query (parked, the zone is read), and is applied
            * to it when it is there; the zone then stays in memory (pinned) until the next load from the database.  Where nothing can wait (TLS, DoH,
            * a table that is full, the time is up) the client is told to try again. */
-          if (t_nr_probe) return DNS_NR_PERMITTED;
+          if (t_nr_probe && !not_ready_zone->refused) return DNS_NR_PERMITTED;
           urc = 2;                                      // SERVFAIL, Not Ready
-          add_ede(&edns, send_ede, 14, "Not Ready");
+          if (!not_ready_zone->refused) add_ede(&edns, send_ede, 14, "Not Ready");      /* (refused: as a zone whose file could not be loaded, which has nothing to apply it to) */
         } else {
           urc = 5;                                      // REFUSED
           add_ede(&edns, send_ede, 18, "Query refused due to access control");
@@ -4921,6 +4959,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (opcode == 0 && view && cfg && cfg_acl_query_active(cfg) && !zone_query_permitted(cfg, &zc, view->name, client_ip)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
+    }
+    /* 0.8: the zone was refused and has no version to answer with: it goes the way of a zone whose file could not be loaded (the built-in CHAOS zones, BADCOOKIE, ANY, a class without a zone: below), to its SERVFAIL.
+     * Nobody waits for it, and not-ready-answer has no say: nothing is being loaded */
+    if (not_ready_zone->refused) {
+      bg_fetch_nonresident(view, not_ready_zone);
+      goto refused_zone;
     }
     /* 0.7: ANY over UDP without a valid server cookie is answered empty with TC=1 (RFC 8482 §4.4, as for a zone in memory below): it neither
      * waits for the zone nor makes the server read it.  As there (and BIND's ns__query_start()), a server cookie that is not valid (or a client
@@ -5018,6 +5062,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
 
     return build_not_ready_response(req, req_len, res, max_res_len, is_tcp, cfg, &edns);
   }
+refused_zone:;
 
   // RFC 9619: QDCOUNT=0 QUERY – no question section.  Only a cookie-only query (RFC 7873 §5.4) is answered NOERROR with the cookies;
   // any other is a FORMERR without a question, as BIND 9.20 (ns__client_request(): no question and no COOKIE option), with OPT when
@@ -5414,6 +5459,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   res[8] = 0; res[9] = 0;
   res[10] = 0; res[11] = 0;
 
+  if (!current_zone && not_ready_zone && not_ready_zone->refused) goto no_data;
   if (!current_zone) {
     /* 0.8 K6 (Q1, user 2026-12-19): without the zone store, while the database is starting, a name that no zone covers may be one that the loader has not sent yet: an ordinary query is not answered, as for a zone whose
      * data is being loaded (the default; counted), or SERVFAIL + EDE 14 with `not-ready-answer servfail`.  Only an IN query, in a view that takes zones from the database and has not had its first load yet (db_start_gate_silent()); zone transfers, UPDATE and the other opcodes keep their answers.
@@ -5452,6 +5498,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       atomic_fetch_add_explicit(&g_not_ready_dropped_total, 1, memory_order_relaxed);
       return DNS_NR_DROP;
     }
+  no_data:
     res[2] &= ~0x04; // R-27: データを持たないので AA=0
     res[3] = (res[3] & 0xF0) | 2; // SERVFAIL
     add_ede(&edns, send_ede, 14, "Zone not ready (empty)");
@@ -5710,6 +5757,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_referral = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
+  t_resolve_xzone_nodata = false;
   t_resolve_xzone_stale = false;
   t_resolve_deleg_only = false;
   t_resolve_de = edns.delegation_ext;
@@ -5726,15 +5774,17 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_de = false;
   if (t_resolve_deleg_only) add_ede(&edns, send_ede, DNS_EDE_NEW_DELEGATION_ONLY, "delegated with DELEG only");
   if (t_resolve_alias_failed && (res[3] & 0x0F) == 2) add_ede(&edns, send_ede, 22, "ALIAS target could not be resolved");   // 22: No Reachable Authority (RFC 8914)
-  if (t_resolve_xzone_expired && (req[2] & 0x01)) {
+  if ((t_resolve_xzone_expired || t_resolve_xzone_nodata) && (req[2] & 0x01)) {
     /* a chain into a zone of the view that has expired and does not serve stale, asked with RD=1: BIND 9.20.31 chases the chain into the zone and answers SERVFAIL
      * (measured: with recursion yes and with recursion no, no EDE; the same for the zone asked directly).  As for the routed zone (above): SERVFAIL with EDE 24 and
      * nothing else, so no EDE 3 and no count of a stale answer of the routed zone that the answer does not carry (R3 review L-1).  A query with RD=0 (a resolver
      * asking an authoritative server) gets the chain up to the expired zone instead (BIND does not chase it: NOERROR, no EDE, measured), so a live CNAME of this
-     * zone is not hidden by the expiry of another zone (RFC 1034 §4.3.2 step 3a: the resolver follows it). */
+     * zone is not hidden by the expiry of another zone (RFC 1034 §4.3.2 step 3a: the resolver follows it).
+     * The same for a chain into a zone without data (BIND 9.20.32, measured), with the EDE that the zone gives when it is asked directly. */
     if (stale_ede_added) atomic_fetch_sub_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
     edns.ede_count = 0;
-    add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
+    if (t_resolve_xzone_nodata) add_ede(&edns, send_ede, 14, "Zone not ready (empty)");
+    else add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
   }
   /* data of a stale sibling zone that is in the answer (a chain, glue): EDE 3, once */
@@ -5849,7 +5899,7 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
   zref_t pel;
   const zref_t *not_ready = NULL;
   qe_own_route(snap, cfg, req, req_len, qname, qtype, client_ip, &route, &tsig, &pel, &not_ready);
-  if (not_ready && can_wait) {               /* (it has been asked for) */
+  if (not_ready && can_wait && !not_ready->refused) {               /* (it has been asked for) */
     release_config_snapshot(cfg);
     return DNS_UPDATE_NO_ZONE;
   }

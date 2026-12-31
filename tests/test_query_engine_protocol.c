@@ -1861,6 +1861,42 @@ static void test_cross_zone_expired_secondary(void) {
         }
       }
     }
+    /* sb.test. has no data at all: a zone file that could not be loaded (a version without an image, or none), or a secondary before its first transfer.  The chain into it ends as BIND 9.20.32 ends it (measured with a
+     * zone file that named refuses): RD=0 the chain up to there, RD=1 SERVFAIL, empty, AA=0 (here with EDE 14, as the zone asked directly).  No glue from it, and nothing of it is in the response cache */
+    {
+        zone_arena_t none;
+        zone_arena_init(&none);
+        atomic_store(&eb.last_successful_transfer, 0);
+        atomic_store(&eb.expire, 0);
+        for (int st = 0; st < 12; st++) {
+            const bool rd = (st & 1) != 0, tcp = (st & 2) != 0;
+            atomic_store_explicit(&eb.rcu.active, st >= 8 ? NULL : &none.ver, memory_order_release);
+            eb.is_secondary = st >= 4 && st < 8;
+            for (int qi = 0; qi < 4; qi++) {
+                req_t q;
+                put_hdr(&q, 0x4592, rd ? 0x0100 : 0x0000, 1, 0, 0, 1); put_question(&q, qs[qi].qname, qs[qi].qtype, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+                compress_ctx_t comp;
+                memset(&comp, 0, sizeof(comp));
+                compress_ctx_init_packet(&comp);
+                const rate_limit_config_t *rrl_out = NULL;
+                zone_db_entry_t *matched = NULL;
+                uint8_t res[4096];
+                int n = process_dns_query_impl(q.b, q.n, res, sizeof(res), qs[qi].qname, qs[qi].qtype, "192.0.2.10", &comp, tcp, &rrl_out, &snap, &cfg, &matched);
+                assert(n >= DNS_HEADER_SIZE);
+                gr_resp_t r;
+                assert(gr_parse(res, (size_t)n, &r));
+                if (qi == Q_CNAME || qi == Q_WILDCARD) {
+                    if (rd) CHECK(&r, r.rcode == 2 && !r.aa && r.counts[0] == 0 && r.counts[1] == 0 && gr_ede(&r) == 14 && gr_ede_n(&r) == 1);
+                    else CHECK(&r, r.rcode == 0 && r.aa && r.counts[0] == 1 && gr_count(&r, 1, 5) == 1 && gr_ede(&r) == -1);
+                } else {
+                    CHECK(&r, r.rcode == 0 && gr_count(&r, 3, 1) == 0 && gr_ede(&r) == -1);
+                }
+            }
+        }
+        eb.is_secondary = false;
+        atomic_store(&eb.expire, 100);
+        atomic_store_explicit(&eb.rcu.active, &arena_b.ver, memory_order_release);
+    }
     /* additional-from-auth no / in-domain: the chain ends in front of sb.test. whatever its state and the RD bit: the CNAME, NOERROR, no EDE */
     for (int st = 0; st < 16; st++) {
         cfg.additional_from_auth = (st & 1) ? ADDITIONAL_AUTH_NO : ADDITIONAL_AUTH_IN_DOMAIN;

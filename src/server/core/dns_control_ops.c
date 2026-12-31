@@ -181,7 +181,10 @@ void ctrl_remote_timeouts(time_t now) {
     if (!s_remote_park[i].req_id || now < s_remote_park[i].deadline) continue;
     syslog(LOG_WARNING, "[Control] reload of a database zone timed out (request %llu)", (unsigned long long)s_remote_park[i].req_id);
     db_ingest_reload_cancel(s_remote_park[i].req_id);
-    remote_finish(i, CTL_ST_TIMEOUT, "the database loader did not answer within db-reload-timeout; the reload may still be applied (see dbstatus)");
+    char msg[400], why[200];
+    if (!db_store_no_changes(why, sizeof(why))) snprintf(why, sizeof(why), "the database loader did not answer within db-reload-timeout");
+    snprintf(msg, sizeof(msg), "%s; the reload may still be applied (see dbstatus)", why);
+    remote_finish(i, CTL_ST_TIMEOUT, msg);
   }
 }
 

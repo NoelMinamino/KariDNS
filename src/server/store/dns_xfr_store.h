@@ -65,6 +65,8 @@ enum { XFR_COPY_NONE = 0, XFR_COPY_PRIMARY, XFR_COPY_TRANSFER };
 int xfr_store_db_copy_state(const char *view, const char *zone);
 /* a stored primary becomes a secondary (the ingest thread, before its record is marked): the copy it may have of an earlier life goes.  false: it could not be deleted */
 bool xfr_store_db_copy_clear(const char *view, const char *zone);
+/* does the published snapshot have every secondary and catalog consumer of the database (the ingest thread)?  Until it does no copy of a member is deleted in a view that takes zones of the database */
+void xfr_store_db_known(bool known);
 /* the image of a primary was stored for a record that had none: the GC looks at the copy the zone may have */
 void xfr_store_db_primary_stored(const char *view, const char *zone);
 /* no copies are kept in this run (xfr_store_active() is false): the records that keep the image of a primary that was becoming a secondary are primaries again */

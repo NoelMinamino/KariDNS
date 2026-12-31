@@ -96,6 +96,7 @@ static struct {
   /* P3 (R3): the restore jobs of the `d` copies the start gave the ingest thread, the ones that ran; dbj_hold: one could not be given (the `d` copies are kept this run) */
   _Atomic uint64_t dbj_posted, dbj_done;
   _Atomic bool dbj_hold;
+  _Atomic bool db_known;                              /* 0.8: every secondary and catalog consumer of the database is registered, or refused (xfr_store_db_known()) */
   uint32_t *held;                                     /* (the restore thread's) the tags of the views that said "database none;" at the start: their `d` copies are restored when the line is gone, db_start_scan() */
   size_t n_held;
   /* P4 (R1): restores that put the settings of the primary in force again; restores whose settings were not kept, or are not in settings.dat any more (the whole zone is asked for) */
@@ -427,16 +428,19 @@ static int rec_get(store_t *st, uint16_t vid, const xinfo_t *xi, store_zone_t *z
  * its end is on disk, a copy written would be acknowledged and lost to the last bulk checkpoint on a crash: the write is put off (-EAGAIN), the end of the fill is asked for (the store's checkpoint
  * thread makes it; this thread does not wait), and the restore thread makes a pass once it is on disk (restore_thread(): the refreshes put off are written then, pass_run()).  The zone in memory
  * is served all the while; only its copy waits.  One line a minute at most. */
+/* 0.8: the same until the checkpoint of the start is over (store_start_pending()): the restore thread and the transfers do not wait for it */
+static bool writes_off(const store_t *st) { return store_start_pending(st) || store_bulk_pending(st); }
 static int xs_unbulk(store_t *st) {
-  if (!store_bulk_pending(st)) return 0;
-  (void)store_bulk_end(st, 0);
+  const bool start = store_start_pending(st);
+  if (!start && !store_bulk_pending(st)) return 0;
+  if (!start) (void)store_bulk_end(st, 0);
   atomic_fetch_add_explicit(&X.put_off, 1, memory_order_relaxed);
   if (!atomic_exchange_explicit(&X.retry_want, true, memory_order_acq_rel)) {       /* (the restore thread looks at it every second from now; X.mu is never held around a store write) */
     pthread_mutex_lock(&X.mu);
     pthread_cond_broadcast(&X.cv);
     pthread_mutex_unlock(&X.mu);
   }
-  if (dns_said_once_per(&X.unbulk_logged_ms, dns_mono_ms(), 60000))
+  if (!start && dns_said_once_per(&X.unbulk_logged_ms, dns_mono_ms(), 60000))
     syslog(LOG_NOTICE, "[Store] the copies of secondary zones are stored once the end of the unlogged fill of the store is on disk (%" PRIu64 " write(s) put off so far); the zones are served meanwhile",
            atomic_load_explicit(&X.put_off, memory_order_relaxed));
   return -EAGAIN;
@@ -925,10 +929,24 @@ static void after_refresh(zone_db_entry_t *e, int outcome, time_t attempt_at) {
   }
 }
 
+/* the write of this outcome is made by a pass of the restore thread */
+static void put_off(store_t *st, zone_db_entry_t *e, int outcome, time_t attempt_at) {
+  zone_x_t *const x = zone_x_need(e);                                    /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
+  if (x) {
+    atomic_store_explicit(&x->xfr_store_retry_at, attempt_at, memory_order_relaxed);
+    atomic_store_explicit(&x->xfr_store_retry, outcome, memory_order_release);
+  }
+  (void)xs_unbulk(st);
+}
+
 static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e, int outcome, time_t attempt_at) {
   const int vid = vid16;
   xinfo_t xi;
   if (!entry_info_now(e, &xi)) return;
+  if (outcome != XFR_OUT_NONE && store_start_pending(st)) {              /* (0.8: before the settings are looked at, whose text may be written) */
+    put_off(st, e, outcome, attempt_at);
+    return;
+  }
   if (xi.db) xi.settings = db_store_settings_id_of(e);  /* (P3: may append the text to settings.dat once; outside any read section, no lock held) */
   /* a zone of the database that was a primary (dns_db_store.c, "the order of the writes"): while the record keeps the image of the primary, no copy that a restart could not use (no id of its settings).  A record
    * that is the primary's needs no look here: an entry that a primary replaced writes nothing (copy_writer(), asked by each write below), and one that is still in the registry is about to be replaced (the record
@@ -936,12 +954,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
   const int hs = xi.db ? db_store_handover_state(zone_vname(e), e->domain) : HOS_NONE;
   if (hs == HOS_KEPT && xi.settings == 0) return;
   if (outcome != XFR_OUT_NONE && store_bulk_pending(st)) {              /* (0.7: put off until the end of the unlogged fill is on disk, xs_unbulk(); the restore thread's pass writes it) */
-    zone_x_t *const x = zone_x_need(e);                                  /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
-    if (x) {
-      atomic_store_explicit(&x->xfr_store_retry_at, attempt_at, memory_order_relaxed);
-      atomic_store_explicit(&x->xfr_store_retry, outcome, memory_order_release);
-    }
-    (void)xs_unbulk(st);
+    put_off(st, e, outcome, attempt_at);
     return;
   }
   store_zone_t z;
@@ -1534,13 +1547,13 @@ static bool gc_delete(store_t *st, uint16_t vid, const char *key, size_t klen, u
 }
 
 /* gen0: the rebuilds counted when the pass began; *changed: another one came, and the rest is left to the next pass.
- * consok: the keys of the database catalog consumers that are registered and have refreshed since the start; exempt gets the view tag (+ 1) of every other consumer whose copy is found */
+ * consok: the keys of the database catalog consumers that are registered and whose members are known (cat_unknown()); exempt gets the view tag (+ 1) of every other consumer whose copy is found */
 static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exempt, const hset_t *consok, bool cur_ok, const dbvs_t *dv, uint64_t gen0, bool *changed) {
   if (!cur_ok || !atomic_load_explicit(&X.zs_built, memory_order_acquire)) return 0;      /* (a set that could not be made completely deletes nothing) */
   zbits_t b;
   if (!zs_copy(&b)) return 0;
   uint64_t deleted = 0;
-  /* (P3: the members' copies are judged after the walk: a database catalog consumer whose own copy is seen in it and that has not refreshed (not restored yet: its restore job, or the
+  /* (P3: the members' copies are judged after the walk: a database catalog consumer whose own copy is seen in it and whose members are not known (not restored yet: its restore job, or the
    * loader, makes it later) keeps its view's members, M6 per view.  Before P3 a member of a database consumer lost its copy at the first pass of a start, when no consumer existed yet) */
   typedef struct { uint32_t zid, tag; } gcm_t;
   gcm_t *mem = NULL;
@@ -1605,7 +1618,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
     }
   }
   for (size_t i = 0; i < nm; i++) {
-    if (hset_has(exempt, (uint64_t)mem[i].tag + 1)) continue;                             /* (M6: a catalog of that view has not refreshed since the start) */
+    if (hset_has(exempt, (uint64_t)mem[i].tag + 1)) continue;                             /* (M6: the members of a catalog of that view are not known, cat_unknown()) */
     store_zone_t z;
     store_read_lock();
     const int gr = store_zone_get(st, mem[i].zid, &z);
@@ -1623,6 +1636,20 @@ out:
   return deleted;
 }
 
+/* Which members a catalog zone has is not known: no usable version of it has made them since the start (a broken one came last before the stop, its file cannot be read, ...), or, of a secondary, no refresh has
+ * ended yet.  The copies of the members of its view stay until it is: a restart with a broken catalog must not cost them (named keeps the files too).  A usable version is made by a rebuild, which asks for the
+ * pass that deletes the copies of the members it does not list */
+static bool cat_unknown(zone_db_entry_t *e) {
+  const zone_x_t *const x = zone_xr(e);
+  return atomic_load_explicit(&x->catalog_made, memory_order_acquire) == 0 || (e->is_secondary && !atomic_load_explicit(&x->xfr_refreshed, memory_order_acquire));
+}
+
+/* The ingest thread: the loader has sent the secondaries and catalog consumers of the database, and the published snapshot has them (true), or they are to be sent (false: a start, a view takes zones of the database
+ * again).  Before that a member's copy may be one of a consumer that nobody knows of: its own copy could not be written, or cannot be read */
+void xfr_store_db_known(bool known) {
+  if (atomic_exchange_explicit(&X.db_known, known, memory_order_acq_rel) != known && known) ask_pass();
+}
+
 static uint64_t pass_run(bool *snap_deferred) {
   if (snap_deferred) *snap_deferred = false;
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
@@ -1630,6 +1657,7 @@ static uint64_t pass_run(bool *snap_deferred) {
   if (!st || vid < 0) return 0;
   /* (before the snapshot is taken: a rebuild counted by the end of the pass was published after this, so the snapshot may not hold it; one counted now is in it) */
   const uint64_t rebuild_gen0 = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
+  const bool db_known = atomic_load_explicit(&X.db_known, memory_order_acquire);      /* (before the snapshot: true, and the snapshot has the consumers) */
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   if (!snap) return 0;
   zone_db_entry_t **pend = NULL, **retry = NULL;
@@ -1643,6 +1671,17 @@ static uint64_t pass_run(bool *snap_deferred) {
   if (!dv) cur_ok = false;
   for (int i = 0; dv && i < dv->n; i++)
     if (held_has(dv->v[i].tag)) dv->v[i].none = true;  /* (the line is gone, and its copies have no restore jobs yet: the next pass) */
+  for (int i = 0; dv && !db_known && i < dv->n; i++)
+    if (!dv->v[i].none) cur_ok = hset_add(&exempt, (uint64_t)dv->v[i].tag + 1) && cur_ok;      /* (which catalogs the database has for the view is not known) */
+  /* (the catalog zones of the configuration, primaries too; one that the snapshot does not have yet is as unknown) */
+  for (const view_config_t *cv = cfg ? cfg->views : NULL; cv; cv = cv->next) {
+    view_snapshot_t *const vs = cv->name ? snapshot_find_view(snap, cv->name) : NULL;
+    for (const zone_config_t *z = cv->name ? cv->zones : NULL; z; z = z->next) {
+      if (!z->is_catalog) continue;
+      zone_db_entry_t *const ce = vs ? find_zone_exact_in_view(vs, z->domain) : NULL;
+      if (!ce || cat_unknown(ce)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(cv->name) + 1) && cur_ok;
+    }
+  }
   for (size_t v = 0; v < snap->view_count; v++) {
     size_t count = 0;
     zdir_elem_t *const *list = zdir_tick_list(&snap->views[v], &count);
@@ -1652,10 +1691,10 @@ static uint64_t pass_run(bool *snap_deferred) {
       if (e->source == ZONE_SRC_REPLICA) {
         /* (0.8 B3: its copy is none of the GC's; a copy of the start is restored below) */
       } else if (e->source == ZONE_SRC_DB) {
-        /* (a database catalog consumer that has not refreshed keeps its members' copies too: M6 per view) */
+        /* (a database catalog consumer whose members are not known keeps their copies too: M6 per view) */
         const zone_config_t *dz = zone_entry_config((server_config_t *)cfg, e);
-        if (dz && dz->is_catalog && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
-        else if (dz && dz->is_catalog) {               /* (a consumer that refreshed: its copy, which the walk of the GC sees, does not hold its view's members) */
+        if (dz && dz->is_catalog && cat_unknown(e)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
+        else if (dz && dz->is_catalog) {               /* (a consumer whose members are known: its copy, which the walk of the GC sees, does not hold its view's members) */
           char ck[XFR_KEY_MAX + 1];
           const int cl = xfr_key_make(zone_vname(e), XFR_K_DB_CONSUMER, e->domain, ck, sizeof(ck));
           if (cl > 0) cur_ok = hset_add(&consok, key_hash(ck, (size_t)cl)) && cur_ok;
@@ -1664,11 +1703,7 @@ static uint64_t pass_run(bool *snap_deferred) {
       } else {
         xinfo_t xi;
         /* (an entry with no key, a name too long or a view whose tag collides, is not in the set; its pending bit is cleared by the restore like any other: RS_NOINFO) */
-        if (entry_info(e, cfg, snap, &xi)) {
-          cur_ok = hset_add(&cur, key_hash(xi.key, (size_t)xi.klen)) && cur_ok;
-          if (xi.kind == XFR_K_CATALOG && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire))
-            cur_ok = hset_add(&exempt, (uint64_t)xi.view_tag + 1) && cur_ok;
-        }
+        if (entry_info(e, cfg, snap, &xi)) cur_ok = hset_add(&cur, key_hash(xi.key, (size_t)xi.klen)) && cur_ok;
       }
       if (atomic_load_explicit(&zone_xr(e)->xfr_store_retry, memory_order_acquire) != 0) {     /* (0.7: a store write that waited for the end of an unlogged fill) */
         if (nr == rcap) {
@@ -1786,7 +1821,9 @@ static void *restore_thread(void *arg) {
   while (!X.repl_known && !X.stop) pthread_cond_wait(&X.cv, &X.mu);
   const bool sweep = !X.stop && atomic_load_explicit(&X.repl_any, memory_order_relaxed);
   pthread_mutex_unlock(&X.mu);
-  if (st && vid >= 0 && sweep) repl_sweep(st, (uint16_t)vid);
+  bool sweep_later = st && vid >= 0 && sweep && store_start_pending(st);       /* (0.8: deletes: after the checkpoint of the start, before the first pass that writes) */
+  if (sweep_later) (void)xs_unbulk(st);
+  if (st && vid >= 0 && sweep && !sweep_later) repl_sweep(st, (uint16_t)vid);
 #ifdef KARIDNS_TEST_EVICT
   /* (the thread is stalled with entries pending, and makes no progress: the tick's skip of pending entries and the 30 s safety net are tested with it) */
   for (unsigned waited = 0; X.hold_ms && waited < X.hold_ms && !X.stop; waited += 50) usleep(50000);
@@ -1802,7 +1839,7 @@ static void *restore_thread(void *arg) {
     }
     if (X.req_gen == X.done_gen && atomic_load_explicit(&X.retry_want, memory_order_acquire)) {
       /* (0.7: writes were put off for the end of an unlogged fill: a pass once it is on disk, looked at every second) */
-      if (st && !store_bulk_pending(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
+      if (st && !writes_off(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
         atomic_store_explicit(&X.retry_want, false, memory_order_relaxed);
         X.req_gen++;
         continue;
@@ -1829,6 +1866,10 @@ static void *restore_thread(void *arg) {
     progress_stamp();
     bool snap_deferred = false;
     atomic_store_explicit(&X.del_failed, false, memory_order_relaxed);
+    if (sweep_later && !writes_off(st)) {
+      sweep_later = false;
+      repl_sweep(st, (uint16_t)vid);
+    }
     if (X.n_held && st && vid >= 0) db_start_scan(st, (uint16_t)vid, false);
     (void)pass_run(&snap_deferred);
     if (!snap_deferred && !atomic_load_explicit(&X.del_failed, memory_order_relaxed)) atomic_store_explicit(&X.del_fails, 0, memory_order_relaxed);
@@ -2194,7 +2235,7 @@ int xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(vo
 int xfr_store_replica_commit(void) {
   store_t *st;
   uint16_t vid;
-  return repl_store(&st, &vid) ? store_commit(st) : 0;
+  return !repl_store(&st, &vid) ? 0 : store_start_pending(st) ? -EAGAIN : store_commit(st);
 }
 
 bool xfr_store_replica_restore(zone_db_entry_t *e) { return xfr_store_active() && restore_do(e, false) == RS_RESTORED; }
@@ -2485,6 +2526,7 @@ void xfr_store_stop(void) {
   free(X.held);
   X.held = NULL;
   X.n_held = 0;
+  atomic_store_explicit(&X.db_known, false, memory_order_relaxed);
   X.thr_started = false;
   atomic_store_explicit(&g_xfr_store_mode, XFRM_OFF, memory_order_release);
 }

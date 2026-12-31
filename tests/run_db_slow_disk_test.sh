@@ -83,8 +83,17 @@ within() {
         [ $W -gt "$1" ] && return 1; sleep 0.1
     done
 }
-commits() { grep -c "Backend result for batch" "$T/k.log"; }
-settle() { slow 0; sleep 9; n=-1; i=0; while [ "$n" != "$(commits)" ] && [ $i -lt 60 ]; do n=$(commits); sleep 3; i=$((i + 1)); done; }      # nothing is being made durable any more
+# the batches that the loader of now has sent and the server has not made durable yet (a number for each; the loader that was killed left some for ever: only the lines of the last one count)
+open_batches() { awk '/fetch stream on descriptor/ { split("", o) } / batch [0-9]+ \([a-z]+\) sent/ { for (i = 1; i < NF; i++) if ($i == "batch") o[$(i + 1)] = 1 } /Backend result for batch/ { for (i = 1; i < NF; i++) if ($i == "batch") delete o[$(i + 1) + 0] }
+    END { n = 0; for (b in o) n++; print n }' "$T/k.log"; }
+# nothing is being made durable any more: every fsync() that began slow has ended (9 s), and the loader has the answer to all that it sent, twice 3 s apart (it looks each second).  A disk that is slow by itself (an
+# fsync() beside other jobs was seen to take 15 s) makes that longer: the next part would begin behind the batch before
+settle() {
+    slow 0; [ -n "${SLOW_SETTLE:-}" ] && slow "$SLOW_SETTLE"      # (SLOW_SETTLE: the disk is slow here, too, to see that the test waits for it)
+    sleep 9; n=0; i=0
+    while [ $n -lt 2 ] && [ $i -lt 60 ]; do if [ "$(open_batches)" = 0 ]; then n=$((n + 1)); else n=0; fi; sleep 3; i=$((i + 1)); done
+    [ $n = 2 ] || fail "the batch before is still being made durable after 3 minutes"
+}
 
 start 1
 for z in a b c d; do within 20 $z 1 || fail "$z.test is not served"; done
