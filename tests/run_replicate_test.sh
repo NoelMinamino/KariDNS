@@ -24,7 +24,7 @@ fail() { CHECKS=$((CHECKS + 1)); echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 ctrl_setup; UW=$W; UP=$P; UCP=$CP; UPID=""
 ctrl_setup; RW=$W; RP=$(kari_port 4 16914); RCP=$(kari_port 5 16915); RPID=""
 at() { if [ "$1" = U ]; then W=$UW; P=$UP; CP=$UCP; PID=$UPID; else W=$RW; P=$RP; CP=$RCP; PID=$RPID; fi; shift; "$@"; }
-start() { at "$1" ctrl_start; _r=$?; [ "$1" = U ] && UPID=$PID || RPID=$PID; return $_r; }
+start() { at "$1" ctrl_start && ctrl_answers z0.test; _r=$?; [ "$1" = U ] && UPID=$PID || RPID=$PID; return $_r; }
 stop() { at "$1" ctrl_stop; [ "$1" = U ] && UPID="" || RPID=""; }
 kill9() { at "$1" true; kari_kill_tree "$PID"; wait "$PID" 2>/dev/null; kari_kill_conf "$W/s.conf"; [ "$1" = U ] && UPID="" || RPID=""; }
 end() {

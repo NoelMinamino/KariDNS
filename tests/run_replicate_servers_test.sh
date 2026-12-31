@@ -93,7 +93,7 @@ uconf() {
 }
 TAKES="replicate \"all\" { upstreams { \"ns1\" 127.0.0.1 port $CP_1; \"ns2\" 127.0.0.1 port $CP_2; }; };"
 rconf() { { common "zone-store \"$W/store\";"; echo "$TAKES"; echo "$1"; } > "$W/s.conf"; }
-start() { at "$1" ctrl_start; _r=$?; eval "PID_$1=\$PID"; return $_r; }
+start() { at "$1" ctrl_start && ctrl_answers z0.test; _r=$?; eval "PID_$1=\$PID"; return $_r; }
 stop() { at "$1" ctrl_stop; eval "PID_$1=''"; }
 kill9() { at "$1" true; kari_kill_tree "$PID"; wait "$PID" 2>/dev/null; kari_kill_conf "$W/s.conf"; eval "PID_$1=''"; }
 whole() { at "$1" ctrl_ready "feed 'all' has its first complete set" "${2:-60}"; }
@@ -119,7 +119,23 @@ right() {
         sleep 0.25
     done
 }
-same_large() { _a=$(at R ask n39999.large.test TXT +short); [ -n "$_a" ] && [ "$_a" = "$(at "$1" ask n39999.large.test TXT +short)" ]; }
+# R gives the data of server $1 for the large zone, 40,000 names: at most 90 s, for the server may have just been started, or read the zone.  What does not come is said with every answer that there was, and when
+large_is() { ask n39999.large.test TXT | awk '/status:/ { sub(/.*status: /, ""); sub(/,.*/, ""); s = $0 } /^[^;].*[ \t]TXT[ \t]/ { v = $NF } END { if (v != "") print v; else if (s != "") print s; else print "no answer" }'; }
+same_large() {
+    _t1=$(date +%s); _had=""; _was=""
+    while :; do
+        _a=$(at R large_is); _b=$(at "$1" large_is); _is="R $_a, server $1 $_b"
+        case $_a in \"*) [ "$_a" = "$_b" ] && return 0 ;; esac
+        _s1=$(($(date +%s) - _t1)); [ "$_is" = "$_was" ] || _had="$_had
+      after $_s1 s: $_is"; _was=$_is
+        [ $_s1 -lt 90 ] || break
+        sleep 0.5
+    done
+    echo "  (n39999.large.test is not the same within $_s1 s:$_had"
+    for _s1 in R "$1"; do echo "      zonestatus of $_s1: $(at "$_s1" kc zonestatus large.test 2>&1 | grep -iE 'serial|feed|store|error' | head -4 | cut -c1-160 | tr '\n' ';')"; done
+    echo "      the log of $1: $(eval "tail -3 \"\$W_$1/s.log\"" | cut -c1-200))"
+    return 1
+}
 why() { echo "$_bad; $(at R kc zonestatus z1.test | grep Feed) $(tail -2 "$W_R/s.log" | cut -c1-200)"; }
 # every small zone is asked at R again and again: a line in loop.out for each question that has no answer, or a wrong one.  The queue of the loopback interface is that of the whole host, and drops
 # datagrams when another program fills it.  A question that gets nothing at all is asked again, over TCP, only when that queue has dropped something meanwhile (kari_kernel_lost(); loop.lost: how
