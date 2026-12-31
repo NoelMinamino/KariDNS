@@ -17,6 +17,7 @@
 #include <ftw.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -45,6 +46,7 @@ extern const ctrl_repl_t *w_full;                /* the one whose file system ha
 const ctrl_repl_t *w_full;
 bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);      /* (there as well) */
 void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]);
+void w_waits(ctrl_repl_t *r);
 
 /* === zones ============================================================================================================================================ */
 
@@ -116,6 +118,7 @@ typedef struct wup {
     bool greeted;
     bool holds;                                  /* a zone that is asked for has to wait */
     bool secret;                                 /* its server says of no zone how old it is */
+    bool stands;                                 /* its karidns-ctrl gets no CPU */
     int sock;                                    /* the other end of the socket to it; -1: none */
     uint64_t changes;                            /* REPL_CHANGES; not in rpcs */
     uint64_t cancels;                            /* a zone that was asked for, and that nobody waits for any more */
@@ -248,6 +251,8 @@ static void u_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resum
 
 static uint64_t u_turn(wup_t *u);
 static void u_raw(wup_t *u, const uint8_t *b, size_t n) {
+    int waiting = 0;
+    if (!u->stands && ioctl(u->ends[0], FIONREAD, &waiting) == 0 && waiting == 0) w_waits(u->rp);
     for (int i = 0; n; i++) {
         const ssize_t k = write(u->to, b, n);
         if (k < 0) {

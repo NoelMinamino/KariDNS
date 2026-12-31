@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/param.h>
@@ -132,7 +133,8 @@ struct ctrl_repl {
     size_t ilen;
     bool again;                                  /* this turn has left something to do: an answer to be sent, a batch that can be begun */
     uint64_t later;                              /* a manifest waits for a descriptor: not before then; 0: none does */
-    uint64_t held;                               /* since then not everything that has come was looked at, because a manifest is being made: an age that waits here counts from it at the latest; 0: all was */
+    uint64_t empty;                              /* the last moment when everything that had come was looked at, and there was nothing more in the pipe: what is looked at now was said after it.  An age counts from it: it can
+                                                  * have waited in the pipe, or here because a manifest was being made, for as long as this process stood still.  0: there was none yet */
     int fd_max;                                  /* a transfer gets no descriptor from this one on */
     /* the feeds by number, and the list that is coming */
     ctrl_feed_t feed[CTL_KCR_FEEDS];
@@ -1417,8 +1419,7 @@ static ctrl_feed_t *making(ctrl_repl_t *r) {
 static bool work(ctrl_repl_t *r, uint64_t mono) {
     size_t used = 0;
     bool changed;
-    const bool full = r->ilen == IN_SIZE;        /* (there is more in the pipe) */
-    const uint64_t said = r->held ? r->held : mono;
+    const uint64_t said = r->empty ? r->empty : mono;
     int n = 1;
     ctrl_feed_t *const m = making(r);
     if (m) {                                     /* what is said meanwhile belongs to the next manifest, and waits */
@@ -1448,10 +1449,15 @@ static bool work(ctrl_repl_t *r, uint64_t mono) {
         frame(r, &f, r->ib + used, (size_t)n, said);
         used += (size_t)n;
     }
-    r->held = n == 0 && !full && !making(r) ? 0 : said;
     memmove(r->ib, r->ib + used, r->ilen - used);
     r->ilen -= used;
     return used > 0;
+}
+
+/* Once in each turn, and there is one every second at least (CHECK_US in ctrl_serve.c) */
+static void pipe_look(ctrl_repl_t *r, uint64_t mono) {
+    struct pollfd p = { .fd = r->in, .events = POLLIN };
+    if (!r->over && !making(r) && r->ilen == 0 && poll(&p, 1, 0) == 0) r->empty = mono;
 }
 
 uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
@@ -1494,6 +1500,7 @@ uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
         t->unfit = r->feed[i].unfit;
         if (t->unfit_since && t->unfit_since + REPL_LATE < next) next = t->unfit_since + REPL_LATE;
     }
+    pipe_look(r, now.mono);
     return more || r->again ? now.mono : next;
 }
 

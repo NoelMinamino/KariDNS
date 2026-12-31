@@ -1080,8 +1080,24 @@ static void just_started(void) {
     q->root.f.state = state;
     world_end();
 }
+/* It gets no CPU for 20 s, and a STATE waits in the pipe: what the server has does not get newer by that */
+static void stood(void) {
+    bsub_t *const x = simple(1, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    run(50 * CTL_SEC);
+    const ctl_when_t t = ctl_when_later(x->known, x->reach);
+    U[0].cut = true;
+    b_state(x);
+    b_write();
+    g_now.mono += 20 * CTL_SEC;
+    run(CTL_MSEC);
+    if (R->sub[0]->have > t + 1000 || R->sub[0]->have <= t - 3000) printf("%lld ms after that of the server\n", (long long)(R->sub[0]->have - t));
+    CHECK(R->sub[0]->have <= t + 1000 && R->sub[0]->have > t - 3000);            /* (the server has it in whole seconds) */
+    world_end();
+}
 static void lost_origin(void) {
     just_started();
+    stood();
     for (int how = 0; how < 3; how++) starts_beside(how);
     bsub_t *x = simple(2, 50, 300);              /* the first one is a relay, the second one the origin */
     relay(&U[0], w_ms());
@@ -1653,7 +1669,7 @@ static void whole_hook(void) {
     for (unsigned i = 0; i < 1900; i++) n += g_whole->held[i];
     if (n < g_least) g_least = n;
 }
-static void there_and_back(bool away) {
+static void there_and_back(bool away, bool soon) {     /* soon: only a moment passes between the last of the five and the way back, and not much more until the end */
     world(2);
     g_changes = B.slow = true;
     g_delay = 50000;
@@ -1676,7 +1692,8 @@ static void there_and_back(bool away) {
     u_told(&U[0]);
     U[0].cut = U[1].cut = false;
     CHECK(until_same(x, &U[0], 0, 200 * CTL_SEC));
-    run(100 * CTL_SEC);
+    run((soon ? 5 : 100) * CTL_SEC);
+    if (soon) CHECK(x->known < U[1].f[0].when + 3000);
     g_whole = x;
     g_least = 1900;
     g_hook = whole_hook;
@@ -1909,7 +1926,7 @@ static void flip(uint64_t seed) {
     world_end();
 }
 static void to_and_fro(void) {
-    for (int away = 0; away < 2; away++) there_and_back(away);
+    for (int how = 0; how < 4; how++) there_and_back(how & 1, how & 2);
     for (int how = 0; how < 3; how++) old_end(how);
     static const unsigned BACK[] = { 97, 192, 487, 816 };                /* (those of the first 900 that went back when an old step was taken) */
     const uint64_t was = t_seed;
