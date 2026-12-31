@@ -1934,7 +1934,7 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   `additional-from-auth no` or `in-domain` it reads nothing there, and the chain ends with NOERROR also for RD=1): the
   target of a CNAME, DNAME or wildcard CNAME in it is not read when that zone does not serve stale: a query with RD=1 gets SERVFAIL + EDE 24 (as a
   query for that zone does; BIND 9.20 answers SERVFAIL there too), a query with RD=0 (a resolver asking an authoritative server) gets the chain up to that
-  zone with NOERROR and no EDE (BIND does not chase it either), and the glue of a delegation, MX, SRV or NS target (`additional-from-auth yes`) is left
+  zone with NOERROR and no EDE (BIND does not chase it either; the same, with EDE 14, for a chain into a zone that has no data because its file could not be loaded or its first transfer has not come), and the glue of a delegation, MX, SRV or NS target (`additional-from-auth yes`) is left
   out; when it serves stale, its data is used and the answer carries EDE 3. A zone transfer out of an expired secondary (AXFR, IXFR including the
   up-to-date SOA answer and the AXFR-style fallback, Extended AXFR, over TCP; an IXFR over UDP is answered by the query path) follows the same
   rule as a query: while the zone is answered from its stale data the transfer is made and its first message

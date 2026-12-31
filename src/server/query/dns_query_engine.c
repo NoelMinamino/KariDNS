@@ -56,6 +56,8 @@ static _Thread_local bool t_resolve_referral;
  * chain up to there to one with RD=0 (as BIND 9.20 does, measured; see there).  xzone_stale: data of such a zone that serves stale is in the answer: EDE 3
  * (RFC 8767 §4, RFC 8914 §4.4); a chain sets the flag, and so does the glue of a sibling zone as soon as one of its records is written (also when the rest did not fit). */
 static _Thread_local bool t_resolve_xzone_expired;
+/* The CNAME / DNAME chain led into a zone of the view that has no data and will not get any by waiting: a zone file that could not be loaded (set with the chain cut there) */
+static _Thread_local bool t_resolve_xzone_nodata;
 static _Thread_local bool t_resolve_xzone_stale;
 /* The query has the DE flag (draft-ietf-dnsop-delext-14 §2.3): set by process_query_body() around resolve_name(), whose other callers have no client that knows Delegation Types */
 static _Thread_local bool t_resolve_de;
@@ -2114,9 +2116,18 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           WC_PROOFS_AT_STOP();
           return;
         }
+        zone_version_t *const nzv = zone_version_for(new_db_entry, cfg);
+        /* The zone has no data (its file could not be loaded; a secondary before its first transfer).  As for an expired one, and as BIND 9.20.32 (measured: a CNAME, a DNAME and a wildcard CNAME into a
+         * zone whose file named refused): RD=0, the chain up to here, NOERROR; RD=1, SERVFAIL (process_query_body()) */
+        if (!nzv || !nzv->image || nzv->image->n_rrs == 0) {
+          t_resolve_xzone_nodata = true;
+          t_resolve_crossed_zone = true;
+          WC_PROOFS_AT_STOP();
+          return;
+        }
         if (zx == ZX_STALE) t_resolve_xzone_stale = true;
         *db_entry_ptr = new_db_entry;
-        *current_zone_ptr = zone_version_for(new_db_entry, cfg);
+        *current_zone_ptr = nzv;
         t_resolve_crossed_zone = true;
         /* whether the client's ECS counts is said by ecs-trusted-resolvers of the zone that answers, as if it had been asked for by name (RFC 7871 §7.1.3 leaves whom to trust to the operator) */
         const zone_version_t *const nv = *current_zone_ptr;
@@ -5705,6 +5716,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_referral = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
+  t_resolve_xzone_nodata = false;
   t_resolve_xzone_stale = false;
   t_resolve_deleg_only = false;
   t_resolve_de = edns.delegation_ext;
@@ -5721,15 +5733,17 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_de = false;
   if (t_resolve_deleg_only) add_ede(&edns, send_ede, DNS_EDE_NEW_DELEGATION_ONLY, "delegated with DELEG only");
   if (t_resolve_alias_failed && (res[3] & 0x0F) == 2) add_ede(&edns, send_ede, 22, "ALIAS target could not be resolved");   // 22: No Reachable Authority (RFC 8914)
-  if (t_resolve_xzone_expired && (req[2] & 0x01)) {
+  if ((t_resolve_xzone_expired || t_resolve_xzone_nodata) && (req[2] & 0x01)) {
     /* a chain into a zone of the view that has expired and does not serve stale, asked with RD=1: BIND 9.20.31 chases the chain into the zone and answers SERVFAIL
      * (measured: with recursion yes and with recursion no, no EDE; the same for the zone asked directly).  As for the routed zone (above): SERVFAIL with EDE 24 and
      * nothing else, so no EDE 3 and no count of a stale answer of the routed zone that the answer does not carry (R3 review L-1).  A query with RD=0 (a resolver
      * asking an authoritative server) gets the chain up to the expired zone instead (BIND does not chase it: NOERROR, no EDE, measured), so a live CNAME of this
-     * zone is not hidden by the expiry of another zone (RFC 1034 §4.3.2 step 3a: the resolver follows it). */
+     * zone is not hidden by the expiry of another zone (RFC 1034 §4.3.2 step 3a: the resolver follows it).
+     * The same for a chain into a zone without data (BIND 9.20.32, measured), with the EDE that the zone gives when it is asked directly. */
     if (stale_ede_added) atomic_fetch_sub_explicit(&g_secondary_stale_answers, 1, memory_order_relaxed);
     edns.ede_count = 0;
-    add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
+    if (t_resolve_xzone_nodata) add_ede(&edns, send_ede, 14, "Zone not ready (empty)");
+    else add_ede(&edns, send_ede, 24, "Zone expired (SOA EXPIRE exceeded)");
     return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 2, 0, 1, &edns, is_tcp, cfg);
   }
   /* data of a stale sibling zone that is in the answer (a chain, glue): EDE 3, once */
