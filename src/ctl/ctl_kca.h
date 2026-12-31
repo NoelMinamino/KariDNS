@@ -11,7 +11,8 @@
  *   SUB        Backend: sub (4), upstreams (1), reserved (3), feed (64), then each upstream: profile (64), family (1) 4 or 6, reserved (1), port (2), address (16)
  *   SUBS       Backend: how many there are (4).  The list is whole now: a sub that is not in it is gone
  *   STATE      Backend: sub (4), age (4), id of the manifest that is in force, or 0 (48), reserved (4).  The age (ctl_age.h) is that of what this server has, also after a start from its
- *              stored copies, without a manifest; CTL_AGE_NONE: it has nothing
+ *              stored copies, without a manifest; CTL_AGE_NONE: it has nothing.  1 in the last octet of the frame: no manifest is in force, and the first 8 octets of the id are those of the one that
+ *              was, before the start; the others are 0
  *   NEED       Backend: need (4), sub (4), object (1), reserved (3), id wanted (48), the one that is held or 0 (48), name
  *   BEGIN      karidns-ctrl: token (8), sub (4), need (4), object (1), kind (1), listed (1), reserved (1), id (48), age (4), reserved (4), name.  Kind 1: the zone comes as KRD1, the difference
  *              from the version that is held.  The age is that of this version of a zone, listed 1: it is in the list of the last TIMES.  For ROOT and CHANGES how long
@@ -57,6 +58,7 @@ enum { CTL_KCA_OK = 0, CTL_KCA_BROKEN = 1 };     /* END: all of it was sent; it 
 /* DONE: it was taken; it is not what its id says; a rule of this server refuses it; not now; the difference is not one
  * from the version that is held.  Each of them ends the need */
 enum { CTL_KCA_TAKEN = 0, CTL_KCA_WRONG = 1, CTL_KCA_REFUSED = 2, CTL_KCA_LATER = 3, CTL_KCA_MISFIT = 4 };
+#define CTL_KCA_HAD 8
 typedef enum { CTL_KCA_DAEMON, CTL_KCA_BACKEND } ctl_kca_side_t;
 
 typedef struct {
@@ -76,6 +78,7 @@ typedef struct {
     uint8_t object;                              /* CTL_KCA_ROOT ... */
     uint8_t kind;                                /* BEGIN */
     bool listed;                                 /* BEGIN */
+    bool had;                                    /* STATE: the id is not in force, and only CTL_KCA_HAD octets of it */
     uint8_t state;                               /* END, DONE: the status or the result; LINK: 1 it is in use, 0 it does not answer */
     uint8_t up;                                  /* LINK */
     uint64_t token;
@@ -99,6 +102,8 @@ size_t ctl_kca_put_sub(uint8_t *out, uint32_t sub, const char *feed, const ctl_k
 size_t ctl_kca_put_subs(uint8_t *out, uint32_t subs);
 /* id NULL: no manifest is in force */
 size_t ctl_kca_put_state(uint8_t *out, uint32_t sub, const uint8_t *id, uint32_t age);
+/* ... and this one was in force before the start: the first octets of its id, not all of them 0 */
+size_t ctl_kca_put_had(uint8_t *out, uint32_t sub, const uint8_t id[CTL_KCA_HAD], uint32_t age);
 size_t ctl_kca_put_need(uint8_t *out, uint32_t need, uint32_t sub, uint8_t object, const uint8_t want[CTL_KCA_ID], const uint8_t *has, const uint8_t *zone, size_t zone_len);
 /* z: for a zone, else NULL */
 size_t ctl_kca_put_begin(uint8_t *out, uint64_t token, uint32_t sub, uint32_t need, uint8_t object, const ctl_kca_zone_t *z, const uint8_t id[CTL_KCA_ID], const uint8_t *zone, size_t zone_len);

@@ -66,7 +66,8 @@ int  xfr_key_make(const char *view, int kind, const char *zone, char *out, size_
 /* the parts of a key: 0, or -1 (not a key).  zone gets the zone with its trailing dot ("." for the root) */
 int  xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap);
 /* 0.8 B3, the zones of the feeds of other servers.  XFR_K_REPLICA: the copy of one, k 'r'; its identity has the name of the feed in lower case in place of the unique-id.  XFR_K_REPL_SUB: a record
- * without an image, k 's', with the name of a feed in place of the zone; its last_ok is the last time that the upstream called the manifest in force the present one.  xfr_key_parse() refuses both keys, so the GC
+ * without an image, k 's', with the name of a feed in place of the zone; its last_ok is the last time that the upstream called the manifest in force the present one, its identity the first 8 octets of the id of the last manifest in force, and its last attempt when that was last
+ * known to be the present one as it came into force.  xfr_key_parse() refuses both keys, so the GC
  * of the secondaries leaves them alone, and so does an older version of the server.  This one takes them and no others; a feed comes with a dot behind it, as a zone */
 int  xfr_repl_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap);
 /* the identity (see the top) */

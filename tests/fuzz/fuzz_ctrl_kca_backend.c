@@ -94,7 +94,7 @@ xfr_repl_sub_t *xfr_store_replica_subs(size_t *n) { *n = 0; return NULL; }
 bool xfr_store_replica_look(zone_db_entry_t *e, xfr_repl_copy_t *o) { (void)e; (void)o; return false; }
 int xfr_store_replica_put(zone_db_entry_t *e, bool still) { (void)e; (void)still; return -ENOENT; }
 int xfr_store_replica_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) { (void)e; (void)serial; (void)last_ok; (void)still; return -ENOENT; }
-int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok) { (void)view; (void)feed; (void)last_ok; return -ENOENT; }
+int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok, const xfr_repl_list_t *list) { (void)view; (void)feed; (void)last_ok; (void)list; return -ENOENT; }
 int xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(void *, const char *, bool), void *ud) { (void)view; (void)zone; (void)goes; (void)ud; return 1; }
 int xfr_store_replica_commit(void) { return 0; }
 uint64_t xfr_store_replicas_gen(void) { return 0; }

@@ -491,6 +491,7 @@ typedef struct {
     ctl_when_t comes, reach;                     /* the time of the manifest that is under way; the latest one of those that were in force: STATE has it, and without a manifest that of the newest zone */
     bool marked[W_ZONES], zmarked;
     unsigned over;                               /* while the next list comes this zone comes over from another feed, which a STATE says; 0: none */
+    bool had;                                    /* it has the id of the manifest that was in force before the start */
     unsigned came;                               /* ... it did: that list is not for it, and FRESH goes past it until the next one */
     int64_t begun;                               /* when the object began: the ages in a list count from there */
     unsigned lists;
@@ -573,7 +574,7 @@ static void b_state(const bsub_t *x) {
     uint8_t b[128];
     ctl_when_t t = ctl_when_later(x->known, x->reach);
     for (unsigned z = 0; z < W_ZONES && !x->have; z++) if (x->held[z]) t = ctl_when_later(t, x->when[z]);
-    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t)));
+    b_put(b, !x->have && x->had ? ctl_kca_put_had(b, x->number, x->id, ctl_age(w_ms(), t)) : ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t)));
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
