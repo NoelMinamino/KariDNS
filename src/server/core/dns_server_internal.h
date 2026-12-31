@@ -837,20 +837,23 @@ static inline const char *zone_entry_catalog_owner(const zone_db_entry_t *e) {
   return o ? o : "";
 }
 
-/* セカンダリゾーンが期限切れになる時刻。期限が無い (プライマリ、未転送) なら 0。 */
-static inline time_t zone_expire_deadline(zone_db_entry_t *e) {
+/* The deadline of a zone of a feed.  0.8 B3: it goes by a clock that nobody sets.  kd-repl-in makes the times of the wall anew within a second when that clock was set; until then a zone that seems to be over is
+ * looked at once more */
+static __attribute__((noinline, unused)) time_t zone_replica_deadline(const zone_db_entry_t *e, time_t deadline, uint32_t expire) {
+  const time_t now = time(NULL);
+  const int64_t confirmed = deadline < now ? atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire) : 0;
+  const uint32_t age = confirmed ? ctl_age(dns_mono_ms(), confirmed) : CTL_AGE_NONE;
+  return age != CTL_AGE_NONE && age <= expire ? now + (time_t)(expire - age) : deadline;
+}
+/* セカンダリゾーンが期限切れになる時刻。期限が無い (プライマリ、未転送) なら 0。  (Every query asks: what only a zone of a feed needs is not part of it) */
+static inline __attribute__((always_inline)) time_t zone_expire_deadline(zone_db_entry_t *e) {
   time_t at = atomic_load_explicit(&e->expire_at, memory_order_acquire);
   if (at > 0) return at;
   time_t last_ok = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire);
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
   if (last_ok <= 0 || expire == 0) return 0;
   const time_t deadline = last_ok + (time_t)expire;
-  if (e->source != ZONE_SRC_REPLICA) return deadline;
-  /* 0.8 B3: a zone of a feed goes by a clock that nobody sets.  kd-repl-in makes the times of the wall anew within a second when that clock was set; until then a zone that seems to be over is looked at once more */
-  const time_t now = time(NULL);
-  const int64_t confirmed = deadline < now ? atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire) : 0;
-  const uint32_t age = confirmed ? ctl_age(dns_mono_ms(), confirmed) : CTL_AGE_NONE;
-  return age != CTL_AGE_NONE && age <= expire ? now + (time_t)(expire - age) : deadline;
+  return e->source != ZONE_SRC_REPLICA ? deadline : zone_replica_deadline(e, deadline, expire);
 }
 
 /* 0.8 B3, a secondary zone: when the server where it begins was last known to have the version that is served, as the refreshes of its primaries have said (zone_x_t.xfr_confirmed).  Without a refresh since
