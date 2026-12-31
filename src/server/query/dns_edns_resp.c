@@ -153,6 +153,16 @@ void assemble_edns_opt(uint8_t *res, size_t max_res_len,
                        edns_info_t *edns, uint8_t rcode_ext, bool is_tcp,
                        struct server_config_s *cfg) {
     uint16_t offset = *offset_inout;
+    /* An OPT without options, which most answers have: none of what the rest of the function looks at one by one (each option needs its field here, whatever the configuration says).  The same octets */
+    if (edns && !(edns->has_cookie | edns->has_mqtype_query | edns->has_nsid_query | edns->has_keepalive_query | edns->has_karidns_ext | edns->send_expire | edns->has_ecs | edns->delegation_ext) &&
+        edns->ede_count == 0 && (size_t)offset + 11 <= max_res_len) {
+        const uint16_t udp_size = edns->server_udp_size ? edns->server_udp_size : 1232;
+        const uint8_t opt[11] = { 0, 0, 41, (uint8_t)(udp_size >> 8), (uint8_t)udp_size, rcode_ext, 0, edns->dnssec_ok ? 0x80 : 0, 0, 0, 0 };
+        memcpy(res + offset, opt, sizeof(opt));
+        *offset_inout = (uint16_t)(offset + sizeof(opt));
+        (*arcount_inout)++;
+        return;
+    }
     uint16_t rdlen = 0;
     if (edns && edns->has_cookie) {
         rdlen += 4 + 8 + edns->server_cookie_len;
