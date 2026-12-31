@@ -85,6 +85,7 @@ static void t_point(void) {
 #define T_WRITE(type, call) do { t_point(); const type r_ = (call); t_point(); return r_; } while (0)
 static int t_put(zone_db_entry_t *e, bool still) { T_WRITE(int, xfr_store_replica_put(e, still)); }
 static _Atomic bool t_no_mark;                   /* ... nor what is said of a copy */
+static _Atomic bool t_no_list;                   /* the record of a feed does not say which list was in force: as those of the versions before it did */
 static int t_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) {
     if (atomic_load(&t_no_mark)) return -1;
     T_WRITE(int, xfr_store_replica_mark(e, serial, last_ok, still));
@@ -92,6 +93,7 @@ static int t_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool stil
 static _Atomic bool t_no_sub;                    /* the record of a feed cannot be written */
 static int t_sub(const char *view, const char *feed, time_t last_ok, const xfr_repl_list_t *list) {
     if (atomic_load(&t_no_sub)) return -1;
+    if (atomic_load(&t_no_list)) list = NULL;
     T_WRITE(int, xfr_store_replica_sub(view, feed, last_ok, list));
 }
 static int t_delete(const char *view, const char *zone, bool (*goes)(void *, const char *, bool), void *ud) { T_WRITE(int, xfr_store_replica_delete(view, zone, goes, ud)); }
@@ -3684,6 +3686,29 @@ static void life_had(void) {
     root(s);
     UNTIL(in_force(s) && served("n1.test.", 2));
 }
+/* A record that was written before it said which list was in force: that is not known then, and the time in it counts as ever */
+static void life_before(void) {
+    atomic_store(&t_no_list, true);
+    life(RS ONE);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "n1.test.", 3, 1, NULL);
+    manifest(&U[0]);
+    g_age = g_zone.age = 40;
+    root(s);
+    UNTIL(in_force(s) && stored("n1.test.", 3, false) && about(time(NULL) - sub_time("one"), 40));
+}
+static void life_not_known(void) {
+    life(RS ONE);
+    csub_t *const s = upstream();
+    UNTIL(s->states && s->first_age != CTL_AGE_NONE);
+    CHECK(!s->first_had && ctl_is_zero(s->state, 48) && about(s->first_age, 40) && served("n1.test.", 3));
+    U[0].n = 0;
+    has(&U[0], "n1.test.", 4, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("n1.test.", 4));
+}
 static void life_none(void) {                    /* no feed is taken any more: nothing of them stays in the store */
     life(RS "zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n");
     UNTIL(records('r') == 0 && records('s') == 0);
@@ -3694,7 +3719,7 @@ static void stores(void) {
                                                                               { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
                                                                               { "none", life_none }, { "listed", life_listed }, { "listed, after that", life_listed_after }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
                                                                               { "after that", life_replaced_after }, { "useless and gone", life_useless_goes }, { "none", life_none }, { "ahead of its record", life_ahead }, { "after that", life_ahead_never }, { "ahead of an older one", life_ahead }, { "after that", life_ahead_older },
-                                                                              { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step }, { "ends after a list", life_ends }, { "had that list", life_had } };
+                                                                              { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step }, { "ends after a list", life_ends }, { "had that list", life_had }, { "a record of before", life_before }, { "not known", life_not_known } };
     t_template(t_dir, sizeof(t_dir), "repl_sub_store");
     CHECK(mkdtemp(t_dir));
     zone_file();
