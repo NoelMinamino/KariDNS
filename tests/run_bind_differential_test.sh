@@ -134,6 +134,9 @@ if [ "$BIND_UP" != 1 ]; then
     exit 1
 fi
 
+# (named answers from the first zone before the last one is read)
+kari_wait_log "${TMP_DIR}/named.log" "all zones loaded" 30 || { echo "FAIL: named has not loaded its zones"; cat "${TMP_DIR}/named.log"; exit 1; }
+
 echo "[+] Both KariDNS (port ${KARI_PORT}) and BIND (port ${BIND_PORT}) are online. Running differential queries..."
 
 # "<status>|<sorted answer RDATA>" for one query

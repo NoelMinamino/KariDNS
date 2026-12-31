@@ -1,5 +1,5 @@
-/* slow_fsync.c - LD_PRELOAD library of run_db_slow_disk_test.sh.  The file SLOW_FSYNC has two ints (mapped at the start, before a sandbox; the test changes them while the program runs):
- *   the milliseconds that every fsync() and fdatasync() takes longer
+/* slow_fsync.c - LD_PRELOAD library of run_db_slow_disk_test.sh and run_db_signer_restart_test.sh.  The file SLOW_FSYNC has two ints (mapped at the start, before a sandbox; the test changes them while the program runs):
+ *   the milliseconds that every fsync() and fdatasync() takes longer; below 0: none is made, whatever the disk does (a test that is about time and not about the disk)
  *   not 0: a write to a file waits while the file is being synced, as on UFS (kern_fsync() holds the lock of the vnode) */
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -34,6 +34,10 @@ static pthread_mutex_t *file_lock(int fd) {
 static int slow_sync(int fd, int (*real)(int)) {
     pthread_mutex_t *l = file_lock(fd);
     const int m = conf[0];
+    if (m < 0) {
+        if (l) pthread_mutex_unlock(l);
+        return 0;
+    }
     if (m > 0) {
         struct timespec t = { m / 1000, (long)(m % 1000) * 1000000L };
         nanosleep(&t, NULL);
