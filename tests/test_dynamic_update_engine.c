@@ -3651,14 +3651,16 @@ static void test_update_prescan(void) {
     pol->rules[0].mtype = UPD_SUBDOMAIN;
     snprintf(pol->rules[0].identity, sizeof(pol->rules[0].identity), "upd");
     snprintf(pol->rules[0].name, sizeof(pol->rules[0].name), "%s", UZ);
-    pol->rules[0].ntypes = 1;
+    pol->rules[0].ntypes = 2;
     pol->rules[0].types[0] = 1;
+    pol->rules[0].types[1] = 61701;        /* (a Delegation Type that makes no zone cut) */
 
     static const struct { const char *name; uint16_t type, cls; uint32_t ttl; const char *rd; uint16_t rdlen; int upd, other; } P[] = {       /* what the key `upd` is told, and one without a grant */
         { "a." UZ, 1, 1, 300, "\xc0\0\2\1", 4, 0, 5 }, { "a." UZ, 16, 1, 300, "\1x", 2, 5, 5 }, { "a." UZ, 1, 255, 0, "", 0, 0, 5 }, { "a." UZ, 1, 254, 0, "\xc0\0\2\1", 4, 0, 5 },
         { "a." UZ, 255, 255, 0, "", 0, 0, 5 }, { "both." UZ, 255, 255, 0, "", 0, 5, 5 }, { "tag." UZ, 255, 255, 0, "", 0, 0, 5 }, { "none." UZ, 255, 255, 0, "", 0, 0, 0 },
         { "a.other.", 1, 1, 300, "\xc0\0\2\1", 4, 10, 10 }, { "a." UZ, 255, 1, 300, "", 0, 1, 1 }, { "a." UZ, 255, 254, 0, "", 0, 1, 1 }, { "a." UZ, 1, 255, 5, "", 0, 1, 1 },
         { "a." UZ, 1, 255, 0, "x", 1, 1, 1 }, { "a." UZ, 1, 254, 5, "\xc0\0\2\1", 4, 1, 1 }, { "a." UZ, 1, 3, 0, "\xc0\0\2\1", 4, 1, 1 }, { "a." UZ, 1, 1, 300, "\xc0\0\2", 3, 0, 1 },
+        { UZ, 61701, 1, 300, "", 0, 5, 5 }, { "*." UZ, 61701, 1, 300, "", 0, 5, 5 }, { "a." UZ, 61701, 1, 300, "", 0, 0, 5 }, { UZ, 61701, 255, 0, "", 0, 0, 5 },      /* one at the apex or a wildcard is refused before the policy is asked */
     };
     upd_msg_t m;
     for (size_t i = 0; i < sizeof(P) / sizeof(P[0]); i++) {
@@ -3675,8 +3677,8 @@ static void test_update_prescan(void) {
 
     prescan_without_memory(&entry, pol);
 
-    static const char *const N[] = { UZ, "a." UZ, "both." UZ, "tag." UZ, "none." UZ, "ns1." UZ, "x.other.", "." };
-    static const uint16_t T[] = { 1, 1, 1, 16, 2, 6, 255, 255, 252, 41, 50, 0 }, C[] = { 1, 1, 255, 255, 254, 3 };
+    static const char *const N[] = { UZ, "a." UZ, "both." UZ, "tag." UZ, "none." UZ, "ns1." UZ, "x.other.", ".", "*." UZ };
+    static const uint16_t T[] = { 1, 1, 1, 16, 2, 6, 255, 255, 252, 41, 50, 0, 61440, 61701 }, C[] = { 1, 1, 255, 255, 254, 3 };
     static const uint8_t rd[] = { 1, 'x', 0, 2, 0, 0, 0, 0 };
 
     unsigned seen[16] = {0};
@@ -3685,8 +3687,8 @@ static void test_update_prescan(void) {
         const size_t head = m.len;
         const int npre = prescan_rnd(4) == 0, nupd = 1 + (int)prescan_rnd(3);
         for (int k = 0; k < npre + nupd; k++) {
-            const uint16_t t = T[prescan_rnd(12)], c = C[prescan_rnd(6)];
-            upd_rr(&m, k < npre, N[prescan_rnd(8)], t, c, prescan_rnd(8) ? (c == 1 && k >= npre ? 300 : 0) : 7, rd, (uint16_t)(prescan_rnd(10) == 0 ? prescan_rnd(8) : c == 255 ? 0 : t == 1 ? 4 : t == 16 ? 2 : prescan_rnd(8)));
+            const uint16_t t = T[prescan_rnd(14)], c = C[prescan_rnd(6)];
+            upd_rr(&m, k < npre, N[prescan_rnd(9)], t, c, prescan_rnd(8) ? (c == 1 && k >= npre ? 300 : 0) : 7, rd, (uint16_t)(prescan_rnd(10) == 0 ? prescan_rnd(8) : c == 255 ? 0 : t == 1 ? 4 : t == 16 ? 2 : prescan_rnd(8)));
         }
         if (prescan_rnd(3) == 0) m.b[head + prescan_rnd((uint32_t)(m.len - head))] = (uint8_t)prescan_rnd(256);
         if (prescan_rnd(3) == 0) m.len = head + prescan_rnd((uint32_t)(m.len - head) + 1);

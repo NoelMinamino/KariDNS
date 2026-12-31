@@ -51,6 +51,10 @@ static bool update_zone_has(const zone_arena_t *arena, const char *name, uint16_
 static bool update_adds_deleg(uint16_t type, uint16_t class_val, bool omits) {
     return class_val != 255 && class_val != 254 && dns_type_is_delegation(type) && dns_type_ns_omitting(type) == omits;
 }
+/* ... at a name where none can be, whatever else the message does: the apex of the zone or a wildcard */
+static bool update_deleg_nowhere(const char *name, const char *zone_name, uint16_t type, uint16_t class_val) {
+    return (update_adds_deleg(type, class_val, true) || update_adds_deleg(type, class_val, false)) && (update_name_is_wildcard(name) || domain_names_match_ci(name, zone_name));
+}
 static bool update_is_cut(const zone_arena_t *arena, const char *name) {
     for (int k = update_bucket_head(arena, name); k != -1; k = arena->records[k].next_record)
         if (update_rec_is_at(&arena->records[k], name) && zone_cut_makes(arena->records[k].type_code, update_name_is_wildcard(name))) return true;
@@ -256,6 +260,11 @@ int update_policy_prescan(const uint8_t *req, size_t req_len, const char *zone_n
         if (i < prcount) continue;
         rcode = update_rr_rcode(name, zone_name, type, class_val, ttl, rdlen);
         if (rcode) break;
+        if (update_deleg_nowhere(name, zone_name, type, class_val)) {      /* (before the policy, as below) */
+            out->why = UPD_WHY_DELEG;
+            rcode = 5; // REFUSED
+            break;
+        }
         uint16_t denied = type;
         if (class_val == 255 && type == 255 ? all_types(zone, name, pol, signer, &denied) : update_policy_allows(pol, signer, name, type)) continue;
         update_deny(out, name, denied);
@@ -380,7 +389,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         if (update_read_rr_header(req, req_len, &offset, standby, &name, &type, &class_val, &ttl, &rdlen) != 0) return 1;
         const int rr_rcode = update_rr_rcode(name, zone_name, type, class_val, ttl, rdlen);
         if (rr_rcode) return rr_rcode;
-        if ((update_adds_deleg(type, class_val, true) || update_adds_deleg(type, class_val, false)) && (update_name_is_wildcard(name) || domain_names_match_ci(name, zone_name))) {
+        if (update_deleg_nowhere(name, zone_name, type, class_val)) {
             if (out) out->why = UPD_WHY_DELEG;
             return 5; // REFUSED
         }
