@@ -190,6 +190,9 @@ Differences from 0.7.2.
 - An answer from a wildcard that a client gets because a name with an `$ECS-SUBNET` tag is hidden from it has the SCOPE of the tags (RFC 7871 §7.2.1; 0.7.x: 0), and so has every answer of a zone whose SOA has such a tag.
 - `blackhole` holds for open TCP connections too: they are closed at the next request, as in BIND 9.20 (0.7.x: only new connections).
 - `version.bind`, `hostname.bind` and `id.server` follow the `allow-query` and `allow-query-on` of `options` alone, as in BIND 9.20 (0.7.x: those of the view, when it had them).
+- `*` as the identity of an `update-policy` rule stands for every key, in a `deny` rule as well, as in BIND 9.20.
+- A `karictl reload` or `reconfig` that takes out a zone holds to the `allow-query` of that zone until it is gone.
+- After a change of `allow-transfer` a client gets no IXFR over versions from before the change, but the whole zone (BIND 9.20 sends the differences).
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
 - Outgoing zone transfers need less CPU: what was found out about the names of the record before is used again for the next (a zone of 200,000 hosts: about a quarter less for a transfer over TCP or TLS; the messages are the same).
 - Outgoing zone transfers (AXFR, IXFR) keep the letter case of every name (RFC 5936 §3.4), as BIND 9.20 does (0.7.x: a name got the letters of an equal one before it in the message); answers to queries are compressed as before.
