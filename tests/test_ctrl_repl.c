@@ -30,6 +30,14 @@ static int t_statfs(int fd, struct statfs *s) {
     if (t_ffree >= 0) s->f_ffree = t_ffree;
     return r;
 }
+/* There is one clock, that of the test.  With that of the host beside it, what the peers fetch is held until so long after the start of the host: for ever on one that runs for days, and not at all on one that
+ * was started a moment ago */
+static uint64_t g_mono;
+static int t_gettime(clockid_t id, struct timespec *t) {
+    (void)id;
+    *t = (struct timespec){ (time_t)(g_mono / 1000000), (long)(g_mono % 1000000 * 1000) };
+    return 0;
+}
 static unsigned g_opens;                         /* files that were opened */
 static int t_openat(int dir, const char *path, int flags, ...) {
     g_opens++;
@@ -50,6 +58,7 @@ static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t sta
 #define fstatfs t_statfs
 #define openat t_openat
 #define ctl_rpc_finish t_finish
+#define clock_gettime t_gettime
 #include "../src/ctrld/ctrl_repl.c"
 #include "../src/ctrld/ctrl_feed.c"
 #include "../src/ctrld/ctrl_ages.c"
@@ -60,6 +69,7 @@ static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t sta
 #undef fstatfs
 #undef openat
 #undef ctl_rpc_finish
+#undef clock_gettime
 
 /* --- the peers ------------------------------------------------------------------------------------------------------------------------------------------------ */
 static ctl_crypto_t *C;
@@ -67,7 +77,6 @@ static ctl_resp_t *P;                            /* peers p0, p1, ... */
 static ctrl_repl_t *R;
 static ctrl_bulk_reg_t G;
 static int g_dir;
-static uint64_t g_mono;
 static struct { bool done; uint16_t status; uint8_t *tlv; size_t len; } A[CTL_CALLS];      /* the answers */
 
 static void t_finish(ctl_rpc_t *r, ctl_call_t *k, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len) {
@@ -1082,7 +1091,7 @@ static void places(void) {
     x.t->end(x.t->arg, x.o, CTL_BULK_ABORTED, 0);
     CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_ERR_BUSY && fetch(&x, 0, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
     fetch_end(&x);
-    usleep(1100000);
+    g_mono += 1100 * CTL_MSEC;
     CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK && fetch(&y, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
     /* a peer without a free place does not learn that there is a batch of a feed that is not its own: the answer is the one for an id that nobody has */
     plan_of(0, 0, "two", 9, 1);
