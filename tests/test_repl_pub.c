@@ -77,11 +77,22 @@ static int t_poll(struct pollfd *p, nfds_t n, int ms) {
     if (rests && r == 0) atomic_fetch_add(&t_rests, 1);
     return r;
 }
+static atomic_int t_diff;                         /* 1: the next difference waits before its first record, 2: it does so now, 3: it goes on */
+static krs_rc_t t_diff_make(krs_src_t *a, krs_src_t *b, const uint8_t from[KRS_ID_LEN], const uint8_t to[KRS_ID_LEN], krs_sink_fn sink, void *ud, uint64_t *size, const char **why) {
+    int is = 1;
+    if (atomic_compare_exchange_strong(&t_diff, &is, 2)) {
+        while (atomic_load(&t_diff) == 2) usleep(1000);
+        usleep(100000);                          /* (it has worked for so long, and is to rest) */
+    }
+    return krs_diff_make(a, b, from, to, sink, ud, size, why);
+}
+#define krs_diff_make t_diff_make
 #define poll t_poll
 #define krs_image_new t_image_new
 #define zone_expiry_state t_expiry
 #include "../src/server/xfr/dns_repl_pub.c"
 #undef poll
+#undef krs_diff_make
 #undef krs_image_new
 #undef zone_expiry_state
 #undef time
@@ -1857,6 +1868,21 @@ static void differences(void) {
     whole(0, 1);
     settled();
     CHECK(right(0, V, "d.test.") && !known(0, "d.test.")->diff);
+    /* karidns-ctrl goes while a difference is made: it ends there, nothing of it is left, and the next one gets the zone */
+    d_file(102, 4);
+    atomic_store(&t_diff, 1);
+    reload_zone(V, "d.test.");
+    for (int i = 0; i < 1000 && atomic_load(&t_diff) != 2; i++) (void)frame(10);
+    CHECK(atomic_load(&t_diff) == 2);
+    drop();
+    atomic_store(&t_diff, 3);
+    CHECK(none_kept());
+    atomic_store(&t_diff, 0);
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    settled();
+    CHECK(right(0, V, "d.test.") && known(0, "d.test.")->serial == 102 && !known(0, "d.test.")->diff);
     /* more than may be kept: the next one is not, and it goes whole */
     zone_file("big", "big.test.", 2, 30000);
     conf(RC "zone \"d.test\" { type master; file \"%s/d\"; }; zone \"big.test\" { type master; file \"%s/big\"; }; publish-feed \"with\" { peers { r1; }; };\n", g_dir, g_dir);
@@ -1867,7 +1893,7 @@ static void differences(void) {
     pthread_mutex_lock(&K.mu);
     const bool full = K.n == 0 || K.bytes >= KEEP_BYTES;      /* (alone it is kept, whatever its size) */
     pthread_mutex_unlock(&K.mu);
-    d_file(102, 3);
+    d_file(103, 3);
     reload_zone(V, "d.test.");
     for (int i = 0; i < 600 && !(right(0, V, "big.test.") && right(0, V, "d.test.")); i++) (void)frame(100);      /* (a zone of 30,000 records takes its time under a sanitizer) */
     settled();
