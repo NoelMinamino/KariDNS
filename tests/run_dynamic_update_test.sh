@@ -304,7 +304,7 @@ EOF
     # shellcheck disable=SC2086
     "$NAMED" -g $NAMED_USER -c "$TMP_DIR/named.conf" > named.log 2>&1 &
     NAMED_PID=$!
-    kari_wait_answer "$DAG" "$NPORT" dynupdate.test. || { echo "[FAIL] named did not start"; tail -20 named.log; exit 1; }
+    kari_wait_log named.log "all zones loaded" 15 && kari_wait_answer "$DAG" "$NPORT" dynupdate.test. || { echo "[FAIL] named did not start"; tail -20 named.log; exit 1; }
     cname_key_updates "$NPORT"
     cname_key_data "$NPORT" > named.txt
     cmp -s res.txt named.txt || { echo "[FAIL] KEY beside CNAME, named differs:"; diff named.txt res.txt || true; exit 1; }

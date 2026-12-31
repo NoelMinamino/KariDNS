@@ -468,6 +468,7 @@ kari_unserved() { case "$1" in none|"NOERROR "[0-9]*) return 1 ;; *) return 0 ;;
 # answers NAME SOA, at most SECONDS (default 15).  For a test that starts karidns
 # and queries it at once: a fixed sleep is too short when the host is busy (tests
 # run in parallel under tests/run_all_suite.sh).
+# named: wait for "all zones loaded" in its log first; until it has its views it answers REFUSED, which is an answer.
 kari_wait_answer() {
     _kw_i=0
     while kari_poll _kw_i $(( ${4:-15} * 5 )) $((${4:-15} + 60)); do

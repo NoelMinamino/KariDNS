@@ -137,7 +137,7 @@ else
         : > "$T/named.log"
         "$NAMED" -g -n 1 -c "$T/named.conf" > "$T/named.log" 2>&1 &
         PIDS="$PIDS $!"
-        kari_wait_log "$T/named.log" "running" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }
+        kari_wait_log "$T/named.log" "all zones loaded" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }
         start_srv
         rm -f "$T"/o.*
         for rd in 0 1; do for do in 0 1; do

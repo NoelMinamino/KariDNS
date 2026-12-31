@@ -229,7 +229,7 @@ else
         : > "$T/named.log"
         "$NAMED" -g -n 1 -c "$T/named.conf" > "$T/named.log" 2>&1 &
         PIDS="$PIDS $!"
-        kari_wait_log "$T/named.log" "running" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }
+        kari_wait_log "$T/named.log" "all zones loaded" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }
         { echo "options { $OPT port $PORT; additional-from-auth in-domain; minimal-responses $m; };"; zones master ""; } > "$T/k.conf"
         { echo "options { $OPT port $PORT2; minimal-responses $m; };"; zones master ""; } > "$T/y.conf"
         start_srv "$T/k.conf" "$PORT" host.q.top.test

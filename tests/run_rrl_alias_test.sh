@@ -111,7 +111,7 @@ start() {         # start RATE-LIMIT-STATEMENTS
         : > "$T/named.log"
         "$NAMED" -g -n 1 -c "$T/named.conf" > "$T/named.log" 2>&1 &
         PIDS="$PIDS $!"
-        kari_wait_log "$T/named.log" "running" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }
+        kari_wait_log "$T/named.log" "all zones loaded" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }
     fi
     { echo "options { pid-file \"none\"; $USER_OPT listen-on { 127.0.0.1; }; port $PORT; rate-limit { $1 }; };"; echo "zone \"a.test\" { type master; file \"$T/a.zone\"; };"; } > "$T/k.conf"
     "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
