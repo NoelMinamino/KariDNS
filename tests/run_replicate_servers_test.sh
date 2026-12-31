@@ -136,6 +136,8 @@ same_large() {
     echo "      the log of $1: $(eval "tail -3 \"\$W_$1/s.log\"" | cut -c1-200))"
     return 1
 }
+# the server $1 ends by itself: a manager whose Backend was killed ends the others first, and that can take longer than a second on a busy host.  Who asks too early finds it alive, and does not start it again
+gone() { at "$1" true; _j=0; while [ -n "$PID" ] && kari_alive "$PID" && [ $_j -lt 300 ]; do sleep 0.1; _j=$((_j + 1)); done; [ -z "$PID" ] || ! kari_alive "$PID" || fail "round $r: $1 has not ended, 30 s after its Backend"; }
 why() { echo "$_bad; $(at R kc zonestatus z1.test | grep Feed) $(tail -2 "$W_R/s.log" | cut -c1-200)"; }
 # every small zone is asked at R again and again: a line in loop.out for each question that has no answer, or a wrong one.  The queue of the loopback interface is that of the whole host, and drops
 # datagrams when another program fills it.  A question that gets nothing at all is asked again, over TCP, only when that queue has dropped something meanwhile (kari_kernel_lost(); loop.lost: how
@@ -185,16 +187,16 @@ r=0; while [ $r -lt "${ROUNDS:-14}" ]; do
     case $((r % 7)) in
         1) _what="karidns-ctrl of R"; at R true; kill -9 "$(ctrl_pid karidns-ctrl)" ;;
         2) _what="karidns-ctrl of ns1"; at 1 true; kill -9 "$(ctrl_pid karidns-ctrl)" ;;
-        3) _what="the Backend of ns1"; _s=1; at 1 true; kill -9 "$(backend)" ;;
+        3) _what="the Backend of ns1"; _s=1; at 1 true; kill -9 "$(backend)"; gone 1 ;;
         4) _what="the loader of ns1"; at 1 true; kill -9 "$(loader)" ;;
-        5) _what="the Backend of R"; _s=R; loop_end || fail "round $r: $(head -2 "$W_R/loop.out")"; at R true; kill -9 "$(backend)" ;;
+        5) _what="the Backend of R"; _s=R; loop_end || fail "round $r: $(head -2 "$W_R/loop.out")"; at R true; kill -9 "$(backend)"; gone R ;;
         6) _what="ns1"; _s=1; kill9 1 ;;
         0) _what="R"; _s=R; loop_end || fail "round $r: $(head -2 "$W_R/loop.out")"; kill9 R ;;
     esac
     # what has ended with it is started again; a server that has its zones again answers all of them from its first answer on
     sleep 1; at $_s true
     if [ -z "$PID" ] || ! kari_alive "$PID"; then eval "PID_$_s=''"; kari_kill_conf "$W/s.conf"; start $_s || fail "round $r: ${_s} does not start again: $(tail -3 "$W/s.log")"; fi
-    [ -n "$LOOP" ] || { at R true; _i=0; while ! ask z0.test SOA +short | grep -q . && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done; loop_start; }
+    [ -n "$LOOP" ] || { at R true; _i=0; while [ "$(serial z0.test)" != 1 ] && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done; loop_start; }
     right 1 150 && same_large 1 && _ok=1 || _ok=0
     loop_end && [ $_ok = 1 ] && pass "round $r: $_what after $_d s; all is right after $TOOK s" || fail "round $r: $_what after $_d s: $(why) $(sort -u "$W_R/loop.out" | head -3)"
 done

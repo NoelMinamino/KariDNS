@@ -16,6 +16,7 @@
 #include "ctl_fake_pq.h"
 #include "ctl_selftest.h"
 #include "ctrl_responder.h"
+#include "no_fsync.h"
 
 /* The sandbox is real in tests/run_ctrl_supervisor_test.sh.  Here it would keep the coverage from being written */
 #define cap_enter() 0
@@ -191,7 +192,9 @@ static int runf(const char *in, const char *prof, const char *fmt, ...) {
     (void)z("quota");
     return run(t, in, prof);
 }
-static int call(const char *in) { return runf(in, NULL, "call --server ns1 --state-dir %s --timeout 5", g_dir); }
+/* A minute for what has to come on a busy host, 7 s where the time has to run out */
+static int call(const char *in) { return runf(in, NULL, "call --server ns1 --state-dir %s --timeout 60", g_dir); }
+static int call_vain(const char *in) { return runf(in, NULL, "call --server ns1 --state-dir %s --timeout 7", g_dir); }
 static int lines(const char *s) { int n = 0; for (; *s; s++) n += *s == '\n'; return n; }
 
 /* --- */
@@ -473,7 +476,7 @@ static void enrollment(void) {
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0 && lines(R.out) == 1);
     WANT(runf(code, NULL, "enroll --server %s --name ns1 --state-dir %s", g_addr, g_dir) == 2 && strstr(R.err, "there is a server ns1 already"));
     (void)z("revoke web1");
-    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 9 && strstr(R.err, "no answer from") && strcmp(R.out + 26, "") != 0 && strstr(R.out, "\"status\":\"no-answer\""));
+    WANT(call_vain("{\"id\":\"1\",\"op\":\"status\"}") == 9 && strstr(R.err, "no answer from") && strcmp(R.out + 26, "") != 0 && strstr(R.out, "\"status\":\"no-answer\""));
     CHECK(unlink(file) == 0);
     /* the whole way.  The key was revoked, so this host needs another one */
     char key[200];
@@ -489,7 +492,7 @@ static void enrollment(void) {
     WANT(end(&p) == 0 && strstr(R.out, "Enrolled: ns1"));
     /* out of time while root thinks about it: not decided, and the profile stays */
     snprintf(code, sizeof(code), "%s", z("enroll web2"));
-    snprintf(args, sizeof(args), "enroll --server %s --name ns2 --state-dir %s/two --timeout 2", g_addr, g_top);
+    snprintf(args, sizeof(args), "enroll --server %s --name ns2 --state-dir %s/two --timeout 10", g_addr, g_top);
     WANT(runf(code, NULL, "%s", args) == 9 && strstr(R.err, "no decision in time"));
     (void)z("cancel");
     /* with a fingerprint that was announced nobody is asked, and the profile goes out over a descriptor: not approved, then approved */
@@ -592,7 +595,7 @@ static void call_answers(void) {
     WANT(call(in) == 0 && lines(R.out) == 40);
     CHECK(atoi(z("execs")) == 51);
     (void)z("busy 100000");
-    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 1 && strstr(line_of("1"), "\"status\":\"busy\"") && strstr(line_of("1"), "not executed"));
+    WANT(call_vain("{\"id\":\"1\",\"op\":\"status\"}") == 1 && strstr(line_of("1"), "\"status\":\"busy\"") && strstr(line_of("1"), "not executed"));
     (void)z("busy 0");
     /* an earlier request once more: the stored answer, and not a second run */
     char inst[40], again[300];
@@ -633,7 +636,7 @@ static void call_slow_reader(void) {
     char args[300];
     for (int k = 0; k < 2; k++) {
         (void)z("quota");
-        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 5 : 20);      /* (the session is part of the time: with 1 s for both, a slow disk or CPU took it for the session, exit status 9) */
+        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 7 : 60);      /* (the session is part of the time: with 1 s for both, a slow disk or CPU took it for the session, exit status 9) */
         g_out_full = true;
         proc_t p = begin(args);
         g_out_full = false;
@@ -659,7 +662,7 @@ static void call_slow_reader(void) {
 static void call_losses(void) {
     /* the session ends in the middle: what changes something is lost and not repeated, what reads is asked again in a new session */
     (void)z("execs");
-    WANT(call("{\"id\":\"r\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}\n{\"id\":\"d\",\"op\":\"notify\",\"zone\":\"die.test\"}\n{\"id\":\"s\",\"op\":\"zonestatus\",\"zone\":\"hold.test\"}\n") == 1 && lines(R.out) == 3);
+    WANT(call_vain("{\"id\":\"r\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}\n{\"id\":\"d\",\"op\":\"notify\",\"zone\":\"die.test\"}\n{\"id\":\"s\",\"op\":\"zonestatus\",\"zone\":\"hold.test\"}\n") == 1 && lines(R.out) == 3);
     WANT(strstr(line_of("r"), "\"status\":\"lost\"") || strstr(line_of("r"), "\"status\":\"timeout\""));
     /* the server ends the session right after its answer: the answer counts, and the rest goes over a new session */
     for (int i = 0; i < 5; i++) {
@@ -674,14 +677,14 @@ static void call_losses(void) {
     WANT(call("{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"shut.test\"}") == 1 && lines(R.out) == 1 && strstr(R.out, "\"status\":\"lost\""));
     CHECK(strcmp(z("execs"), "1") == 0);
     /* no answer until the time is up */
-    WANT(call("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
-    /* the server is there, and its first datagrams are lost: the same bytes come once more after a second (the time is for a slow disk) */
+    WANT(call_vain("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
+    /* the server is there, and its first datagrams are lost: the same bytes come once more after a second */
     (void)z("lose 3");
-    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 30", g_dir) == 0);
+    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 60", g_dir) == 0);
     /* the timestamp takes 3.2 s to reach the disk: the client waits for the answer from then on, and does not make its next attempt instead */
     g_fsync_ms = 3200;
     memset(g_slow, 0, sizeof(*g_slow));
-    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 30", g_dir) == 0 && g_slow->end && g_slow->soon == 0);      /* (each attempt stores a timestamp, the next one 3 s after the disk is done; that of the host comes on top of the 3.2 s) */
+    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 60", g_dir) == 0 && g_slow->end && g_slow->soon == 0);      /* (each attempt stores a timestamp, the next one 3 s after the disk is done; that of the host comes on top of the 3.2 s) */
     g_fsync_ms = 0;
     /* nobody is there */
     (void)z("deaf 1");
@@ -690,7 +693,7 @@ static void call_losses(void) {
     (void)z("deaf 0");
     /* the caller does not read the answers any more */
     char args[300];
-    snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout 5", g_dir);
+    snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout 60", g_dir);
     (void)z("quota");
     proc_t p = begin(args);
     int none[2];
@@ -710,7 +713,7 @@ static void none_is_thrown_away(void) {
     static client_t cl;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t l = sizeof(a);
-    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && cl_connect(&cl) == CL_OK && cl_session(&cl) == CL_OK);
+    CHECK(cl_open(&cl, g_dir, 60) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && cl_connect(&cl) == CL_OK && cl_session(&cl) == CL_OK);
     const int in = socket(AF_INET, SOCK_DGRAM, 0), out = socket(AF_INET, SOCK_DGRAM, 0), was = cl.sock;
     CHECK(in >= 0 && out >= 0 && bind(in, (struct sockaddr *)&a, sizeof(a)) == 0 && getsockname(in, (struct sockaddr *)&a, &l) == 0 && connect(out, (struct sockaddr *)&a, sizeof(a)) == 0);
     CHECK(getsockname(out, (struct sockaddr *)&a, &l) == 0 && connect(in, (struct sockaddr *)&a, sizeof(a)) == 0);      /* (what the client sends goes there) */
@@ -749,7 +752,7 @@ static void lock_and_clock(void) {
     /* another run has the lock: this one waits, and its time counts */
     CHECK(flock(fd, LOCK_EX) == 0);
     WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 1", g_dir) == 2 && R.nout == 0 && strstr(R.err, "another karidns-ctrl is connecting"));
-    snprintf(t, sizeof(t), "call --server ns1 --state-dir %s --timeout 10", g_dir);
+    snprintf(t, sizeof(t), "call --server ns1 --state-dir %s --timeout 60", g_dir);
     proc_t p = begin(t);
     give(&p.in, "{\"id\":\"1\",\"op\":\"status\"}");
     usleep(300000);
@@ -795,7 +798,7 @@ static void rotation_cut_off(void) {
     size_t n;
     ctl_tlv_t t;
     (void)z("quota");
-    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK);
+    CHECK(cl_open(&cl, g_dir, 60) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK);
     CHECK(ctl_rand(cl.key.next, 32) == CTL_OK && ctl_sig_from_seed(cl.c, cl.key.next, &cl.own[1]) == CTL_OK);
     cl.key.have_next = true;
     CHECK(cl_key_save(&cl) == CL_OK && cl_connect(&cl) == CL_OK && cl_session(&cl) == CL_OK && ctl_rotate_request(cl.c, &cl.s, &cl.own[0], &cl.own[1], cl.server.h, tlv) == CTL_OK);
@@ -813,7 +816,7 @@ static void beside_serve(void) {
     static client_t cl;
     int p[2], st;
     char c;
-    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && pipe(p) == 0);
+    CHECK(cl_open(&cl, g_dir, 60) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && pipe(p) == 0);
     const pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
@@ -841,7 +844,7 @@ static void two_rotations(void) {
     char args[300];
     uint8_t next[32];
     (void)z("quota");
-    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && flock(cl.dir, LOCK_EX) == 0);
+    CHECK(cl_open(&cl, g_dir, 60) == CL_OK && cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && flock(cl.dir, LOCK_EX) == 0);
     snprintf(args, sizeof(args), "rotate --server ns1 --state-dir %s", g_dir);
     int w[2];
     char c;

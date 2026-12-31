@@ -1537,11 +1537,32 @@ static void test_secondary_entries(void) {
     CHECK(dbreg_lookup_entry("default", "slave.test.") == p1);
     CHECK(tick_list("default", p1, &in_tick) == 0 && !in_tick);                   /* the removed secondary left the list */
 
+    /* 0.8 B3: a new secondary zone, and a primary one that becomes one.  The thread of the feeds sees them in the registry; a snapshot has the first one only after the next delta, and nothing counts
+     * either of the changes (g_zone_db_rebuild_gen) */
+    zone_db_entry_t *const t1 = add_zone("default", "turns.test.", 1, 1, 21), *const t2 = new_secondary_entry("default", "turns.test.", sh, 1);
+    uint64_t key;
+    zone_ext_shared_t *fsh = NULL;
+    const uint64_t rebuilt = atomic_load(&g_zone_db_rebuild_gen);
+    CHECK(snapshot_apply_db_delta() == 1 && dbreg_feed_one("default", "turns.test.", &key, &fsh) == 1 && key != 0);
+    if (fsh) zone_ext_shared_unref(fsh);
+    CHECK(dbreg_commit("default", "turns.test.", t2, true, 21, 0, dg, &shd) == 0);
+    CHECK(!in_snapshot("default", t1) && in_snapshot("default", t2));
+    zone_db_entry_t *const t3 = new_secondary_entry("default", "comes.test.", sh, 1);
+    CHECK(dbreg_commit("default", "comes.test.", t3, true, 22, 0, dg, &shd) == 0 && !name_in_snapshot("default", "comes.test."));
+    CHECK(dbreg_feed_one("default", "comes.test.", &key, &fsh) == DBREG_FEED_SECONDARY);
+    CHECK(dbreg_feed_one("default", "turns.test.", &key, &fsh) == DBREG_FEED_SECONDARY && key == 0 && !fsh);
+    zone_db_entry_t *const held = dbreg_pin_entry("default", "turns.test.");
+    CHECK(held == t2);
+    if (held) xfr_entry_release(held);
+    CHECK(snapshot_apply_db_delta() > 0 && in_snapshot("default", t2) && in_snapshot("default", t3) && atomic_load(&g_zone_db_rebuild_gen) == rebuilt);
+    CHECK(dbreg_delete("default", "turns.test.", 21) == 1 && dbreg_delete("default", "comes.test.", 22) == 1 && snapshot_apply_db_delta() > 0);
+
     /* a catalog consumer: type slave with catalog-zone, its members come and go with it */
     zone_db_entry_t *cat = new_secondary_entry("default", "cat.test.", sh, 2);
     const zone_config_t *cc = zone_entry_config(NULL, cat);
     CHECK(cc && cc->is_catalog && cc->type && strcmp(cc->type, "slave") == 0);
     CHECK(dbreg_commit("default", "cat.test.", cat, true, 12, 0, dg, &shd) == 0);
+    CHECK(dbreg_feed_one("default", "cat.test.", &key, &fsh) == DBREG_FEED_CATALOG);
     /* a primary DB zone whose name the catalog lists too: no member is made of it (D17-1) */
     zone_db_entry_t *hid = add_zone("default", "m1.test.", 3, 1, 13);
     CHECK(snapshot_apply_db_delta() >= 2 && in_snapshot("default", cat) && in_snapshot("default", hid));

@@ -88,8 +88,13 @@ void xfr_store_replicas_start(const server_config_t *cfg);
 /* copies can be written now, and every one of the start has been tried once */
 bool xfr_store_replicas_on(void);
 bool xfr_store_replicas_tried(void);
+/* every stored copy of a secondary was tried, those of the database and of the members of catalogs too, or there are none in this run: what has no version now needs a transfer */
+bool xfr_store_secondaries_tried(void);
 /* the records of the feeds that the start found: *n of them, valid from xfr_store_replicas_tried() on, for one caller */
-typedef struct { uint32_t tag; time_t last_ok; char feed[64]; } xfr_repl_sub_t;
+/* the manifest that was in force last, as far as another one has to be compared with it after a start: the beginning of its id, and when it was last known to be the present one then (0: not known).  All zero: none */
+#define XFR_REPL_LIST 8
+typedef struct { uint8_t id[XFR_REPL_LIST]; time_t ok; } xfr_repl_list_t;
+typedef struct { uint32_t tag; time_t last_ok; xfr_repl_list_t list; char feed[64]; } xfr_repl_sub_t;
 xfr_repl_sub_t *xfr_store_replica_subs(size_t *n);
 /* what there is of the zone.  mine: by its identity the copy is of the feed that has the entry (or the entry has none).  useless: the restore could not use the image (a limit, another version of KariDNS): it stays for a
  * start that can, so what is said of it has to be true all the same.  false: nothing */
@@ -99,8 +104,8 @@ bool xfr_store_replica_look(struct zone_db_entry_s *e, xfr_repl_copy_t *o);
 int  xfr_store_replica_put(struct zone_db_entry_s *e, bool still);
 /* the copy that is there, if it has this serial: the feed of the entry, the time, XFR_SF_STILL */
 int  xfr_store_replica_mark(struct zone_db_entry_s *e, uint32_t serial, time_t last_ok, bool still);
-/* the time of a feed; 0: the record goes */
-int  xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok);
+/* the time of a feed, and its manifest (NULL: none); 0: the record goes */
+int  xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok, const xfr_repl_list_t *list);
 /* The only place that deletes a copy of such a zone, and not without asking.  goes(): as in replica_change_t, asked with the lock of the registry when a replica of this name is served; none is: nothing has to be asked.
  * 1: there is none any more; 0: it stays; a negative errno: it could not be deleted.  Not durable before xfr_store_replica_commit() */
 int  xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(void *ud, const char *name, bool local), void *ud);

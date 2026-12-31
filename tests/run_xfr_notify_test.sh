@@ -231,7 +231,7 @@ if kari_wait_log "$W/s.log" "zone 'x5.test.': rejecting transfer message: malfor
     pass "R-19: an NID of 9 octets refuses the transfer; the old zone (serial 5) keeps serving"
 else fail "R-19: wrong-length NID not refused, or the old zone of x5.test is gone"; grep "x5.test" "$W/s.log" | head -5; fi
 _i=0
-while kari_poll _i 30 && ! "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
+while kari_poll _i 30 && ! "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -q '^[^;]'; do sleep 1; _i=$((_i + 1)); done
 if "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -qix '10 14:4fff:ff20:ee64'; then
     pass "R-19: an NID of 10 octets is transferred and served"
 else fail "R-19: the NID of x6.test was not transferred"; "$DAG" @127.0.0.1 -p $PS h.x6.test NID +nohexdump | head -20; fi
@@ -239,7 +239,7 @@ else fail "R-19: the NID of x6.test was not transferred"; "$DAG" @127.0.0.1 -p $
 # compressed names in the RDATA of a transfer (RFC 4034 3.1.7 / 4.1.1, RFC 3597 4: the sender MUST NOT, the receiver decompresses; BIND 9.20
 # reads them, dns_message_parse() DNS_DECOMPRESS_ALWAYS): x7.test is transferred and every record is served with the name written out
 _i=0
-while kari_poll _i 30 && ! "$DAG" @127.0.0.1 -p $PS svc.x7.test SVCB +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
+while kari_poll _i 30 && ! "$DAG" @127.0.0.1 -p $PS svc.x7.test SVCB +short +nohexdump | grep -q '^[^;]'; do sleep 1; _i=$((_i + 1)); done
 x7ok=1
 for spec in "www A| 4660 x7.test. AQI=" "www NSEC|x7.test. A" "svc SVCB|1 x7.test. port=53" "web HTTPS|0 x7.test." "h HIP|2 AA uw== x7.test." \
             "ip IPSECKEY|10 3 2 x7.test. AQID" "tl TALINK|x7.test. x7.test." "d DSYNC|CDS NOTIFY 5359 x7.test." "am AMTRELAY|10 0 3 x7.test." \

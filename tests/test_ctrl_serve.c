@@ -23,6 +23,10 @@
 #include "ctl_kcw.h"
 #include "ctl_selftest.h"
 #include "ctl_test.h"
+#include "no_fsync.h"
+
+/* So many seconds for what has to come on a busy host.  What must not come is waited for 2 s */
+#define OK_S 60
 
 typedef struct {
     int64_t mono, wall;                          /* added to the clocks of the daemon, microseconds */
@@ -164,7 +168,7 @@ static void backend(uint32_t ceiling) {
         close(D.ask);
         close(D.answer);
         D.ask = D.answer = -1;
-        for (int i = 0; i < 1500 && shown("backend-link") == 0; i++) usleep(10000);                /* its HELLO has been read: before that a request is answered with BACKEND_DOWN */
+        for (int i = 0; i < OK_S * 100 && shown("backend-link") == 0; i++) usleep(10000);                /* its HELLO has been read: before that a request is answered with BACKEND_DOWN */
         return;
     }
     static uint8_t b[2 * CTL_KCW_REQ_MAX];
@@ -316,7 +320,7 @@ static void take_log(void) {
 
 /* waits for a text in the log */
 static bool said(const char *text) {
-    for (int i = 0; i < 1500; i++) {
+    for (int i = 0; i < OK_S * 100; i++) {
         take_log();
         if (strstr(D.said, text)) return true;
         usleep(10000);
@@ -327,7 +331,7 @@ static bool said(const char *text) {
 
 /* the exit status of the daemon, which has to end by itself (sig 0) or after the signal */
 static int ended(int sig) {
-    int st, left = 1500;
+    int st, left = OK_S * 100;
     if (sig) kill(D.pid, sig);
     while (waitpid(D.pid, &st, WNOHANG) == 0 && --left) usleep(10000);
     take_log();
@@ -363,7 +367,7 @@ static const char *adm_line(int fd) {
     size_t n = 0;
     struct pollfd p = { .fd = fd, .events = POLLIN };
     while (n < sizeof(l) - 1) {
-        CHECK(poll(&p, 1, 20000) == 1);
+        CHECK(poll(&p, 1, OK_S * 1000) == 1);
         const ssize_t k = read(fd, l + n, 1);
         if (k <= 0 || l[n] == '\n') break;
         n++;
@@ -382,7 +386,7 @@ static const char *adm(const char *cmd) {
     p.fd = fd;
     CHECK(write(fd, line, (size_t)len) == len);
     for (;;) {
-        CHECK(poll(&p, 1, 20000) == 1);
+        CHECK(poll(&p, 1, OK_S * 1000) == 1);
         const ssize_t k = read(fd, a + n, sizeof(a) - 1 - n);
         if (k <= 0) break;
         n += (size_t)k;
@@ -420,7 +424,7 @@ static bool pipes_are_large(void) {
 static void client_open(client_t *c, const char *dir, int family) {
     char p[200];
     snprintf(p, sizeof(p), "%s/%s", g_top, dir);
-    CHECK(cl_open(c, p, 6) == CL_OK && cl_key_load(c, true) == CL_OK);
+    CHECK(cl_open(c, p, OK_S) == CL_OK && cl_key_load(c, true) == CL_OK);
     c->p.addr = (ctl_addr_t){ .family = (uint8_t)family, .port = family == 4 ? D.port4 : D.port6 };
     if (family == 4) memcpy(c->p.addr.addr, "\x7f\0\0\1", 4);
     else c->p.addr.addr[15] = 1;
@@ -441,7 +445,7 @@ static pid_t enroll(const char *dir, const char *name, const char *code, int fam
         if (!getenv("CTRL_TEST_LOG")) dup2(nul, 2);
         snprintf(p, sizeof(p), "%s/%s", g_top, dir);
         snprintf(a, sizeof(a), family == 4 ? "127.0.0.1:%u" : "[::1]:%u", family == 4 ? D.port4 : D.port6);
-        _exit(cl_cmd_enroll(p, a, name, -1, 20));
+        _exit(cl_cmd_enroll(p, a, name, -1, OK_S));
     }
     close(in[0]);
     CHECK(write(in[1], code, strlen(code)) == (ssize_t)strlen(code));
@@ -486,7 +490,7 @@ static int fetch(const char *dir, uint16_t type, uint8_t id) {
     const ctl_bulk_io_t io = { c_load, c_store, NULL };
     memset(d.object_id, id, sizeof(d.object_id));
     snprintf(p, sizeof(p), "%s/%s", g_top, dir);
-    CHECK(cl_open(&c, p, 20) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    CHECK(cl_open(&c, p, OK_S) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
     c.p.addr.port = c.p.addr.family == 4 ? D.port4 : D.port6;
     CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && ctl_bulk_get(&b, c.c, &c.s.conn, cl_now().mono, &d, NULL, sizeof(g_object), &io) == CTL_OK);
     bool up = true;
@@ -681,10 +685,10 @@ static void sessions(void) {
     start(0);
     wait_ready();
     make_peer("web1", "web1", 4);
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_BACKEND_DOWN);
-    CHECK(one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_BACKEND_DOWN && one_status("web1", 5, CTL_OP_RELOAD) == CTL_ST_DENIED);
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_BACKEND_DOWN);
+    CHECK(one_status("web1", OK_S, CTL_OP_NOTIFY) == CTL_ST_BACKEND_DOWN && one_status("web1", OK_S, CTL_OP_RELOAD) == CTL_ST_DENIED);
     make_peer("web2", "web2", 6);                /* the other socket: the helper of this test ends the run when the record names the wrong one */
-    CHECK(one_status("web2", 5, CTL_OP_HELLO) == CTL_ST_OK);
+    CHECK(one_status("web2", OK_S, CTL_OP_HELLO) == CTL_ST_OK);
     const char *const p = adm("peers");
     CHECK(strstr(p, "ROW name=web1 rights=read,notify key=") && strstr(p, "ROW name=web2 ") && strstr(p, " new-key=- last=20") && strstr(p, " out-until=- ") && strstr(p, " server-key=current\n") && strstr(p, "OK 2 peers, 0 revoked keys\n"));
     const unsigned long long dropped = shown("tx-queue-full");
@@ -693,7 +697,7 @@ static void sessions(void) {
     CHECK(ended(SIGTERM) == 0);
     start(0);
     wait_ready();
-    CHECK(strstr(D.said, "2 peers") && one_status("web1", 5, CTL_OP_HELLO) == CTL_ST_OK);
+    CHECK(strstr(D.said, "2 peers") && one_status("web1", OK_S, CTL_OP_HELLO) == CTL_ST_OK);
     const unsigned long long w = shown("state-writes");
     CHECK(w == 1);
     /* the record cannot be written: no answer, and it is said */
@@ -707,7 +711,7 @@ static void sessions(void) {
     size_t blen;
     snprintf(dir, sizeof(dir), "%s/web1", g_top);
     usleep(1000000);
-    CHECK(cl_open(&c, dir, 9) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    CHECK(cl_open(&c, dir, OK_S) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
     c.p.addr.port = D.port4;
     CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && cl_request(&c, CTL_OP_HELLO, NULL, 0, &body, &blen, NULL) == CTL_ST_OK && shown("sessions") >= 1);
     free(body);
@@ -724,7 +728,7 @@ static void sessions(void) {
     give_set(CTL_R_NOTIFY, true, 127, 200000000);
     CHECK(said("allow-from: addresses and prefixes: 1; bulk-rate-limit 200000000"));
     usleep(1000000);                             /* one handshake a second */
-    CHECK(one_status("web1", 6, CTL_OP_STATUS) == CTL_ST_DENIED);
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_DENIED);
     give_set(0, false, 0, 200000000);
     CHECK(said("permissions-ceiling: none"));
     CHECK(ended(SIGTERM) == 0);
@@ -749,7 +753,7 @@ static void objects(void) {
 
 /* The operations of the feeds: the right, within the ceiling; this process answers them and the Backend hears nothing of it.  What they do is in tests/test_ctrl_repl.c */
 static void feed_operations(void) {
-    static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN, CTL_OP_REPL_BUCKETS };
+    static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN, CTL_OP_REPL_BUCKETS, CTL_OP_REPL_EXPIRE };
     start(0);
     wait_ready();
     give_set(CTL_R_ALL, false, 0, 100000000);
@@ -760,10 +764,11 @@ static void feed_operations(void) {
     make_peer("feed2", "feed2", 4);
     backend(CTL_R_ALL);
     X->be_asked = 0;
-    for (int i = 0; i < 4; i++) CHECK(one_status("feed1", 5, OP[i]) == CTL_ST_BAD_REQUEST && one_status("feed2", 5, OP[i]) == CTL_ST_DENIED);      /* (no feed is named) */
-    CHECK(one_status("feed1", 5, 0x0405) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
+    CHECK(strcmp(adm("feeds"), "OK end\n") == 0);
+    for (int i = 0; i < 5; i++) CHECK(one_status("feed1", OK_S, OP[i]) == CTL_ST_BAD_REQUEST && one_status("feed2", OK_S, OP[i]) == CTL_ST_DENIED);      /* (no feed is named) */
+    CHECK(one_status("feed1", OK_S, 0x0406) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
     give_set(CTL_R_ALL & ~CTL_R_BULK_GET, false, 0, 100000000);
-    CHECK(said("retransfer rollback; ") && one_status("feed1", 5, CTL_OP_REPL_HEAD) == CTL_ST_DENIED);
+    CHECK(said("retransfer rollback; ") && one_status("feed1", OK_S, CTL_OP_REPL_HEAD) == CTL_ST_DENIED);
     CHECK(ended(SIGTERM) == 0);
 }
 
@@ -822,7 +827,7 @@ static void zones_of_others(void) {
     ctl_kca_up_t up = { .name = "other", .addr = up_give(port) };
     kca_say(b, ctl_kca_put_sub(b, 1, "all", &up, 1));
     kca_say(b, ctl_kca_put_subs(b, 1));
-    kca_say(b, ctl_kca_put_state(b, 1, NULL));
+    kca_say(b, ctl_kca_put_state(b, 1, NULL, CTL_AGE_NONE));
     usleep(300000);
     X->mono += 20 * CTL_SEC;
     CHECK(kca_next(false) == CTL_KCA_LINK && F.sub == 1 && F.state == 0 && memmem(F.data, F.len, "client.key", 10));
@@ -843,7 +848,7 @@ static void zones_of_others(void) {
     CHECK(servers >= 0 && st_write(servers, "other", o.p, o.len) == CTL_OK && st_write(dir, "client.key", f, sizeof(f)) == CTL_OK);
     X->mono += 60 * CTL_SEC;
     X->wall += 60 * CTL_SEC;
-    CHECK(poll(&p, 1, 5000) == 1);
+    CHECK(poll(&p, 1, OK_S * 1000) == 1);
     struct sockaddr_in from;
     socklen_t fl = sizeof(from);
     CHECK(recvfrom(there, d, sizeof(d), 0, (struct sockaddr *)&from, &fl) == CTL_DGRAM_MAX && d[0] == CTL_HS1);
@@ -865,7 +870,7 @@ static void zones_of_others(void) {
     usleep(100000);
     for (char x[16];;) {
         struct pollfd p = { .fd = D.got, .events = POLLIN };
-        CHECK(poll(&p, 1, 5000) == 1 && read(D.got, x, sizeof(x)) == sizeof(x));
+        CHECK(poll(&p, 1, OK_S * 1000) == 1 && read(D.got, x, sizeof(x)) == sizeof(x));
         if (x[0] == 'x') continue;
         CHECK(memcmp(x, "KCA1", 4) == 0 && x[4] == CTL_KCA_HELLO);
         break;
@@ -899,7 +904,7 @@ static void server_process(void) {
     wait_ready();
     CHECK(shown("backend-link") == 0);
     backend(CTL_R_ALL);
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && X->be_asked == 1 && strcmp(X->be_peer, "web1") == 0 && X->be_rights == (CTL_R_READ | CTL_R_NOTIFY));
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_OK && X->be_asked == 1 && strcmp(X->be_peer, "web1") == 0 && X->be_rights == (CTL_R_READ | CTL_R_NOTIFY));
     /* the counters of this process behind the values of the server; the longest STATUS of the server leaves 1,756 octets for them (test_ctrl_enc) */
     unsigned long long hs = 0;
     unsigned seen = 0;
@@ -915,12 +920,12 @@ static void server_process(void) {
         seen++;
     }
     CHECK(hs == shown("handshakes") && hs > 0 && seen >= 16 + CTL_D_COUNT && g_answer_len > 900 && g_answer_len - 21 <= 4096 - CTL_ENV_LEN - 2300);
-    CHECK(shown("backend-link") == 1 && one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && one_status("web1", 5, CTL_OP_RELOAD) == CTL_ST_DENIED && X->be_asked == 2);
+    CHECK(shown("backend-link") == 1 && one_status("web1", OK_S, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && one_status("web1", OK_S, CTL_OP_RELOAD) == CTL_ST_DENIED && X->be_asked == 2);
     /* answers that no request waits for are dropped, and said once a minute */
     X->be = BE_FALSE_FIRST;
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && said("<4>[CTRL] 3 answers of the server that no request waits for: dropped"));
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_OK && said("<4>[CTRL] 3 answers of the server that no request waits for: dropped"));
     usleep(1100000);
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK);
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_OK);
     take_log();
     CHECK(!strstr(strstr(D.said, "that no request waits for") + 1, "that no request waits for"));
     X->mono += 60 * CTL_SEC;
@@ -940,7 +945,7 @@ static void server_process(void) {
     uint8_t *body = NULL;
     size_t blen;
     snprintf(dir, sizeof(dir), "%s/web1", g_top);
-    CHECK(cl_open(&c, dir, 9) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    CHECK(cl_open(&c, dir, OK_S) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
     c.p.addr.port = D.port4;
     CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && cl_request(&c, CTL_OP_HELLO, NULL, 0, &body, &blen, NULL) == CTL_ST_OK);
     free(body);
@@ -953,7 +958,7 @@ static void server_process(void) {
     cl_free(&c);
     X->be_asked = 0;
     usleep(1100000);
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_DENIED && one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && X->be_asked == 1);
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_DENIED && one_status("web1", OK_S, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && X->be_asked == 1);
     CHECK(ended(SIGTERM) == 0);
     /* the end of the connection, and nonsense: the peer that waits is told, then both processes are started again */
     for (int i = 0; i < 4; i++) {
@@ -975,7 +980,7 @@ static void server_process(void) {
     while (shown("backend-link") == 0) usleep(10000);
     close(D.ask);
     D.ask = -1;
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_BACKEND_DOWN && ended(0) == CTL_EXIT_BACKEND);
+    CHECK(one_status("web1", OK_S, CTL_OP_STATUS) == CTL_ST_BACKEND_DOWN && ended(0) == CTL_EXIT_BACKEND);
     X->be = BE_OK;
 }
 
@@ -1158,7 +1163,7 @@ static void rotation(void) {
     snprintf(state, sizeof(state), "%s/web1", g_top);
     (void)in;
     client_t c;                                  /* web1 confirms it with its next connection */
-    CHECK(cl_open(&c, state, 6) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    CHECK(cl_open(&c, state, OK_S) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
     c.p.addr.port = D.port4;
     CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && cl_hello(&c) == CL_OK && !c.p.have_next);
     cl_free(&c);
@@ -1172,7 +1177,7 @@ static void rotation(void) {
     ADM("rotate server-key=1 finish=1 force=1", "ERROR storage");
     ADM("rotate server-key=1 finish=1 force=1", "OK the old server key was deleted; to be enrolled again: web2");
     usleep(1000000);
-    CHECK(one_status("web1", 6, CTL_OP_HELLO) == CTL_ST_OK && one_status("web2b", 2, CTL_OP_HELLO) == -1);
+    CHECK(one_status("web1", OK_S, CTL_OP_HELLO) == CTL_ST_OK && one_status("web2b", 2, CTL_OP_HELLO) == -1);
     /* the clock */
     ADM("reset-clock name=web1", "ERROR bad-request");      /* (that is a command of the client only) */
     CHECK(strstr(adm("peers"), " out-until=- "));
@@ -1211,7 +1216,7 @@ static void rotation(void) {
     snprintf(gone, sizeof(gone), "%s/web1/servers/ns1", g_top);
     CHECK(unlink(gone) == 0);
     make_peer("web1", "web1", 6);                /* the same key, with a new code */
-    CHECK(one_status("web1", 6, CTL_OP_HELLO) == CTL_ST_OK && ended(SIGTERM) == 0);
+    CHECK(one_status("web1", OK_S, CTL_OP_HELLO) == CTL_ST_OK && ended(SIGTERM) == 0);
     X->mono = X->wall = 0;
 }
 
@@ -1274,7 +1279,7 @@ static void full_queue(void) {
     close(keep);
     CHECK(shown("tx-queue-full") > 0);
     X->deaf = false;                             /* the helper of this test ends when a record is not valid */
-    CHECK(one_status("web1c", 6, CTL_OP_HELLO) == CTL_ST_OK);
+    CHECK(one_status("web1c", OK_S, CTL_OP_HELLO) == CTL_ST_OK);
     ADM("revoke name=web1", "OK");
     CHECK(waitpid(D.helper, NULL, WNOHANG) == 0 && ended(SIGTERM) == 0);
 }
@@ -1302,13 +1307,13 @@ static void silence_and_governor(void) {
     t_fill(junk, sizeof(junk));
     for (size_t n = 0; n <= 1500; n += 25) (void)send(fd, junk, n, 0);
     flood(fd, junk);                             /* the reading pauses for 20 ms at a time */
-    CHECK(one_status("web7", 6, CTL_OP_HELLO) == CTL_ST_OK);
+    CHECK(one_status("web7", OK_S, CTL_OP_HELLO) == CTL_ST_OK);
     /* said at once and once; a minute later what came since, and then nothing more */
     CHECK(said("<4>[CTRL] (ctrl.flood) more than 20,000 datagrams a second come that are of no use") && shown("governor-pauses") > 0);
     const char *const first = strstr(D.said, "(ctrl.flood)");
     CHECK(!strstr(first + 1, "(ctrl.flood)"));
     flood(fd, junk);
-    CHECK(one_status("web7", 6, CTL_OP_HELLO) == CTL_ST_OK);
+    CHECK(one_status("web7", OK_S, CTL_OP_HELLO) == CTL_ST_OK);
     take_log();
     CHECK(!strstr(strstr(D.said, "(ctrl.flood)") + 1, "(ctrl.flood)"));
     for (int m = 0; m < 2; m++) {

@@ -33,6 +33,9 @@
 #define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them, and fetch half of them at a time */
 #endif
 #define REPL_SPOOL_FREE (64ull << 20)            /* so much of the file system stays free, or a tenth of it */
+#ifndef REPL_PAGE                                /* (a unit test has a smaller one) */
+#define REPL_PAGE (CTL_RPC_REQ_MAX - CTL_ENV_LEN)        /* octets of an answer to REPL_EXPIRE */
+#endif
 #ifndef REPL_LATE
 #define REPL_LATE (60 * CTL_SEC)                 /* so long a feed cannot be given out completely: that is said, once for each reason (as REPL_LATE_MS in the server) */
 #endif
@@ -44,6 +47,8 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
 void ctrl_repl_free(ctrl_repl_t *r);
 /* After ctl_resp_new(): where the calls are, and the names of the peers */
 void ctrl_repl_attach(ctrl_repl_t *r, ctl_resp_t *resp);
+/* The server writes at once, also while this process is still reading its keys and its spool: what it has said was said after this moment */
+void ctrl_repl_began(ctrl_repl_t *r, uint64_t mono);
 /* one of the operations with CTL_OPF_FEED: it is answered here, at once or by a later ctrl_repl_turn() */
 void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len);
 /* the pipe has something */
@@ -53,6 +58,17 @@ uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now);
 /* A line for the administrator, of ctrl.feed.incomplete (REPL_LATE) or that it is over (REPL_WELL).  REPL_QUIET: there is none (any more) */
 enum { REPL_QUIET = 0, REPL_LATE_LINE, REPL_WELL_LINE };
 int ctrl_repl_says(ctrl_repl_t *r, ctl_now_t now, char *out, size_t cap);
+/* How the peers stand with the feeds, for `karictl remote feeds` */
+typedef enum { REPL_PEER_OK = 0, REPL_PEER_BEHIND, REPL_PEER_SILENT, REPL_PEER_NEVER, REPL_PEER_NO_LIST } ctrl_repl_state_t;
+#define REPL_SILENT (120 * CTL_SEC)              /* a peer asks every 30 s, and one that has pauses at least every 90 s */
+typedef struct {
+    const char *feed, *peer;
+    ctrl_repl_state_t state;                     /* it has the present list; another one, or none; it was not heard of for REPL_SILENT; not since the start; there is none for it */
+    uint64_t asked, right;                       /* seconds since it has asked, and since it had the present list; UINT64_MAX: never */
+    unsigned fetches;                            /* objects that it gets now */
+} ctrl_repl_row_t;
+/* The one behind *i, which begins with 0; false: there is none any more */
+bool ctrl_repl_row(const ctrl_repl_t *r, unsigned *i, ctl_now_t now, ctrl_repl_row_t *out);
 /* The connection has ended, and does not come back; *why: how the server broke the rules, or NULL */
 bool ctrl_repl_over(const ctrl_repl_t *r, const char **why);
 

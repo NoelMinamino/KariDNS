@@ -596,7 +596,9 @@ static bool registry_free(void) {
     return false;
 }
 typedef struct { int n, there, never; bool r, s, other; } feed_seen_t;
-static void feed_see(void *ud, const char *zone, bool there, uint64_t key, uint64_t loc) {
+static void feed_see(void *ud, const char *zone, int what, uint64_t key, uint64_t loc) {
+    const bool there = what == 1;
+    CHECK(what == 0 || what == 1);                         /* (there are no secondary zones here) */
     feed_seen_t *const w = ud;
     CHECK(registry_free());
     w->n++;
@@ -640,8 +642,13 @@ static void feed_zones(int fd, ch_t *fc, kdb_enc_t *e) {
     zone_version_t *const v = t.b.ver;
     g_repl_db_ops.drop(&t.b);
     CHECK(atomic_load(&v->xfr_refs) == 0 && !t.b.entry && !t.b.img);
-    /* an UPDATE has changed it: the digest is not that of its data any more */
+    /* the settings of its next version are in force, and the data is not there yet: not now, and nothing is held */
     zone_db_entry_t *const se = dbreg_lookup_entry("default", "s.test.");
+    atomic_store(&se->data_follows, true);
+    (void)feed_body_thread(&t);
+    CHECK(t.r == -1 && !t.b.entry && atomic_load(&v->xfr_refs) == 0);
+    atomic_store(&se->data_follows, false);
+    /* an UPDATE has changed it: the digest is not that of its data any more */
     atomic_store(&se->updated, true);
     CHECK(g_repl_db_ops.one("default", "s.test.", &key, &sh) == 1 && key == atomic_load(&se->publish_order) << 1);
     atomic_store(&se->updated, false);

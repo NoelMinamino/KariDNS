@@ -19,10 +19,12 @@
 #include "dns_epoch_rcu.h"
 #include "dns_long_work.h"
 #include "dns_notify.h"
+#include "dns_repl_link.h"
 #include "dns_repl_manifest.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_thread_name.h"
+#include "dns_utc_text.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_xfr_store.h"
@@ -37,7 +39,7 @@ _Static_assert(KARIDNS_REPLICATES_MAX == CTL_KCA_SUBS && KARIDNS_UPSTREAMS_MAX =
 #define OUT_ROOM (OUT_NEEDS + 16384)       /* ... and everything else always finds room: SUB, SUBS and STATE of 16 subs, and a DONE for each */
 #define NEED_LEN (CTL_KCA_HDR + 12 + 2 * CTL_KCA_ID + CTL_KCA_NAME_MAX)
 #define DONE_LEN (CTL_KCA_HDR + 12)
-#define STATE_LEN (CTL_KCA_HDR + 8 + CTL_KCA_ID)
+#define STATE_LEN (CTL_KCA_HDR + 12 + CTL_KCA_ID)
 
 /* ---- what other threads leave here ---- */
 
@@ -58,6 +60,34 @@ static struct {
   link_said_t l[CTL_KCA_SUBS];             /* in the places of S; view NULL: nothing */
 } UP = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
+/* What karictl replstatus says of the feeds: the thread writes it down once a second */
+static struct {
+  pthread_mutex_t mu;
+  size_t n;
+  repl_status_t s[CTL_KCA_SUBS];           /* in the order of the configuration */
+} ST = { .mu = PTHREAD_MUTEX_INITIALIZER };
+_Static_assert(REPL_STATUS_MAX == CTL_KCA_SUBS, "every feed has room in the status");
+
+size_t repl_sub_status(repl_status_t out[REPL_STATUS_MAX]) {
+  pthread_mutex_lock(&ST.mu);
+  const size_t n = ST.n;
+  memcpy(out, ST.s, n * sizeof(*out));
+  pthread_mutex_unlock(&ST.mu);
+  return n;
+}
+
+/* Does the list of its feed name the zone without a version? */
+static bool zone_away(const zone_db_entry_t *e, const char *view, const char *feed) {
+  uint8_t w[CTL_KCA_NAME_MAX];
+  repl_relay_t r;
+  krm_entry_t m;
+  if (!repl_relay_get(view, feed, &r)) return false;
+  const long n = write_uncompressed_name_ext(w, 0, sizeof(w), e->domain, true);
+  const bool away = n > 0 && repl_manifest_find(r.manifest, w, (size_t)n, &m) == 1 && m.state == KRM_UNAVAILABLE;
+  repl_relay_drop(&r);
+  return away;
+}
+
 size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   const char *const feed = atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire), *const view = zone_vname(e);
   link_said_t l = { 0 };
@@ -69,11 +99,36 @@ size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   else if (!l.view) n = snprintf(out, cap, "Feed: '%s'\n", feed);
   else if (l.in_use) n = snprintf(out, cap, "Feed: '%s', from upstream '%s'%s%s\n", feed, l.up, strcmp(l.text, "in use") == 0 ? "" : "; ", strcmp(l.text, "in use") == 0 ? "" : l.text);
   else n = snprintf(out, cap, "Feed: '%s', nothing comes from upstream '%s' now: %s\n", feed, l.up, l.text);
+  if (feed && zone_away(e, view, feed) && n > 0 && (size_t)n < cap)
+    n += snprintf(out + n, cap - (size_t)n, "Upstream: it names the zone and has no version of it now, so nobody confirms this one\n");
   if (dbreg_own_zone(view, e->domain, false) == DBREG_OWN_KNOWN && n > 0 && (size_t)n < cap)
     n += snprintf(out + n, cap - (size_t)n, "Database: it has a zone of this name too, and no version yet that can be served\n");
   return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
 }
 
+/* What kd-repl may see of the feeds, for a relay */
+typedef struct { const char *view; char feed[CTL_NAME_LEN]; repl_manifest_t *now; uint64_t state; ctl_when_t confirmed; } shown_t;
+static struct {
+  pthread_mutex_t mu;                      /* nobody works while it is held */
+  shown_t s[CTL_KCA_SUBS];                 /* in the places of S; now NULL: nothing */
+} R = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+bool repl_relay_get(const char *view, const char *feed, repl_relay_t *out) {
+  memset(out, 0, sizeof(*out));
+  pthread_mutex_lock(&R.mu);
+  for (int i = 0; i < CTL_KCA_SUBS; i++) {
+    const shown_t *const s = &R.s[i];
+    if (!s->now || strcasecmp(s->view, view) != 0 || strcasecmp(s->feed, feed) != 0) continue;
+    *out = (repl_relay_t){ .manifest = repl_manifest_ref(s->now), .state = s->state, .confirmed = s->confirmed };
+    break;
+  }
+  pthread_mutex_unlock(&R.mu);
+  return out->manifest != NULL;
+}
+void repl_relay_drop(repl_relay_t *r) {
+  repl_manifest_free((repl_manifest_t *)(uintptr_t)r->manifest);
+  memset(r, 0, sizeof(*r));
+}
 static void ends_close(int in, int out) {
   if (in >= 0) close(in);
   if (out >= 0) close(out);
@@ -101,6 +156,8 @@ void repl_sub_prepare(void) {
 /* What is known of the entry that is served for a zone, and of its version.  It is true of that entry only: know() gives nothing of it for another one, and know_put() is the one place that writes it */
 typedef struct {
   uint64_t of;                             /* zone_db_entry_t.id; 0: none */
+  ctl_when_t when;                         /* when its version was last known to be the present one where the zone begins.  The times in the entry are made of it (entry_when()) */
+  uint32_t mark;                           /* the TIMES that has named the zone last, 0: none has: marked() */
   uint32_t copy_ok;                        /* not stored: when the version of the copy was the confirmed one for the last time */
   bool known;                              /* `held` is the content id of its version */
   bool ok;                                 /* ... and what the manifest in force of the owner says */
@@ -118,6 +175,7 @@ typedef struct zone {
   const char *view;                        /* interned (zone_view_name()): compared as a pointer */
   uint64_t refused;                        /* the first octets of the id that a rule of this server refused, and the configuration that had this rule */
   uint64_t refused_gen;
+  uint64_t whole;                          /* the first octets of the needed id that no difference has led to: its next need names no version, so that the whole zone comes.  0: none */
   int64_t at;                              /* it waits until then */
   uint64_t over;                           /* held over: since then (moment()) */
   uint32_t hash;
@@ -126,6 +184,7 @@ typedef struct zone {
   uint8_t owner;                           /* its place in S */
   uint8_t to;                              /* view_look(): the place that has it next */
   uint8_t wait, tries;
+  bool away;                               /* the manifest in force of its owner names it without a version */
   bool hashed;                             /* it is in the slots of Z */
   bool dead;                               /* it is not served any more, and only here because it waits or because of its need */
   const know_t k;                          /* (const: the compiler lets nothing but know_put() write it) */
@@ -141,19 +200,41 @@ typedef struct {
   uint8_t object;
   uint16_t bucket;
   zone_t *z;
+  bool has;                                /* it has named the version that is held: a difference may come */
   uint8_t id[CTL_KCA_ID];
 } need_t;
 
+/* What a walk over the zones of a feed has found, for its status.  Not made again before something of it can be another one (turn), nor before 20 times as long as it took */
+typedef struct {
+  uint64_t turn, nobody;                   /* sub_t.turn of the feed, and of those that are held over, that it is of */
+  ctl_when_t shown;                        /* ... and sub_t.shown: the zones have other times with every FRESH */
+  ctl_when_t oldest;                       /* of the zones that have the version of the manifest, the one that was confirmed longest ago */
+  int64_t at;                              /* the next one is not before then */
+  size_t missing, ruled, away, held;       /* ruled: of the missing ones, those that a rule of this server refuses */
+  time_t expires, away_expires;            /* the first one of all, and of those that are away; 0: none does */
+  char late[256];                          /* its name; empty: there is none */
+  char first[256], miss[256], gone[256];   /* the names of the first one that expires, of one that is missing (one that a rule refuses, when there is one), and of the first of those that are away */
+} walk_t;
+#define WALK_AGAIN UINT64_MAX              /* walk_t.turn: something is another one that `turn` does not say */
+
+#define TIME_FIX 4                         /* an entry of TIMES: the name, and its age */
 /* What karidns-ctrl sends of a sub at the moment */
 typedef struct {
   bool open;
   uint8_t object;
   uint64_t token;
-  int need;                                /* its place in the needs; -1: a root */
+  int need;                                /* its place in the needs; -1: nobody asked for it */
   uint8_t id[CTL_KCA_ID];
-  uint8_t *b;                              /* a root or a bucket */
+  int64_t began;                           /* TIMES: the ages count from then */
+  uint32_t mark;                           /* ... and its number, which its zones get.  Of the object, not of the sub or of all: lists of several feeds are on their way at the same time */
+  ctl_when_t when;                         /* a zone: of this version; and whether it is in the list of the last TIMES */
+  bool listed;
+  bool diff;                               /* the zone comes as a difference from the version that is held */
+  uint8_t *b;                              /* a root, a bucket, changes, or a difference */
   size_t len, cap;
   krs_build_t *zone;
+  uint8_t entry[CTL_KCA_NAME_MAX + TIME_FIX], last[CTL_KCA_NAME_MAX];      /* TIMES: the entry that has not come to its end, and the name before it */
+  uint16_t nentry, nlast;
 } object_t;
 
 typedef struct {
@@ -175,11 +256,25 @@ typedef struct {
   unsigned state_tries;
   int64_t bucket_at;                       /* no bucket is asked for before then */
   unsigned bucket_tries;
-  bool confirm, fresh;                     /* the manifest in force was called the present one; by a FRESH */
-  uint64_t spoke;                          /* the last time when it was, or came into force (moment()) */
-  time_t said;                             /* the same by the clock of the wall: of the time in the stored record of the feed */
+  bool fresh;                              /* a FRESH has said that the manifest in force is the present one, and its zones do not know yet */
+  uint64_t spoke;                          /* the last time when the feed has said which zones it has, by a FRESH or by a manifest that came into force (moment()) */
+  ctl_when_t when;                         /* when the zones of the manifest in force were last known to be the present ones.  Until its first FRESH: the time of what was here before, because a newer one
+                                            * takes the place of an older one only */
+  ctl_when_t comes, reach;                 /* when the manifest that is under way was last known to be the present one, and the latest one of those that came into force: only to compare others with (STATE) */
+  bool heard;                              /* ... the manifest in force has had a FRESH */
+  bool unsaid;                             /* ... and none of it is in `said` yet */
+  uint32_t marks;                          /* zones with this mark or a later one are named by the last TIMES: they are older than the feed, and FRESH goes past them */
+  bool listed;                             /* the last TIMES has named some */
+  ctl_when_t shown;                        /* the last one that relay_show() has shown: not `when` before every zone has it, or for that moment all of them would be older than their feed */
+  uint64_t turn;                           /* repl_relay_t.state (moment()): the last time when a zone, or its time against that of the others, became another one */
+  time_t said;                             /* `when` by the clock of the wall: the time in the stored record of the feed.  0: no FRESH has come since the start */
   time_t pass_said, written;               /* when the pass began; what the record has */
+  xfr_repl_list_t list;                    /* of the manifest in force, or of the one before the start: the record has it as soon as that is in force, before any of its zones is stored */
+  char hurdle[120];                        /* why the upstream could not confirm anything the last time: what it has given could not be used.  Empty: it could */
+  bool stuck;                              /* ... and that was a newer list */
   size_t clash, odd;                       /* names of it that something else has here, and that no zone can have here */
+  char clash_is[300];                      /* the first of them, and what has it */
+  walk_t walk;
   zone_t *zones;
   size_t nzones;
   zone_t *due, **due_end, *later;
@@ -198,6 +293,8 @@ static struct {
   uint32_t last;                           /* the last number that was given to one */
   uint32_t need;                           /* the same for the needs */
   uint64_t moment;                         /* moment() */
+  uint32_t marks;                          /* the last number that a TIMES of any sub was given */
+  int64_t wall;                            /* how far the clock of the wall is from the monotonic one, in ms */
   bool full;                               /* names that a manifest in force lists have found no room */
   bool look;                               /* every view has to be looked at ... */
   int64_t look_at;                         /* ... but not before then */
@@ -218,7 +315,8 @@ static struct {
 typedef struct { const char *view; bool used; char feed[CTL_NAME_LEN]; } subrec_t;
 typedef struct { const char *view; char *name; } left_t;
 static struct {
-  bool on, want;                           /* it runs; it is asked for */
+  bool on, want;                           /* it runs; it is asked for ... */
+  int64_t since;                           /* ... since then */
   bool ok;                                 /* every copy could be written until now */
   size_t slot, slots;
   int64_t at;                              /* the next one */
@@ -234,6 +332,7 @@ static struct {
   bool say;                                /* SUB and SUBS have to be said */
   uint8_t ib[CTL_KCA_MAX * 2], ob[OUT_ROOM];
   size_t ilen, olen;
+  int64_t empty;                           /* the last moment when there was nothing to read: what is read after that was said after it.  An age that has waited in the pipe counts from here */
 } L = { .in = -1, .out = -1 };
 
 static int64_t g_worked;                   /* the thread works since then, without the time that it has waited */
@@ -256,7 +355,7 @@ static int64_t again(unsigned *tries) {
 
 /* ---- the log: one line for each kind, with their number and the first one as an example ---- */
 
-enum { N_GONE, N_WRONG, N_REFUSED, N_SERIAL, N_CLASH, N_MANY, N_MEMORY, N_DOWN, N_UP, NOTES };
+enum { N_GONE, N_WRONG, N_REFUSED, N_SERIAL, N_CLASH, N_MANY, N_MEMORY, N_DOWN, N_UP, N_AWAY, NOTES };
 static struct {
   uint64_t n;
   int64_t said;
@@ -285,6 +384,9 @@ static void note_say(int kind, unsigned long long n, const char *example) {
     case N_CLASH: syslog(LOG_WARNING, "[CTRL] (ctrl.feed.refused) zones of feeds of other servers are not taken, because something else has the name here: %llu, for example %s", n, example); break;
     case N_SERIAL:
       syslog(LOG_WARNING, "[CTRL] (ctrl.feed.serial) zones of other servers changed without a greater serial: the secondaries of this server do not see that: %llu, for example %s", n, example);
+      break;
+    case N_AWAY:
+      syslog(LOG_WARNING, "[CTRL] (ctrl.feed.down) zones that are served from feeds of other servers have no version at the upstream any more; they stay until they expire: %llu, for example %s", n, example);
       break;
     case N_MANY:
       syslog(LOG_ERR, "[CTRL] (ctrl.feed.room) feeds of other servers stay as they are, because the server would have more than 1000000 of their zones: %llu, for example %s", n, example);
@@ -378,8 +480,25 @@ static void zone_reap(zone_t *z) {
 /* What came first: a clock can stand still between two things that follow each other */
 static uint64_t moment(void) { return ++T.moment; }
 
-static know_t know(const zone_t *z, const zone_db_entry_t *e) { return e && z->k.of == e->id ? z->k : (know_t){ .of = e ? e->id : 0 }; }
+/* What the entry itself says of the time: the restore of a copy has set it, or the zone { } whose version it holds */
+static ctl_when_t entry_stored(const zone_db_entry_t *e) {
+  return e ? ctl_when_stored(dns_mono_ms(), atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire), time(NULL)) : CTL_WHEN_NEVER;
+}
+/* The entry has the time by the clock of the wall */
+static void entry_confirmed(zone_db_entry_t *e, ctl_when_t when) { atomic_store_explicit(&zone_x(e)->replica_confirmed, when ? when : 1, memory_order_release); }      /* (0: not known) */
+static void entry_when(zone_db_entry_t *e, ctl_when_t when) {
+  atomic_store_explicit(&e->last_successful_transfer, ctl_when_wall(dns_mono_ms(), when, time(NULL)), memory_order_release);
+  atomic_store_explicit(&e->expire_at, 0, memory_order_release);
+  entry_confirmed(e, when);
+}
+/* Is it in the list of the zones that are older than their feed? */
+static bool marked(const zone_t *z, const know_t *k) { return k->mark && z->owner != NOBODY && k->mark >= S[z->owner].marks; }
+
+static know_t know(const zone_t *z, const zone_db_entry_t *e) { return e && z->k.of == e->id ? z->k : (know_t){ .of = e ? e->id : 0, .when = entry_stored(e) }; }
 static void know_put(zone_t *z, know_t k) {
+  sub_t *const s = &S[z->owner];
+  const bool was = ctl_when_after(s->shown, z->k.when, 0), is = ctl_when_after(s->when, k.when, 0);      /* (older than the feed) */
+  if (k.of != z->k.of || k.ok != z->k.ok || was != is || (is && k.when != z->k.when)) s->turn = moment();
   T.unread += (size_t)k.unread - (size_t)z->k.unread;
   memcpy((void *)(uintptr_t)&z->k, &k, sizeof(k));
 }
@@ -401,15 +520,21 @@ static void zone_link(zone_t *z, unsigned owner) {
   if (s->zones) s->zones->prev = z;
   s->zones = z;
   s->nzones++;
+  s->turn = moment();
   Z.live++;
-  z->dead = false;
+  z->dead = z->away = false;
   if (owner == NOBODY) z->over = moment();
   rcu_aux_read_lock();
   zone_db_entry_t *const e = zone_entry(z);
   know_t k = know(z, e);
+  /* (its list came when the zone was not one of it, or comes now and can have gone past the name: nobody knows whether it names the zone.  FRESH goes past it until the list comes again, after a STATE) */
+  const bool coming = s->o.open && s->o.object == CTL_KCA_TIMES;
+  k.mark = coming ? s->o.mark : s->listed ? s->marks : 0;
+  s->state = s->state || ((s->listed || coming) && s->now);
   k.ok = false;
   know_put(z, k);
   if (e) entry_is(e, s->now ? REPLICA_IS_OLD : REPLICA_IS_UNKNOWN);      /* (sub_match() follows a manifest) */
+  if (e) entry_confirmed(e, k.when);       /* (of a copy of the start too: kd-repl goes by that and by sub_t.turn, and a FRESH that is later for all zones alike is no turn) */
   if (e && owner != NOBODY) replica_entry_feed(e, s->feed);
   else if (e && !atomic_load_explicit(&zone_xr(e)->replica_held, memory_order_relaxed)) replica_entry_feed(e, NULL);
   rcu_aux_read_unlock();
@@ -421,6 +546,7 @@ static void zone_unlink(zone_t *z) {
   else s->zones = z->next;
   if (z->next) z->next->prev = z->prev;
   s->nzones--;
+  s->turn = moment();
   Z.live--;
   z->dead = true;
 }
@@ -515,11 +641,13 @@ static uint32_t need_open(sub_t *s, uint8_t object, uint16_t bucket, zone_t *z, 
   uint8_t w[CTL_KCA_NAME_MAX];
   const int i = need_find(s, 0);
   if (++T.need == 0) T.need = 1;
+  const bool has = z && z->k.known && z->whole != ctl_get64(id);
+  if (z) z->whole = 0;
   s->need[i] = T.need;
-  s->what[i] = (need_t){ .object = object, .bucket = bucket, .z = z };
+  s->what[i] = (need_t){ .object = object, .bucket = bucket, .z = z, .has = has };
   memcpy(s->what[i].id, id, CTL_KCA_ID);
   s->nneeds++;
-  out_put(ctl_kca_put_need(out_tail(), T.need, s->num, object, id, z && z->k.known ? z->k.held : NULL, z ? w : NULL, z ? name_wire(z->name, w) : 0));
+  out_put(ctl_kca_put_need(out_tail(), T.need, s->num, object, id, has ? z->k.held : NULL, z ? w : NULL, z ? name_wire(z->name, w) : 0));
   return T.need;
 }
 
@@ -546,8 +674,20 @@ static void object_drop(object_t *o) {
   memset(o, 0, sizeof(*o));
 }
 
+/* What came cannot be used, and that is why nothing is confirmed.  newer: it is of a list that is not in force */
+static void hurdle(sub_t *s, bool newer, const char *what) {
+  if (s->stuck && !newer) return;
+  s->stuck = newer;
+  snprintf(s->hurdle, sizeof(s->hurdle), "%s", what);
+}
+static void hurdle_over(sub_t *s) {
+  s->stuck = false;
+  s->hurdle[0] = '\0';
+}
+
 static void object_end(sub_t *s, int how) {
   const int need = s->o.need;
+  if (s->o.object == CTL_KCA_TIMES && how == AFTER_FAILURE) hurdle(s, false, "its list of the zones that are older could not be read to the end");
   object_drop(&s->o);
   if (need >= 0) need_end(s, need, how);
 }
@@ -560,16 +700,19 @@ static void object_done(sub_t *s, uint8_t result, int how) {
 
 static void object_wrong(sub_t *s, const char *what, const char *why) {
   note(N_WRONG, 1, "%s of feed '%s': %s", what, s->feed, why);
+  if (s->o.object != CTL_KCA_ZONE && s->o.object != CTL_KCA_TIMES) hurdle(s, true, "what came of its newest list is not what its id says");
   object_done(s, CTL_KCA_WRONG, AFTER_FAILURE);
 }
 
 static void object_no_memory(sub_t *s) {
   note(N_MEMORY, 1, "an object of feed '%s'", s->feed);
+  if (s->o.object != CTL_KCA_ZONE && s->o.object != CTL_KCA_TIMES) hurdle(s, true, "no memory for its newest list");
   object_done(s, CTL_KCA_LATER, AFTER_FAILURE);
 }
 
 static const char *object_name(const sub_t *s) {
-  return s->o.object == CTL_KCA_ZONE ? s->what[s->o.need].z->name : s->o.object == CTL_KCA_ROOT ? "a manifest" : "a part of the manifest";
+  return s->o.object == CTL_KCA_ZONE ? s->what[s->o.need].z->name : s->o.object == CTL_KCA_ROOT ? "a manifest" : s->o.object == CTL_KCA_CHANGES ? "what has changed in the manifest" :
+         s->o.object == CTL_KCA_TIMES ? "the list of the zones that are older" : "a part of the manifest";
 }
 
 /* Everything that is under way for a sub */
@@ -597,7 +740,7 @@ static bool copy_write(zone_t *z) {
   know_t k = know(z, e);
   rcu_aux_read_lock();
   const zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-  const bool data = v && v->image && v->image->n_rrs > 0, still = !k.ok || z->owner == NOBODY;
+  const bool data = v && v->image && v->image->n_rrs > 0, still = !k.ok || z->owner == NOBODY || marked(z, &k);
   rcu_aux_read_unlock();
   pthread_mutex_lock(&e->writer_lock);
   const bool fed = zone_xr(e)->rx_sh != NULL;      /* (the version that is served came from a feed, now or before the start) */
@@ -613,9 +756,11 @@ static bool copy_write(zone_t *z) {
     if (r == 0) goto out;
   }
   if (!there) goto out;                    /* (no copy: nothing wrong is said of it) */
-  if (!k.stored || c.still != still || !c.mine) {
-    const time_t t = !k.stored ? (time_t)k.copy_ok : atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed);
-    if (k.stored || !c.still || !c.mine) ok = xfr_store_replica_mark(e, c.serial, t ? t : c.last_ok, still || !k.stored) == 0;
+  if (!k.stored) {
+    if (!c.still || !c.mine) ok = xfr_store_replica_mark(e, c.serial, k.copy_ok ? (time_t)k.copy_ok : c.last_ok, true) == 0;
+  } else {                                 /* (a zone that is older than its feed has its own time, which goes on now and then; and a clock that was wrong can have left a time that is still to come) */
+    const time_t t = atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed);
+    if (c.still != still || !c.mine || c.last_ok > t || (still && c.last_ok + REPL_SUB_PASS_MS / 1000 < t)) ok = xfr_store_replica_mark(e, c.serial, t ? t : c.last_ok, still) == 0;
   }
 out:
   know_set(z, k);
@@ -652,6 +797,23 @@ static void zone_copy_delete(zone_t *z) {
   if (name) P.left[P.nleft++] = (left_t){ z->view, name };      /* (no memory: it is back after a restart, until the first manifest) */
 }
 
+/* A manifest that has just come into force has its FRESH in a moment, and its time goes into the record of the feed only when a pass begins after that: it waits a little for it.  Until the record has the time, a start says of
+ * the zones that have gone with this manifest that it knows nothing so new, and an older list could bring them back */
+static bool pass_due(int64_t now) {
+  if (!P.want) P.since = 0;
+  else if (!P.since) P.since = now;
+  bool unsaid = false;
+  for (unsigned i = 0; i < T.n; i++) unsaid = unsaid || S[T.order[i]].unsaid;
+  return now >= P.at || (P.want && (!unsaid || now - P.since >= 2 * REPL_SUB_TICK_MS));
+}
+
+/* The record of a feed.  Never without a time, which would delete it: 1 is long ago, and the copies have times of their own */
+static bool subrec_write(sub_t *s, time_t said) {
+  if (!subrec_add(s->view, s->feed) || xfr_store_replica_sub(s->view, s->feed, said ? said : 1, &s->list) != 0) return false;
+  s->written = said;
+  return true;
+}
+
 static void pass_begin(void) {
   P.on = P.ok = true;
   P.want = false;
@@ -665,11 +827,11 @@ static void pass_begin(void) {
 static void pass_end(void) {
   for (unsigned i = 0; P.ok && i < T.n; i++) {
     sub_t *const s = &S[T.order[i]];
-    if (s->pass_said != s->written && subrec_add(s->view, s->feed) && xfr_store_replica_sub(s->view, s->feed, s->pass_said) == 0) s->written = s->pass_said;
+    if (s->pass_said && s->pass_said != s->written) (void)subrec_write(s, s->pass_said);
     subrec_t *const r = subrec_find(s->view, s->feed);
     if (r) r->used = true;
   }
-  for (size_t i = P.nsub; P.ok && i-- > 0;) if (!P.sub[i].used && xfr_store_replica_sub(P.sub[i].view, P.sub[i].feed, 0) == 0) P.sub[i] = P.sub[--P.nsub];
+  for (size_t i = P.nsub; P.ok && i-- > 0;) if (!P.sub[i].used && xfr_store_replica_sub(P.sub[i].view, P.sub[i].feed, 0, NULL) == 0) P.sub[i] = P.sub[--P.nsub];
   size_t n = 0;
   for (size_t i = 0; i < P.nleft; i++) {
     const zone_t *const z = zone_find(P.left[i].view, P.left[i].name);
@@ -703,33 +865,54 @@ static void pass_some(void) {
 
 /* ---- the zones that are there before their feed has said anything: copies of the start ---- */
 
-/* The id of the version that a stored copy has brought: its settings are the text that came with it.  Unknown: it is fetched */
-static void zone_id(zone_t *z) {
-  xfr_repl_copy_t c;
-  zone_db_entry_t *const e = zone_entry_held(z);
-  if (!e) return;
-  zone_x_t *const x = zone_x(e);
+/* The version that an entry serves, with the settings that came with it, until version_unpin(): NULL when it has no data; *sh can be NULL too */
+static zone_version_t *version_pin(zone_db_entry_t *e, zone_ext_shared_t **sh) {
+  *sh = NULL;
+  if (!e) return NULL;
+  const zone_x_t *const x = zone_x(e);
   pthread_mutex_lock(&e->writer_lock);
-  zone_ext_shared_t *const sh = x && x->rx_sh ? zone_ext_shared_ref(x->rx_sh) : NULL;
+  if (x && x->rx_sh) *sh = zone_ext_shared_ref(x->rx_sh);
   rcu_aux_read_lock();
   zone_version_t *v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
   if (v && v->image && v->image->n_rrs > 0) atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
   else v = NULL;
   rcu_aux_read_unlock();
   pthread_mutex_unlock(&e->writer_lock);
+  return v;
+}
+static void version_unpin(zone_version_t *v, zone_ext_shared_t *sh) {
+  if (v) atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+  zone_ext_shared_unref(sh);
+}
+/* ... as the content that a feed has given.  false: it did not come from one, or has no data */
+static bool version_opts(const zone_t *z, const zone_version_t *v, const zone_ext_shared_t *sh, krs_image_opts_t *o) {
+  *o = (krs_image_opts_t){ .apex = z->name };
+  return v && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &o->settings, &o->settings_len) == 1;
+}
+
+/* The id of the version that a stored copy has brought: its settings are the text that came with it.  Unknown: it is fetched */
+static void zone_id(zone_t *z) {
+  xfr_repl_copy_t c;
+  zone_ext_shared_t *sh;
+  zone_db_entry_t *const e = zone_entry_held(z);
+  if (!e) return;
+  zone_x_t *const x = zone_x(e);
+  zone_version_t *const v = version_pin(e, &sh);
   const bool copy = xfr_store_replica_look(e, &c) && c.image && c.mine, lost = x && atomic_exchange(&x->xfr_axfr_once, false);
   know_t k = know(z, e);
   k.stored = v && copy && c.serial == atomic_load_explicit(&e->serial, memory_order_relaxed);
+  if (z->k.unread && v) entry_confirmed(e, k.when = entry_stored(e));      /* (the copy was read later than the others) */
   k.unread = !v && copy && !c.useless;
-  const char *text = NULL, *why;
-  size_t len = 0;
-  if (v && !lost && sh && sh->key && xfr_rx_key_split(sh->key, sh->key_len, &text, &len) == 1) {
-    const krs_image_opts_t o = { .apex = z->name, .settings = text, .settings_len = len };
-    k.known = krs_image_id(v->image, &o, k.held, NULL, &why) == KRS_OK;
+  sub_t *const s = &S[z->owner];
+  if (copy && z->owner != NOBODY && !s->now) {      /* (the feed is as new here as the newest of its copies: they are written at once, and the time in its record is an older one after a crash, or with a full disk) */
+    s->when = ctl_when_later(s->when, ctl_when_stored(dns_mono_ms(), c.last_ok, time(NULL)));
+    s->state = true;
   }
+  krs_image_opts_t o;
+  const char *why;
+  if (!lost && version_opts(z, v, sh, &o)) k.known = krs_image_id(v->image, &o, k.held, NULL, &why) == KRS_OK;
   know_set(z, k);
-  if (v) atomic_fetch_sub_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
-  zone_ext_shared_unref(sh);
+  version_unpin(v, sh);
   xfr_entry_release(e);
 }
 
@@ -775,8 +958,21 @@ static void start_some(void) {
   }
   size_t n;
   const xfr_repl_sub_t *const r = xfr_store_replica_subs(&n);
-  for (size_t i = 0; i < n; i++)
-    for (unsigned k = 0; k < T.n; k++) if (xfr_view_tag(S[T.order[k]].view) == r[i].tag) (void)subrec_add(S[T.order[k]].view, r[i].feed);
+  for (size_t i = 0; i < n; i++) {
+    for (unsigned k = 0; k < T.n; k++) {
+      sub_t *const s = &S[T.order[k]];
+      if (xfr_view_tag(s->view) != r[i].tag) continue;
+      (void)subrec_add(s->view, r[i].feed);
+      if (strcasecmp(s->feed, r[i].feed) != 0 || s->nzones == 0) continue;
+      s->when = ctl_when_later(s->when, ctl_when_stored(dns_mono_ms(), r[i].last_ok, time(NULL)));      /* (what is here is so old: no upstream with an older state takes its place) */
+      if (!s->now) {                       /* (its manifest goes as far as that, also when its zones had not come, or some had only gone; and an upstream that still has just this one is as good as before the start) */
+        s->when = ctl_when_later(s->when, ctl_when_stored(dns_mono_ms(), r[i].list.ok, time(NULL)));
+        s->list = r[i].list;
+        s->written = r[i].last_ok;
+      }
+      s->state = true;
+    }
+  }
   if (xfr_store_replicas_gen() != T.first_gen) xfr_store_replicas_sweep();      /* (a reload has let go zones that were never in Z) */
   T.ready = T.look = true;
 }
@@ -810,7 +1006,7 @@ static bool zone_takes(const sub_t *s, const zone_t *z, const uint8_t *id) {
 static int zone_again(const sub_t *s, const zone_t *z) { return !z->dead && &S[z->owner] == s ? AFTER_FAILURE : AFTER_OK; }
 
 /* NULL: it is taken over.  Else why a rule refuses it; "" is no memory, or a reload that has made the zone go */
-static const char *zone_install(zone_t *z, zone_image_t *img, const char *settings, size_t len, const uint8_t *id) {
+static const char *zone_install(zone_t *z, zone_image_t *img, const char *settings, size_t len, const uint8_t *id, ctl_when_t when, uint32_t mark) {
   static char why[320];
   xfr_eff_t eff;
   zone_limits_t lim;
@@ -864,7 +1060,7 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   uint32_t refresh, retry, expire;
   xfr_clamp_timers(&eff, n.refresh, n.retry, n.expire, &refresh, &retry, &expire);
   const know_t was = know(z, e);
-  know_t k = { .of = e->id, .known = true, .copy_ok = was.stored ? (uint32_t)atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed) : was.copy_ok };
+  know_t k = { .of = e->id, .known = true, .when = when, .mark = mark, .copy_ok = was.stored ? (uint32_t)atomic_load_explicit(&e->last_successful_transfer, memory_order_relaxed) : was.copy_ok };
   if (!newer) {
     note(N_SERIAL, 1, "%s (view '%s'), serial %u after %u", z->name, z->view, n.serial, atomic_load_explicit(&e->serial, memory_order_relaxed));
     ixfr_history_reset(e);
@@ -873,8 +1069,7 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   atomic_store_explicit(&e->refresh, refresh, memory_order_relaxed);
   atomic_store_explicit(&e->retry, retry, memory_order_relaxed);
   atomic_store_explicit(&e->expire, expire, memory_order_relaxed);
-  atomic_store_explicit(&e->last_successful_transfer, time(NULL), memory_order_release);
-  atomic_store_explicit(&e->expire_at, 0, memory_order_release);
+  entry_when(e, when);                     /* (what arrives confirms nothing: its own age has come with it) */
   e->xfr_origin = XFR_ORIGIN_XFR;
   zone_install_version(e, ver, first || !newer ? NULL : cur, false);
   atomic_store_explicit(&e->data_follows, false, memory_order_release);
@@ -894,9 +1089,91 @@ static void zone_refused(sub_t *s, const uint8_t *id, const char *why) {
   note(N_REFUSED, 1, "%s of feed '%s': %s", z->name, s->feed, why);
   z->refused = ctl_get64(id);
   z->refused_gen = T.gen;
+  s->walk.turn = WALK_AGAIN;
   object_done(s, CTL_KCA_REFUSED, AFTER_OK);
 }
 
+/* ---- a difference (KRD1) from the version that is held ---- */
+
+#define DIFF_MAX (1u << 20)                /* octets: a longer one is not made */
+
+/* No difference leads to the version that is needed from the one that is held: the whole zone has to come */
+static void diff_misfit(sub_t *s, uint8_t result, int how) {
+  s->what[s->o.need].z->whole = ctl_get64(s->what[s->o.need].id);
+  object_done(s, result, how);
+}
+
+/* Its VERSIONS, which say from which version to which one it leads: krs_diff_apply() looks only at what comes out */
+static krs_rc_t diff_versions(const object_t *o, krs_item_t *v, const char **why) {
+  krs_reader_t *const r = krs_reader_new(true);
+  if (!r) return KRS_E_INTERNAL;
+  krs_reader_feed(r, o->b, o->len);
+  krs_rc_t rc = krs_reader_next(r, v);
+  if (rc == KRS_OK) rc = krs_reader_next(r, v);
+  *why = rc == KRS_MORE ? "it is cut off" : krs_reader_why(r);
+  krs_reader_free(r);
+  return rc;
+}
+
+static int diff_sink(void *ud, const uint8_t *data, size_t len) {
+  if (dns_mono_ms() - g_worked >= WORK_MS) rest();
+  return krs_build_add(ud, data, len) != KRS_OK;
+}
+
+/* The version that is held, with the difference, is the stream of the new one, which goes the way of a whole zone from there on.  KRS_E_SINK: the build of the zone says what is wrong */
+static krs_rc_t diff_apply(const object_t *o, const zone_image_t *img, const krs_image_opts_t *opts, const char **why) {
+  uint8_t id[KRS_ID_LEN];
+  krs_image_t *const im = krs_image_new(img, opts);
+  krs_reader_t *const r = krs_reader_new(true);
+  krs_writer_t *const w = krs_writer_new(false, diff_sink, o->zone);
+  krs_rc_t rc = KRS_E_INTERNAL;
+  if (im && r && w) {
+    krs_reader_feed(r, o->b, o->len);
+    krs_src_t old = krs_image_src(im), diff = krs_reader_src(r);
+    rc = krs_diff_apply(&old, &diff, w, id, why);
+  }
+  krs_writer_free(w);
+  krs_reader_free(r);
+  krs_image_free(im);
+  return rc;
+}
+
+/* The difference is whole.  false: the object has ended */
+static bool diff_whole(sub_t *s) {
+  const object_t *const o = &s->o;
+  zone_t *const z = s->what[o->need].z;
+  krs_item_t v;
+  const char *why = "";
+  if (!zone_takes(s, z, o->id)) return object_done(s, CTL_KCA_LATER, zone_again(s, z)), false;
+  krs_rc_t rc = diff_versions(o, &v, &why);
+  if (rc == KRS_OK && (!z->k.known || memcmp(v.u.versions.from, z->k.held, KRS_ID_LEN) != 0)) return diff_misfit(s, CTL_KCA_MISFIT, AFTER_OK), false;
+  if (rc == KRS_OK && memcmp(v.u.versions.to, o->id, KRS_ID_LEN) != 0) {
+    why = "its difference leads to another version than it was given with";
+    rc = KRS_E_MISMATCH;
+  }
+  if (rc == KRS_OK) {
+    zone_ext_shared_t *sh;
+    krs_image_opts_t opts;
+    zone_db_entry_t *const e = zone_entry_held(z);
+    zone_version_t *const have = version_pin(e && e->id == z->k.of ? e : NULL, &sh);
+    const bool there = version_opts(z, have, sh, &opts);
+    if (there) rc = diff_apply(o, have->image, &opts, &why);
+    version_unpin(have, sh);
+    if (e) xfr_entry_release(e);
+    if (!there) return diff_misfit(s, CTL_KCA_MISFIT, AFTER_OK), false;      /* (a reload has let it go) */
+  }
+  if (rc == KRS_E_SINK) {
+    rc = krs_build_add(o->zone, NULL, 0);
+    why = krs_build_why(o->zone);
+  }
+  if (rc == KRS_OK) return true;
+  if (rc == KRS_E_INTERNAL) return object_no_memory(s), false;
+  if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, why), false;
+  note(N_WRONG, 1, "%s of feed '%s': %s", z->name, s->feed, why);
+  return diff_misfit(s, CTL_KCA_WRONG, AFTER_FAILURE), false;
+}
+
+static void sub_confirm(sub_t *s);
 static void zone_whole(sub_t *s) {
   object_t *const o = &s->o;
   zone_t *const z = s->what[o->need].z;
@@ -904,6 +1181,7 @@ static void zone_whole(sub_t *s) {
   zone_image_t *img = NULL;
   size_t len;
   krm_entry_t e;
+  if (o->diff && !diff_whole(s)) return;
   const krs_rc_t rc = krs_build_finish(o->zone, id, &img);
   if (rc == KRS_E_INTERNAL) return object_no_memory(s);
   if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, krs_build_why(o->zone));
@@ -916,7 +1194,12 @@ static void zone_whole(sub_t *s) {
     free(img);
     return object_done(s, CTL_KCA_LATER, zone_again(s, z));
   }
-  const char *const text = krs_build_settings(o->zone, &len), *const why = zone_install(z, img, text, len, id);
+  /* (of another feed than the one that has the zone: whether the list of that one names it, the next one of its lists says) */
+  sub_t *const own = &S[z->owner];
+  sub_confirm(own);                        /* (what was said before the zone came is not said of it) */
+  const bool named = own->o.open && own->o.object == CTL_KCA_TIMES && z->k.mark == own->o.mark;      /* (by the list that comes now) */
+  const uint32_t mark = named ? z->k.mark : own == s ? (o->listed ? s->marks : 0) : own->listed ? own->marks : 0;
+  const char *const text = krs_build_settings(o->zone, &len), *const why = zone_install(z, img, text, len, id, o->when, mark);
   if (why && !why[0]) return object_no_memory(s);
   if (why) return zone_refused(s, id, why);
   know_ok(z, z->k, zone_listed(z, &S[z->owner], &e) && e.state == KRM_PRESENT && memcmp(e.id, id, KRS_ID_LEN) == 0);
@@ -933,6 +1216,24 @@ static void zone_whole(sub_t *s) {
 
 /* ---- a manifest that has come ---- */
 
+/* A newer manifest takes the place of what was under way: p, whose buckets still have to come, or m, a whole one */
+static void manifest_newer(sub_t *s, repl_pending_t *p, repl_manifest_t *m) {
+  repl_pending_free(s->pend);
+  repl_manifest_free(s->cand);
+  s->pend = p;
+  s->cand = m;
+  s->comes = s->o.when;
+  s->bucket_at = s->apply_at = s->state_at = 0;
+  s->bucket_tries = s->apply_tries = 0;
+  if (!p) s->pend_since = 0;
+}
+
+/* The feed has said which zones it has */
+static void spoke(sub_t *s) {
+  s->spoke = moment();
+  if (S[NOBODY].nzones) T.look = true;     /* (one that is held over can have waited for this) */
+}
+
 static void root_whole(sub_t *s) {
   object_t *const o = &s->o;
   const char *why = "";
@@ -940,21 +1241,38 @@ static void root_whole(sub_t *s) {
   const repl_rc_t rc = repl_pending_new(o->id, o->b, o->len, s->now, s->pend, &p, &why);
   if (rc == REPL_WRONG) return object_wrong(s, "a manifest", why);
   if (rc != REPL_OK) return object_no_memory(s);
-  s->pend_at = dns_mono_ms();
-  if (!s->pend_since) s->pend_since = s->pend_at;
-  repl_pending_free(s->pend);
-  repl_manifest_free(s->cand);
-  s->pend = p;
-  s->cand = NULL;
-  s->bucket_at = s->apply_at = s->state_at = 0;
-  s->bucket_tries = s->apply_tries = 0;
   if (s->now && memcmp(repl_manifest_id(s->now), o->id, CTL_KCA_ID) == 0) {      /* (another upstream has the same one) */
     repl_pending_free(p);
-    s->pend = NULL;
-    s->pend_since = 0;
-    s->confirm = true;
-    s->spoke = moment();
+    p = NULL;
+    hurdle_over(s);
+    spoke(s);
   }
+  manifest_newer(s, p, NULL);
+  s->pend_at = dns_mono_ms();
+  if (p && !s->pend_since) s->pend_since = s->pend_at;
+  object_done(s, CTL_KCA_TAKEN, AFTER_OK);
+}
+
+/* So many entries the lists may have together: those in force, and one that is as long as a list can be */
+static uint64_t lists_room(void) {
+  uint64_t all = REPL_SUB_ZONES_MAX;
+  for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].now) all += repl_manifest_count(S[T.order[i]].now);
+  return all;
+}
+
+/* What has changed since the manifest in force makes a whole one, which goes the way of every other.  When it cannot be used here, or not now, the root comes at once: DONE 3 says no more than that */
+#define CHANGES_MAX (CTL_KCA_ID + 65536u)
+static void changes_whole(sub_t *s) {
+  const object_t *const o = &s->o;
+  const char *why = "";
+  repl_manifest_t *m;
+  if (o->len < CTL_KCA_ID) return object_wrong(s, object_name(s), "it does not say where it starts from");
+  if (!s->now || memcmp(o->b, repl_manifest_id(s->now), CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);
+  const repl_rc_t rc = repl_manifest_changed(s->now, o->id, o->b + CTL_KCA_ID, o->len - CTL_KCA_ID, REPL_SUB_ZONES_MAX, lists_room(), &m, &why);
+  if (rc == REPL_WRONG) return object_wrong(s, object_name(s), why);
+  if (rc == REPL_NO_MEMORY) return object_no_memory(s);
+  if (rc != REPL_OK) return object_done(s, CTL_KCA_LATER, AFTER_OK);
+  manifest_newer(s, NULL, m);
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
 
@@ -975,9 +1293,8 @@ static void pend_drop(sub_t *s) {
  * wait; one for which nothing has come for a while does not count */
 static repl_rc_t bucket_take(sub_t *s, unsigned bucket, const char **why) {
   const int64_t now = dns_mono_ms();
-  uint64_t all = REPL_SUB_ZONES_MAX;
-  for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].now) all += repl_manifest_count(S[T.order[i]].now);
-  repl_rc_t rc = repl_pending_bucket(s->pend, bucket, s->o.b, s->o.len, REPL_SUB_ZONES_MAX, all, why);
+  const uint64_t all = lists_room();
+  const repl_rc_t rc = repl_pending_bucket(s->pend, bucket, s->o.b, s->o.len, REPL_SUB_ZONES_MAX, all, why);
   if (rc != REPL_NO_ROOM) return rc;
   for (unsigned i = 0; i < T.n; i++) {
     const sub_t *const o = &S[T.order[i]];
@@ -1000,11 +1317,69 @@ static void bucket_whole(sub_t *s) {
       note(N_MANY, 1, "'%s'", s->feed);
       s->pend_since = 0;
     }
+    hurdle(s, true, rc == REPL_MANY ? "its newest list has more zones than this server may take" : "its newest list waits for room: those of other feeds are being fetched");
     pend_drop(s);
     return object_done(s, CTL_KCA_TAKEN, AFTER_OK);
   }
   s->pend_at = dns_mono_ms();
   s->bucket_tries = 0;
+  object_done(s, CTL_KCA_TAKEN, AFTER_OK);
+}
+
+/* ---- the zones that are older than their feed ---- */
+
+/* An entry that is whole: the zone is marked, and has its own time.  false: it is none, or in another order than that of KRM1 */
+static bool time_take(sub_t *s) {
+  object_t *const o = &s->o;
+  const size_t n = o->nentry - TIME_FIX;
+  const int c = o->nlast ? memcmp(o->last, o->entry, o->nlast < n ? o->nlast : n) : -1;
+  char name[DNS_NAME_TEXT_SIZE];
+  size_t next;
+  if (c > 0 || (c == 0 && o->nlast >= n)) return false;
+  if (!s->now || memcmp(repl_manifest_id(s->now), o->id, CTL_KCA_ID) != 0) return true;      /* (another manifest came into force meanwhile: times_whole()) */
+  for (size_t i = 0; i < n; i++) if (o->entry[i] >= 'A' && o->entry[i] <= 'Z') return false;
+  if (expand_wire_name_to_buffer(o->entry, n, 0, &next, name, sizeof(name)) <= 0) return false;
+  memcpy(o->last, o->entry, o->nlast = (uint16_t)n);
+  s->listed = true;
+  zone_t *const z = zone_find(s->view, name);
+  if (!z || z->dead || &S[z->owner] != s) return true;
+  rcu_aux_read_lock();
+  zone_db_entry_t *const e = zone_entry(z);
+  know_t k = know(z, e);
+  k.mark = o->mark;
+  if (e && k.ok) {                         /* (the age is that of the version that the manifest names) */
+    const ctl_when_t when = ctl_when_later(k.when, ctl_when(o->began, ctl_get32(o->entry + n)));
+    if (when != k.when) entry_when(e, when);
+    k.when = when;
+  }
+  rcu_aux_read_unlock();
+  know_set(z, k);
+  return true;
+}
+
+/* The list is read as it comes; nothing of it is kept but the marks */
+static void times_data(sub_t *s, const uint8_t *p, size_t len) {
+  object_t *const o = &s->o;
+  for (size_t i = 0; i < len; i++) {
+    if (o->nentry == sizeof(o->entry)) return object_wrong(s, object_name(s), "a name that is too long");
+    o->entry[o->nentry++] = p[i];
+    size_t at = 0;                         /* where the name ends: its labels are walked again for each octet of the entry, which are few */
+    while (at < o->nentry && o->entry[at] && o->entry[at] <= 63) at += 1u + o->entry[at];
+    if (at < o->nentry && o->entry[at] > 63) return object_wrong(s, object_name(s), "a name that is none");
+    if (at >= o->nentry || o->nentry < at + 1 + TIME_FIX) continue;
+    if (!time_take(s)) return object_wrong(s, object_name(s), "its names are not in order");
+    o->nentry = 0;
+  }
+}
+
+/* The list is whole: whoever is not in it is not older than the feed any more.  After one that broke off the marks of both are there, and time stands still for all of them */
+static void times_whole(sub_t *s) {
+  const object_t *const o = &s->o;
+  if (o->nentry) return object_wrong(s, object_name(s), "it ends in the middle of a zone");
+  if (!s->now || memcmp(repl_manifest_id(s->now), o->id, CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);      /* (it is not that of the zones that are here now, and comes again after the STATE) */
+  sub_confirm(s);                          /* (what was said beside the list before is not said of those that only that one names) */
+  s->marks = o->mark;
+  s->listed = o->nlast > 0;
   object_done(s, CTL_KCA_TAKEN, AFTER_OK);
 }
 
@@ -1023,19 +1398,30 @@ static void frame_begin(const ctl_kca_t *f) {
   object_t *const o = &s->o;
   if (o->open) return link_over("sends two objects of a feed at a time");
   for (unsigned i = 0; i < T.n; i++) if (S[T.order[i]].o.open && S[T.order[i]].o.token == f->token) return link_over("sends two objects with one number");
-  const int need = f->object == CTL_KCA_ROOT ? -1 : need_find(s, f->need);
+  const bool asked = f->object == CTL_KCA_BUCKET || f->object == CTL_KCA_ZONE;
+  const int need = asked ? need_find(s, f->need) : -1;
   uint8_t w[CTL_KCA_NAME_MAX];
-  if (f->object != CTL_KCA_ROOT) {
+  if (asked) {
     if (need < 0) return link_over("sends what is not needed");
     const need_t *const n = &s->what[need];
     if (n->object != f->object || (n->z && (name_wire(n->z->name, w) != f->zone_len || memcmp(w, f->zone, f->zone_len) != 0))) return link_over("sends another object than the one that is needed");
   }
   *o = (object_t){ .open = true, .object = f->object, .token = f->token, .need = need };
   memcpy(o->id, f->id, CTL_KCA_ID);
+  if (f->object == CTL_KCA_CHANGES && !s->now) return object_done(s, CTL_KCA_LATER, AFTER_OK);
+  if (f->object == CTL_KCA_TIMES) {        /* (of another manifest than the one in force: it comes again after the STATE) */
+    if (!s->now || memcmp(repl_manifest_id(s->now), f->id, CTL_KCA_ID) != 0) return object_done(s, CTL_KCA_LATER, AFTER_OK);
+    o->began = L.empty;
+    o->mark = ++T.marks;
+  }
+  o->when = ctl_when(L.empty, f->age);
+  o->listed = f->listed;
+  o->diff = f->kind == CTL_KCA_KRD1;
   if (f->object == CTL_KCA_BUCKET && !bucket_missing(s, s->what[need].bucket, s->what[need].id)) return object_done(s, CTL_KCA_LATER, AFTER_OK);
   if (f->object == CTL_KCA_BUCKET && memcmp(f->id, s->what[need].id, CTL_KCA_ID) != 0) return object_wrong(s, object_name(s), "it is another one than the one that is needed");
   if (f->object != CTL_KCA_ZONE) return;
   const zone_t *const z = s->what[need].z;
+  if (o->diff && !s->what[need].has) return object_wrong(s, z->name, "a difference, and no version was named that it could start from");
   if (!zone_takes(s, z, f->id)) return object_done(s, CTL_KCA_LATER, zone_again(s, z));
   uint64_t records, bytes;
   rcu_aux_read_lock();
@@ -1056,14 +1442,16 @@ static void frame_data(const ctl_kca_t *f) {
   sub_t *const s = object_of(f->token);
   if (!s) return;
   object_t *const o = &s->o;
-  if (o->object == CTL_KCA_ZONE) {
+  if (o->object == CTL_KCA_ZONE && !o->diff) {
     const krs_rc_t rc = krs_build_add(o->zone, f->data, f->len);
     if (rc == KRS_E_INTERNAL) return object_no_memory(s);
     if (rc == KRS_E_LIMIT) return zone_refused(s, o->id, krs_build_why(o->zone));
     if (rc != KRS_OK) object_wrong(s, object_name(s), krs_build_why(o->zone));
     return;
   }
-  const size_t max = o->object == CTL_KCA_ROOT ? KRM_ROOT_MAX : KRM_BUCKET_MAX;
+  if (o->object == CTL_KCA_TIMES) return times_data(s, f->data, f->len);
+  const size_t max = o->object == CTL_KCA_ROOT ? KRM_ROOT_MAX : o->object == CTL_KCA_CHANGES ? CHANGES_MAX : o->diff ? DIFF_MAX : KRM_BUCKET_MAX;
+  if (o->diff && o->len + f->len > max) return diff_misfit(s, CTL_KCA_REFUSED, AFTER_OK);
   if (o->len + f->len > max) return object_wrong(s, object_name(s), "it is too long");
   if (o->len + f->len > o->cap) {
     size_t cap = o->cap ? o->cap : 4096;
@@ -1082,6 +1470,8 @@ static void frame_end(const ctl_kca_t *f) {
   if (!s) return;
   if (f->state == CTL_KCA_BROKEN) return object_end(s, AFTER_FAILURE);
   if (s->o.object == CTL_KCA_ROOT) root_whole(s);
+  else if (s->o.object == CTL_KCA_CHANGES) changes_whole(s);
+  else if (s->o.object == CTL_KCA_TIMES) times_whole(s);
   else if (s->o.object == CTL_KCA_BUCKET) bucket_whole(s);
   else zone_whole(s);
 }
@@ -1097,8 +1487,11 @@ static void frame_not_there(const ctl_kca_t *f) {
 static void frame_fresh(const ctl_kca_t *f) {
   sub_t *const s = sub_of(f->sub);
   if (!s || !s->now || memcmp(repl_manifest_id(s->now), f->id, CTL_KCA_ID) != 0) return;
-  s->confirm = s->fresh = true;
-  s->spoke = moment();
+  const ctl_when_t when = ctl_when_marked(dns_mono_ms(), L.empty, f->age, f->mark, CTL_MARK32);
+  hurdle_over(s);
+  s->when = s->heard ? ctl_when_later(s->when, when) : when;
+  s->heard = s->fresh = true;
+  spoke(s);
 }
 
 /* one line for a change, and not for the same said again */
@@ -1134,7 +1527,9 @@ static void link_frame(const ctl_kca_t *f) {
 }
 
 static void link_read(void) {
-  const ssize_t n = read(L.in, L.ib + L.ilen, sizeof(L.ib) - L.ilen);      /* (there is always room: a whole frame does not stay) */
+  const int64_t t0 = dns_mono_ms();
+  const size_t room = sizeof(L.ib) - L.ilen;
+  const ssize_t n = read(L.in, L.ib + L.ilen, room);      /* (there is always room: a whole frame does not stay) */
   if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
   if (n <= 0) return link_over(NULL);      /* it has ended, and the manager says so */
   size_t used = 0;
@@ -1149,6 +1544,7 @@ static void link_read(void) {
   }
   memmove(L.ib, L.ib + used, L.ilen - used);
   L.ilen -= used;
+  if (L.ilen == 0 && (size_t)n < room) L.empty = t0;      /* (all that there was) */
 }
 
 static void link_write(void) {
@@ -1190,14 +1586,23 @@ static void link_take(int ms) {
   L.in = in;
   L.out = out;
   L.say = true;
+  L.empty = dns_mono_ms();
   out_put(ctl_kca_put_hello(out_tail()));
-  for (unsigned i = 0; i < T.n; i++) S[T.order[i]].state = true;
+  T.marks++;                               /* (this one knows of no list that the last one has brought, and brings its own before it says FRESH) */
+  for (unsigned i = 0; i < T.n; i++) {
+    sub_t *const s = &S[T.order[i]];
+    sub_confirm(s);                        /* (what the last one has said goes past the zones of its list) */
+    s->state = true;
+    s->listed = false;
+    s->marks = T.marks;
+  }
 }
 
 /* Waits for karidns-ctrl.  A newer one ends the connection to the old one */
 static void link_wait(int ms) {
   struct pollfd p[2] = { { .fd = L.in, .events = POLLIN }, { .fd = L.out, .events = POLLOUT } };
   const int64_t t0 = dns_mono_ms();
+  if (ms && poll(p, 1, 0) == 0 && L.ilen == 0) L.empty = t0;      /* (work and rest can have been long) */
   const int n = poll(p, L.olen ? 2 : 1, ms);
   g_worked += dns_mono_ms() - t0;
   if (n > 0 && p[0].revents) link_read();
@@ -1354,6 +1759,7 @@ static void look_done(look_t *k) {
   for (unsigned i = 0; i < T.n; i++) {
     const unsigned p = T.order[i];
     if (S[p].view != k->view) continue;
+    if (k->clash[p].n) snprintf(S[p].clash_is, sizeof(S[p].clash_is), "%.255s, which %s has", k->clash[p].name, HOLDER[k->clash[p].holder]);
     if (k->clash[p].n > S[p].clash) note(N_CLASH, k->clash[p].n, "%s of feed '%s' (view '%s'), which %s has", k->clash[p].name, S[p].feed, k->view, HOLDER[k->clash[p].holder]);
     S[p].clash = k->clash[p].n;
     if (k->odd[p] > S[p].odd) note(N_REFUSED, k->odd[p], "%s of feed '%s' (view '%s'): the name has more than 255 characters when it is written out", k->odd_name, S[p].feed, k->view);
@@ -1389,9 +1795,12 @@ static void look_done(look_t *k) {
 static void sub_match(sub_t *s) {
   krm_entry_t e;
   for (zone_t *z = s->zones; z; z = z->next) {
-    const bool there = zone_listed(z, s, &e) && e.state == KRM_PRESENT;
+    const bool listed = zone_listed(z, s, &e), there = listed && e.state == KRM_PRESENT, away = listed && !there;
     rcu_aux_read_lock();
     zone_db_entry_t *const en = zone_entry(z);
+    const zone_version_t *const v = en && away && !z->away ? atomic_load_explicit(&en->rcu.active, memory_order_acquire) : NULL;
+    if (v && v->image && v->image->n_rrs > 0) note(N_AWAY, 1, "%s of feed '%s' (view '%s')", z->name, s->feed, s->view);
+    z->away = away;
     const know_t k = know(z, en);
     const bool ok = there && k.known && memcmp(k.held, e.id, KRS_ID_LEN) == 0;
     if (en) entry_is(en, ok ? REPLICA_IS_ITS : REPLICA_IS_OLD);
@@ -1435,6 +1844,77 @@ static look_rc_t view_look(const char *view, unsigned cand) {
   return rc;
 }
 
+/* The upstream has said how long ago the manifest in force was known to be the present one: so are its zones, each whose version is the one that it names, but for those that are older than their feed */
+static void sub_confirm(sub_t *s) {
+  if (!s->fresh) return;
+  s->fresh = false;
+  s->said = ctl_when_wall(dns_mono_ms(), s->when, time(NULL));
+  P.want = P.want || s->unsaid;
+  s->unsaid = false;
+  for (zone_t *z = s->zones; z; z = z->next) {
+    zone_want(z);
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = zone_entry(z);
+    know_t k = know(z, e);
+    if (k.ok && !marked(z, &k)) {
+      k.when = ctl_when_later(k.when, s->when);
+      entry_when(e, k.when);
+    }
+    know_set(z, k);                        /* (of a marked one too: it can be older than the feed from now on) */
+    rcu_aux_read_unlock();
+  }
+}
+
+/* What a relay may give on of the feed: called when its zones are as it says */
+static void relay_show(const sub_t *s) {
+  shown_t *const r = &R.s[s - S];
+  if (r->now == s->now && r->state == s->turn && r->confirmed == s->shown) return;      /* (nobody else writes it) */
+  repl_manifest_t *const old = r->now, *const now = repl_manifest_ref(s->now);
+  pthread_mutex_lock(&R.mu);
+  *r = (shown_t){ .view = s->view, .now = now, .state = s->turn, .confirmed = s->shown };
+  memcpy(r->feed, s->feed, sizeof(r->feed));
+  pthread_mutex_unlock(&R.mu);
+  repl_manifest_free(old);
+}
+
+/* The clock of the wall was set: every time that was made of a moment is made again.  Nobody expires because of it, and nobody lives longer */
+static void clock_look(void) {
+  const int64_t wall = (int64_t)time(NULL) * 1000 - dns_mono_ms(), moved = wall - T.wall;
+  if (moved < REPL_SUB_MOVED_MS && moved > -REPL_SUB_MOVED_MS) return;
+  const bool first = T.wall == 0;
+  T.wall = wall;
+  if (first) return;
+  for (unsigned p = 0; p <= NOBODY; p++) {
+    for (zone_t *z = S[p].zones; z; z = z->next) {
+      rcu_aux_read_lock();
+      zone_db_entry_t *const e = zone_entry(z);
+      know_t k = know(z, e);
+      const time_t at = e ? atomic_load_explicit(&e->expire_at, memory_order_acquire) : 0;
+      if (at) atomic_store_explicit(&e->expire_at, at + moved / 1000, memory_order_release);      /* (held over from a secondary, whose primary has said when it expires) */
+      if (e && z->k.of == e->id && k.when != CTL_WHEN_NEVER) atomic_store_explicit(&e->last_successful_transfer, ctl_when_wall(dns_mono_ms(), k.when, time(NULL)), memory_order_release);
+      rcu_aux_read_unlock();
+      if (k.copy_ok) k.copy_ok = (uint32_t)((time_t)k.copy_ok + moved / 1000);
+      know_set(z, k);
+    }
+  }
+  for (unsigned i = 0; i < T.n; i++) {
+    sub_t *const s = &S[T.order[i]];
+    if (s->said) s->said = ctl_when_wall(dns_mono_ms(), s->when, time(NULL));
+    s->walk.turn = WALK_AGAIN;
+  }
+  P.want = true;
+}
+
+/* How old what a feed has here is.  With a manifest in force that of the manifest, else of the stored copies */
+static uint32_t sub_age(const sub_t *s) { return ctl_age(dns_mono_ms(), s->when); }
+/* ... and what STATE says, which karidns-ctrl compares other lists with: a manifest can have come with a step that nothing has confirmed yet, and an older list would take it back.  No zone comes with a later
+ * time than its manifest; one that came over from another feed can have one, and says nothing of this feed.  Without a manifest there are only the zones */
+static ctl_when_t sub_newest(const sub_t *s) {
+  ctl_when_t t = ctl_when_later(s->when, s->reach);
+  for (const zone_t *z = s->now ? NULL : s->zones; z; z = z->next) t = ctl_when_later(t, z->k.when);
+  return t;
+}
+
 /* The manifest that is whole now comes into force, or waits */
 static void sub_apply(sub_t *s, int64_t now) {
   const uint8_t *id;
@@ -1443,6 +1923,7 @@ static void sub_apply(sub_t *s, int64_t now) {
     if (s->cand) s->pend = NULL, s->pend_since = 0;
   }
   if (!s->cand || now < s->apply_at || (s->applied && now - s->applied < REPL_SUB_TICK_MS)) return;
+  sub_confirm(s);                          /* (what was said of the manifest that goes) */
   repl_manifest_t *const old = s->now;
   s->now = s->cand;
   const look_rc_t rc = view_look(s->view, (unsigned)(s - S));
@@ -1451,41 +1932,153 @@ static void sub_apply(sub_t *s, int64_t now) {
   if (rc == LOOK_NO_MEMORY) {
     s->apply_at = again(&s->apply_tries);
     note(N_MEMORY, 1, "the manifest of feed '%s'", s->feed);
+    hurdle(s, true, "no memory for its newest list");
   }
   if (rc == LOOK_MANY) {                   /* (it is not kept: its root comes again after a STATE) */
     note(N_MANY, 1, "'%s' with %llu", s->feed, (unsigned long long)repl_manifest_count(s->cand));
     repl_manifest_free(s->cand);
     s->cand = NULL;
     s->state_at = again(&s->state_tries);
+    hurdle(s, true, "its newest list has more zones than this server may take");
   }
   if (rc != LOOK_OK) return;
+  hurdle_over(s);
+  s->reach = ctl_when_later(s->reach, s->comes);
   repl_manifest_free(old);
   s->cand = NULL;
   s->applied = now;
   s->apply_tries = s->state_tries = 0;
-  s->state = s->confirm = true;
-  s->spoke = moment();
+  s->state = true;
+  s->turn = moment();
+  s->list.ok = s->comes == CTL_WHEN_NEVER ? 0 : ctl_when_wall(dns_mono_ms(), s->comes, time(NULL));
+  memcpy(s->list.id, repl_manifest_id(s->now), sizeof(s->list.id));
+  (void)subrec_write(s, s->written);
+  s->unsaid = true;
+  s->heard = false;                        /* (it confirms nothing: FRESH does, which comes directly after the STATE) */
+  spoke(s);
   P.want = true;
 }
 
-/* The upstream has said that the manifest in force is the present one: the time of its zones starts again, of each whose version is the one that it names */
-static void sub_confirm(sub_t *s) {
-  const time_t now = time(NULL);
-  s->confirm = false;
-  s->said = now;
-  for (zone_t *z = s->zones; z; z = z->next) {
-    if (!z->k.ok && s->fresh) zone_want(z);
-    if (!z->k.ok) continue;
+/* ---- the status ---- */
+
+/* The one that expires first */
+static void walk_first(time_t *first, char name[256], time_t end, const zone_t *z) {
+  if (!end || (*first && *first <= end)) return;
+  *first = end;
+  snprintf(name, 256, "%s", z->name);
+}
+
+static void status_walk(sub_t *s) {
+  walk_t *const w = &s->walk;
+  const int64_t t0 = dns_mono_ms();
+  const uint64_t nobody = S[NOBODY].turn;
+  if (t0 < w->at || (w->turn == s->turn && w->nobody == nobody && w->shown == s->shown)) return;
+  *w = (walk_t){ .turn = s->turn, .nobody = nobody, .shown = s->shown };
+  for (const zone_t *z = s->zones; z; z = z->next) {
+    const bool ruled = z->refused && z->refused_gen == T.gen, missing = s->now && !z->k.ok && !z->away;
     rcu_aux_read_lock();
     zone_db_entry_t *const e = zone_entry(z);
-    if (know(z, e).ok) {
-      atomic_store_explicit(&e->last_successful_transfer, now, memory_order_release);
-      atomic_store_explicit(&e->expire_at, 0, memory_order_release);
-    }
+    const time_t end = e ? zone_expire_deadline(e) : 0;
     rcu_aux_read_unlock();
+    walk_first(&w->expires, w->first, end, z);
+    if (z->k.ok && (!w->late[0] || ctl_when_after(w->oldest, z->k.when, 0))) {
+      w->oldest = z->k.when;
+      snprintf(w->late, sizeof(w->late), "%s", z->name);
+    }
+    if (z->away) walk_first(&w->away_expires, w->gone, end, z);
+    if (z->away && !w->gone[0]) snprintf(w->gone, sizeof(w->gone), "%s", z->name);
+    if (missing && (!w->missing || (ruled && !w->ruled))) snprintf(w->miss, sizeof(w->miss), "%s", z->name);
+    w->away += z->away;
+    w->missing += missing;
+    w->ruled += missing && ruled;
   }
-  s->fresh = false;
-  if (S[NOBODY].nzones) T.look = true;     /* (one that is held over can have waited for this) */
+  for (const zone_t *z = S[NOBODY].zones; z; z = z->next) w->held += z->view == s->view;
+  const int64_t t1 = dns_mono_ms();
+  w->at = t1 + 20 * (t1 - t0);
+}
+
+__attribute__((format(printf, 2, 3))) static void why_add(repl_status_t *o, const char *fmt, ...) {
+  const size_t n = strlen(o->why);
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(o->why + n, sizeof(o->why) - n, fmt, ap);
+  va_end(ap);
+}
+static const char *utc(time_t t, char out[32]) {
+  dns_utc_text(t, out, 32);
+  return out;
+}
+
+static const char *since(ctl_when_t when, char out[32]) {
+  if (when == CTL_WHEN_NEVER) return "the start";
+  return utc(ctl_when_wall(dns_mono_ms(), when, time(NULL)), out);
+}
+
+static void status_of(const sub_t *s, repl_status_t *o) {
+  const link_said_t *const l = &UP.l[s - S];      /* (nobody else writes it) */
+  const walk_t *const w = &s->walk;
+  const bool link = l->view != NULL, off = link && !l->in_use;
+  const uint64_t here = s->nzones + s->clash + s->odd, names = s->now ? repl_manifest_count(s->now) : 0, out = T.full && names > here ? names - here : 0;      /* (out: no zone was made of them, REPL_SUB_ZONES_MAX) */
+  char t[32];
+  *o = (repl_status_t){ .zones = names, .missing = w->missing + out, .unavailable = w->away, .refused = s->clash + s->odd, .held = w->held, .age = sub_age(s),
+                        .nup = (uint8_t)s->nup, .expires = w->expires };
+  snprintf(o->view, sizeof(o->view), "%s", s->view);
+  snprintf(o->feed, sizeof(o->feed), "%s", s->feed);
+  snprintf(o->first, sizeof(o->first), "%s", w->first);
+  for (int i = 0; i < s->nup && link; i++) if (strcmp(s->up[i], l->up) == 0) o->up = (uint8_t)(i + 1);
+  if (o->up) snprintf(o->upstream, sizeof(o->upstream), "%s", l->up);
+  if (!s->now) {
+    o->state = REPL_ST_NO_LIST;
+    if (off) why_add(o, "nothing comes from '%s': %s", l->up, l->text);
+    else why_add(o, "%s", s->hurdle[0] ? s->hurdle : link ? "it is being fetched" : "no upstream has answered since the start");
+  } else if (s->when == CTL_WHEN_NEVER) {
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "it has come and is not confirmed yet%s%s", s->hurdle[0] ? ": " : "", s->hurdle);
+  } else if (o->age > (off ? REPL_SUB_OFF_S : REPL_SUB_STALE_S)) {
+    o->state = REPL_ST_STALE;
+    why_add(o, "not confirmed since %s", since(s->when, t));
+    if (off) why_add(o, ", nothing comes from '%s': %s", l->up, l->text);
+    else if (s->hurdle[0]) why_add(o, ", '%s': %s", l->up, s->hurdle);
+    else if (L.in < 0 || !link) why_add(o, ", karidns-ctrl does not run");
+    else if (strcmp(l->text, "in use") != 0) why_add(o, ", '%s': %s", l->up, l->text);
+    else why_add(o, ", '%s' does not reach the server where the zones begin", l->up);
+  } else if (!s->stuck && !s->heard && o->age > REPL_SUB_OFF_S) {      /* (one step after the other comes, and none is the present list: LINK says how far) */
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "its lists come later than they change, not confirmed since %s", since(s->when, t));
+    if (link) why_add(o, ", '%s': %s", l->up, l->text);
+  } else if (w->missing || w->away || out) {
+    o->state = REPL_ST_BEHIND;
+    if (!w->missing && out) why_add(o, "%llu of its zones have no room: this server takes no more zones of feeds", (unsigned long long)out);
+    if (w->missing) why_add(o, w->ruled ? "a rule of this server refuses %s" : "%s has not come yet", w->miss);
+    if (w->missing && off) why_add(o, ", '%s': %s", l->up, l->text);      /* (it can lack a zone and be there all the same) */
+  } else if (s->stuck) {
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "%s", s->hurdle);
+  } else if (w->late[0] && ctl_age(dns_mono_ms(), w->oldest) > REPL_SUB_STALE_S) {      /* (the list of the upstream names it) */
+    o->state = REPL_ST_STALE;
+    why_add(o, "%s is older than its feed at the upstream, not confirmed since %s", w->late, since(w->oldest, t));
+  } else if (s->pend || s->cand) {
+    o->state = REPL_ST_BEHIND;
+    why_add(o, "a newer list is being fetched");
+  } else if (s->clash || s->odd) {
+    o->state = REPL_ST_REFUSED;
+    if (s->clash) why_add(o, "for example %s", s->clash_is);
+    else why_add(o, "a name has more than 255 characters when it is written out");
+  }
+  if (w->away) why_add(o, "%s%s has no version at the upstream", o->why[0] ? "; " : "", w->gone);
+  if (w->away_expires) why_add(o, " and expires %s", utc(w->away_expires, t));
+}
+
+static void status_look(void) {
+  static repl_status_t st[CTL_KCA_SUBS];
+  for (unsigned i = 0; i < T.n; i++) {
+    status_walk(&S[T.order[i]]);
+    status_of(&S[T.order[i]], &st[i]);
+  }
+  pthread_mutex_lock(&ST.mu);
+  memcpy(ST.s, st, T.n * sizeof(*st));
+  ST.n = T.n;
+  pthread_mutex_unlock(&ST.mu);
 }
 
 /* ---- what is asked for ---- */
@@ -1513,6 +2106,7 @@ static void sub_ask(sub_t *s, int64_t now) {
 
 static void say(int64_t now) {
   size_t n = CTL_KCA_HDR + 4;
+  if (!T.ready) return;                    /* (how old the copies are is not known yet, and a STATE without that would let any list in) */
   for (unsigned i = 0; i < T.n; i++) n += S[T.order[i]].nsay;
   if (L.say && L.olen + n + 2 * CTL_KCA_SUBS * STATE_LEN <= sizeof(L.ob)) {      /* (what is left is for the STATEs and DONEs) */
     for (unsigned i = 0; i < T.n; i++) {
@@ -1530,7 +2124,12 @@ static void say(int64_t now) {
       s->state_at = 0;
     }
     if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(L.ob)) {
-      out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL));
+      const ctl_when_t when = sub_newest(s);
+      const int64_t ms = dns_mono_ms();
+      const uint32_t age = ctl_age(ms, when);
+      const size_t n = s->now || ctl_is_zero(s->list.id, CTL_KCA_HAD) ? ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, age) : ctl_kca_put_had(out_tail(), s->num, s->list.id, age);
+      ctl_kca_put_mark(out_tail(), ms, when);
+      out_put(n);
       s->state = false;
     }
     sub_ask(s, now);
@@ -1556,6 +2155,8 @@ static void sub_free(unsigned p) {
     }
   }
   repl_manifest_free(s->now);
+  s->now = NULL;
+  relay_show(s);
   repl_manifest_free(s->cand);
   repl_pending_free(s->pend);
   pthread_mutex_lock(&UP.mu);
@@ -1577,6 +2178,8 @@ static void sub_set(unsigned p, const char *view, const replicate_t *r) {
   ctl_kca_up_t up[CTL_KCA_UPSTREAMS];
   if (!s->num) {
     s->num = ++T.last;                     /* (2^32 reloads that each bring a new feed do not come) */
+    s->when = s->shown = s->comes = s->reach = CTL_WHEN_NEVER;
+    s->marks = T.marks + 1;                /* (no list has come) */
     s->view = view;
     s->state = true;
   }
@@ -1692,16 +2295,24 @@ static void work(int64_t *tick) {
   for (unsigned i = 0; i < T.n; i++) {
     sub_t *const s = &S[T.order[i]];
     sub_apply(s, now);
-    if (s->confirm && now >= *tick) sub_confirm(s);
+    if (now >= *tick) sub_confirm(s);
     if (now >= *tick) later_look(s, now);
   }
   if (now >= *tick) {
+    clock_look();
     unread_look(now);
+    status_look();
     notes_say(now);
     *tick = now + REPL_SUB_TICK_MS;
   }
+  for (unsigned i = 0; i < T.n; i++) {
+    sub_t *const s = &S[T.order[i]];
+    if (!s->fresh && ctl_when_after(s->shown, s->when, 0)) s->turn = moment();      /* (a manifest that is new here can be one that was confirmed earlier) */
+    if (!s->fresh) s->shown = s->when;
+    relay_show(s);
+  }
   if (xfr_store_replica_room()) P.want = true;
-  if (!P.on && T.ready && (P.want || now >= P.at) && xfr_store_replicas_on()) pass_begin();
+  if (!P.on && T.ready && pass_due(now) && xfr_store_replicas_on()) pass_begin();
   if (P.on) pass_some();
   if (L.in >= 0) {
     say(now);

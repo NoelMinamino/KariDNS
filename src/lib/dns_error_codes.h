@@ -85,7 +85,7 @@ X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls can
 
 /* ---- the remote control channel ---- */
 X (CTRL_ALERT, "ctrl.alert", "C", 1, "CTRL", "an enrollment code was used with a second or a wrong key, or it could not be stored that a peer is out")
-X (CTRL_FEED_DOWN, "ctrl.feed.down", "W", 1, "CTRL", "nothing comes from an upstream of a feed that this server takes (replicate); the zones stay until they expire")
+X (CTRL_FEED_DOWN, "ctrl.feed.down", "W", 2, "CTRL", "nothing comes from an upstream of a feed that this server takes (replicate), or it has no version of zones that are served here; they stay until they expire")
 X (CTRL_FEED_INCOMPLETE, "ctrl.feed.incomplete", "W", 3, "CTRL", "a feed (publish-feed) has no complete set of zones; the servers that take it keep what they have")
 X (CTRL_FEED_REFUSED, "ctrl.feed.refused", "W", 2, "CTRL", "zones of a feed of another server are not taken: a rule of this server is against it, or something else has the name")
 X (CTRL_FEED_ROOM, "ctrl.feed.room", "E", 2, "CTRL", "no memory, or more than 1,000,000 zones, for what the feeds of other servers have; their zones stay as they are")

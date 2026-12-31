@@ -65,6 +65,10 @@ typedef struct {
 void zone_entry_pool_stats(zone_entry_pool_stats_t *out);
 
 reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg);
+/* The members of a catalog zone, made from the version with this publish_order; 0.8 B3: zone_x_t.catalog_made says it when all of them are there.  members: as with the next one */
+zone_db_snapshot_t *rebuild_catalog_members(const char *view, zone_db_entry_t *catalog, const zone_config_t *cfg, catalog_member_id_t *members, int n, uint64_t order);
+/* That version is broken, and the members of the one before stay: it was looked at too, if there was one */
+void catalog_made_broken(zone_db_entry_t *catalog, uint64_t order);
 zone_db_snapshot_t *rebuild_zone_db_snapshot(
     server_config_t *active_config, 
     const char *catalog_view_name,

@@ -23,7 +23,7 @@ typedef struct {
     buf_t s;                                     /* its stream */
 } uz_t;
 typedef struct { uz_t z[ZONES]; int n; uint8_t root[KRM_ROOT_MAX]; size_t root_len; uint8_t id[48]; buf_t bucket[KRM_BUCKETS]; krm_root_t r; } up_t;
-static up_t U[2];
+static up_t U[3];
 
 static uz_t *uz(up_t *u, const char *name) {
     for (int i = 0; i < u->n; i++) if (strcmp(u->z[i].name, name) == 0) return &u->z[i];
@@ -32,11 +32,12 @@ static uz_t *uz(up_t *u, const char *name) {
     return &u->z[u->n++];
 }
 static const char *g_extra = "";                 /* other lines of the next zones */
+static const char *g_soa = "3600 600 86400";   /* REFRESH, RETRY and EXPIRE of them */
 /* the zone of this name and serial, with so many TXT records */
 static zone_image_t *image_of(const char *name, uint32_t serial, unsigned records) {
-    const size_t cap = 700 + records * 80;
+    const size_t cap = 700 + strlen(g_extra) + records * 80;
     char *const text = malloc(cap);
-    size_t n = (size_t)snprintf(text, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.%u\n", name, serial, serial % 250 + 1);
+    size_t n = (size_t)snprintf(text, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u %s 60\n@ NS ns1\nns1 A 192.0.2.%u\n", name, serial, g_soa, serial % 250 + 1);
     n += (size_t)snprintf(text + n, cap - n, "%s", g_extra);
     for (unsigned i = 0; i < records; i++) n += (size_t)snprintf(text + n, cap - n, "n%u TXT \"%016llx%016llx\"\n", i, (unsigned long long)t_rand(), (unsigned long long)t_rand());
     zone_arena_t a;
@@ -49,6 +50,20 @@ static zone_image_t *image_of(const char *name, uint32_t serial, unsigned record
     zone_arena_destroy(&a);
     free(text);
     return img;
+}
+/* The last streams that has() has made, by their ids: a difference starts from one of them */
+static struct { uint8_t id[48]; buf_t s; } OLD_S[64];
+static const buf_t *stream_of(const uint8_t *id) {
+    for (size_t i = 0; i < sizeof(OLD_S) / sizeof(OLD_S[0]); i++) if (OLD_S[i].s.n && memcmp(OLD_S[i].id, id, 48) == 0) return &OLD_S[i].s;
+    return NULL;
+}
+static void stream_keep(const uz_t *z) {
+    static size_t at;
+    if (stream_of(z->id)) return;
+    memcpy(OLD_S[at].id, z->id, 48);
+    OLD_S[at].s.n = 0;
+    (void)buf_sink(&OLD_S[at++].s, z->s.p, z->s.n);
+    at %= sizeof(OLD_S) / sizeof(OLD_S[0]);
 }
 static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, const char *settings) {
     uz_t *const z = uz(u, name);
@@ -71,7 +86,24 @@ static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, c
     zone_image_free(img);
     z->in = z->there = true;
     z->serial = serial;
+    stream_keep(z);
     return z;
+}
+/* The difference between two of them (KRD1), which says that it is one from `from` to `to`.  false: one of them is not there any more */
+static inline bool krd_between(const uint8_t *a, const uint8_t *b, const uint8_t *from, const uint8_t *to, buf_t *out) {
+    const buf_t *const sa = stream_of(a), *const sb = stream_of(b);
+    const char *why = "";
+    if (!sa || !sb) return false;
+    krs_reader_t *const ra = krs_reader_new(false), *const rb = krs_reader_new(false);
+    CHECK(ra && rb);
+    krs_reader_feed(ra, sa->p, sa->n);
+    krs_reader_feed(rb, sb->p, sb->n);
+    krs_src_t old = krs_reader_src(ra), new = krs_reader_src(rb);
+    out->n = 0;
+    CHECK(krs_diff_make(&old, &new, from, to, buf_sink, out, NULL, &why) == KRS_OK);
+    krs_reader_free(ra);
+    krs_reader_free(rb);
+    return true;
 }
 static inline void has_not(up_t *u, const char *name) { uz(u, name)->in = false; }
 static size_t wire(const char *name, uint8_t *w) {
@@ -118,4 +150,14 @@ static void manifest(up_t *u) {
     CHECK(krm_manifest_id(u->root, u->root_len, u->id));
 }
 
+/* An entry of the ZONES of a REPL_CHANGES at p; its octets.  state 2: the zone has left the feed */
+static inline size_t change_put(uint8_t *p, const uz_t *z, uint8_t state) {
+    size_t n = wire(z->name, p);
+    p[n++] = state;
+    if (state != KRM_PRESENT) return n;
+    for (int i = 3; i >= 0; i--) p[n++] = (uint8_t)(z->serial >> (8 * i));
+    for (int i = 7; i >= 0; i--) p[n++] = (uint8_t)((uint64_t)z->s.n >> (8 * i));
+    memcpy(p + n, z->id, 48);
+    return n + 48;
+}
 #endif

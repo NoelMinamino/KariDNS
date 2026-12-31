@@ -147,6 +147,15 @@ static void one_answer(void) {
   one("peers", V "peers", "ROW name=a rights=read,notify key=" FPR " new-key=- last=- out-until=- sessions=0 server-key=current\nROW name=b rights=read key=" FPR " new-key=" FPR " last=2026-01-02T03:04:05Z out-until=2026-01-02T04:05:06Z sessions=2 server-key=not-confirmed\nOK end\n", 0,
       "a\n  rights         read,notify\n  key            " FPR_SHOWN "\n  last handshake never\n  sessions       0\nb\n  rights         read\n  key            " FPR_SHOWN "\n  new key        " FPR_SHOWN "  (not used yet)\n"
       "  last handshake 2026-01-02T03:04:05Z\n  out until      2026-01-02T04:05:06Z  (a clock was ahead, or the replay record is being recovered)\n  sessions       2\n  new server key not-confirmed\n");
+#define F(state, asked, right, n, in) "ROW peer=leaf feed=all state=" state " asked=" asked " right=" right " fetches=" n " enrolled=" in "\n"
+  one("feeds", V "feeds", F("ok", "9", "0", "0", "yes") F("ok", "119", "0", "0", "yes") "OK end\n", 0, "peer  leaf             ok       has the present list of 'all', asked 9 s ago\npeer  leaf             ok       has the present list of 'all', asked 119 s ago\n");
+  one("feeds", V "feeds", F("behind", "3", "120", "1", "yes") F("ok", "9", "0", "0", "yes") "OK end\n", 1, "peer  leaf             behind   does not have the present list of 'all', the one before it had 2 min ago, transfers: 1\npeer  leaf             ok       has the present list");
+  one("feeds", V "feeds", F("behind", "3", "-", "0", "yes") "OK end\n", 1, "peer  leaf             behind   does not have the list of 'all' yet\n");
+  one("feeds", V "feeds", F("silent", "7200", "9000", "0", "yes") F("silent", "172800", "-", "0", "yes") "OK end\n", 1, "peer  leaf             silent   asked for 'all' 2 h ago, and not since then\npeer  leaf             silent   asked for 'all' 2 days ago, and not since then\n");
+  one("feeds", V "feeds", F("never", "-", "-", "0", "yes") F("never", "-", "-", "0", "no") "OK end\n", 1, "peer  leaf             never    has not asked for 'all' since karidns-ctrl was started\npeer  leaf             never    is in the peers of 'all', and is no peer of this server: enroll it\n");
+  one("feeds", V "feeds", F("no-list", "4", "-", "0", "yes") "OK end\n", 1, "peer  leaf             no list  there is no whole list of 'all' for it yet\n");
+  one("feeds", V "feeds", "OK end\n", 0, "this server gives no feed (publish-feed)\n");
+  one("peers", V "peers", "OK end\n", 0, "");
   printf("[TEST] answers that are not right, and none\n");
   one("show", V "show", "ROW item=name value=\x1b[2J\x07\x9b\nOK end\n", 0, "?[2J??\n");
   CHECK(!strchr(g_text, 0x1b) && !strchr(g_text, 7) && !strchr(g_text, 0x9b));

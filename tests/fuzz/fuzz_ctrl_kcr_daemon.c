@@ -70,6 +70,7 @@ static void f_finish(ctl_rpc_t *r, ctl_call_t *c, uint64_t mono, uint16_t status
 #define ctl_rpc_finish f_finish
 #include "../../src/ctrld/ctrl_repl.c"
 #include "../../src/ctrld/ctrl_feed.c"
+#include "../../src/ctrld/ctrl_ages.c"
 #undef read
 #undef write
 #undef fstatfs
@@ -114,11 +115,12 @@ static const char *const FEED[] = { "one", "two", "three" };
 
 static size_t server_says(uint8_t s, uint8_t *b) {
     static unsigned nfeed;
-    uint8_t id[48];
+    uint8_t id[48], id2[48];
     size_t zn;
     const uint8_t *const z = zone_of(next(), &zn);
     const uint8_t x = next();
     id_of(x, id);
+    id_of((uint8_t)(x + 1), id2);
     switch (s % 8) {
         case 0: return ctl_kcr_put_hello(b);
         case 1: {
@@ -133,6 +135,12 @@ static size_t server_says(uint8_t s, uint8_t *b) {
         }
         case 3: case 4: return ctl_kcr_put_zone(b, x >> 7, z, zn, x, x & 0x40 ? 2000000 : 100, x & 0x20 ? NULL : id);
         case 5: return ctl_kcr_put_gone(b, x >> 7, z, zn);
+        case 6: {
+            const uint8_t v = next();
+            if (v % 4 == 0) return ctl_kcr_put_age(b, x >> 7, v & 0x10 ? CTL_AGE_NONE : x * 1000u);
+            if (v % 4 == 3) return ctl_kcr_put_diff(b, x >> 7, z, zn, id, id2, v & 0x10 ? 0 : x + 1u);
+            return ctl_kcr_put_old(b, x >> 7, z, zn, x & 0x40 ? CTL_AGE_NONE : x * 1000u);
+        }
         default: return ctl_kcr_put_complete(b, x >> 7);
     }
 }
@@ -142,7 +150,7 @@ static size_t answer(uint8_t s, uint8_t *b) {
     const uint64_t token = g_want.token + (x == 255);
     size_t n = 0;
     uint8_t id[48];
-    if (s & 0x10) return ctl_kcr_put_token(b, CTL_KCR_BEGIN, token);
+    if (s & 0x10) return ctl_kcr_put_begin(b, token, CTL_KCR_WHOLE, x == 254 ? CTL_AGE_NONE : x);
     if (s & 0x20) {
         n = (size_t)(x + 1) * (s & 0x40 ? 200 : 1);
         for (size_t i = 0; i < n; i++) b[CTL_KCR_HDR + 8 + i] = (uint8_t)(i * x);
@@ -157,6 +165,7 @@ static void ask(uint8_t s, uint64_t mono) {
     static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN, CTL_OP_REPL_BUCKETS };
     static ctl_session_t session;
     const uint8_t x = next();
+    const uint16_t op = s >> 4 == 15 ? CTL_OP_REPL_EXPIRE : OP[(s >> 4) % 4];
     size_t n = 0, tn = 0, i = 0;
     while (i < CTL_CALLS && P->rpc.call[i].used) i++;
     if (i == CTL_CALLS) return;
@@ -180,7 +189,7 @@ static void ask(uint8_t s, uint64_t mono) {
         if (s & 0x40 && tn) t[(next() * 256u + next()) % tn] = next();
         MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_ZONES, t, tn) == CTL_OK);
     }
-    if (OP[(s >> 4) % 4] == CTL_OP_REPL_BUCKETS) {      /* buckets that are there, and ids that nobody has */
+    if (op == CTL_OP_REPL_BUCKETS) {      /* buckets that are there, and ids that nobody has */
         const uint8_t y = next();
         const ctrl_feed_t *const have = R->nfeeds ? &R->feed[y & 1] : NULL;
         tn = 0;
@@ -189,8 +198,18 @@ static void ask(uint8_t s, uint64_t mono) {
         if (y == 0xfc) memset(t + tn, 1, 3000), tn += 3000;
         MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_BUCKETS, t, tn) == CTL_OK);
     }
+    if (op == CTL_OP_REPL_EXPIRE) {              /* a list that is there, or not; behind a zone of it, or something else */
+        const uint8_t y = next();
+        size_t zn;
+        const uint8_t *const z = zone_of(next(), &zn);
+        const struct old_list *o = R->age[x % 3].old;
+        for (int k = y & 3; o && k > 1; k--) o = o->next;
+        ctl_put64(t, y & 0x80 ? y : y & 3 && o ? o->number : R->age[x % 3].number);
+        MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_TIMES, t, 8) == CTL_OK);
+        if (y & 0x10) MUST(ctl_tlv_put(b, sizeof(b), &n, CTL_T_CURSOR, z, zn - (y >> 5 & 1)) == CTL_OK);
+    }
     if (ctl_tlv_check(b, n) != CTL_OK) return;   /* (ctl_rpc.c refuses it) */
-    P->rpc.call[i] = (ctl_call_t){ .used = true, .running = true, .peer = x >> 4 & 3, .s = &session, .op = ctl_op_find(OP[(s >> 4) % 4]) };
+    P->rpc.call[i] = (ctl_call_t){ .used = true, .running = true, .peer = x >> 4 & 3, .s = &session, .op = ctl_op_find(op) };
     g_told[i] = false;
     uint8_t *const body = malloc(n + 1);         /* (its end is seen by ASan) */
     MUST(body);
@@ -202,22 +221,34 @@ static void ask(uint8_t s, uint64_t mono) {
 static void fetch(ctrl_bulk_reg_t *G) {
     static uint8_t b[70000];
     const uint8_t x = next();
-    const unsigned type = x % 3, peer = x >> 2 & 3;
+    unsigned type = x % 3;
+    const unsigned peer = x >> 2 & 3;
     const uint8_t *id = NULL;
     ctl_bulk_desc_t d = { .chunk_size = x & 0x80 ? 1u << 20 : 16384 }, is;
     ctl_bulk_io_t io;
     void *o = NULL;
     const ctrl_feed_t *const f = &R->feed[x >> 4 & 1];
     if (!f->used || !f->have) return;
-    if (type == 0) id = f->id;
+    const feed_kept_t *const k = type < 2 && x & 0x20 ? f->kept : NULL;      /* one that is not in the present manifest any more */
+    if (k) id = k->id, type = !k->root;
+    else if (type == 0) id = f->id;
     else if (type == 1) for (unsigned k = 0; k < KRM_BUCKETS && !id; k++) id = krm_root_has(f->work, k) ? f->work->id[k] : NULL;
     else for (unsigned k = 0; k < REPL_BATCHES && !id; k++) id = R->batch[k].number ? R->batch[k].d.object_id : NULL;
     if (!id) return;
     const int rc = G->type[type]->get_open(G->type[type]->arg, P->peer[peer].name, id, &d, &io, &o);
     if (rc != CTL_OK) return;
-    bool may = false;
-    for (unsigned i = 0; i < R->nfeeds; i++) may = may || feed_serves(&R->feed[i], P->peer[peer].name);
-    MUST(may);
+    /* a feed that it has, and in which it is now (a zone can be again as it was before); or it fetches a manifest that had it */
+    bool may = false, now = false, had = false;
+    for (unsigned i = 0; i < R->nfeeds; i++) {
+        const ctrl_feed_t *const s = &R->feed[i];
+        if (!feed_serves(s, P->peer[peer].name)) continue;
+        may = true;
+        now = now || (type == 0 && memcmp(s->id, id, 48) == 0);
+        for (unsigned n = 0; type == 1 && n < KRM_BUCKETS; n++) now = now || (krm_root_has(s->work, n) && memcmp(s->work->id[n], id, 48) == 0);
+        for (const feed_kept_t *q = s->kept; q; q = q->next) for (unsigned n = 0; n < s->npeers; n++)
+            had = had || (q->root == !type && memcmp(q->id, id, 48) == 0 && strcmp(s->peers[n].name, P->peer[peer].name) == 0 && s->peers[n].fills && q->born <= s->peers[n].fills && s->peers[n].fills < q->gone);
+    }
+    MUST(may && (type == 2 || now || had));
     is = (ctl_bulk_desc_t){ .chunk_size = d.chunk_size, .total_len = d.total_len };
     MUST(ctl_bulk_describe(C, &io, &is) == CTL_OK && memcmp(is.object_hash, d.object_hash, 48) == 0 && memcmp(is.chunk_root, d.chunk_root, 48) == 0);
     MUST(io.read(io.arg, 0, b, OBJ_HDR) == CTL_OK && memcmp(b, "KRO1", 4) == 0 && ctl_get16(b + 4) == type + 1 && b[6] <= 1 && b[7] == 0);
@@ -227,7 +258,7 @@ static void fetch(ctrl_bulk_reg_t *G) {
         krm_entry_t e;
         size_t zn;
         if (R->feed[i].number != g->born || R->feed[i].making) continue;
-        for (size_t at = 0; at < g->batch->zones_len; at += zn + CTL_HASH_LEN) {
+        for (size_t at = 0; at < g->batch->zones_len; at += zn + ANSWER_FIX) {
             zn = name_end(g->batch->zones + at);
             MUST(feed_find(&R->feed[i], g->batch->zones + at, zn, &e) != 0);
         }

@@ -23,6 +23,7 @@ extern _Atomic uint64_t g_catalog_skipped;
 extern _Atomic bool g_catalog_recheck;
 bool catalog_member_blocked(const char *catalog, const char *view, const char *name, bool locked);   /* (locked: the caller holds g_zone_db_rebuild_lock) */
 void catalog_recheck_tick(void);
+bool catalog_recheck_pending(void);      /* that is still to be done, or under way: a member can be missing in the snapshot (0.8 B3) */
 
 #ifdef KARIDNS_UNIT_TEST
 void free_catalog_desired_list(catalog_member_id_t *list, int count);

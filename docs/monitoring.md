@@ -92,7 +92,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `tls.proxy.stopped` | E | repeat | `karidns-tls` ended, is started again | the same |
 | `tls.proxy.unusable` | E | today | `karidns-tls` cannot be started. Read the line | the same |
 | `ctrl.alert` | C | now | an enrollment code used by another key, or a revocation not stored | - |
-| `ctrl.feed.down` | W | today | nothing comes from an upstream of a `replicate`. Its zones are answered until they expire: `karictl zonestatus` says when. Look at the upstream and the way to it | `[CTRL] feeds of other servers have an upstream in use: ...` |
+| `ctrl.feed.down` | W | today | nothing comes from an upstream of a `replicate`, or it has no version of some zones any more (`karictl replstatus`). Its zones are answered until they expire: `karictl zonestatus` says when. Look at the upstream and the way to it | `[CTRL] feeds of other servers have an upstream in use: ...` |
 | `ctrl.feed.incomplete` | W | today | a feed has had no complete set of zones for a minute; the line has the reason. DNS is not affected | - |
 | `ctrl.feed.refused` | W | today | a zone of a feed is over a limit here or has data that this server refuses, or something else has its name. Raise the limit, correct the data at the upstream, or take one of the two out | - |
 | `ctrl.feed.room` | E | today | the zones of a feed stay as they are: no memory, or more than 1,000,000 zones. Memory, a smaller feed | - |

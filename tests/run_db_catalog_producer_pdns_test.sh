@@ -103,8 +103,8 @@ EOF
 "$KARIDNS" -c "$T/k.conf" -f > "$T/k.log" 2>&1 &
 SRV=$!
 kari_wait_port $PK 20 || { fail "karidns does not answer"; exit 1; }
-i=0; while kari_poll i 150 && ! ./dag @127.0.0.1 -p $PP cat.test SOA +short +nohexdump 2>/dev/null | grep -q .; do sleep 0.2; i=$((i + 1)); done
-./dag @127.0.0.1 -p $PP cat.test SOA +short +nohexdump 2>/dev/null | grep -q . || { fail "pdns_server does not answer"; sed 's/^/         /' "$T/pdns.log" | tail -15; exit 1; }
+i=0; while kari_poll i 150 && ! ./dag @127.0.0.1 -p $PP cat.test SOA +short +nohexdump 2>/dev/null | grep -q '^[^;]'; do sleep 0.2; i=$((i + 1)); done
+./dag @127.0.0.1 -p $PP cat.test SOA +short +nohexdump 2>/dev/null | grep -q '^[^;]' || { fail "pdns_server does not answer"; sed 's/^/         /' "$T/pdns.log" | tail -15; exit 1; }
 i=0; while kari_poll i 150 && [ -z "$(./dag @127.0.0.1 -p $PK cat.test AXFR +noall +answer +nohexdump 2>/dev/null)" ]; do sleep 0.2; i=$((i + 1)); done
 
 norm() {   # norm FILE: owner type rdata in lower case, the SOA and the TTL left out, sorted

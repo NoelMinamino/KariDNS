@@ -2348,6 +2348,9 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
 }
 
 static _Atomic(void (*)(const char *, const char *)) g_published;
+_Atomic unsigned g_published_secondaries;
+static _Atomic(void (*)(zone_db_entry_t *, zone_version_t *)) g_replaced;
+void zone_replaced_hook(void (*f)(zone_db_entry_t *e, zone_version_t *old)) { atomic_store_explicit(&g_replaced, f, memory_order_release); }
 void zone_published_hook(void (*f)(const char *view, const char *zone)) { atomic_store_explicit(&g_published, f, memory_order_release); }
 void zone_published_say(const char *view, const char *zone) {
   void (*const tell)(const char *, const char *) = atomic_load_explicit(&g_published, memory_order_acquire);
@@ -2370,6 +2373,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
 
 /* next is in place of old, which nobody finds any more who enters a read section after `epoch` */
 static void zone_published(zone_db_entry_t *entry, zone_version_t *old, zone_version_t *next, uint64_t epoch, int64_t keep_prev_secs, bool keep) {
+  void (*const kept)(zone_db_entry_t *, zone_version_t *) = atomic_load_explicit(&g_replaced, memory_order_acquire);
+  if (kept && old && old != next && old->heap && old->image && old->image->n_rrs > 0) kept(entry, old);      /* 0.8 B3: (before it is retired, and before publish_order is that of the next one) */
   /* B9a: a version with ALIAS RRs appears, changes or goes: the resolver thread looks for the targets again.  Read first: the old version is retired below. */
   bool alias_touch = (next && next->image && (next->image->flags & ZONE_IMAGE_F_ALIAS)) || (old && old->image && (old->image->flags & ZONE_IMAGE_F_ALIAS));
   bool first = atomic_load_explicit(&entry->publish_order, memory_order_relaxed) == 0;
@@ -2402,7 +2407,8 @@ static void zone_published(zone_db_entry_t *entry, zone_version_t *old, zone_ver
     zone_glue_note_arrival(zone_vname(entry), entry->domain);            /* a new zone: the tick looks at the zones that can use it (not the whole directory) */
   if (alias_touch)
     alias_notify();
-  if (!entry->is_secondary && (!first || entry->source != ZONE_SRC_DB))      /* (no feed has a secondary; and a new entry of the database is not registered yet: dbreg_commit() says it, if the version is new) */
+  /* (a new entry of the database is not registered yet: dbreg_commit() says it, if the version is new) */
+  if (entry->is_secondary ? atomic_load_explicit(&g_published_secondaries, memory_order_seq_cst) & (entry->source == ZONE_SRC_REPLICA ? ZONE_SAY_REPLICAS : ZONE_SAY_SECONDARIES) : !first || entry->source != ZONE_SRC_DB)
     zone_published_say(zone_vname(entry), entry->domain);
 }
 
@@ -8863,7 +8869,15 @@ bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud) {
 int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key) {
     const zone_db_entry_t *const e = zdir_entry(z);
     *key = 0;
-    if ((z->flags & ZDIR_F_DELETED) || (e && (e->is_secondary || e->source != ZONE_SRC_DB))) return -1;
+    if ((z->flags & ZDIR_F_DELETED) || (e && e->source != ZONE_SRC_DB)) return -1;
+    if (e && e->is_secondary) {
+        if (z->shadowed) return -1;                            /* (the zone that hides it is in the snapshot, and a secondary of the database is not in the feeds without it) */
+        rcu_aux_read_lock();
+        const zone_config_t *const c = atomic_load_explicit(&e->dbcfg, memory_order_acquire);
+        const int r = c && c->is_catalog ? DBREG_FEED_CATALOG : DBREG_FEED_SECONDARY;
+        rcu_aux_read_unlock();
+        return r;
+    }
     if (!e && (z->kind & ZDIR_K_STORED)) return -1;            /* (on its way into memory, or out of it) */
     if (z->shadowed || !dbreg_zone_known(z)) {
         if (z->shadowed || z->last_result == DBREG_REJECTED) *key = DBREG_FEED_NEVER;
@@ -9605,7 +9619,7 @@ static bool view_reusable(const server_config_t *cfg, const view_config_t *v, vi
         /* (an entry shared from another view is not this zone { }'s: the name was an in-view zone before) */
         if (!old || !view_owns_elem(oe) || old->source == ZONE_SRC_DB || old->source == ZONE_SRC_REPLICA || old->is_catalog_member ||
             old->kind != zone_kind_from_type(z->type)) return false;
-        if (zone_xr(old)->catalog_member_count > 0 && !z->is_catalog) return false;
+        if ((zone_xr(old)->catalog_member_count > 0 || atomic_load_explicit(&zone_xr(old)->catalog_made, memory_order_relaxed) != 0) && !z->is_catalog) return false;
     }
     if (n != zdir_count_static(old_view)) return false;
     if (old_view->dir->replicas) {         /* (0.8 B3: a zone of a feed that the view does not take any more can have to go) */
@@ -10334,14 +10348,10 @@ static void members_leaving(const char *view, zone_db_entry_t *cat, const catalo
 }
 
 static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
-                                            catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz);
-zone_db_snapshot_t *rebuild_zone_db_snapshot(
-    server_config_t *active_config,
-    const char *catalog_view_name,
-    zone_db_entry_t *catalog_entry_to_update,
-    const zone_config_t *catalog_cfg,
-    catalog_member_id_t *new_desired_members, int new_desired_count) 
-{
+                                            catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz, uint64_t catalog_order);
+/* A rebuild without new zones of a reload; of a catalog that has a new version when catalog_entry_to_update is one.  catalog_order: the publish_order of that version, 0: it is not known */
+static zone_db_snapshot_t *rebuild_and_leave(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
+                                             catalog_member_id_t *new_desired_members, int new_desired_count, uint64_t catalog_order) {
     /* 0.8: the copies of the members that leave go first (dns_xfr_store.c leave_begin()): a restart, or the member that is back a moment later, must not find them */
     const xfr_store_ops_t *const xo = atomic_load_explicit(&g_xfr_ops, memory_order_acquire);
     char **left = NULL;
@@ -10351,14 +10361,33 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
         members_leaving(catalog_view_name, catalog_entry_to_update, new_desired_members, new_desired_count, &left, &nleft);
         if (nleft) h = xo->leave_begin(catalog_view_name, (const char *const *)left, nleft);
     }
-    zone_db_snapshot_t *const ns = rebuild_snapshot(active_config, catalog_view_name, catalog_entry_to_update, catalog_cfg, new_desired_members, new_desired_count, NULL);
+    zone_db_snapshot_t *const ns = rebuild_snapshot(active_config, catalog_view_name, catalog_entry_to_update, catalog_cfg, new_desired_members, new_desired_count, NULL, catalog_order);
     if (h) xo->leave_end(h, ns != NULL);
     names_free(left, nleft);
     return ns;
 }
+zone_db_snapshot_t *rebuild_zone_db_snapshot(
+    server_config_t *active_config,
+    const char *catalog_view_name,
+    zone_db_entry_t *catalog_entry_to_update,
+    const zone_config_t *catalog_cfg,
+    catalog_member_id_t *new_desired_members, int new_desired_count) 
+{
+    return rebuild_and_leave(active_config, catalog_view_name, catalog_entry_to_update, catalog_cfg, new_desired_members, new_desired_count, 0);
+}
+zone_db_snapshot_t *rebuild_catalog_members(const char *view, zone_db_entry_t *catalog, const zone_config_t *cfg, catalog_member_id_t *members, int n, uint64_t order) {
+    return rebuild_and_leave(NULL, view, catalog, cfg, members, n, order);
+}
+void catalog_made_broken(zone_db_entry_t *catalog, uint64_t order) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    zone_x_t *const x = zone_x(catalog);
+    if (x && atomic_load_explicit(&x->catalog_made, memory_order_relaxed) != 0) atomic_store_explicit(&x->catalog_made, order, memory_order_release);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
 
 static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
-                                            catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz) {
+                                            catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz, uint64_t catalog_order) {
+    bool members_lost = false;                                /* (no memory for one of them: the others are made, and the next tick makes this one) */
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     zone_db_snapshot_t *old_snap = atomic_load_explicit(&g_zone_db_active, memory_order_acquire);
     zone_db_snapshot_t *new_snap = calloc(1, sizeof(zone_db_snapshot_t));
@@ -10434,6 +10463,10 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                     if (!entry || !view_owns_elem(el)) continue;
                     burst_yield(&by);
                     const bool leaves = db_none && entry->source == ZONE_SRC_DB;      /* (a catalog consumer of the database that "database none;" hides from this rebuild on: its members go with it) */
+                    if (atomic_load_explicit(&zone_xr(entry)->catalog_made, memory_order_relaxed) != 0) {      /* (0.8 B3: a catalog zone that is none any more; as one again it has to be read anew) */
+                        const zone_config_t *const zc = zone_entry_config(active_config, entry);
+                        if (!zc || !zc->is_catalog || leaves) atomic_store_explicit(&zone_x(entry)->catalog_made, 0, memory_order_release);
+                    }
                     if (zone_xr(entry)->catalog_member_count > 0) {
                         const zone_config_t *zcfg = zone_entry_config(active_config, entry);
                         if (zcfg && zcfg->is_catalog && !leaves) {
@@ -10863,6 +10896,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
             if (!entry) {
                 syslog(LOG_ERR, "[Catalog] Failed to allocate memory for member '%s' owned by %s, skipping",
                        added_members[i].domain, catalog_entry_to_update->domain);
+                members_lost = true;
                 continue;
             }
             ixfr_history_set_depth(entry, ixfr_history_effective(active_config, NULL));
@@ -10875,6 +10909,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 syslog(LOG_ERR, "[Catalog] Failed to allocate memory for member '%s' owned by %s, skipping",
                        added_members[i].domain, catalog_entry_to_update->domain);
                 free_zone_db_entry(entry);
+                members_lost = true;
                 continue;
             }
             syslog(LOG_INFO, "[Catalog] Added new member '%s' (unique-id: %s) owned by %s", added_members[i].domain, added_members[i].unique_id, catalog_entry_to_update->domain);
@@ -11030,6 +11065,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 cx->catalog_member_count = new_desired_count;
             } else {
                 free_catalog_member_ids(new_desired_members, new_desired_count);
+                members_lost = true;
             }
         }
     }
@@ -11079,6 +11115,11 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
     if (active_config)
         for (size_t v = 0; v < g_dbreg_nviews; v++) pin_charge_heap_view_locked(&g_dbreg_views[v], dbreg_active_dir_locked(g_dbreg_views[v].name) == NULL);
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_release);   /* (after the publish: a reader of the generation that sees it count finds this snapshot or a later one) */
+    if (catalog_order) {                                      /* 0.8 B3: (after the count: whoever sees the mark sees that the names it had before are those of an older snapshot) */
+        zone_x_t *const cx = zone_x(catalog_entry_to_update);
+        if (cx && !members_lost) atomic_store_explicit(&cx->catalog_made, catalog_order, memory_order_release);
+        else atomic_store(&g_catalog_recheck, true);
+    }
     if (active_config && !reused) {                           /* (round 3 review, Low 1: after the publication of the registry's elements that replaced them; the other modes keep the queue, as above) */
         const size_t nsold = sold_published_locked(retire_epoch);
         (void)nsold;
@@ -11139,7 +11180,7 @@ int rebuild_zone_db_in_force(server_config_t *config, bool skip_unchanged, char 
     if (in_force && rules_change) nfailed = stay_zones_read(config, skip_unchanged, &nz, failed, failed_sz);
     if (in_force) rx_zones_make(config, &nz);
     catalogs_leave(&nz, false);
-    zone_db_snapshot_t *new_snap = rebuild_snapshot(config, NULL, NULL, NULL, NULL, 0, &nz);
+    zone_db_snapshot_t *new_snap = rebuild_snapshot(config, NULL, NULL, NULL, NULL, 0, &nz, 0);
     t_config_next = NULL;
     new_zones_free(&nz);
     if (!new_snap) catalogs_leave(&nz, true);
@@ -11180,11 +11221,13 @@ int rebuild_zone_db_in_force(server_config_t *config, bool skip_unchanged, char 
 
     for (view_config_t *v = config->views; v; v = v->next) {
         for (zone_config_t *z = v->zones; z; z = z->next) {
-            if (z->is_catalog && z->type && (strcmp(z->type, "master") == 0 || strcmp(z->type, "primary") == 0) && z->file) {
+            const bool primary = z->type && (strcmp(z->type, "master") == 0 || strcmp(z->type, "primary") == 0);
+            if (z->is_catalog && z->type && (z->file || !primary)) {
                 zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
                 if (snap) {
                     zone_db_entry_t *entry = snapshot_get_zone_in_view(snap, v->name, z->domain);
-                    if (entry) {
+                    /* (a secondary one: when nobody has made the members of its version yet, because that came from the file, or it is a catalog zone only now) */
+                    if (entry && (primary || atomic_load_explicit(&entry->publish_order, memory_order_seq_cst) != atomic_load_explicit(&zone_xr(entry)->catalog_made, memory_order_acquire))) {
                         catalog_process_membership(entry, z, v->name);
                     }
                     release_zone_snapshot(snap);

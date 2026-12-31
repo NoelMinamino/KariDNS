@@ -33,7 +33,7 @@ struct krs_build_s {
     uint16_t *place;                      /* of its records, when they have places */
     size_t n_place, cap_place;
     char text[400];                       /* why a rule refuses the zone */
-    uint8_t rr[RR_MAX], chk[65535];
+    uint8_t rr[RR_MAX], chk[65535];       /* (last: krs_new() leaves them as they are) */
 };
 
 static krs_rc_t fail(krs_build_t *b, krs_rc_t rc, const char *why) {
@@ -43,7 +43,7 @@ static krs_rc_t fail(krs_build_t *b, krs_rc_t rc, const char *why) {
 static krs_rc_t oom(krs_build_t *b) { return fail(b, KRS_E_INTERNAL, "out of memory"); }
 
 krs_build_t *krs_build_new(const char *apex, uint64_t max_records, uint64_t max_bytes) {
-    krs_build_t *const b = krs_calloc(1, sizeof(*b));
+    krs_build_t *const b = krs_new(sizeof(*b), offsetof(krs_build_t, rr));
     if (!b) return NULL;
     zone_arena_init(&b->a);
     b->r = krs_reader_new(false);
