@@ -94,7 +94,7 @@ static void same_as(const set_t *s) {
         if (!krm_root_has(&root, k)) continue;
         uint32_t len = 0;
         int rc = -1;
-        const uint8_t *const p = feed_bucket(&F, root.id[k], &len, &rc);
+        const uint8_t *const p = feed_bucket(&F, "one", root.id[k], &len, &rc);
         CHECK(rc == 0);
         CHECK(p && krm_bucket_id(p, len, id) && memcmp(id, root.id[k], sizeof(id)) == 0 && krm_bucket_open(&b, k, p, len, &why));
         while (krm_bucket_next(&b, &e)) {
@@ -110,15 +110,50 @@ static void same_as(const set_t *s) {
     CHECK(n == all);
 }
 
+/* Can this peer still fetch the whole of this manifest, which may be one of before?  What it gets is right */
+static bool whole(const set_t *s, const char *peer) {
+    static krm_root_t root;
+    const char *why;
+    uint8_t id[KRM_ID_LEN];
+    uint32_t len = 0;
+    unsigned n = 0, all = 0, no = 0;
+    int rc;
+    const uint8_t *const p = feed_root(&F, peer, s->id, &len);
+    if (!p) return false;
+    CHECK(krm_manifest_id(p, len, id) && memcmp(id, s->id, sizeof(id)) == 0 && krm_root_decode(&root, p, len, &why));
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) {
+        krm_bucket_t b;
+        krm_entry_t e;
+        if (!krm_root_has(&root, k)) continue;
+        const uint32_t l = feed_bucket_len(&F, peer, root.id[k]);
+        const uint8_t *const o = feed_bucket(&F, peer, root.id[k], &len, &rc);
+        CHECK(rc == 0 && (o ? l == len : l == 0));
+        no += !o;
+        if (!o) continue;
+        CHECK(krm_bucket_id(o, len, id) && memcmp(id, root.id[k], sizeof(id)) == 0 && krm_bucket_open(&b, k, o, len, &why));
+        while (krm_bucket_next(&b, &e)) {
+            const is_t *const z = &s->z[number(&e)];
+            CHECK(z->in && z->state == e.state && z->serial == e.serial && memcmp(z->id, e.id, sizeof(z->id)) == 0);
+            n++;
+        }
+    }
+    for (unsigned i = 0; i < NAMES; i++) all += s->z[i].in;
+    CHECK(no || n == all);
+    return no == 0;
+}
+
 /* a peer that has `old` asks for the changes, an answer of cap octets at a time; false: they are not known any more */
 static bool follow(set_t *old, size_t cap) {
     static uint8_t out[70000];
+    uint32_t left, before = 0;
+    ctl_when_t until;
     while (memcmp(old->id, F.id, sizeof(old->id)) != 0) {
         size_t n = 0;
+        uint32_t c = 0;
         uint8_t to[KRM_ID_LEN];
-        if (!feed_changes(&F, "one", old->id, out, cap, &n, to)) return false;
-        CHECK(n > 0 && n <= cap && memcmp(to, old->id, sizeof(to)) != 0);
-        for (size_t at = 0, l; at < n; at += l) {
+        if (!feed_changes(&F, "one", old->id, out, cap, &n, to, &left, &until)) return false;
+        CHECK(n > 0 && n <= cap && memcmp(to, old->id, sizeof(to)) != 0 && (left == 0) == (memcmp(to, F.id, sizeof(to)) == 0));
+        for (size_t at = 0, l; at < n; at += l, c++) {
             krm_entry_t e;
             l = feed_change_get(out + at, n - at, &e);
             CHECK(l > 0);
@@ -130,6 +165,8 @@ static bool follow(set_t *old, size_t cap) {
             z->size = e.size;
             memcpy(z->id, e.id, sizeof(z->id));
         }
+        CHECK(!before || before == c + left);
+        before = left;
         memcpy(old->id, to, sizeof(to));
     }
     for (unsigned i = 0; i < NAMES; i++) CHECK(old->z[i].in == now.z[i].in && (!now.z[i].in || memcmp(&old->z[i].state, &now.z[i].state, sizeof(is_t) - offsetof(is_t, state)) == 0));
@@ -142,9 +179,11 @@ static void sets(void) {
     krm_entry_t e;
     size_t n = 1;
     uint8_t to[KRM_ID_LEN], out[2000];
+    uint32_t left;
+    ctl_when_t until;
     memset(&now, 0, sizeof(now));
     CHECK(feed_start(&F, "f", 1, &G) && !F.have && with_peers(1));
-    CHECK(!feed_find(&F, w, name(5, w), &e) && !feed_changes(&F, "one", now.id, out, sizeof(out), &n, to));
+    CHECK(!feed_find(&F, w, name(5, w), &e) && !feed_changes(&F, "one", now.id, out, sizeof(out), &n, to, &left, &until));
     make(true);                                  /* a feed without a zone has a manifest too */
     same_as(&now);
     CHECK(make(false) == 1);                     /* nothing was said: the same one */
@@ -153,7 +192,7 @@ static void sets(void) {
     CHECK(make(true) > 1);
     same_as(&now);
     CHECK(feed_find(&F, w, name(4, w), &e) && e.serial == now.z[4].serial && !feed_find(&F, w, name(5, w), &e));
-    CHECK(feed_changes(&F, "one", now.id, out, sizeof(out), &n, to) && n == 0 && memcmp(to, now.id, sizeof(to)) == 0);
+    CHECK(feed_changes(&F, "one", now.id, out, sizeof(out), &n, to, &left, &until) && n == 0 && memcmp(to, now.id, sizeof(to)) == 0);
     /* a zone said again as it was, and one that comes and goes between two manifests, are no change */
     const is_t *const z = &now.z[4];
     CHECK(feed_say(&F, w, name(4, w), KRM_PRESENT, z->serial, z->size, z->id));
@@ -245,7 +284,7 @@ static void bad_disk(void) {
         unsigned i = 0;
         while (krm_bucket_of(w, name(i, w)) != (int)k) i++;
         int got = 0;
-        if (kind == 1) CHECK(feed_find(&F, w, name(i, w), &e) == CTL_ERR && !feed_bucket(&F, F.work->id[k], &(uint32_t){ 0 }, &got) && got == CTL_ERR);
+        if (kind == 1) CHECK(feed_find(&F, w, name(i, w), &e) == CTL_ERR && !feed_bucket(&F, "one", F.work->id[k], &(uint32_t){ 0 }, &got) && got == CTL_ERR);
         feed_whole(&F);
         int rc = CTL_OK;
         while (F.making && (rc = feed_make(&F, &changed)) == CTL_OK) { }
@@ -349,9 +388,9 @@ static void two_moments(void) {
     feed_whole(&F);
     CHECK(feed_make(&F, &changed) == CTL_OK && F.making && F.next > 0 && F.next < KRM_BUCKETS && feed_serves(&F, "one"));
     for (unsigned i = 0; i < 50; i++) CHECK(feed_find(&F, w, name(i, w), &e) == CTL_ERR_BUSY);
-    CHECK(!feed_bucket(&F, id, &len, &rc) && rc == CTL_ERR_BUSY && !feed_bucket(&F, F.work->id[0], &len, &rc) && rc == CTL_ERR_BUSY);
+    CHECK(!feed_bucket(&F, "one", id, &len, &rc) && rc == CTL_ERR_BUSY && !feed_bucket(&F, "one", F.work->id[0], &len, &rc) && rc == CTL_ERR_BUSY);
     while (F.making) CHECK(feed_make(&F, &changed) == CTL_OK);
-    CHECK(!feed_bucket(&F, id, &len, &rc) && rc == 0);
+    CHECK(!feed_bucket(&F, "one", id, &len, &rc) && rc == 0);
     memcpy(now.id, F.id, sizeof(now.id));
     same_as(&now);
     feed_free(&F);
@@ -367,6 +406,8 @@ static void zone_goes(void *arg, uint32_t feed, const uint8_t *n, size_t len) {
 }
 static void back_again(void) {
     uint8_t first[KRM_ID_LEN], middle[KRM_ID_LEN], to[KRM_ID_LEN], out[4000], w[64];
+    uint32_t left;
+    ctl_when_t until;
     size_t n;
     memset(&now, 0, sizeof(now));
     g_left = 0;
@@ -376,7 +417,7 @@ static void back_again(void) {
     say(2, KRM_PRESENT);
     make(true);
     memcpy(first, F.id, sizeof(first));
-    CHECK(feed_changes(&F, "two", first, out, sizeof(out), &n, to) && n == 0 && !feed_changes(&F, "three", first, out, sizeof(out), &n, to));
+    CHECK(feed_changes(&F, "two", first, out, sizeof(out), &n, to, &left, &until) && n == 0 && !feed_changes(&F, "three", first, out, sizeof(out), &n, to, &left, &until));
     CHECK(with_peers(1));
     say(3, KRM_PRESENT);                         /* two does not hear of 3, neither while it is there nor when it is gone */
     make(true);
@@ -390,12 +431,12 @@ static void back_again(void) {
     make(true);
     CHECK(g_left == 1 && memcmp(g_left_name, w, name(3, w)) == 0);
     CHECK(feed_serves(&F, "two") && !feed_served(&F, "two", before) && feed_served(&F, "two", G.clock + 1) && feed_served(&F, "one", before));
-    CHECK(!feed_changes(&F, "two", first, out, sizeof(out), &n, to) && !feed_changes(&F, "two", middle, out, sizeof(out), &n, to));
-    CHECK(feed_changes(&F, "one", first, out, sizeof(out), &n, to) && n > 0 && memcmp(to, F.id, sizeof(to)) == 0);
+    CHECK(!feed_changes(&F, "two", first, out, sizeof(out), &n, to, &left, &until) && !feed_changes(&F, "two", middle, out, sizeof(out), &n, to, &left, &until));
+    CHECK(feed_changes(&F, "one", first, out, sizeof(out), &n, to, &left, &until) && n > 0 && memcmp(to, F.id, sizeof(to)) == 0);
     memcpy(middle, F.id, sizeof(middle));
     say(1, KRM_UNAVAILABLE);
     make(true);
-    CHECK(feed_changes(&F, "two", middle, out, sizeof(out), &n, to) && n == name(1, w) + 1u && g_left == 1);
+    CHECK(feed_changes(&F, "two", middle, out, sizeof(out), &n, to, &left, &until) && n == name(1, w) + 1u && g_left == 1);
     G.left = NULL;
     feed_free(&F);
 }
@@ -430,6 +471,77 @@ static void peers(void) {
     feed_free(&F);
 }
 
+/* A peer that fetches a manifest whole gets all of it, however often the feed changes meanwhile; nobody else gets what is not there any more, and nothing is kept for longer than it is needed */
+static unsigned kept(void) {
+    unsigned n = 0;
+    for (const feed_kept_t *k = F.kept; k; k = k->next) n++;
+    return n;
+}
+static void some(unsigned n) {
+    for (unsigned i = 0; i < n; i++) say((unsigned)(t_rand() % NAMES), t_rand() % 3 == 0 ? FEED_GONE : KRM_PRESENT);
+    say(1, KRM_PRESENT);
+    make(true);
+}
+static void fetches(void) {
+    static set_t a, b;
+    for (int mode = 0; mode < 3; mode++) {       /* a small feed; one whose buckets are in files; ... and the disk is full */
+        g_room = mode < 2;
+        memset(&now, 0, sizeof(now));
+        CHECK(feed_start(&F, "f", 1, &G) && with_peers(2));
+        for (unsigned i = 0; i < (mode ? NAMES : 1000); i++) say(i, KRM_PRESENT);
+        make(true);
+        a = now;
+        CHECK((files() > 0) == (mode == 1));
+        some(10);
+        CHECK(kept() == 0 && !whole(&a, "one"));                          /* nobody has asked */
+        a = now;
+        feed_named(&F, "one", true, 100);
+        CHECK(feed_look(&F, 100) == UINT64_MAX);
+        for (int k = 0; k < 10; k++) some(50);
+        CHECK(kept() > 100 && whole(&a, "one") && !whole(&a, "two") && whole(&now, "one") && whole(&now, "two"));
+        /* the same zone again and again: what comes and goes meanwhile is of no use to anybody */
+        const unsigned was = kept();
+        for (int k = 0; k < 20; k++) some(0);
+        CHECK(kept() <= was + 1);
+        b = now;
+        feed_named(&F, "two", true, 5 * CTL_SEC);
+        some(300);
+        CHECK(whole(&a, "one") && whole(&b, "two") && !whole(&b, "one") && !whole(&a, "two"));
+        same_as(&now);
+        /* it has to begin in time, and to go on */
+        CHECK(feed_look(&F, 100 + FEED_BEGIN - 1) == 100 + FEED_BEGIN && whole(&a, "one"));
+        feed_fetches(&F, "one", false, 100 + FEED_BEGIN - 1);
+        CHECK(feed_look(&F, 5 * CTL_SEC + FEED_BEGIN) == 100 + FEED_BEGIN - 1 + FEED_NEXT && whole(&a, "one") && !whole(&b, "two") && kept() > 0);
+        CHECK(with_peers(1) && feed_look(&F, 5 * CTL_SEC + FEED_BEGIN) != UINT64_MAX && whole(&a, "one"));       /* another list of the peers */
+        CHECK(feed_look(&F, 100 + FEED_BEGIN - 1 + FEED_NEXT) == UINT64_MAX && !whole(&a, "one") && kept() == 0 && G.kept == 0);
+        /* it can go on by changes: nothing more is kept, at once */
+        feed_named(&F, "one", true, 0);
+        some(100);
+        CHECK(kept() > 0);
+        feed_named(&F, "one", false, 0);
+        CHECK(feed_look(&F, 0) == UINT64_MAX && kept() == 0 && G.kept == 0);
+        some(100);
+        CHECK(kept() == 0);
+        /* no room: it is not there, and that is all */
+        feed_fetches(&F, "one", false, 0);
+        some(10);
+        CHECK(kept() == 0);
+        feed_fetches(&F, "one", true, 0);        /* (with the present root it begins too) */
+        a = now;
+        const size_t before = G.kept;
+        G.kept = FEED_KEEP;
+        g_room = 0;
+        some(100);
+        CHECK(!whole(&a, "one"));
+        same_as(&now);
+        G.kept -= FEED_KEEP - before;
+        some(100);
+        CHECK(kept() > 0);
+        feed_free(&F);
+        CHECK(G.kept == 0 && G.octets == 0 && files() == 0);
+    }
+}
+
 int main(void) {
     printf("test_ctrl_feed\n");
     CHECK(mkdtemp(g_dir));
@@ -441,6 +553,7 @@ int main(void) {
     RUN(large);
     RUN(in_files);
     RUN(bad_disk);
+    RUN(fetches);
     RUN(large);
     CHECK(rmdir(g_dir) == 0);
     printf("test_ctrl_feed: all tests passed\n");

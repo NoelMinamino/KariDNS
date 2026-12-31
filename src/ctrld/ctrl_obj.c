@@ -140,7 +140,8 @@ int batch_next(batch_in_t *b, uint8_t *out, size_t cap, size_t *n, const uint8_t
         case AT_KIND:
             r = whole(b, b->left + 4);
             if (r <= 0) return r == OBJ_END ? bad(&b->in) : r;
-            if (!ctl_is_zero(b->b + b->left, 4)) return bad(&b->in);     /* another kind than KRS1 */
+            if (b->b[b->left] > 1 || !ctl_is_zero(b->b + b->left + 1, 3)) return bad(&b->in);
+            b->kind = b->b[b->left];
             *n = b->left;
             b->n = 0;
             b->size = 0;
@@ -151,6 +152,7 @@ int batch_next(batch_in_t *b, uint8_t *out, size_t cap, size_t *n, const uint8_t
             if (r <= 0) return r == OBJ_END ? bad(&b->in) : r;
             b->left = ctl_get32(b->b);
             b->n = 0;
+            if (b->kind && b->left > REPL_DIFF_MAX - b->size) return bad(&b->in);        /* (never more than that: size stays below it) */
             b->at = b->left ? AT_PIECE : AT_TAIL;
             break;
         case AT_PIECE:

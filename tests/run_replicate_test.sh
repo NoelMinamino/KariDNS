@@ -66,7 +66,7 @@ right() {
     done
 }
 # until R says nothing of the zone any more
-gone() { at R true; _i=0; while ask "$1" SOA +short | grep -q . && [ $_i -lt $(($2 * 5)) ]; do sleep 0.2; _i=$((_i + 1)); done; ! ask "$1" SOA +short | grep -q .; }
+gone() { at R true; _i=0; while ask "$1" SOA +short | grep -q . && [ $_i -lt $(($2 * 5)) ]; do sleep 0.2; _i=$((_i + 1)); done; ! ask "$1" SOA +short | grep -q '^[^;]'; }
 # every zone of the list is asked at R again and again: a line in $RW/loop.out for each question without an answer
 loop_start() {
     : > "$RW/loop.out"; rm -f "$RW/loop.stop"

@@ -30,6 +30,14 @@ static int t_statfs(int fd, struct statfs *s) {
     if (t_ffree >= 0) s->f_ffree = t_ffree;
     return r;
 }
+/* There is one clock, that of the test.  With that of the host beside it, what the peers fetch is held until so long after the start of the host: for ever on one that runs for days, and not at all on one that
+ * was started a moment ago */
+static uint64_t g_mono;
+static int t_gettime(clockid_t id, struct timespec *t) {
+    (void)id;
+    *t = (struct timespec){ (time_t)(g_mono / 1000000), (long)(g_mono % 1000000 * 1000) };
+    return 0;
+}
 static unsigned g_opens;                         /* files that were opened */
 static int t_openat(int dir, const char *path, int flags, ...) {
     g_opens++;
@@ -38,6 +46,8 @@ static int t_openat(int dir, const char *path, int flags, ...) {
 }
 
 #define REPL_SPOOL_MAX 3000000ull
+#define AGES_ROOM 600000u
+#define AGES_SLICE 50
 #include "../src/ctrld/ctrl_repl.h"
 #include "../src/ctrld/ctrl_state.h"
 static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len);
@@ -48,8 +58,10 @@ static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t sta
 #define fstatfs t_statfs
 #define openat t_openat
 #define ctl_rpc_finish t_finish
+#define clock_gettime t_gettime
 #include "../src/ctrld/ctrl_repl.c"
 #include "../src/ctrld/ctrl_feed.c"
+#include "../src/ctrld/ctrl_ages.c"
 #undef malloc
 #undef calloc
 #undef realloc
@@ -57,6 +69,7 @@ static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t sta
 #undef fstatfs
 #undef openat
 #undef ctl_rpc_finish
+#undef clock_gettime
 
 /* --- the peers ------------------------------------------------------------------------------------------------------------------------------------------------ */
 static ctl_crypto_t *C;
@@ -64,7 +77,6 @@ static ctl_resp_t *P;                            /* peers p0, p1, ... */
 static ctrl_repl_t *R;
 static ctrl_bulk_reg_t G;
 static int g_dir;
-static uint64_t g_mono;
 static struct { bool done; uint16_t status; uint8_t *tlv; size_t len; } A[CTL_CALLS];      /* the answers */
 
 static void t_finish(ctl_rpc_t *r, ctl_call_t *k, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len) {
@@ -119,6 +131,9 @@ static int g_to, g_from;                         /* the ends of the server */
 static ctl_kcr_t W;                              /* the last frame of karidns-ctrl */
 static uint8_t g_w[CTL_KCR_WANT_MAX];
 
+static void look(unsigned peer);
+static void say_age(unsigned no, uint32_t age);
+static struct { bool there, aged; uint32_t age; uint64_t times; } H;
 static void turn(void) {
     for (int i = 0; i < 4000; i++) {
         ctrl_repl_read(R);
@@ -126,7 +141,10 @@ static void turn(void) {
     }
     CHECK(!"it comes to an end");
 }
+static bool g_stands;                            /* the process gets no CPU: what is written to it waits */
 static void raw(const uint8_t *b, size_t n) {
+    struct pollfd p = { .fd = R->in, .events = POLLIN };
+    if (!g_stands && R->ilen == 0 && poll(&p, 1, 0) == 0) R->empty = g_mono;
     while (n) {
         const ssize_t k = write(g_to, b, n);
         if (k < 0) {
@@ -193,9 +211,10 @@ static void complete(unsigned no) {
     raw(b, ctl_kcr_put_complete(b, (uint16_t)no));
     turn();
 }
+static uint32_t g_begin;                         /* how old the next zones are */
 static void begin(void) {
     uint8_t b[32];
-    raw(b, ctl_kcr_put_token(b, CTL_KCR_BEGIN, W.token));
+    raw(b, ctl_kcr_put_begin(b, W.token, CTL_KCR_WHOLE, g_begin));
 }
 /* n octets of the content of a zone: they can be packed, but not to nothing */
 static void data(unsigned seed, size_t n) {
@@ -509,6 +528,7 @@ static void batches(void) {
         CHECK(asked() == CTL_KCR_WANT && W.feed == 0 && W.zone_len == nm(i).n && memcmp(W.zone, nm(i).w, W.zone_len) == 0 && !A[0].done);
         id_of(i, 1, id);
         CHECK(memcmp(W.id, id, 48) == 0);
+        g_begin = i == 6 ? CTL_AGE_NONE : 8 + i;
         if (i == 4) {
             end(CTL_KCR_NOT_THERE, 0, 0, 0);
         } else if (i == 5) {
@@ -519,7 +539,8 @@ static void batches(void) {
             serve(i, V[i - 2], i == 6 ? 200000 : 1000);
         }
     }
-    CHECK(asked() == 0 && status(0) == CTL_ST_OK && files() == 1 && got(0, CTL_T_ZONES, &n) && n == 3 * (12u + 48));
+    g_begin = 0;
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && files() == 1 && got(0, CTL_T_ZONES, &n) && n == 3 * (12u + 52));
     memcpy(id, got(0, CTL_T_BATCH, NULL), 48);
     uint8_t *const p = content(0, REPL_OBJ_BATCH, id, &n);
     size_t at = 0;
@@ -540,6 +561,16 @@ static void batches(void) {
      * not gone.  In the other feed it is made again, because it is not exactly what the manifest there has */
     plan_call(0, 1, "one");
     CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0);
+    /* how old each version is: as the server has said it when it gave the zone, and older by the time that the batch is there */
+    static const uint32_t AGE[] = { 10, 11, CTL_AGE_NONE };
+    for (int later = 0; later < 2; later++) {
+        const uint8_t *const z = got(0, CTL_T_ZONES, &n);
+        for (unsigned k = 0; k < 3; k++) CHECK(ctl_get32(z + k * 64 + 60) == (k == 2 ? CTL_AGE_NONE : AGE[k] + (later ? 1000 : 0)));
+        if (later) break;
+        g_mono += 1000 * CTL_SEC;
+        plan_call(0, 1, "one");
+        CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0);
+    }
     memset(g_plan + nm(2).n, 0x33, 96);
     plan_call(0, 0, "one");
     CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0 && files() == 1);
@@ -557,10 +588,12 @@ static void batches(void) {
     serve(9, 1, 1009);
     CHECK(asked() == 0 && status(0) == CTL_ST_OK);
     memcpy(id, got(0, CTL_T_BATCH, NULL), 48);
+    CHECK(ctl_get32(got(0, CTL_T_ZONES, NULL) + 12 + 48) == 0);
     obj_t x;
     CHECK(fetch(&x, 2, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_NOT_FOUND);
     plan_call(0, 0, "two");
     CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && files() == 2);
+    CHECK(ctl_get32(got(0, CTL_T_ZONES, NULL) + 12 + 48) == CTL_AGE_NONE);         /* (it is known of the zone of the first feed) */
     CHECK(fetch(&x, 1, REPL_OBJ_BATCH, id, CHUNK) == CTL_OK);
     feed(0, "other", 0, 2);
     feed(1, "two", 0, 1);
@@ -968,7 +1001,7 @@ static void plans(void) {
     end(CTL_KCR_FAILED, 0, 0, 0);
     CHECK(asked() == CTL_KCR_WANT && !A[0].done && W.zone[4] == '4' && W.zone[5] == '1' && status(1) == CTL_ST_BUSY);
     serve(41, 1, 1000);
-    CHECK(asked() == 0 && status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == nm(41).n + 48u);
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == nm(41).n + 52u);
     g_plan_len = 0;
     want(1, 1);
     want(40, 1);
@@ -1061,7 +1094,7 @@ static void places(void) {
     x.t->end(x.t->arg, x.o, CTL_BULK_ABORTED, 0);
     CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_ERR_BUSY && fetch(&x, 0, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
     fetch_end(&x);
-    usleep(1100000);
+    g_mono += 1100 * CTL_MSEC;
     CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK && fetch(&y, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
     /* a peer without a free place does not learn that there is a batch of a feed that is not its own: the answer is the one for an id that nobody has */
     plan_of(0, 0, "two", 9, 1);
@@ -1168,7 +1201,290 @@ static uint16_t refused(unsigned i) {            /* a plan that finds no room */
 }
 
 /* What the administrator hears of a feed that cannot be given out completely: after a minute, once for a reason, and when it is over */
+/* How the peers stand, as `karictl remote feeds` says it */
+static ctrl_repl_row_t peer_row(unsigned n) {
+    ctrl_repl_row_t w = { .feed = NULL };
+    unsigned i = 0;
+    for (unsigned k = 0; k <= n; k++) if (!ctrl_repl_row(R, &i, (ctl_now_t){ g_mono, 0 }, &w)) w = (ctrl_repl_row_t){ .feed = NULL };
+    return w;
+}
+static void ask_head(unsigned peer, const uint8_t *has) {
+    req("one");
+    if (has) with(CTL_T_MANIFEST, has, 48);
+    call(4, peer, CTL_OP_REPL_HEAD);
+    CHECK(status(4) == CTL_ST_OK);
+}
+static void standing(void) {
+    start();
+    CHECK(!peer_row(0).feed);
+    feed(0, "one", 0, 2);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    turn();
+    ctrl_repl_row_t w = peer_row(1);
+    CHECK(strcmp(w.feed, "one") == 0 && strcmp(w.peer, "p1") == 0 && w.state == REPL_PEER_NO_LIST && w.asked == UINT64_MAX);
+    w = peer_row(2);
+    CHECK(strcmp(w.feed, "two") == 0 && strcmp(w.peer, "p1") == 0 && !peer_row(3).feed);
+    zone(0, 1, 1, 10);
+    complete(0);
+    CHECK(peer_row(0).state == REPL_PEER_NEVER);
+    ask_head(0, NULL);
+    g_mono += 5 * CTL_SEC;
+    w = peer_row(0);
+    CHECK(w.state == REPL_PEER_BEHIND && w.asked == 5 && w.right == UINT64_MAX && w.fetches == 0 && peer_row(1).state == REPL_PEER_NEVER);
+    obj_t x;
+    CHECK(fetch(&x, 0, REPL_OBJ_ROOT, R->feed[0].id, CHUNK) == CTL_OK && peer_row(0).fetches == 1 && peer_row(1).fetches == 0);
+    fetch_end(&x);
+    uint8_t id[48];
+    memcpy(id, R->feed[0].id, 48);
+    ask_head(0, id);
+    g_mono += 7 * CTL_SEC;
+    w = peer_row(0);
+    CHECK(w.state == REPL_PEER_OK && w.asked == 7 && w.right == 0 && w.fetches == 0);
+    zone(0, 1, 2, 10);
+    complete(0);
+    w = peer_row(0);
+    CHECK(w.state == REPL_PEER_BEHIND && w.right == 7);
+    /* the peers are said again: that is forgotten of none that stays */
+    feed(0, "one", 0, 3);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    complete(0);
+    CHECK(peer_row(0).state == REPL_PEER_BEHIND && peer_row(0).right == 7 && peer_row(2).state == REPL_PEER_NEVER);
+    g_mono += REPL_SILENT - 8 * CTL_SEC;
+    CHECK(peer_row(0).state == REPL_PEER_BEHIND);
+    g_mono += CTL_SEC;
+    CHECK(peer_row(0).state == REPL_PEER_SILENT);
+    stop();
+}
+
+/* REPL_CHANGES as steps: an answer that ends at the present manifest says how old that is, and the number of its list, as REPL_HEAD does at the same moment; one that ends before says how much is left */
+static void since_then(unsigned c, unsigned peer, const uint8_t id[48]) {
+    req("one");
+    with(CTL_T_MANIFEST, id, 48);
+    call(c, peer, CTL_OP_REPL_CHANGES);
+}
+static void steps_of(void) {
+    uint8_t id[4][48], b[100];
+    size_t n;
+    const nm_t z7 = nm(7);
+    start();
+    feed(0, "one", 0, 2);
+    feeds(1);
+    for (int k = 0; k < 4; k++) {
+        for (unsigned i = 0; i < 500; i++) zone(0, i, 1 + (unsigned)k, 100);
+        raw(b, ctl_kcr_put_old(b, 0, z7.w, z7.n, 5000));
+        raw(b, ctl_kcr_put_age(b, 0, 10 + (uint32_t)k));
+        complete(0);
+        memcpy(id[k], R->feed[0].id, 48);
+    }
+    for (int k = 0; k < 2; k++) {
+        since_then(0, 0, id[k]);
+        CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[k + 1], 48) == 0 && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 1 + 12 + 48));
+        CHECK(ctl_get32(got(0, CTL_T_LEFT, NULL)) == 500u * (unsigned)(2 - k) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 11u + (unsigned)k && !got(0, CTL_T_TIMES, NULL));       /* (its own age, and not that of the present one) */
+    }
+    g_mono += 7 * CTL_SEC;
+    since_then(0, 0, id[2]);
+    req("one");
+    call(1, 1, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[3], 48) == 0 && !got(0, CTL_T_LEFT, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 20);
+    CHECK(memcmp(got(0, CTL_T_TIMES, NULL), got(1, CTL_T_TIMES, NULL), 8) == 0 && memcmp(got(0, CTL_T_AGE, NULL), got(1, CTL_T_AGE, NULL), 4) == 0);
+    /* what is said for the next manifest is not in an answer about this one */
+    zone(0, 3, 9, 100);
+    raw(b, ctl_kcr_put_age(b, 0, 1));
+    turn();
+    since_then(0, 0, id[2]);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[3], 48) == 0 && !got(0, CTL_T_LEFT, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 20);
+    stop();
+    /* the zones begin here: a step is as old as the first change after it, also when the set is not whole before long after that */
+    start();
+    feed(0, "one", 0, 1);
+    feeds(1);
+    for (int k = 0; k < 4; k++) {
+        zone(0, 0, 1 + (unsigned)k, 100);
+        turn();
+        g_mono += 30 * CTL_SEC;
+        for (unsigned i = 1; i < 500; i++) zone(0, i, 1 + (unsigned)k, 100);
+        complete(0);
+        memcpy(id[k], R->feed[0].id, 48);
+        g_mono += 100 * CTL_SEC;
+    }
+    for (int k = 0; k < 3; k++) {                /* (the last one is the present one, and has no age) */
+        since_then(0, 0, id[k]);
+        CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id[k + 1], 48) == 0 && !got(0, CTL_T_LEFT, NULL) == (k == 2));
+        CHECK(k == 2 ? !got(0, CTL_T_AGE, NULL) : ctl_get32(got(0, CTL_T_AGE, NULL)) == 130u * (unsigned)(2 - k));
+    }
+    stop();
+}
+
+/* A peer that cannot go on by changes gets the manifest that REPL_HEAD has named to it, also when there is another one since then; one that can, and everybody else, does not */
+static int root_of(unsigned peer, const uint8_t id[48]) {
+    obj_t x;
+    const int rc = fetch(&x, peer, REPL_OBJ_ROOT, id, CHUNK);
+    if (rc == CTL_OK) fetch_end(&x);
+    return rc;
+}
+static void named(void) {
+    uint8_t a[48], old[48], none[48] = { 5 };
+    size_t n;
+    start();
+    feed(0, "one", 0, 2);
+    feeds(1);
+    for (unsigned i = 0; i < 20; i++) zone(0, i, 1, 1000 + i);
+    complete(0);
+    memcpy(a, R->feed[0].id, 48);
+    const int k = krm_bucket_of(nm(3).w, nm(3).n);
+    memcpy(old, R->feed[0].work->id[k], 48);
+    req("one");
+    with(CTL_T_MANIFEST, none, 48);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    req("one");
+    with(CTL_T_MANIFEST, a, 48);
+    call(1, 1, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_OK && status(1) == CTL_ST_OK);
+    zone(0, 3, 2, 100);
+    complete(0);
+    CHECK(root_of(0, a) == CTL_OK && root_of(1, a) == CTL_ERR_NOT_FOUND && root_of(0, R->feed[0].id) == CTL_OK);
+    for (unsigned p = 0; p < 2; p++) {
+        req("one");
+        with(CTL_T_BUCKETS, old, 48);
+        call(p, p, CTL_OP_REPL_BUCKETS);
+        turn();
+        CHECK(status(p) == CTL_ST_OK && got(p, CTL_T_BUCKETS, &n) && (ctl_get32(got(p, CTL_T_BUCKETS, NULL)) > 0) == (p == 0));
+    }
+    /* it has it, and goes on by changes */
+    req("one");
+    with(CTL_T_MANIFEST, a, 48);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    turn();
+    CHECK(status(0) == CTL_ST_OK && root_of(0, a) == CTL_ERR_NOT_FOUND && !R->feed[0].kept);
+    R->feed[0].peers[0].fills = 0;               /* (nothing was fetched) */
+    /* the changes to the next manifest have no room in an answer: that is no way either */
+    memcpy(a, R->feed[0].id, 48);
+    for (unsigned i = 0; i < 1000; i++) zone(0, i, 3, 100);
+    complete(0);
+    uint8_t b[48];
+    memcpy(b, R->feed[0].id, 48);
+    req("one");
+    with(CTL_T_MANIFEST, a, 48);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    zone(0, 3, 4, 100);
+    complete(0);
+    since_then(1, 0, a);
+    CHECK(status(1) == CTL_ST_PRECONDITION && root_of(0, b) == CTL_OK && root_of(0, a) == CTL_ERR_NOT_FOUND);
+    stop();
+}
+
+/* A difference is asked for when the peer has the version that it starts from, and only then: what else a peer says that it has makes no other batch */
 static const char *over(void);
+static void say_diff(unsigned no, unsigned i, unsigned from, unsigned to, uint64_t size) {
+    uint8_t b[300], f[48], t[48];
+    const nm_t x = nm(i);
+    id_of(i, from, f);
+    id_of(i, to, t);
+    raw(b, ctl_kcr_put_diff(b, (uint16_t)no, x.w, x.n, f, t, size));
+}
+static bool has_is(unsigned i, unsigned version) {
+    uint8_t id[48] = { 0 };
+    if (version) id_of(i, version, id);
+    return memcmp(W.has, id, 48) == 0;
+}
+static void plan_has(unsigned c, unsigned peer, unsigned i, unsigned version, unsigned has) {
+    g_plan_len = 0;
+    want(i, version);
+    if (has) id_of(i, has, g_plan + g_plan_len - 48);
+    plan_call(c, peer, "one");
+}
+static void differences(void) {
+    uint8_t batch[48], other[48];
+    size_t len;
+    two_feeds();
+    zone(0, 1, 2, 5000);
+    say_diff(0, 1, 1, 2, 300);
+    complete(0);
+    plan_has(0, 0, 1, 2, 1);
+    CHECK(asked() == CTL_KCR_WANT && has_is(1, 1));
+    uint8_t b[32], id[48];
+    raw(b, ctl_kcr_put_begin(b, W.token, CTL_KCR_KRD1, 0));
+    data(1, 300);
+    end(CTL_KCR_OK, 1, 2, 300);
+    turn();
+    CHECK(status(0) == CTL_ST_OK);
+    memcpy(batch, got(0, CTL_T_BATCH, NULL), 48);
+    uint8_t *const p = content(0, REPL_OBJ_BATCH, batch, &len);
+    const nm_t n1 = nm(1);
+    CHECK(len == n1.n + 4 + 4 + 300 + 4 + 60u && memcmp(p + n1.n, "\1\0\0\0", 4) == 0 && ctl_get64(p + len - 56) == 300);
+    id_of(1, 2, id);
+    CHECK(memcmp(p + len - 48, id, 48) == 0 && got(0, CTL_T_ZONES, &len) && len == n1.n + 52u);
+    free(p);
+    /* who has the same gets the same one; everybody else the whole zone, and one batch, whatever they say */
+    plan_has(1, 1, 1, 2, 1);
+    CHECK(status(1) == CTL_ST_OK && memcmp(got(1, CTL_T_BATCH, NULL), batch, 48) == 0);
+    plan_has(0, 0, 1, 2, 0);
+    CHECK(asked() == CTL_KCR_WANT && has_is(1, 0));
+    serve(1, 2, 5000);
+    turn();
+    memcpy(other, got(0, CTL_T_BATCH, NULL), 48);
+    CHECK(memcmp(other, batch, 48) != 0);
+    for (unsigned v = 3; v < 40; v++) {
+        plan_has(0, v & 1, 1, v, v);
+        CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), other, 48) == 0);
+    }
+    /* it leads to another version than that of the manifest; it is taken back; the zone goes, and comes again */
+    say_diff(0, 1, 1, 7, 300);
+    turn();
+    plan_has(0, 0, 1, 2, 1);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), other, 48) == 0);
+    for (int how = 0; how < 3; how++) {
+        say_diff(0, 1, 1, 2, 300);
+        if (how == 0) say_diff(0, 1, 1, 2, 0);
+        if (how == 1) gone(0, 1), zone(0, 1, 2, 5000);
+        if (how == 2) say_diff(0, 1, 1, 2, REPL_DIFF_MAX + 1);
+        complete(0);
+        plan_has(0, 0, 1, 2, 1);
+        if (!A[0].done) {                        /* (after it had left the feed the batches from before are not given out) */
+            CHECK(asked() == CTL_KCR_WANT && has_is(1, 0));
+            serve(1, 2, 5000);
+            turn();
+        }
+        CHECK(status(0) == CTL_ST_OK && R->diff[0] && !*diff_at(R, 0, n1.w, n1.n));
+    }
+    /* many small differences of large zones have room in one batch; the whole zones have not */
+    for (unsigned i = 1; i < 19; i++) zone(0, i, 5, REPL_ALONE), say_diff(0, i, 4, 5, 100);
+    complete(0);
+    for (int with_has = 0; with_has < 2; with_has++) {
+        g_plan_len = 0;
+        for (unsigned i = 1; i < 19; i++) {
+            want(i, 5);
+            if (with_has) id_of(i, 4, g_plan + g_plan_len - 48);
+        }
+        plan_call(0, 0, "one");
+        CHECK(asked() == CTL_KCR_WANT && R->b.j && R->b.j->more == !with_has && has_is(1, with_has ? 4 : 0));
+        do end(CTL_KCR_FAILED, 0, 0, 0); while (asked() == CTL_KCR_WANT);
+        CHECK(status(0) == CTL_ST_OK && A[0].len == 0);
+    }
+    /* the server says that a zone is a difference, and nobody has asked for one */
+    plan_has(0, 0, 2, 5, 0);
+    CHECK(asked() == CTL_KCR_WANT);
+    raw(b, ctl_kcr_put_begin(b, W.token, CTL_KCR_KRD1, 0));
+    CHECK(strstr(over(), "that was not asked for"));
+    two_feeds();
+    say_diff(2, 1, 1, 2, 300);
+    CHECK(strstr(over(), "a zone of a feed that is not there"));
+    /* another definition, and the end */
+    two_feeds();
+    say_diff(0, 1, 1, 2, 300);
+    turn();
+    g_def++;
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    turn();
+    CHECK(!R->diff[0]);
+    g_def = 1;
+    stop();
+}
+
 static void trouble(void) {
     two_feeds();
     CHECK(says() == REPL_QUIET);
@@ -1293,7 +1609,7 @@ static void many_buckets(void) {
     for (unsigned k = 0; k < n; k++) {
         uint32_t l;
         int rc;
-        if (feed_bucket(&R->feed[0], g_plan + 48 * k, &l, &rc)) continue;
+        if (feed_bucket(&R->feed[0], "p0", g_plan + 48 * k, &l, &rc)) continue;
         memcpy(id, g_plan + 48 * k, 48);
         k = n;
     }
@@ -1364,7 +1680,7 @@ static void many(void) {
         serve(i * 10, 1, 10);
         CHECK(asked() == (i < 499 ? CTL_KCR_WANT : 0));
     }
-    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 48));
+    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 52));
     /* a plan is read a piece at a time, also one with zones that are not there; two peers take turns; and while a manifest is made it waits */
     unsigned turns = 0;
     g_plan_len = 0;
@@ -1435,6 +1751,28 @@ static void many(void) {
     turn();
     krm_entry_t e;
     CHECK(!R->feed[0].making && memcmp(was, R->feed[0].id, 48) != 0 && feed_find(&R->feed[0], nm(4001).w, nm(4001).n, &e) == 1 && e.serial == 2);
+    /* an age that has waited because a manifest was being made counts from the moment when that began, and not from when it is read; the next one from now again */
+    uint8_t fr[32];
+    zone(0, 3990, 2, 5000);
+    turn();
+    R->feed[0].cached = 0;
+    t_no_open = 1;
+    complete(0);
+    CHECK(R->feed[0].making && t_no_open == 0);
+    raw(fr, ctl_kcr_put_age(fr, 0, 5));
+    for (int i = 0; i < 30; i++) {
+        t_no_open = 1;
+        ctrl_repl_read(R);
+        (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+        CHECK(R->feed[0].making);
+        g_mono += REPL_AGAIN;
+    }
+    t_no_open = 0;
+    look(0);
+    CHECK(H.there && H.age >= 5 + 30 * REPL_AGAIN / CTL_SEC && H.age <= 6 + 30 * REPL_AGAIN / CTL_SEC);
+    say_age(0, 5);
+    look(0);
+    CHECK(H.age == 5);
     /* transfers leave some for the server itself */
     plan_of(0, 0, "one", 4002, 1);
     CHECK(asked() == CTL_KCR_WANT);
@@ -1515,6 +1853,338 @@ static void too_many(void) {
 }
 
 /* What the server can do wrong, and that it ends */
+/* --- how old the zones are ------------------------------------------------------------------------------------------------------------------------------------------- */
+static void say_age(unsigned no, uint32_t age) {
+    uint8_t b[32];
+    raw(b, ctl_kcr_put_age(b, (uint16_t)no, age));
+    turn();
+}
+static void old(unsigned no, unsigned i, uint32_t age) {
+    uint8_t b[100];
+    const nm_t x = nm(i);
+    raw(b, ctl_kcr_put_old(b, (uint16_t)no, x.w, x.n, age));
+}
+static void look(unsigned peer) {                /* what REPL_HEAD says of "one" now */
+    const uint8_t *p;
+    turn();
+    req("one");
+    call(7, peer, CTL_OP_REPL_HEAD);
+    CHECK(status(7) == CTL_ST_OK);
+    H.there = got(7, CTL_T_MANIFEST, NULL) != NULL;
+    p = got(7, CTL_T_AGE, NULL);
+    H.aged = p != NULL;
+    H.age = p ? ctl_get32(p) : 0;
+    p = got(7, CTL_T_TIMES, NULL);
+    H.times = p ? ctl_get64(p) : 0;
+    CHECK(H.there || A[7].len == 0);
+}
+static uint16_t list(uint64_t number, const uint8_t *cursor, size_t n, ages_t *into) {        /* a page of REPL_EXPIRE; the cursor for the next one is in A[6] */
+    uint8_t b[8];
+    size_t l;
+    ctl_put64(b, number);
+    req("one");
+    if (number) with(CTL_T_TIMES, b, 8);
+    if (cursor) with(CTL_T_CURSOR, cursor, n);
+    call(6, 0, CTL_OP_REPL_EXPIRE);
+    if (status(6) != CTL_ST_OK) return status(6);
+    const uint8_t *const p = got(6, CTL_T_ENTRIES, &l);
+    CHECK(A[6].len <= CTL_RPC_REQ_MAX - CTL_ENV_LEN && ctl_get64(got(6, CTL_T_TIMES, NULL)) == number && p && ages_read(into, p, l, 0) == 1);
+    return CTL_ST_OK;
+}
+/* the age of zone i in the list with this number; -1: it is not there */
+static int64_t age_of(uint64_t number, unsigned i) {
+    ages_t a = { .n = 0 };
+    ctl_when_t w;
+    const nm_t x = nm(i);
+    CHECK(list(number, NULL, 0, &a) == CTL_ST_OK && !got(6, CTL_T_CURSOR, NULL));
+    const int64_t r = ages_find(&a, x.w, x.n, &w) ? (int64_t)ctl_age(0, w) : -1;
+    ages_free(&a);
+    return r;
+}
+/* karidns-ctrl gets no CPU, and what the server says of ages waits in the pipe meanwhile: nothing gets younger by that.  A feed, a zone that is older, the version of a zone that is given, and until when there was
+ * a manifest */
+static void stands(void) {
+    uint8_t first[48];
+    const nm_t n1 = nm(1);
+    start();
+    feed(0, "one", 0, 1);
+    feeds(1);
+    for (unsigned i = 0; i < 500; i++) zone(0, i, 1, 100);
+    say_age(0, 5);
+    complete(0);
+    memcpy(first, R->feed[0].id, 48);
+    g_mono += 70 * CTL_SEC;
+    turn();
+    g_stands = true;
+    old(0, 2, 100);
+    uint8_t b[64];
+    raw(b, ctl_kcr_put_age(b, 0, 1));
+    g_mono += 40 * CTL_SEC;
+    look(0);
+    CHECK(H.age == 41 && age_of(H.times, 2) == 140);
+    raw(b, ctl_kcr_put_age_at(b, 0, (int64_t)(g_mono / 1000), (int64_t)(g_mono / 1000) - 300));      /* (with its mark nothing is lost: 40.3 s, and not 1 and 40) */
+    g_mono += 40 * CTL_SEC + 700 * CTL_MSEC;
+    look(0);
+    CHECK(H.age == 41);
+    raw(b, ctl_kcr_put_age_at(b, 0, (int64_t)(g_mono / 1000), (int64_t)(g_mono / 1000)));            /* (just now, and still never 0) */
+    look(0);
+    CHECK(H.aged && H.age == 1);
+    g_stands = false;
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    turn();
+    g_stands = true;
+    g_begin = 7;
+    begin();
+    g_mono += 40 * CTL_SEC;
+    data(1, 100);
+    end(CTL_KCR_OK, 1, 1, 100);
+    turn();
+    CHECK(status(0) == CTL_ST_OK && ctl_get32(got(0, CTL_T_ZONES, NULL) + n1.n + 48) == 47);
+    g_stands = false;
+    g_begin = 0;
+    stop();
+    /* the server has written all that before this process has read its keys and its spool: 20 s here */
+    g_mono += 100 * CTL_SEC;
+    open_repl();
+    ctrl_repl_began(R, g_mono);
+    g_stands = true;
+    raw(b, ctl_kcr_put_hello(b));
+    feed(0, "one", 0, 1);
+    feeds(1);
+    zone(0, 1, 1, 100);
+    zone(0, 2, 1, 100);
+    old(0, 2, 100);
+    raw(b, ctl_kcr_put_age(b, 0, 3));
+    g_mono += 20 * CTL_SEC;
+    CHECK(asked() == CTL_KCR_HELLO);
+    complete(0);
+    look(0);
+    CHECK(H.age == 23 && age_of(H.times, 2) == 120);
+    g_stands = false;
+    /* where the zones begin: two manifests, and it stood still when the first change after the first one was said */
+    feed(0, "two", 0, 1);
+    feeds(1);
+    for (unsigned i = 0; i < 500; i++) zone(0, i, 1, 100);
+    complete(0);
+    memcpy(first, R->feed[0].id, 48);
+    for (unsigned v = 2; v < 4; v++) {
+        turn();
+        g_stands = v == 3;
+        zone(0, 0, v, 100);
+        if (v == 3) g_mono += 40 * CTL_SEC;
+        turn();
+        g_stands = false;
+        for (unsigned i = 1; i < 500; i++) zone(0, i, v, 100);
+        complete(0);
+    }
+    req("two");
+    with(CTL_T_MANIFEST, first, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_LEFT, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 40);
+    stop();
+}
+static void ages(void) {
+    uint8_t ms[4], none[48] = { 0 };
+    ages_t a = { .n = 0 };
+    two_feeds();
+    look(0);
+    CHECK(H.there && !H.aged && !H.times);
+    say_age(0, 0);
+    g_mono += 100 * CTL_SEC;
+    look(0);
+    CHECK(H.there && !H.aged);                   /* the zones begin here: that does not get old */
+    say_age(0, 5);
+    look(0);
+    CHECK(H.there && H.age == 5);
+    g_mono += 10 * CTL_SEC + CTL_SEC / 2;
+    look(0);
+    CHECK(H.age == 16);
+    say_age(0, CTL_AGE_MAX);
+    g_mono += 10 * CTL_SEC;
+    look(0);
+    CHECK(H.there && H.age == CTL_AGE_MAX);
+    /* nobody knows it: nothing is given out, and who waits hears of the manifest when it is known again */
+    say_age(0, CTL_AGE_NONE);
+    look(0);
+    CHECK(!H.there);
+    req("one");
+    with(CTL_T_MANIFEST, none, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_PRECONDITION);
+    buckets_call(0, 0, "one", 48);
+    turn();
+    CHECK(status(0) == CTL_ST_NOT_FOUND);
+    obj_t o;
+    CHECK(fetch(&o, 1, REPL_OBJ_ROOT, R->feed[0].id, CHUNK) == CTL_ERR_NOT_FOUND);           /* (p0 has the other feed, which has the same manifest) */
+    ctl_put32(ms, 30000);
+    req("one");
+    with(CTL_T_WAIT, ms, 4);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    CHECK(!A[0].done);
+    say_age(0, 1);
+    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_MANIFEST, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 1);
+    /* the age of a set that is not whole yet is that of the next manifest */
+    zone(0, 1, 2, 1000);
+    say_age(0, 500);
+    look(0);
+    CHECK(H.age == 1);
+    complete(0);
+    look(0);
+    CHECK(H.age == 500);
+    say_age(0, 7);
+    look(1);
+    CHECK(H.age == 7 && !H.times);               /* (the other feed has its own) */
+    CHECK(!R->age[1].now.aged);
+    /* a zone that is older: a list, at once; the next one a minute later */
+    CHECK(list(0, NULL, 0, &a) == CTL_ST_BAD_REQUEST && list(1, NULL, 0, &a) == CTL_ST_PRECONDITION);
+    old(0, 3, 50);
+    look(0);
+    const uint64_t first = H.times;
+    CHECK(first && H.age == 7 && age_of(first, 3) == 50 && age_of(first, 4) == -1);
+    g_mono += 10 * CTL_SEC;
+    old(0, 4, 90);
+    old(0, 3, 70);
+    say_age(0, 1);                               /* (the feed is confirmed again, but for these two: not before it is known which they are) */
+    look(0);
+    CHECK(H.age == 17 && H.times == first && age_of(first, 3) == 60 && ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + 50 * CTL_SEC);
+    g_mono += 50 * CTL_SEC;
+    look(0);
+    CHECK(H.age == 51 && H.times == first + 1 && age_of(first + 1, 3) == 120 && age_of(first + 1, 4) == 140 && age_of(first, 3) == 110 && age_of(first, 4) == -1);
+    /* with a manifest at once: a zone that comes with its age, one that goes, one without data */
+    zone(0, 5, 2, 1000);
+    old(0, 5, 33);
+    gone(0, 3);
+    look(0);
+    CHECK(H.times == first + 1);
+    complete(0);
+    look(0);
+    CHECK(H.times == first + 2 && age_of(H.times, 5) == 33 && age_of(H.times, 3) == -1 && age_of(H.times, 4) == 140);
+    zone(0, 4, 0, 0);
+    complete(0);
+    look(0);
+    CHECK(H.times == first + 3 && age_of(H.times, 4) == -1 && age_of(first, 3) == 110);
+    old(0, 5, CTL_AGE_NONE);
+    old(0, 6, 1);
+    old(0, 6, CTL_AGE_NONE);
+    say_age(0, CTL_AGE_NONE);                    /* that nobody knows it any more waits for nothing */
+    look(0);
+    CHECK(!H.there);
+    say_age(0, 1);
+    look(0);
+    CHECK(!H.there);                             /* (the older zones in front of it come with the next list) */
+    g_mono += 30 * CTL_SEC;
+    look(0);
+    CHECK(!H.there && list(first + 1, NULL, 0, &a) == CTL_ST_PRECONDITION);
+    g_mono += 30 * CTL_SEC;
+    look(0);
+    CHECK(H.there && H.age == 61);
+    CHECK(!H.times && list(first, NULL, 0, &a) == CTL_ST_PRECONDITION && list(first + 3, NULL, 0, &a) == CTL_ST_OK);
+    ages_free(&a);
+    old(0, 5, 10);
+    look(0);
+    const uint64_t sixth = H.times;
+    CHECK(!sixth);
+    g_mono += 59 * CTL_SEC;
+    look(0);
+    CHECK(list(first + 3, NULL, 0, &a) == CTL_ST_OK);              /* 60 s from the last page of it */
+    ages_free(&a);
+    g_mono += 59 * CTL_SEC;
+    look(0);
+    CHECK(H.times == first + 4 && list(first + 3, NULL, 0, &a) == CTL_ST_OK);
+    ages_free(&a);
+    g_mono += 61 * CTL_SEC;
+    look(0);
+    CHECK(list(first + 3, NULL, 0, &a) == CTL_ST_PRECONDITION && !R->age[0].old);
+    /* cursors: one behind the end, a name that is none; a peer without the feed */
+    const nm_t z = nm(9999);
+    CHECK(list(first + 4, z.w, z.n, &a) == CTL_ST_OK && a.n == 0 && !got(6, CTL_T_CURSOR, NULL) && list(first + 4, z.w, z.n - 1u, &a) == CTL_ST_BAD_REQUEST);
+    call(5, 2, CTL_OP_REPL_EXPIRE);
+    CHECK(status(5) == CTL_ST_NOT_FOUND);
+    /* a list of many pages, while newer ones come */
+    for (unsigned i = 0; i < 9000; i++) zone(0, i, 3, 1000), old(0, i, 1000 + i);
+    complete(0);
+    look(0);
+    const uint64_t large = H.times;
+    unsigned pages = 0;
+    uint8_t at[64];
+    size_t n = 0;
+    do {
+        CHECK(list(large, pages ? at : NULL, n, &a) == CTL_ST_OK);
+        n = 0;
+        const uint8_t *const c = got(6, CTL_T_CURSOR, &n);
+        if (c) memcpy(at, c, n);
+        for (int s = 0; s < 40; s++) {           /* a manifest and a list every second, on a slow way to the peer */
+            zone(0, 17, 4 + (unsigned)s, 1000);
+            old(0, 17, 5);
+            complete(0);
+            g_mono += CTL_SEC;
+            look(0);
+        }
+        CHECK(H.times == large + 40 * (pages + 1));
+        pages++;
+    } while (n);
+    CHECK(pages > 2 && a.n == 9000);
+    ages_free(&a);
+    /* lists that have nothing in common take much more room: the ones go that nobody reads */
+    const uint64_t read = H.times;
+    for (unsigned k = 0; k < 8; k++) {
+        for (unsigned i = 0; i < 9000; i++) old(0, i, 1 + 3 * k);
+        zone(0, 17, 100 + k, 1000);
+        complete(0);
+        g_mono += CTL_SEC;
+        CHECK(list(read, NULL, 0, &a) == CTL_ST_OK);
+        ages_free(&a);
+    }
+    look(0);
+    CHECK(H.times == read + 8 && list(read + 1, NULL, 0, &a) == CTL_ST_PRECONDITION && list(read + 7, NULL, 0, &a) == CTL_ST_OK);
+    ages_free(&a);
+    /* a set comes while a list is made of what was said before it: the list of its manifest has all of it */
+    for (int k = 0; k < 3; k++) {                /* (k: so many slices of it are made) */
+        ctl_when_t w = 0;
+        const nm_t x = nm(20);
+        g_mono += 61 * CTL_SEC;
+        turn();
+        g_mono += 61 * CTL_SEC;
+        for (unsigned i = 0; i < 300; i++) old(0, i, 3000 + i + (unsigned)k * 10000);
+        for (int c = 0; c <= k; c++) {
+            ctrl_repl_read(R);
+            (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+        }
+        CHECK(R->age[0].working && R->age[0].cut == 300 - 50u * (unsigned)(k + 1));
+        zone(0, 20, 300 + (unsigned)k, 1000);
+        old(0, 20, 77);
+        uint8_t b[32];
+        raw(b, ctl_kcr_put_age(b, 0, 5));        /* (without a turn) */
+        complete(0);
+        CHECK(!R->age[0].working && ages_find(&R->age[0].zones, x.w, x.n, &w) && w == ctl_when(ages_ms(g_mono), 77) && R->age[0].now.when == ctl_when(ages_ms(g_mono), 5));
+    }
+    /* another definition is another feed */
+    g_def++;
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    zone(0, 1, 1, 10);
+    complete(0);
+    look(0);
+    CHECK(H.there && !H.aged && !H.times && list(large, NULL, 0, &a) == CTL_ST_PRECONDITION);
+    g_def = 1;
+    stop();
+    /* the next karidns-ctrl begins with other numbers */
+    two_feeds();
+    old(0, 1, 5);
+    look(0);
+    CHECK(H.times && (H.times < first || H.times > large + 1000));
+    stop();
+    /* they are of a feed that is there */
+    two_feeds();
+    say_age(2, 5);
+    CHECK(strstr(over(), "the age of a feed that is not there"));
+    two_feeds();
+    old(2, 1, 5);
+    CHECK(strstr(over(), "a zone of a feed that is not there"));
+}
+
 static const char *over(void) {
     const char *why = "it goes on";
     turn();
@@ -1593,6 +2263,8 @@ static void memory(void) {
         feeds(2);
         zone(0, 1, 2, 100);
         zone(1, 1, 2, 100);
+        old(0, 2, 5);
+        say_diff(0, 1, 1, 2, 50);
         complete(0);
         complete(1);
         if (ctrl_repl_over(R, &why)) {
@@ -1638,6 +2310,12 @@ int main(void) {
     RUN(many_buckets);
     RUN(many);
     RUN(too_many);
+    RUN(standing);
+    RUN(steps_of);
+    RUN(named);
+    RUN(stands);
+    RUN(ages);
+    RUN(differences);
     RUN(wrong);
     RUN(memory);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", top);

@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-29" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-30" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -957,6 +957,52 @@ never
 \fBtls.starts\fR
 starts of \fBkaridns\-tls\fR: more than 1 means it ended and was started again
 (the log says why)
+.RE
+.TP 8
+\fBreplstatus [feed]\fR
+The feeds that the server gives (\fBpublish\-feed\fR) and takes
+(\fBreplicate\fR), one line for each (only the feed that is named, when one
+is). The first three words are for programs: \fBgive\fR or \fBtake\fR, the name,
+and the state; behind them how many zones, what is missing, and why. \fBThe exit
+status is 1 when one of them is not \fBok\fB.\fR The server writes this down
+about once a second; the command looks at no zone.
+.RS 8
+.PP
+.TS
+lb lbw(56)
+l lw(56).
+\&State	\&
+_
+\&\fBok\fR	\&Every zone of the feed is there, or was given out.
+\&\fBbehind\fR	T{
+Zones are missing or unavailable, or a new list is being made. The line names
+one, or the reason. A zone that stays unavailable has a file that is missing or
+broken, a primary that does not answer, or has expired: see \fBzonestatus\fR for
+it.
+T}
+\&\fBstale\fR	T{
+Nobody confirms the zones, or the one that the line names: the upstream or the
+primary is away, and they expire when their SOA EXPIRE has passed.
+T}
+\&\fBno\-list\fR	T{
+There is no whole list, and nobody gets one: since the start a catalog zone has
+not come, the database has not been read, or \fBkaridns\-ctrl\fR does not
+run. Peers keep the zones that they have.
+T}
+\&\fBrefused\fR	T{
+Everything else is right, but this server has zones of its own, or from its
+database or a catalog zone, with names of the feed. Those are not taken, and a
+relay gives them on as unavailable. Take the local zone out, or put it in
+another view.
+T}
+.TE
+.PP
+.RS 2
+.nf
+karictl replstatus
+karictl replstatus customers || echo "customers needs a look"
+.fi
+.RE
 .RE
 .TP 8
 \fBplugins [zone [view]]\fR
@@ -2459,6 +2505,28 @@ set back, or its replay record was damaged and is being recovered (250 s after
 the start). It gets in again by itself at that time; \fBremote remove\fR is the
 way to have it earlier.
 .TP 8
+\fBremote feeds\fR
+For each feed that this server gives (\fBkaridns.conf(5)\fR \fBpublish\-feed\fR)
+and each of its peers one line: does the peer have the present list of zones,
+and when has it asked for it.
+.RS 8
+.PP
+.RS 2
+.nf
+peer  leaf1            ok       has the present list of 'customers', asked 9 s ago
+peer  leaf2            behind   does not have the present list of 'customers', the one before it had 95 s ago, transfers: 1
+.fi
+.RE
+.PP
+\fBok\fR: it has it. Single zones of it can still be on their way; that is said
+by \fBkarictl replstatus\fR on the peer. \fBbehind\fR: it has another list, or
+none yet. \fBsilent\fR: it has not asked for 2 minutes: it is down, cannot be
+reached, or uses another upstream. \fBnever\fR: it has not asked since
+\fBkaridns\-ctrl\fR was started, or it is not enrolled. \fBno list\fR: there is
+no whole list that this peer may have; \fBkarictl replstatus\fR on this server
+says why. The exit status is 1 when a line is not \fBok\fR, for monitoring.
+.RE
+.TP 8
 \fBremote show\fR
 The state of the channel: name and fingerprint of the server, what is in force
 of \fBremote\-control\fR, and the counters. \fBdrop\-*\fR say why datagrams were
@@ -2494,8 +2562,8 @@ not confirmed the new one, unless \fB\-\-force\fR: such a peer has to be
 enrolled again. \fB\-\-drop\-pending\fR: also when a peer is changing its own
 key at this moment; it goes on with its old one.
 .PP
-The exit status of \fBremote\fR: 0 done, 1 not done, 2 a usage error or no
-connection.
+The exit status of \fBremote\fR: 0 done, 1 not done (\fBfeeds\fR: or a peer does
+not have the present list), 2 a usage error or no connection.
 .SS support-report [\-o file] [\-c karidns_conf] [\-\-names]
 Writes one text file for a bug report: the versions and the system, the replies
 of \fBstatus\fR, \fBstats \-\-limit 20\fR, \fBipcstats\fR, \fBtlsstats\fR,

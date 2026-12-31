@@ -193,6 +193,7 @@ view "default" {
         type master;
         file "${TEST_DIR_ABS}/catalog1.zone";
         catalog-zone yes;
+        allow-update { 127.0.0.1; };
     };
     zone "catalog2.example.com" {
         type master;
@@ -406,6 +407,22 @@ sleep 1
 "$BIN_DIR/dag" -p ${PORT} @127.0.0.1 member1.example.net. SOA | grep "status: SERVFAIL" || { echo "Failed: member1 should be loaded in valid catalog"; kill $SERVER_PID; exit 1; }
 "$BIN_DIR/dag" -p ${PORT} @127.0.0.1 member2.example.net. SOA | grep "status: SERVFAIL" || { echo "Failed: member2 should be loaded in valid catalog"; kill $SERVER_PID; exit 1; }
 echo "[+] Test 5.3 (Valid catalog zone) successfully loaded."
+
+# An UPDATE (RFC 2136) of a primary catalog zone: its members follow it, as with BIND
+member_is() {  # NAME STATUS
+    for _ in $(seq 1 50); do
+        "$BIN_DIR/dag" -p ${PORT} @127.0.0.1 "$1" SOA | grep -q "status: $2" && return 0
+        sleep 0.2
+    done
+    echo "Failed: $1 should be $2 after the UPDATE of the catalog zone"; kill $SERVER_PID; exit 1
+}
+member_is member77.example.net. REFUSED
+"$BIN_DIR/dag" -p ${PORT} @127.0.0.1 catalog1.example.com --update-add "node77.zones.catalog1.example.com 300 IN PTR member77.example.net." | grep "status: NOERROR" || { echo "Failed: the UPDATE of the catalog zone"; kill $SERVER_PID; exit 1; }
+member_is member77.example.net. SERVFAIL
+member_is member1.example.net. SERVFAIL
+"$BIN_DIR/dag" -p ${PORT} @127.0.0.1 catalog1.example.com --update-del "node77.zones.catalog1.example.com PTR" | grep "status: NOERROR" || { echo "Failed: the second UPDATE of the catalog zone"; kill $SERVER_PID; exit 1; }
+member_is member77.example.net. REFUSED
+echo "[+] Test 5.4 (the members follow an UPDATE of the catalog zone) passed."
 
 # Clean up catalog1 before final checks
 cat << EOF > catalog1.zone

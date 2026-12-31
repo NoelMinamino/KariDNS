@@ -399,6 +399,33 @@ bool ctrl_enc_rows(ctrl_wire_answer_t *a, const char *text) {
   return end(a, &e);
 }
 
+bool ctrl_enc_repl(ctrl_wire_answer_t *a, const repl_status_t *s, bool take) {
+  static const char *const STATE[] = { "ok", "behind", "stale", "no-list", "refused" };
+  enc_t e = begin(a);
+  const size_t at = row_begin(&e);
+  str(&e, "side", take ? "take" : "give", 8);
+  str(&e, "view", s->view, sizeof(s->view));
+  str(&e, "feed", s->feed, sizeof(s->feed));
+  str(&e, "state", STATE[s->state], 16);
+  str(&e, "why", s->why, sizeof(s->why));
+  u64(&e, "zones", s->zones);
+  u64(&e, "missing", s->missing);
+  u64(&e, "unavailable", s->unavailable);
+  u64(&e, "refused", s->refused);
+  u64(&e, "held", s->held);
+  if (s->age != CTL_AGE_NONE) u64(&e, "age", s->age);
+  if (take) {
+    str(&e, "upstream", s->upstream, sizeof(s->upstream));
+    str(&e, "first", s->first, sizeof(s->first));
+    i64(&e, "expires", s->expires);
+  } else {
+    yes(&e, "relay", s->relay);
+    i64(&e, "whole", s->whole);
+  }
+  row_end(&e, at);
+  return end(a, &e);
+}
+
 uint16_t ctrl_enc_reload(ctrl_wire_answer_t *a, const config_reload_result_t *r, const char *reply) {
   uint16_t st = CTL_ST_FAILED;
   const char *code = NULL;

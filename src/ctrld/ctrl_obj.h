@@ -14,6 +14,7 @@
 
 /* the object types of 13.5 */
 enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003 };
+#define REPL_DIFF_MAX (1u << 20)                 /* octets of a difference (KRD1) */
 #define OBJ_HDR 8                                /* "KRO1", type (2), codec (1), reserved (1) */
 
 /* what the readers say beside a number of octets */
@@ -48,6 +49,7 @@ typedef struct {
     size_t n;
     uint32_t left;                               /* of a piece */
     uint64_t size;                               /* octets of the zone so far */
+    uint8_t kind;                                /* of the zone: 0 all of it, 1 the difference from the version that the plan has named */
 } batch_in_t;
 bool batch_start(batch_in_t *b, ctl_crypto_t *c, uint32_t chunk);
 void batch_free(batch_in_t *b);

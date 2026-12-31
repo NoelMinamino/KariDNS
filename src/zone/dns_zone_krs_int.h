@@ -20,6 +20,9 @@ bool krs_rec_same(const krs_rec_t *a, const krs_rec_t *b);
 krs_rc_t krs_pull(krs_src_t *src, krs_item_t *it, const char **why);
 
 void *krs_calloc(size_t n, size_t size);
+/* size octets of which the first `zero` are 0.  The rest is a buffer that is written before it is read: a reader, a writer and a build are made for every zone of a feed, and their buffers are for the
+ * longest item, so clearing them was a fifth of the work of a first sync with small zones */
+void *krs_new(size_t size, size_t zero);
 /* p grown to at least `need` elements of `size` octets (by doubling); NULL: out of memory, p and *cap as they were */
 void *krs_grow(void *p, size_t *cap, size_t need, size_t size);
 

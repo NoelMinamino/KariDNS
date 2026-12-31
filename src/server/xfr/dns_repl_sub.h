@@ -24,6 +24,9 @@ struct zone_db_entry_s;
 #define REPL_SUB_SAY_MS 60000              /* a line of the log of one kind is written this often at most */
 #define REPL_SUB_PASS_MS 60000             /* the stored copies are looked at this often */
 #define REPL_SUB_ZONES_MAX 1000000         /* of the server */
+#define REPL_SUB_STALE_S 300               /* karictl replstatus: a feed that nobody has confirmed for so long is stale.  FRESH comes every 30 s, and every relay on the way adds as much */
+#define REPL_SUB_OFF_S 90                  /* ... and for so long when karidns-ctrl says that nothing comes: it does after 60 s */
+#define REPL_SUB_MOVED_MS 2000             /* the clock of the wall was set when it has gone so much further than the monotonic one since the last look, or less far */
 #endif
 
 /* Before the sandbox: how many CPUs there are for the rests */

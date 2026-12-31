@@ -28,6 +28,15 @@ static bool test_alloc_fails(void) { return krs_test_fail_alloc > 0 && --krs_tes
 
 void *krs_calloc(size_t n, size_t size) { return test_alloc_fails() ? NULL : calloc(n ? n : 1, size); }
 
+void *krs_new(size_t size, size_t zero) {
+    void *const p = test_alloc_fails() ? NULL : malloc(size);
+    if (p) memset(p, 0, zero);
+#ifdef KARIDNS_UNIT_TEST
+    if (p) memset((uint8_t *)p + zero, 0xa5, size - zero);      /* (whoever reads it before it was written is found) */
+#endif
+    return p;
+}
+
 void *krs_grow(void *p, size_t *cap, size_t need, size_t size) {
     if (need <= *cap) return p;
     size_t nc = *cap ? *cap : 16;
@@ -401,7 +410,7 @@ typedef struct {
     bool placed;
     uint32_t place_top;                   /* the highest place of the owner */
     uint8_t places[KRS_PLACE_MAX / 8];
-    uint8_t prev_buf[KRS_ITEM_MAX];
+    uint8_t prev_buf[KRS_ITEM_MAX];       /* (last: krs_new() leaves it as it is) */
 } krs_check_t;
 
 #define ORDER(text) do { *why = (text); return KRS_E_ORDER; } while (0)
@@ -583,12 +592,12 @@ struct krs_writer_s {
     krs_rc_t rc;
     uint64_t size;
     size_t len;
-    krs_check_t c;
+    krs_check_t c;                        /* (behind its first part nothing is cleared: krs_new()) */
     uint8_t out[KRS_OUT_SIZE];
 };
 
 krs_writer_t *krs_writer_new(bool diff, krs_sink_fn sink, void *ud) {
-    krs_writer_t *w = krs_calloc(1, sizeof(*w));
+    krs_writer_t *w = krs_new(sizeof(*w), offsetof(krs_writer_t, c) + offsetof(krs_check_t, prev_buf));
     if (!w) return NULL;
     w->sink = sink;
     w->ud = ud;
@@ -664,12 +673,12 @@ struct krs_reader_s {
     size_t left;
     bool magic;                           /* the magic has been read */
     size_t have;                          /* octets of an element that the end of a chunk has cut, in buf */
-    krs_check_t c;
+    krs_check_t c;                        /* (as in the writer) */
     uint8_t buf[KRS_HDR + KRS_ITEM_MAX];
 };
 
 krs_reader_t *krs_reader_new(bool diff) {
-    krs_reader_t *r = krs_calloc(1, sizeof(*r));
+    krs_reader_t *r = krs_new(sizeof(*r), offsetof(krs_reader_t, c) + offsetof(krs_check_t, prev_buf));
     if (!r) return NULL;
     r->c.diff = diff;
     if (!diff && !(r->md = hash_new())) {

@@ -117,6 +117,7 @@ karidns_conf_identity()
 # else that user's primary group; when neither tells, the start is refused (there is no guess: FreeBSD always has the user bind).
 karidns_log_dir_make()
 {
+    local _user _group _from _id        # (_user and _group are names of rc.subr too: it would start the server as that user, which cannot write its pid file)
     [ -d "${karidns_log_dir}" ] && return 0
     if [ -n "${karidns_log_owner}" ]; then
         _user=${karidns_log_owner%%:*}

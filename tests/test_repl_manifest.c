@@ -4,6 +4,8 @@
  */
 #include <openssl/evp.h>
 #include "ctl_test.h"
+static size_t t_changed_max = 8u << 20;
+#define REPL_CHANGED_MAX t_changed_max
 #include "../src/server/xfr/dns_repl_manifest.c"
 
 /* ---- manifests ---- */
@@ -202,6 +204,150 @@ static void manifests(void) {
     set_free(&none);
 }
 
+/* ---- changes ---- */
+
+/* What a feed has of the first names, and its manifest from whole buckets */
+#define NM 200
+static struct { bool in; uint8_t state, g; uint32_t serial; } M[NM];
+static int g_nm, g_mz[NM];                       /* the zones of the first buckets, so that buckets become empty and new all the time */
+static krm_entry_t m_entry(int i) {
+    krm_entry_t e = { .name = g_name[g_mz[i]], .name_len = (uint16_t)g_len[g_mz[i]], .state = M[i].state };
+    if (M[i].state == KRM_PRESENT) {
+        e.serial = M[i].serial;
+        e.size = M[i].serial * 100ull;
+        memset(e.id, M[i].g, 48);
+    }
+    return e;
+}
+static void m_set(set_t *s) {
+    static uint8_t out[KRM_BUCKET_MAX];
+    static krm_root_t r;
+    const char *why = "";
+    set_free(s);
+    memset(s, 0, sizeof(*s));
+    memset(&r, 0, sizeof(r));
+    for (unsigned k = 0; k < 40; k++) {
+        krm_entry_t e[NM];
+        uint32_t n = 0;
+        for (int i = 0; i < g_nm; i++) if (M[i].in && g_bucket[g_mz[i]] == (int)k) e[n++] = m_entry(i);
+        if (!n) continue;
+        qsort(e, n, sizeof(e[0]), by_name);
+        CHECK(krm_bucket_encode(k, e, n, out, sizeof(out), &s->len[k], &why) && krm_bucket_id(out, s->len[k], s->id[k]));
+        s->b[k] = malloc(s->len[k]);
+        memcpy(s->b[k], out, s->len[k]);
+        krm_root_set(&r, k, s->id[k]);
+        s->n += n;
+    }
+    s->rlen = krm_root_encode(&r, s->root);
+    CHECK(krm_manifest_id(s->root, s->rlen, s->rid));
+}
+static size_t put_change(uint8_t *p, const krm_entry_t *e, uint8_t state) {
+    size_t n = e->name_len;
+    memcpy(p, e->name, n);
+    p[n++] = state;
+    if (state != KRM_PRESENT) return n;
+    for (int i = 3; i >= 0; i--) p[n++] = (uint8_t)(e->serial >> (8 * i));
+    for (int i = 7; i >= 0; i--) p[n++] = (uint8_t)(e->size >> (8 * i));
+    memcpy(p + n, e->id, 48);
+    return n + 48;
+}
+/* some changes of the feed, in their order */
+static size_t m_change(uint8_t *z) {
+    size_t len = 0;
+    const bool all = t_rand() % 40 == 0;         /* everything goes, or everything is there */
+    const uint8_t what = (uint8_t)(t_rand() % 2 ? GONE : KRM_PRESENT);
+    const int n = all ? g_nm : 1 + (int)(t_rand() % (t_rand() % 4 ? 5 : 60));
+    for (int q = 0; q < n; q++) {
+        const int i = all ? q : (int)(t_rand() % (unsigned)g_nm);
+        const uint8_t to = all ? what : (uint8_t)(t_rand() % 3);
+        M[i].in = to != GONE;
+        M[i].state = to == GONE ? 0 : to;
+        M[i].serial++;
+        M[i].g = (uint8_t)t_rand();
+        const krm_entry_t e = m_entry(i);
+        len += put_change(z + len, &e, to);
+    }
+    return len;
+}
+static void same_as(const repl_manifest_t *m, const set_t *s) {
+    krm_entry_t e;
+    CHECK(memcmp(repl_manifest_id(m), s->rid, 48) == 0 && repl_manifest_count(m) == s->n);
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) CHECK((m->b[k] != NULL) == (s->b[k] != NULL) && (!m->b[k] || (m->b[k]->len == s->len[k] && memcmp(m->b[k]->buf, s->b[k], s->len[k]) == 0 && memcmp(m->b[k]->id, s->id[k], 48) == 0)));
+    for (int i = 0; i < g_nm; i++) {
+        const krm_entry_t is = m_entry(i);
+        CHECK(repl_manifest_find(m, is.name, is.name_len, &e) == M[i].in && (!M[i].in || (e.state == is.state && e.serial == is.serial && memcmp(e.id, is.id, 48) == 0)));
+    }
+}
+static void changes(void) {
+    static uint8_t z[NM * 100];
+    static set_t s;
+    const char *why = "";
+    unsigned got, empty = 0, bad = 0;
+    for (int i = 0; i < NZ && g_nm < NM; i++) if (g_bucket[i] < 40) g_mz[g_nm++] = i;
+    CHECK(g_nm > 100);
+    m_set(&s);
+    repl_manifest_t *now = take(&s, NULL, &got), *m;
+    for (int round = 0; round < 10000; round++) {
+        const size_t len = m_change(z);
+        m_set(&s);
+        empty += s.n == 0;
+        const uint64_t named = g_named;
+        if (round % 50 == 0) {                   /* no memory, at each allocation, and a hash function that fails: nothing is there, and nothing is kept */
+            repl_rc_t rc = REPL_NO_MEMORY;
+            int f = 1;
+            for (; rc == REPL_NO_MEMORY; f++) {
+                repl_test_fail_alloc = f;
+                rc = repl_manifest_changed(now, s.rid, z, len, 1000000, 2000000, &m, &why);
+                CHECK(rc == REPL_OK || (rc == REPL_NO_MEMORY && !m && g_named == named && repl_test_fail_alloc == 0));
+            }
+            repl_test_fail_alloc = 0;
+            CHECK(rc == REPL_OK && f > 4);
+            repl_manifest_free(m);
+            krm_test_fail_hash = true;
+            CHECK(repl_manifest_changed(now, s.rid, z, len, 1000000, 2000000, &m, &why) == REPL_NO_MEMORY && !m);
+            krm_test_fail_hash = false;
+        }
+        if (round % 5 == 0) {                    /* an octet is another one, or the last ones are missing: refused, unless it stands in a change that a later one takes back */
+            const size_t at = t_rand() % len, cut = t_rand() % 2 ? 1 + t_rand() % (len < 70 ? len : 70) : 0;
+            const uint8_t was = z[at];
+            if (!cut) z[at] ^= (uint8_t)(1u << (t_rand() % 8));
+            const repl_rc_t rc = repl_manifest_changed(now, s.rid, z, len - cut, 1000000, 2000000, &m, &why);
+            CHECK(rc == REPL_WRONG || rc == REPL_OK);
+            bad += rc == REPL_WRONG;
+            CHECK((rc == REPL_OK) == (m != NULL) && (rc == REPL_OK || g_named == named));
+            if (m) same_as(m, &s);
+            repl_manifest_free(m);
+            z[at] = was;
+        }
+        CHECK(repl_manifest_changed(now, s.rid, z, len, s.n, named + s.n, &m, &why) == REPL_OK);
+        same_as(m, &s);
+        if (s.n > 0) {
+            repl_manifest_t *x;
+            CHECK(repl_manifest_changed(now, s.rid, z, len, s.n - 1, 2000000, &x, &why) == REPL_MANY && !x);
+            CHECK(repl_manifest_changed(now, s.rid, z, len, s.n, g_named, &x, &why) == (g_named > named ? REPL_NO_ROOM : REPL_OK));
+            repl_manifest_free(x);
+            t_changed_max = 10;
+            CHECK(repl_manifest_changed(now, s.rid, z, len, 1000000, 2000000, &x, &why) == (g_named > named ? REPL_NO_ROOM : REPL_OK));
+            repl_manifest_free(x);
+            t_changed_max = 8u << 20;
+        }
+        repl_manifest_free(now);                 /* (what they share stays) */
+        now = m;
+        same_as(now, &s);
+    }
+    CHECK(empty > 20 && bad > 1000);
+    /* another manifest than the one that they begin at, and a name with capital letters */
+    const size_t len = m_change(z);
+    M[0].serial++, M[0].in = true, M[0].state = KRM_PRESENT;
+    m_set(&s);
+    CHECK(repl_manifest_changed(now, s.rid, z, len, 1000000, 2000000, &m, &why) == REPL_WRONG && !m && strstr(why, "lead to another one"));
+    z[1] = 'Z';
+    CHECK(repl_manifest_changed(now, s.rid, z, len, 1000000, 2000000, &m, &why) == REPL_WRONG && !m && strstr(why, "capital"));
+    repl_manifest_free(now);
+    set_free(&s);
+    CHECK(g_named == 0);
+}
+
 /* ---- the decision ---- */
 
 #define K 1u       /* known */
@@ -294,6 +440,7 @@ int main(void) {
         CHECK((g_bucket[i] = krm_bucket_of(g_name[i], g_len[i])) >= 0);
     }
     RUN(manifests);
+    RUN(changes);
     RUN(table);
     RUN(every_case);
     printf("PASS: test_repl_manifest\n");

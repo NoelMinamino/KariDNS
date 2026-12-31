@@ -7,7 +7,7 @@ This document defines how KariDNS names the content of a zone, and the octets th
 - **KRD1**, the difference between two versions of a zone;
 - **KRM1**, the manifest: the list of the zones of a server with their content ids, in buckets.
 
-**What exists today:** the library (`src/zone/dns_zone_krs*.c`, `src/lib/dns_krm.c`, `src/config/dns_zone_settings.c`), `karicheck zone --content-id` ([karicheck.md](karicheck.md)), and a server that gives its zones to others (`publish-feed`, [karidns.md](karidns.md)): it sends KRS1 and KRM1, over the operations of [kdctl1-spec.md](kdctl1-spec.md) 13.5. No server receives them yet, and none sends KRD1. Section 9 names what the distribution between servers will add; it is not normative.
+**What exists today:** the library (`src/zone/dns_zone_krs*.c`, `src/lib/dns_krm.c`, `src/config/dns_zone_settings.c`), `karicheck zone --content-id` ([karicheck.md](karicheck.md)), and a server that gives its zones to others (`publish-feed`, [karidns.md](karidns.md)): and one that takes them (`replicate`): KRS1, KRD1 and KRM1 go over the operations of [kdctl1-spec.md](kdctl1-spec.md) 13.5. Section 9 says what they rely on here; it is not normative.
 
 The byte layouts, the orders, the limits and the checks of a receiver are normative. The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 / RFC 8174.
 
@@ -268,15 +268,15 @@ Bit 7 of the first octet of the bitmap is bucket 0, bit 6 is bucket 1, and so on
 
 A receiver MUST check the hash of a root against the manifest id and the hash of a bucket against the root before it uses them, and then every rule above. It MUST NOT remove a zone unless it holds the whole manifest: the root and every bucket whose id differs from the one it knows.
 
-## 9. Later: the exchange between servers (not normative)
+## 9. The exchange between servers (not normative)
 
-The formats above will travel as objects of the bulk layer of KDCTL/1 ([kdctl1-spec.md](kdctl1-spec.md) section 13), with operations in the range 0x0400-0x04FF that section 13.5 reserves: one that waits for another manifest id, one that asks for the changes since a manifest id, one that asks for a batch of zones by content id. What is fixed here for them:
+The formats above travel in the operations and as objects of the bulk layer of KDCTL/1 ([kdctl1-spec.md](kdctl1-spec.md) 13.5). What they rely on here:
 
 - a zone is asked for by content id, never by serial; the receiver names the content id that it has, and the sender answers with a KRD1 difference from exactly that version or with the KRS1 stream;
 - the entries of a list of changes are entries of section 8.1;
 - objects may be compressed; ids never depend on it.
 
-The operations, the types of the objects and their limits are in [kdctl1-spec.md](kdctl1-spec.md) 13.5. The path of servers in front of a manifest is not defined yet.
+The operations, the types of the objects and their limits are in [kdctl1-spec.md](kdctl1-spec.md) 13.5. A manifest has no path of servers: what keeps servers that take from each other from bringing back an old version is the age, which travels beside it.
 
 ## 10. Errors
 

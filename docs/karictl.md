@@ -225,6 +225,20 @@ Commands that take a zone name accept an optional view name as the next argument
   | `tls.down_why`, `tls.down_detail` | why `karidns-tls` ended last, as numbers; `status` says it in words. 0: never |
   | `tls.starts` | starts of `karidns-tls`: more than 1 means it ended and was started again (the log says why) |
 
+`replstatus [feed]`
+: The feeds that the server gives (`publish-feed`) and takes (`replicate`), one line for each (only the feed that is named, when one is). The first three words are for programs: `give` or `take`, the name, and the state; behind them how many zones, what is missing, and why. **The exit status is 1 when one of them is not `ok`.** The server writes this down about once a second; the command looks at no zone.
+  | State | |
+  |---|---|
+  | `ok` | Every zone of the feed is there, or was given out. |
+  | `behind` | Zones are missing or unavailable, or a new list is being made. The line names one, or the reason. A zone that stays unavailable has a file that is missing or broken, a primary that does not answer, or has expired: see `zonestatus` for it. |
+  | `stale` | Nobody confirms the zones, or the one that the line names: the upstream or the primary is away, and they expire when their SOA EXPIRE has passed. |
+  | `no-list` | There is no whole list, and nobody gets one: since the start a catalog zone has not come, the database has not been read, or `karidns-ctrl` does not run. Peers keep the zones that they have. |
+  | `refused` | Everything else is right, but this server has zones of its own, or from its database or a catalog zone, with names of the feed. Those are not taken, and a relay gives them on as unavailable. Take the local zone out, or put it in another view. |
+  ```sh
+  karictl replstatus
+  karictl replstatus customers || echo "customers needs a look"
+  ```
+
 `plugins [zone [view]]`
 : The plugins of the program zones (`type program`, [`karidns(8)`](karidns.md) "PROGRAM ZONE PLUGINS"), one line per zone (only the zone and view named, when given), as `key=value` words that a `karictl` of another version can read: `zone`, `view`, `mode` (`guarded` or `free`), `state` (`up`; `down`: it ended or was killed and the manager starts it again after its backoff; `refused`: the manager would not start it, see its log, and the server asks again with a backoff; `starting`: the manager has not answered yet), `pid` (0 unless up), `user` (the `program-user` as written; `-` when none), `starts` (processes of the zone's plugin that came up since the server started; the counts of a zone go on through a restart or a replacement), `last_exit` (`exit:N` or `signal:N` of the last process that ended, `-` when none), `waiting` (the queries that hold or wait for the plugin now) and `max_waiting` (`program-max-waiting`), `dropped_cap` (queries dropped past it), `timeouts` (exchanges that ran out of `program-timeout`), `failures` (failed exchanges, timeouts included) and `breaker` (`open` when `program-max-failures` was reached and the plugin is down). A read command: a key restricted to the read commands has it. `zonestatus <program zone>` shows the same line after its own, as `plugin: ...`. With `stats` the same numbers are `karidns_plugin_up`, `karidns_plugin_restarts_total` (starts after the first), `karidns_plugin_waiting`, `karidns_plugin_dropped_cap_total`, `karidns_plugin_timeouts_total` and `karidns_plugin_failures_total`, with the labels `zone` and `view` (and `"plugins":[...]` in the JSON).
   ```sh
@@ -467,6 +481,14 @@ Manages the peers of the remote control channel ([`karidns-ctrl(8)`](karidns-ctr
 `remote peers`
 : The peers: rights, the fingerprint of the key, the last connection, open sessions, and during a rotation of the server key whether the peer has confirmed the new one. `out until` is shown when a peer cannot connect at the moment although its key is right: a clock was far ahead when it connected and has been set back, or its replay record was damaged and is being recovered (250 s after the start). It gets in again by itself at that time; `remote remove` is the way to have it earlier.
 
+`remote feeds`
+: For each feed that this server gives ([`karidns.conf(5)`](karidns.md) `publish-feed`) and each of its peers one line: does the peer have the present list of zones, and when has it asked for it.
+  ```
+  peer  leaf1            ok       has the present list of 'customers', asked 9 s ago
+  peer  leaf2            behind   does not have the present list of 'customers', the one before it had 95 s ago, transfers: 1
+  ```
+  `ok`: it has it. Single zones of it can still be on their way; that is said by `karictl replstatus` on the peer. `behind`: it has another list, or none yet. `silent`: it has not asked for 2 minutes: it is down, cannot be reached, or uses another upstream. `never`: it has not asked since `karidns-ctrl` was started, or it is not enrolled. `no list`: there is no whole list that this peer may have; `karictl replstatus` on this server says why. The exit status is 1 when a line is not `ok`, for monitoring.
+
 `remote show`
 : The state of the channel: name and fingerprint of the server, what is in force of `remote-control`, and the counters. `drop-*` say why datagrams were dropped: a port that is open to everybody drops many, and nothing has to be done. `governor-pauses` counts how often a flood has stopped the reading ([`karidns-ctrl(8)`](karidns-ctrl.md), "A flood of the port").
 
@@ -479,7 +501,7 @@ Manages the peers of the remote control channel ([`karidns-ctrl(8)`](karidns-ctr
 `remote rotate --server-key [--drop-pending]`, `remote rotate --server-key --finish [--force]`
 : A new key for this server, in two steps. After the first one both keys work, and each peer gets the new one with its next connection; `remote peers` shows who has it. `--finish` deletes the old key. It is refused while a peer has not confirmed the new one, unless `--force`: such a peer has to be enrolled again. `--drop-pending`: also when a peer is changing its own key at this moment; it goes on with its old one.
 
-The exit status of `remote`: 0 done, 1 not done, 2 a usage error or no connection.
+The exit status of `remote`: 0 done, 1 not done (`feeds`: or a peer does not have the present list), 2 a usage error or no connection.
 
 ### `support-report [-o file] [-c karidns_conf] [--names]`
 

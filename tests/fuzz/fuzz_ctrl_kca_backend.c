@@ -94,7 +94,7 @@ xfr_repl_sub_t *xfr_store_replica_subs(size_t *n) { *n = 0; return NULL; }
 bool xfr_store_replica_look(zone_db_entry_t *e, xfr_repl_copy_t *o) { (void)e; (void)o; return false; }
 int xfr_store_replica_put(zone_db_entry_t *e, bool still) { (void)e; (void)still; return -ENOENT; }
 int xfr_store_replica_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) { (void)e; (void)serial; (void)last_ok; (void)still; return -ENOENT; }
-int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok) { (void)view; (void)feed; (void)last_ok; return -ENOENT; }
+int xfr_store_replica_sub(const char *view, const char *feed, time_t last_ok, const xfr_repl_list_t *list) { (void)view; (void)feed; (void)last_ok; (void)list; return -ENOENT; }
 int xfr_store_replica_delete(const char *view, const char *zone, bool (*goes)(void *, const char *, bool), void *ud) { (void)view; (void)zone; (void)goes; (void)ud; return 1; }
 int xfr_store_replica_commit(void) { return 0; }
 uint64_t xfr_store_replicas_gen(void) { return 0; }
@@ -111,6 +111,7 @@ static uint8_t next(void) { return N ? (N--, *D++) : 0; }
 
 static up_t E;                                   /* an upstream whose feed is empty */
 static up_t *const UPS[4] = { &U[0], &U[1], &E, &U[0] };
+static struct { uint8_t b[2000]; size_t n; } CH[3][3], OLDER[3];      /* the object CHANGES that leads from one to the other; TIMES with the zones of one */
 static uint8_t g_in[CTL_KCA_MAX * 4];
 static size_t g_nin, g_room;
 static bool g_eof, g_greeted;
@@ -118,7 +119,7 @@ static uint8_t g_out[CTL_KCA_MAX * 2];           /* the last frame that goes out
 static size_t g_nout;
 /* what the Backend has said, and what was sent to it */
 #define WANTS 64
-static struct { uint32_t need, sub; uint8_t object, id[48], zone[256]; uint16_t zone_len; } W[WANTS];
+static struct { uint32_t need, sub; uint8_t object, id[48], has[48], zone[256]; uint16_t zone_len; } W[WANTS];
 static unsigned g_nw;
 static uint32_t g_sub[4], g_need;
 static unsigned g_nsub;
@@ -137,6 +138,7 @@ static void went_out(const ctl_kca_t *f) {
             W[g_nw].sub = f->sub;
             W[g_nw].object = f->object;
             memcpy(W[g_nw].id, f->id, 48);
+            memcpy(W[g_nw].has, f->has, 48);
             W[g_nw].zone_len = f->zone_len;
             if (f->zone) memcpy(W[g_nw].zone, f->zone, f->zone_len);
             g_nw++;
@@ -182,13 +184,13 @@ static ssize_t f_read(int fd, void *p, size_t n) {
 
 static uint8_t *in(void) { return g_in + g_nin; }
 /* a whole object, or a part of one: s says what is wrong with it */
-static void object(uint32_t sub, uint32_t need, uint8_t kind, const uint8_t id[48], const uint8_t *zone, size_t zone_len, const uint8_t *p, size_t n, uint8_t s) {
+static void object(uint32_t sub, uint32_t need, uint8_t kind, const uint8_t id[48], const uint8_t *zone, size_t zone_len, const uint8_t *p, size_t n, uint8_t s, bool diff) {
     uint8_t other[48];
     memcpy(other, id, 48);
     if ((s & 0xE0) == 0x20) other[next() % 48] ^= 1;
     if (n > 30000 || g_token + 2 > sizeof(g_done)) return;
     g_done[++g_token] = 1;
-    g_nin += ctl_kca_put_begin(in(), g_token, sub, need, kind, other, zone, zone_len);
+    g_nin += ctl_kca_put_begin(in(), g_token, sub, need, kind, kind == CTL_KCA_ZONE ? &(ctl_kca_zone_t){ diff != ((s & 0xF0) == 0xB0), s & 1, s & 2 ? s * 100000u : 0 } : NULL, other, zone, zone_len);
     const size_t cut = (s & 0xE0) == 0x40 ? next() * n / 256 : n;
     if (cut) {
         const size_t h = ctl_kca_put_data(in(), g_token, cut);
@@ -213,7 +215,13 @@ static void answer(uint8_t s) {                  /* to one of the needs */
                 if (up->z[k].there && wire(up->z[k].name, b) == W[i].zone_len && memcmp(b, W[i].zone, W[i].zone_len) == 0) p = up->z[k].s.p, n = up->z[k].s.n, id = up->z[k].id;
         }
     }
-    if (p && s % 8 != 7) object(W[i].sub, W[i].need, W[i].object, id, W[i].object == CTL_KCA_ZONE ? W[i].zone : NULL, W[i].zone_len, p, n, s);
+    /* a difference, when the version is known that it starts from: the right one, one that says something else of itself, one with another octet, one that starts elsewhere */
+    static buf_t d;
+    const uint8_t k = p && W[i].object == CTL_KCA_ZONE && stream_of(W[i].has) ? next() : 0;
+    const bool diff = (k & 1) && krd_between(k & 8 ? id : W[i].has, id, k & 2 ? id : W[i].has, k & 4 ? W[i].has : id, &d);
+    if (diff && k & 16) d.p[(next() * 257u + next()) % d.n] ^= (uint8_t)(1u << next() % 8);
+    if (diff) p = d.p, n = d.n;
+    if (p && s % 8 != 7) object(W[i].sub, W[i].need, W[i].object, id, W[i].object == CTL_KCA_ZONE ? W[i].zone : NULL, W[i].zone_len, p, n, s, diff);
     else g_nin += ctl_kca_put_not_there(in(), W[i].need, W[i].sub);
     if (!(s & 0x10)) W[i] = W[--g_nw];           /* (else it is answered once more, some time) */
 }
@@ -233,13 +241,24 @@ static int f_poll(struct pollfd *p, nfds_t np, int ms) {
             break;
         case 1: g_nin += ctl_kca_put_hello(in()); break;
         case 2: case 3: {
-            const up_t *const u = UPS[next() % 4];
-            object(sub, 0, CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, s & 0x30 ? 0 : next());
+            const unsigned which = next() % 4;
+            const up_t *const u = UPS[which];
+            const uint8_t k = s & 0x30 ? 0 : next();
+            if (k % 8 == 2 && k & 0x10) {        /* a list of zones that are older */
+                object(sub, 0, CTL_KCA_TIMES, u->id, NULL, 0, OLDER[which % 3].b, OLDER[which % 3].n, k, false);
+                break;
+            }
+            if (k % 8 == 1 && k & 0x10) {
+                const unsigned a = next() % 3, b = next() % 3;
+                object(sub, 0, CTL_KCA_CHANGES, UPS[b]->id, NULL, 0, CH[a][b].b, CH[a][b].n, k, false);
+                break;
+            }
+            object(sub, 0, k % 8 == 1 ? CTL_KCA_CHANGES : k % 8 == 2 ? CTL_KCA_TIMES : CTL_KCA_ROOT, u->id, NULL, 0, u->root, u->root_len, k, false);
             break;
         }
         case 4: case 5: case 6: case 7: answer(0); break;
         case 8: answer(next()); break;
-        case 9: g_nin += ctl_kca_put_fresh(in(), sub, UPS[next() % 4]->id); break;
+        case 9: g_nin += ctl_kca_put_fresh(in(), sub, UPS[next() % 4]->id, s & 0x10 ? next() * 100000u : 0); break;
         case 10: g_nin += ctl_kca_put_link(in(), sub, next() % 4, s >> 7, "a reason"); break;
         case 11: g_nin += ctl_kca_put_end(in(), g_token - next() % 3, next() % 2); break;
         case 12: g_ms += next() * 1000; break;
@@ -268,6 +287,40 @@ static void conf(unsigned which) {               /* a reload, as the control thr
     MUST(rebuild_zone_db_from_config(c, true) >= 0);
     repl_sub_reload(false);
 }
+static void older_make(void) {
+    for (int a = 0; a < 3; a++) {
+        const uint8_t *last = NULL;
+        size_t last_len = 0;
+        for (;;) {                               /* the next name in the order of KRM1 */
+            uint8_t w[256], best[256];
+            size_t bl = 0;
+            for (int i = 0; i < UPS[a]->n; i++) {
+                const size_t l = wire(UPS[a]->z[i].name, w);
+                const int c = last ? memcmp(last, w, last_len < l ? last_len : l) : -1, d = bl ? memcmp(w, best, l < bl ? l : bl) : -1;
+                if (c < 0 || (c == 0 && last_len < l)) if (d < 0 || (d == 0 && l < bl)) memcpy(best, w, bl = l);
+            }
+            if (!bl) break;
+            MUST(OLDER[a].n + bl + 4 <= sizeof(OLDER[a].b));
+            last = memcpy(OLDER[a].b + OLDER[a].n, best, bl);
+            last_len = bl;
+            ctl_put32(OLDER[a].b + OLDER[a].n + bl, (uint32_t)(OLDER[a].n * 1000));
+            OLDER[a].n += bl + 4;
+        }
+    }
+}
+static void changes_make(void) {
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+            uint8_t *const p = CH[a][b].b;
+            size_t n = 48;
+            memcpy(p, UPS[a]->id, 48);
+            for (int i = 0; i < UPS[a]->n; i++) n += change_put(p + n, &UPS[a]->z[i], 2);      /* (all go, and those of the other one come: the last word counts) */
+            for (int i = 0; i < UPS[b]->n; i++) n += change_put(p + n, &UPS[b]->z[i], UPS[b]->z[i].there ? 0 : 1);
+            MUST(n <= sizeof(CH[a][b].b));
+            CH[a][b].n = n;
+        }
+    }
+}
 static void server(void) {
     #define RC "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
     #define UP "upstreams { \"ns1\" 192.0.2.7; \"ns2\" 192.0.2.8; };"
@@ -289,6 +342,8 @@ static void server(void) {
     manifest(&U[0]);
     manifest(&U[1]);
     manifest(&E);
+    changes_make();
+    older_make();
     atomic_store(&g_privilege_drop_complete, true);
     repl_sub_prepare();
     rcu_aux_thread_pin();

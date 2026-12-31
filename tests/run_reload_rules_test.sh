@@ -104,7 +104,7 @@ ctl() { ./karictl -t 300 -s "$T/c.sock" -f "$T/ctl.conf" "$@" 2>&1; }
 
 # ask.pl PORT OUT READY query|update|shutu: asks until it is told to stop; every different answer once, with the times it was seen first and last and how often:  "<what> <name> <answer> <count> <first> <last>"
 cat > "$T/ask.pl" <<'E'
-use strict; use Socket; use IO::Socket::INET; use Time::HiRes qw(time); use Digest::SHA qw(hmac_sha256); use MIME::Base64;
+use strict; use Socket; use IO::Socket::INET; use Time::HiRes qw(time); use Digest::SHA qw(hmac_sha256); use MIME::Base64; use POSIX qw(:signal_h);
 my ($port, $out, $ready, $part) = @ARGV; my (%seen, $stop); $SIG{TERM} = sub { $stop = 1 }; my $id = 0; my $t0 = time;
 sub name { join('', map { pack('C/a', $_) } split /\./, $_[0]) . "\0" }
 sub query { my ($n, $type, $op) = @_; pack('n6', ++$id & 0xffff, $op << 11, 1, 0, 0, 0) . name($n) . pack('n2', $type, 1) }
@@ -116,11 +116,17 @@ my $rr = sub { my ($n, $type, $class, $ttl, $rd) = @_; name($n) . pack('n2Nn', $
 # the RCODE, and the text of the TXT record "t" when there is one
 sub said { my ($m) = @_; return 'none' unless length($m) >= 12; my $rc = (unpack 'n', substr($m, 2, 2))[0] & 15; my %t; $t{$1} = 1 while $m =~ /\0\x10\0\x01....\0.[\x03]((?:old|new|upd|dbz))/gs; return $rc . (%t ? ':' . join('+', sort keys %t) : '') }
 my %from; # source address => sockets
-sub udp { my ($m, $src) = @_; my $s = $from{$src} //= IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, LocalAddr => $src, Proto => 'udp') or return 'none'; $s->send($m);
-  for (1 .. ($part =~ /update|shutu/ ? 1200 : 50)) { my $r = ''; vec($r, fileno($s), 1) = 1; select($r, undef, undef, 0.1) > 0 or next; $s->recv(my $a, 65535); return said($a) if substr($a, 0, 2) eq substr($m, 0, 2) } 'none' }
-sub tcp { my ($m, $src) = @_; my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, LocalAddr => $src, Proto => 'tcp', Timeout => 2) or return 'none'; $s->syswrite(pack('n/a', $m)); my $b = '';
-  for (1 .. 40) { my $r = ''; vec($r, fileno($s), 1) = 1; select($r, undef, undef, 0.1) > 0 or next; my $n = $s->sysread($b, 65535, length $b); last unless $n; next if length($b) < 2 || length($b) < 2 + unpack('n', $b);
-    my $x = said(substr($b, 2)); return $x if unpack('n', substr($m, 14 + length((split /\0/, substr($m, 12))[0]) - 0, 2)) != 252 || $x ne '0' || (() = $b =~ /\0\x06\0\x01/g) > 1 } length $b ? said(substr($b, 2)) : 'none' }
+# a "none" is told with what is known at that moment (why.sh): how it ended, how long it took, the connection as the kernel has it, the server's threads, counters and log.  Three times at most
+my $told = 0;
+sub none { my ($s, $t1, $how) = @_; my $lp = $s ? $s->sockport : 0;
+  if ($told++ < 3) { my $f = "$ENV{WHY}.$$"; open my $h, '>>', $f; printf $h "port %s: %s after %.3f s (from %.2f to %.2f s of this client)\n", $lp || '?', $how, time - $t1, $t1 - $t0, time - $t0; close $h; system("sh '$ENV{WHY}' $lp >> '$f' 2>&1") }
+  return 'none' }
+sub udp { my ($m, $src) = @_; my $t1 = time; my $s = $from{$src} //= IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, LocalAddr => $src, Proto => 'udp') or return none(undef, $t1, "no socket: $!"); $s->send($m);
+  for (1 .. ($part =~ /update|shutu/ ? 1200 : 50)) { my $r = ''; vec($r, fileno($s), 1) = 1; select($r, undef, undef, 0.1) > 0 or next; $s->recv(my $a, 65535); return said($a) if substr($a, 0, 2) eq substr($m, 0, 2) } none($s, $t1, 'UDP, nothing came') }
+sub tcp { my ($m, $src) = @_; my $t1 = time; my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, LocalAddr => $src, Proto => 'tcp', Timeout => 2) or return none(undef, $t1, "TCP, connect: $! ($@)");
+  my $t2 = time; my $how = 'nothing came'; my $w = $s->syswrite(pack('n/a', $m)); $how = "write: $!" unless defined $w; my $b = '';
+  for (1 .. 40) { my $r = ''; vec($r, fileno($s), 1) = 1; select($r, undef, undef, 0.1) > 0 or next; my $n = $s->sysread($b, 65535, length $b); $how = defined $n ? 'the connection ended (EOF)' : "read: $!" unless $n; last unless $n; next if length($b) < 2 || length($b) < 2 + unpack('n', $b);
+    my $x = said(substr($b, 2)); return $x if unpack('n', substr($m, 14 + length((split /\0/, substr($m, 12))[0]) - 0, 2)) != 252 || $x ne '0' || (() = $b =~ /\0\x06\0\x01/g) > 1 } length($b) >= 14 ? said(substr($b, 2)) : none($s, $t1, sprintf('TCP, connected after %.3f s, %d octets read, %s', $t2 - $t1, length $b, $how)) }
 my @c = '127.0.0.1';
 my @q = (map({ my $z = $_; (["udp", $z, sub { udp(query("t.$z.test", 16, 0), $c[0]) }], ["tcp", $z, sub { tcp(query("t.$z.test", 16, 0), $c[0]) }]) } qw(gone open shut opts moved), $ENV{DBZ} ? 'dbz' : ()),
   map({ my $z = $_; ["axfr", $z, sub { tcp(query("$z.test", 252, 0), $c[0]) }] } qw(gonex openx shutx gone)),
@@ -131,12 +137,28 @@ my @q = (map({ my $z = $_; (["udp", $z, sub { udp(query("t.$z.test", 16, 0), $c[
 # an update waits while the file of its zone is read: those of shutu by themselves, so that one of them waits in every reload
 @q = grep { $part eq ($_->[0] ne 'update' ? 'query' : $_->[1] eq 'shutu' ? 'shutu' : 'update') } @q;
 if ($part eq 'left') { print "u.shutu.test ", udp(query('u.shutu.test', 16, 0), $c[0]), "\n"; exit 0 }
-my $n = 0;
-until ($stop) { for my $q (@q) { my $a = $q->[2]->(); my $k = "$q->[0] $q->[1] $a"; my $t = time - $t0; $seen{$k} //= [0, $t, $t]; $seen{$k}[0]++; $seen{$k}[2] = $t } unless ($n++) { open my $h, '>', $ready; close $h } }
+# told to stop between two questions, never inside one: a connect() that the signal interrupts looks like a server that does not answer
+my $n = 0; my $term = POSIX::SigSet->new(SIGTERM); sigprocmask(SIG_BLOCK, $term);
+until ($stop) { for my $q (@q) { sigprocmask(SIG_UNBLOCK, $term); sigprocmask(SIG_BLOCK, $term); my $a = $q->[2]->(); my $k = "$q->[0] $q->[1] $a"; my $t = time - $t0; $seen{$k} //= [0, $t, $t]; $seen{$k}[0]++; $seen{$k}[2] = $t } unless ($n++) { open my $h, '>', $ready; close $h } }
 open my $h, '>', $out or die; printf $h "%s %d %.2f %.2f\n", $_, @{$seen{$_}} for sort keys %seen; close $h or die;
 E
+# why.sh PORT: the server and the client's socket (its port) now.  The threads twice: a worker whose time and switches stand still in state R waits for a CPU
+cat > "$T/why.sh" <<E
+TMPDIR="$T"; . "$SCRIPT_DIR/lib_proc.sh"
+echo "  at \$(kari_now) UTC; load \$(sysctl -n vm.loadavg 2>/dev/null); net.inet.ip.intr_queue_drops \$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null)"
+netstat -an 2>/dev/null | awk -v s="[.]$P\$" -v c="[.]\$1\$" 'NR == 2 || ((\$4 ~ s || \$5 ~ s) && (\$4 ~ c || \$5 ~ c || \$NF == "LISTEN" || /^udp/))' | head -12
+kari_proc_state "$T/s.conf"
+echo "  counters:"
+./karictl -t 5 -s "$T/c.sock" -f "$T/ctl.conf" ipcstats 2>&1 | grep -E 'ERROR|worker|dropped|tcp' | grep -v '=0\$' | head -20
+./karictl -t 5 -s "$T/c.sock" -f "$T/ctl.conf" store -k 2>&1 | grep -E 'ERROR|park|lookup' | grep -v '=0\$' | head -20
+./karictl -t 5 -s "$T/c.sock" -f "$T/ctl.conf" stats 2>&1 | grep -E '^ERROR|^karidns_(tcp_clients|not_ready)' | head -8
+kari_proc_state "$T/s.conf"
+echo "  the end of the log:"
+tail -12 "$T/s.log" | cut -c1-300
+E
+export WHY="$T/why.sh"
 ask_begin() {
-    rm -f "$T"/ready.* "$T"/out.*
+    rm -f "$T"/ready.* "$T"/out.* "$T"/why.sh.*
     ASK=""
     for a in query query update shutu; do
         n=$(echo $ASK | wc -w | tr -d ' ')
@@ -159,7 +181,7 @@ judge() {
     printf '%s\n' "$@" > "$T/right"
     bad=$(awk 'NR == FNR { ok[$0] = 1; next } $1 == "axfr" && $2 ~ /^(openx|shutx)$/ && $3 == 2 { next } !(($1 " " $2 " " $3) in ok)' "$T/right" "$T/out")
     miss=$(awk 'NR == FNR { s[$1 " " $2 " " $3] = 1; next } !($0 in s)' "$T/out" "$T/right")
-    if [ -n "$bad" ]; then fail "$title: answers that neither configuration gives (what, zone, RCODE and data, how often, first and last second):"; echo "$bad" | sed 's/^/        /'; else pass "$title: only answers that one of the two configurations gives"; fi
+    if [ -n "$bad" ]; then fail "$title: answers that neither configuration gives (what, zone, RCODE and data, how often, first and last second):"; echo "$bad" | sed 's/^/        /'; cat "$T"/why.sh.* 2>/dev/null | sed 's/^/        /'; else pass "$title: only answers that one of the two configurations gives"; fi
     [ -n "$miss" ] && { fail "$title: not seen (the test did not reach both configurations)"; echo "$miss" | sed 's/^/        /'; }
 }
 

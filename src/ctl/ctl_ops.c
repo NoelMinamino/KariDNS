@@ -21,6 +21,7 @@ static const ctl_op_t OPS[] = {
     { CTL_OP_STORE, CTL_R_READ, READS, 64 * KIB, "store" },
     { CTL_OP_IPCSTATS, CTL_R_READ, READS, 64 * KIB, "ipcstats" },
     { CTL_OP_PLUGINS, CTL_R_READ, READS, 64 * KIB, "plugins" },
+    { CTL_OP_REPLSTATUS, CTL_R_READ, READS, 64 * KIB, "replstatus" },
     { CTL_OP_RELOAD, CTL_R_RELOAD, CHANGES | CTL_OPF_ALONE, SMALL, "reload" },
     { CTL_OP_RELOAD_ZONE, CTL_R_RELOAD_ZONE, CHANGES, SMALL, "reload-zone" },
     { CTL_OP_RECONFIG, CTL_R_RECONFIG, CHANGES | CTL_OPF_ALONE, SMALL, "reconfig" },
@@ -34,6 +35,7 @@ static const ctl_op_t OPS[] = {
     { CTL_OP_REPL_CHANGES, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-changes" },
     { CTL_OP_REPL_PLAN, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-plan" },
     { CTL_OP_REPL_BUCKETS, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-buckets" },
+    { CTL_OP_REPL_EXPIRE, CTL_R_BULK_GET, CTL_OPF_FEED, 64 * KIB, "repl-expire" },
 };
 #define NOPS (sizeof(OPS) / sizeof(OPS[0]))
 

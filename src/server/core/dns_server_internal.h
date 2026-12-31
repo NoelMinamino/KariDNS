@@ -2,6 +2,7 @@
 #define DNS_SERVER_INTERNAL_H
 
 #define OPENSSL_SUPPRESS_DEPRECATED 1
+#include "ctl_age.h"
 #include "dns_zone_parser.h"
 #include "dns_config_parser.h"
 #include "dns_wire.h"
@@ -284,6 +285,7 @@ typedef struct {
   /* I4: an escaped apex name can take up to DNS_NAME_TEXT_SIZE - 1 characters in text form */
   char initial_soa_name[DNS_NAME_TEXT_SIZE];
   bool is_extended_mode;
+  int64_t asked_ms;       /* dns_mono_ms() before the question */
   bool has_expire;        /* RFC 7314: 最初の応答に付いていた EXPIRE の値 */
   uint32_t expire;
   char current_loc_tag[64];
@@ -588,6 +590,7 @@ struct zone_x_s {
   zone_observatory_t obs;                       /* the statistics that are not in the core (zone_obs_read() adds the two parts) */
   _Atomic uint32_t catalog_produced;            /* 0.8 A10: 0 = not a catalog the loader makes from the database; else the member nodes of the version in force + 1 (dbstatus) */
   _Atomic uint32_t ctr_carry[ZCTR_N];           /* how many times the 32-bit counter of the core passed a multiple of 2^31 (zone_ctr_get()): the counters are 64-bit while this exists */
+  int catalog_member_count;
   /* catalog zones and their members (S5) */
   catalog_member_id_t *catalog_members;
   char **groups;
@@ -595,9 +598,13 @@ struct zone_x_s {
   char *catalog_member_unique_id;               /* S5: malloc.  NULL when the zone is not a catalog member (zone_entry_catalog_uid() reads it as "") */
   char *owning_catalog_domain;                  /* S5: malloc, the same */
   _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone, or had it last; NULL: none did, it was a zone { } (zone_view_name() keeps the text) */
+  _Atomic int64_t replica_confirmed;            /* ... when the server where the zone begins was last known to have the version that is served: a ctl_when_t (ctl_age.h) by dns_mono_ms(); 0: that is not known (dns_repl_link.h) */
+  _Atomic uint64_t catalog_made;                /* 0.8 B3, a catalog zone: the publish_order of its version of which all members were made last; 0: of none yet, and nobody may say which there are.  Also of a broken version that came after a good one */
+  _Atomic int64_t xfr_ok_ms;                    /* 0.8 B3, a secondary: dns_mono_ms() of its last refresh that succeeded; 0: none has since the start */
+  _Atomic int64_t xfr_confirmed;                /* ... when the server where the zone begins was last known to have the version that is served, as that refresh and those before it have said (a ctl_when_t, ctl_age.h; valid when xfr_ok_ms is not 0) */
   _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
   _Atomic uint8_t replica_is;                   /* ... what the feed says of the version that is served: REPLICA_IS_*, for karictl zonestatus */
-  int catalog_member_count;
+  _Atomic bool xfr_failed;                      /* 0.8 B3, a secondary: the last refresh that was tried did not succeed */
   int group_count;
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR v3).  rxcfg is the zone configuration in force: a copy of the zone's own block (karidns.conf zone {}, or dbcfg) in which the
    * statements the secondary did not write itself come from the received settings (zone_config_with_received()); NULL = no received settings in force.  Read by zone_entry_config(); replaced
@@ -608,18 +615,16 @@ struct zone_x_s {
   const zone_config_t *rx_base;                 /* the block rxcfg was made from (compared, never dereferenced) */
   uint64_t rx_gen;                              /* server_config_t.generation of that merge */
   char *rx_note;                                /* why part of the received settings is not in force (NULL or "" = all of it is); malloc, only when there is a note; under writer_lock, read by zone_rx_settings_status() */
-  uint8_t xfr_ext_state;                        /* B8t-2: what the primary speaks (XFR_EXT_*, dns_axfr_ixfr.h); written by the transfer thread only */
   _Atomic(time_t) notify_next;                  /* notify-delay: the time before which the next set of NOTIFY messages for the zone is not sent (the control thread writes it; read when the zone leaves memory) */
-  bool notify_left;                             /* the zone was taken out of memory, and what its NOTIFY needs with it (dbreg_notify_claim(); under the lock of that table) */
   _Atomic(time_t) last_stale_log_time;
   /* 0.7 (secondary store D9): the `[Zone] (zone.expired) secondary-expired:` events of the control thread's tick (only it writes them): 0 not expired, 1 expired (the event was said), 2 the
    * secondary-stale-max limit was reached; exp_since is the deadline that passed.  xfr_refreshed: a refresh (transferred or up to date) ended since the start (the GC exemption of a
    * catalog's members, 5).  xfr_axfr_once: the next refresh asks for the whole zone (a restored copy whose received settings were not kept, R2) */
-  uint8_t exp_state;
   time_t exp_since;
-  bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
   _Atomic(const char *) tls_why;                /* 0.8 A3: why TLS kept a primary from being used at the last refresh (a constant text), NULL: nothing */
   _Atomic uint8_t tls_checked;                  /* how the primary of the last answer was verified (TLS_CHECK_*), 0: over TCP */
+  uint8_t xfr_ext_state;                        /* B8t-2: what the primary speaks (XFR_EXT_*, dns_axfr_ixfr.h); written by the transfer thread only */
+  bool notify_left;                             /* the zone was taken out of memory, and what its NOTIFY needs with it (dbreg_notify_claim(); under the lock of that table) */
   _Atomic uint32_t xfr_later;                   /* the primaries that the last refresh could not ask yet (a bit for each), when the others failed: the next one does not wait for the retry time once one of them can be, */
   _Atomic(time_t) xfr_later_at;                 /* from then on */
   _Atomic bool xfr_copy_unread;                 /* 0.8: the stored copy of the zone is one that the restore could not use, kept until the zone is stored again (dns_xfr_store.c restore_do()) */
@@ -631,6 +636,8 @@ struct zone_x_s {
   _Atomic bool xfr_take_any_serial;
   _Atomic bool xfr_retransfer;                  /* karictl retransfer: the next refresh starts from serial 0 (zone_retransfer_ask(); taken by the tick) */
   _Atomic bool read_hold;                       /* a reload holds the writer_lock of the zone for as long as it reads files: an update goes aside (dns_update_queue.c) */
+  uint8_t exp_state;                            /* see exp_since */
+  bool exp_stopped;                             /* the restore installed it expired (it expired while the server was stopped): the tick says so in its `expired` line */
   /* 0.7 (the unlogged first fill of the store): the store write of the last refresh was put off while the fill ended (XFR_OUT_* of it, 0: none) and the time of that attempt; the restore
    * thread's next pass writes it once the end is on disk (dns_xfr_store.c) */
   _Atomic int xfr_store_retry;
@@ -836,20 +843,38 @@ static inline time_t zone_expire_deadline(zone_db_entry_t *e) {
   if (at > 0) return at;
   time_t last_ok = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire);
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
-  if (last_ok > 0 && expire > 0) return last_ok + (time_t)expire;
-  return 0;
+  if (last_ok <= 0 || expire == 0) return 0;
+  const time_t deadline = last_ok + (time_t)expire;
+  if (e->source != ZONE_SRC_REPLICA) return deadline;
+  /* 0.8 B3: a zone of a feed goes by a clock that nobody sets.  kd-repl-in makes the times of the wall anew within a second when that clock was set; until then a zone that seems to be over is looked at once more */
+  const time_t now = time(NULL);
+  const int64_t confirmed = deadline < now ? atomic_load_explicit(&zone_xr(e)->replica_confirmed, memory_order_acquire) : 0;
+  const uint32_t age = confirmed ? ctl_age(dns_mono_ms(), confirmed) : CTL_AGE_NONE;
+  return age != CTL_AGE_NONE && age <= expire ? now + (time_t)(expire - age) : deadline;
+}
+
+/* 0.8 B3, a secondary zone: when the server where it begins was last known to have the version that is served, as the refreshes of its primaries have said (zone_x_t.xfr_confirmed).  Without a refresh since
+ * the start: by the times that were stored with it, by the clock of the wall (wall) */
+static inline ctl_when_t zone_confirmed(const zone_db_entry_t *e, int64_t now, time_t wall) {
+  const zone_x_t *const x = zone_xr(e);
+  if (atomic_load_explicit(&x->xfr_ok_ms, memory_order_acquire)) return atomic_load_explicit(&x->xfr_confirmed, memory_order_acquire);
+  const time_t last = atomic_load_explicit(&e->last_successful_transfer, memory_order_acquire), at = atomic_load_explicit(&e->expire_at, memory_order_acquire);
+  const int64_t expire = atomic_load_explicit(&e->expire, memory_order_acquire), gone = at > 0 && expire > at - last ? expire - (at - last) : 0;
+  return ctl_when_stored(now, last > 0 ? (last < wall ? last : wall) - (time_t)gone : 0, wall);
 }
 
 /* RFC 7314 §3: EXPIRE オプションで返す値。プライマリは SOA EXPIRE、セカンダリは
- * expire タイマーの残り秒数 (期限切れなら 0)。 */
+ * expire タイマーの残り秒数 (期限切れなら 0)。
+ * 0.8 B3: a secondary never says the whole SOA EXPIRE: who gets that takes the zone to begin here.  In a circle of secondaries without a primary each round costs a second, and the zone expires */
 static inline uint32_t zone_expire_option_value(zone_db_entry_t *e, time_t now) {
   uint32_t expire = atomic_load_explicit(&e->expire, memory_order_acquire);
   if (!e->is_secondary) return expire;
+  const uint32_t most = expire > 0 ? expire - 1 : 0;
   time_t deadline = zone_expire_deadline(e);
-  if (deadline == 0) return expire;
+  if (deadline == 0) return most;
   if (deadline <= now) return 0;
   time_t left = deadline - now;
-  if (left > (time_t)expire && expire > 0) return expire;
+  if (left > (time_t)most && expire > 0) return most;
   return left > (time_t)UINT32_MAX ? UINT32_MAX : (uint32_t)left;   /* the option is 32 bits (RFC 7314 §3) */
 }
 
@@ -1559,6 +1584,12 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
  * brings a zone, a body or a rejection (when a zone leaves memory with the lock of the registry held); the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
  * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
+/* From now on f is called with a version that has data and has just been replaced, before it can be retired and with the writer lock of the zone, by a publication or a reload.  It can hold it
+ * (xfr_entry_hold() and xfr_refs); it cannot let go of an entry.  NULL: nobody */
+void zone_replaced_hook(void (*f)(zone_db_entry_t *e, zone_version_t *old));
+/* also for the secondary zones, and for those of other servers' feeds (whoever sets it looks at them afterwards) */
+enum { ZONE_SAY_SECONDARIES = 1, ZONE_SAY_REPLICAS = 2 };
+extern _Atomic unsigned g_published_secondaries;
 /* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
 void zone_published_say(const char *view, const char *zone);
 /* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */
@@ -1866,6 +1897,8 @@ bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud);
  * -1: nothing here (another kind of zone, or its record in the store says it).  *key: 1: another value for another version, of the data or the settings; 0: DBREG_FEED_NEVER when nothing has to be
  * waited for (rejected, hidden by a zone of karidns.conf or a catalog member), else 0.  The registry lock is held (dbreg_walk()) */
 #define DBREG_FEED_NEVER 2u
+/* ... and of a secondary zone: that it is one, or a catalog zone that the database has this server take.  *key: 0 (it is looked at by its entry, dbreg_pin_entry()) */
+enum { DBREG_FEED_SECONDARY = 2, DBREG_FEED_CATALOG = 3 };
 int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key);
 /* the same for one zone.  sh: a reference of its settings (NULL: none) */
 int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh);

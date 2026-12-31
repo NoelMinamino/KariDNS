@@ -36,11 +36,11 @@ static void whole(void) {
 
 static void header(void) {
     n = ctl_kca_put_hello(b);
-    CHECK(n == 16 && memcmp(b, "KCA1\1\0\0\0\0\0\0\4\0\1\0\0", 16) == 0);
+    CHECK(n == 16 && memcmp(b, "KCA1\1\0\0\0\0\0\0\4\0\2\0\0", 16) == 0);
     for (int side = 0; side < 2; side++) {
         from = side ? CTL_KCA_BACKEND : CTL_KCA_DAEMON;
         whole();
-        CHECK(f.version == 1);
+        CHECK(f.version == 2);
     }
     for (int i = 0; i < 4; i++) {                /* the magic is looked at from the first octet on */
         b[i] ^= 1;
@@ -52,7 +52,7 @@ static void header(void) {
     BAD_LEN(3); BAD_LEN(5); BAD_LEN(0xffffffff);
     for (int t = 0; t < 256; t++) {              /* the types that there are, each from one side */
         b[4] = (uint8_t)t;
-        static const uint8_t LEN[] = { 0, 4, 8 + 64 + 84, 4, 56, 108, 68, 9, 12, 12, 8, 56, 8 };
+        static const uint8_t LEN[] = { 0, 4, 8 + 64 + 84, 4, 60, 108, 76, 9, 12, 12, 8, 60, 8 };
         ctl_put32(b + 8, t < 13 ? LEN[t] : 4);
         const int a = ctl_kca_next(b, CTL_KCA_HDR, CTL_KCA_BACKEND, false, &f), c = ctl_kca_next(b, CTL_KCA_HDR, CTL_KCA_DAEMON, false, &f);
         const bool one = (t >= CTL_KCA_SUB && t <= CTL_KCA_NEED) || t == CTL_KCA_DONE, two = t >= CTL_KCA_BEGIN && t <= CTL_KCA_LINK && !one;
@@ -110,38 +110,60 @@ static void backend(void) {
     n = ctl_kca_put_need(b, 1, 1, CTL_KCA_ZONE, g_id, NULL, (const uint8_t *)"", 1);      /* the root zone */
     whole();
     CHECK(f.zone_len == 1);
-    for (uint8_t r = CTL_KCA_TAKEN; r <= CTL_KCA_LATER; r++) {
+    for (uint8_t r = CTL_KCA_TAKEN; r <= CTL_KCA_MISFIT; r++) {
         n = ctl_kca_put_done(b, 0x0102030405060708ULL, r);
         whole();
         CHECK(f.type == CTL_KCA_DONE && f.token == 0x0102030405060708ULL && f.state == r);
     }
-    BAD(8, 4); BAD(9, 1); BAD(11, 1); BAD_LEN(11); BAD_LEN(13);
-    n = ctl_kca_put_state(b, 2, g_id);
+    BAD(8, 5); BAD(9, 1); BAD(11, 1); BAD_LEN(11); BAD_LEN(13);
+    n = ctl_kca_put_state(b, 2, g_id, 0x01020304);
     whole();
-    CHECK(f.type == CTL_KCA_STATE && f.sub == 2 && memcmp(f.id, g_id, 48) == 0);
-    BAD(3, 0); BAD(4, 1); BAD(7, 1); BAD_LEN(55); BAD_LEN(57);
-    n = ctl_kca_put_state(b, 2, NULL);           /* no manifest yet */
+    CHECK(f.type == CTL_KCA_STATE && f.sub == 2 && f.age == 0x01020304 && memcmp(f.id, g_id, 48) == 0);
+    CHECK(f.mark == 0);
+    BAD(3, 0); BAD(59, 1); BAD_LEN(59); BAD_LEN(61);
+    ctl_kca_put_mark(b, 1ll << 40, 0x1234567);
     whole();
-    CHECK(ctl_is_zero(f.id, 48));
+    CHECK(!f.had && f.mark == 0x234567 + 2);                             /* (modulo 0xffffff, and one more) */
+    n = ctl_kca_put_state(b, 2, NULL, CTL_AGE_NONE);                     /* no manifest yet */
+    whole();
+    CHECK(ctl_is_zero(f.id, 48) && f.age == CTL_AGE_NONE && !f.had);
+    n = ctl_kca_put_had(b, 2, g_id, 7);                                  /* none, and the one of before the start */
+    whole();
+    CHECK(f.type == CTL_KCA_STATE && f.had && f.sub == 2 && f.age == 7 && memcmp(f.id, g_id, CTL_KCA_HAD) == 0 && ctl_is_zero(f.id + CTL_KCA_HAD, 48 - CTL_KCA_HAD));
+    BAD(16, 1); BAD(55, 1); BAD(59, 2);
+    ctl_kca_put_mark(b, 100, 5);
+    whole();
+    CHECK(f.had && f.mark == 6 && f.age == 7);
+    const uint8_t no[CTL_KCA_HAD] = { 0 };
+    n = ctl_kca_put_had(b, 2, no, 7);
+    CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
 }
 
 static void fetcher(void) {
     char text[300];
     from = CTL_KCA_DAEMON;
-    n = ctl_kca_put_begin(b, 9, 3, 0x01020304, CTL_KCA_ZONE, g_id, ZONE, ZLEN);
-    CHECK(n == 12 + 68 + ZLEN);
+    n = ctl_kca_put_begin(b, 9, 3, 0x01020304, CTL_KCA_ZONE, &(ctl_kca_zone_t){ CTL_KCA_KRD1, true, 0x01020304 }, g_id, ZONE, ZLEN);
+    CHECK(n == 12 + 76 + ZLEN);
     whole();
-    CHECK(f.type == CTL_KCA_BEGIN && f.token == 9 && f.sub == 3 && f.need == 0x01020304 && f.object == CTL_KCA_ZONE && memcmp(f.id, g_id, 48) == 0 && f.zone_len == ZLEN && memcmp(f.zone, ZONE, ZLEN) == 0);
-    BAD(11, 0); BAD(16, 0); BAD(16, 4); BAD(16, CTL_KCA_ROOT); BAD(16, CTL_KCA_BUCKET); BAD(17, 1); BAD(18, 1); BAD(19, 1); NAME_BAD(68);
-    BAD_LEN(67); BAD_LEN(68 + 256);
-    n = ctl_kca_put_begin(b, 9, 3, 7, CTL_KCA_BUCKET, g_id, NULL, 0);
+    CHECK(f.type == CTL_KCA_BEGIN && f.token == 9 && f.sub == 3 && f.need == 0x01020304 && f.object == CTL_KCA_ZONE && f.kind == CTL_KCA_KRD1 && f.listed && f.age == 0x01020304 && memcmp(f.id, g_id, 48) == 0 && f.zone_len == ZLEN && memcmp(f.zone, ZONE, ZLEN) == 0);
+    BAD(11, 0); BAD(16, 0); BAD(16, 6); BAD(16, CTL_KCA_ROOT); BAD(16, CTL_KCA_BUCKET); BAD(16, CTL_KCA_CHANGES); BAD(17, 2); BAD(18, 2); BAD(19, 1); NAME_BAD(76);
+    BAD_LEN(75); BAD_LEN(76 + 256);
+    n = ctl_kca_put_begin(b, 9, 3, 7, CTL_KCA_BUCKET, NULL, g_id, NULL, 0);
     whole();
     CHECK(f.object == CTL_KCA_BUCKET && f.need == 7 && !f.zone);
-    BAD(15, 0); BAD(16, CTL_KCA_ZONE); BAD(16, CTL_KCA_ROOT);
-    n = ctl_kca_put_begin(b, 9, 3, 0, CTL_KCA_ROOT, g_id, NULL, 0);      /* nobody asks for a root */
-    whole();
-    CHECK(f.object == CTL_KCA_ROOT && f.need == 0 && !f.zone);
-    BAD(15, 1); BAD(16, CTL_KCA_BUCKET);
+    BAD(15, 0); BAD(16, CTL_KCA_ZONE); BAD(16, CTL_KCA_ROOT); BAD(16, CTL_KCA_TIMES); BAD(17, 1); BAD(18, 1); BAD(68, 1); BAD(72, 1); BAD(75, 1);
+    n = ctl_kca_put_begin(b, 9, 3, 7, CTL_KCA_ZONE, &(ctl_kca_zone_t){ CTL_KCA_WHOLE, false, CTL_AGE_NONE }, g_id, ZONE, ZLEN);
+    CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);               /* (a zone without an age would never expire) */
+    static const uint8_t UNASKED[] = { CTL_KCA_ROOT, CTL_KCA_CHANGES, CTL_KCA_TIMES };
+    for (unsigned i = 0; i < 3; i++) {
+        n = ctl_kca_put_begin(b, 9, 3, 0, UNASKED[i], NULL, g_id, NULL, 0);
+        whole();
+        CHECK(f.object == UNASKED[i] && f.need == 0 && !f.zone);
+        BAD(15, 1); BAD(16, CTL_KCA_BUCKET); BAD(16, CTL_KCA_ZONE); BAD(17, 1); BAD(18, 1);
+        n = ctl_kca_put_begin(b, 9, 3, 0, UNASKED[i], &(ctl_kca_zone_t){ .age = 77 }, g_id, NULL, 0);         /* how old a manifest is; a list has no age */
+        if (UNASKED[i] == CTL_KCA_TIMES) CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
+        else CHECK(ctl_kca_next(b, n, from, false, &f) == (int)n && f.age == 77);
+    }
     n = ctl_kca_put_data(b, 5, CTL_KCA_DATA_MAX);
     CHECK(n == CTL_KCA_MAX);
     whole();
@@ -161,10 +183,15 @@ static void fetcher(void) {
     n = ctl_kca_put_not_there(b, 1, 3);
     whole();
     BAD(3, 0);
-    n = ctl_kca_put_fresh(b, 4, g_id);
+    n = ctl_kca_put_fresh(b, 4, g_id, 60);
     whole();
-    CHECK(f.type == CTL_KCA_FRESH && f.sub == 4 && memcmp(f.id, g_id, 48) == 0);
-    BAD(3, 0); BAD(4, 1); BAD(7, 1); BAD_LEN(55);
+    CHECK(f.type == CTL_KCA_FRESH && f.sub == 4 && f.age == 60 && memcmp(f.id, g_id, 48) == 0);
+    BAD(3, 0); BAD_LEN(59);
+    ctl_kca_put_mark(b, 1000000, 123456);
+    whole();
+    CHECK(f.age == 60 && f.mark == 123457);
+    n = ctl_kca_put_fresh(b, 4, g_id, CTL_AGE_NONE);                     /* what nobody has confirmed is not fresh */
+    CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
     n = ctl_kca_put_link(b, 4, 3, 0, "no answer for 60 s\n\x1b[31m\xff");
     whole();
     CHECK(f.type == CTL_KCA_LINK && f.sub == 4 && f.up == 3 && f.state == 0 && f.len == 25 && memcmp(f.data, "no answer for 60 s??[31m?", 25) == 0);

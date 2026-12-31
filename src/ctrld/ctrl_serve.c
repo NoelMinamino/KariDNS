@@ -866,6 +866,7 @@ static int state_load(ctrl_serve_t *s) {
         ctrl_log(LOG_ERR, "(ctrl.state) the directory spool in %s cannot be used: %s", s->state_dir, strerror(errno));
         return CTL_EXIT_STATE;
     }
+    ctrl_repl_began(s->repl, s->began);
     s->subs = ctrl_subs_open(s->c, s->dir, CTL_FD_KCA_IN, CTL_FD_KCA_OUT, CTL_FD_UPS, sock_watch, s);
     if (!s->subs) {
         ctrl_log(LOG_ERR, "the protocol cannot be started");
@@ -956,6 +957,7 @@ static int events_start(ctrl_serve_t *s) {
 int serve_main(ctrl_serve_t *s) {
     static const int IGNORE[] = { SIGPIPE, SIGHUP, SIGINT, SIGUSR1, SIGUSR2 };
     const struct rlimit none = { 0, 0 };
+    s->began = serve_now().mono;
     if (geteuid() == 0) {
         ctrl_log(LOG_ERR, "it does not run as root");
         return 1;
