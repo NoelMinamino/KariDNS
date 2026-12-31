@@ -14209,6 +14209,22 @@ static void kc_restarted(void) {
     }
     CHECK(kc_scan_over(10000));
     CHECK_MSG(kc_count("ry.test.") == 1 && ku_look("ry.test.") == 'R', "ry, refused again: read %d time(s), a query finds '%c'", kc_count("ry.test."), ku_look("ry.test."));
+    /* a body that comes and that only the Backend refuses (a loader that is older, or hostile) is an answer too: no scan asks for the zone again (with many of them, one that never ended did, every 5 s) */
+    kc_change("rz.test.", KR_SID(6), KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+    kc_req_t *const rz = kc_want("rz.test.", 10000);
+    CHECK(rz != NULL);
+    if (rz) {
+        rz->done = true;
+        send_bad_zone(g_kf[0], &g_ke, "rz.test.", 1, rz->id, KR_SID(6));
+    }
+    for (int w = 0; w < 400 && ku_look("rz.test.") != 'R'; w++) kc_poll(5);
+    for (uint64_t gen = 2; gen < 5; gen++) {                    /* (a change of another zone begins a scan) */
+        kc_change("rx.test.", KR_SID(4), KDB_CH_UPSERT, KDB_ZK_PRIMARY, gen, false);
+        kc_send_pri(kc_want("rx.test.", 10000), KR_SID(4), (uint32_t)gen);
+        CHECK(kc_scan_over(10000));
+        for (const int64_t end = mono_ms() + 500; mono_ms() < end;) kc_poll(50);
+    }
+    CHECK_MSG(kc_count("rz.test.") == 1 && ku_look("rz.test.") == 'R', "rz, whose body the server refuses: read %d time(s), a query finds '%c'", kc_count("rz.test."), ku_look("rz.test."));
 }
 
 /* phases 3 and 4: every write of the store on the way fails once, with and without a transfer after it, and the process ends.  After the restart, with no loader: (a) the zone answers with some data of it;

@@ -1953,22 +1953,43 @@ void park_bg_fetch(const char *view, const char *zone) {
 }
 
 /* 0.8: a query for a refused zone was answered (SERVFAIL): the zone is read again behind it, as what refused it may be over (a record that ends, a database row whose view changed) and nothing else would read it.  At most
- * once in PARK_REFUSED_MS for a zone.  A slot is of the zone that took it, for that time: two zones that share one take turns, so that never more than PARK_BG_SLOTS zones are read in that time, whatever is asked */
+ * once in PARK_REFUSED_MS for a zone.  A slot is of the zone that took it, for that time, so that never more than PARK_BG_SLOTS zones are read in it, whatever is asked; of two zones that share one, the one that was asked for meanwhile goes first */
 #define PARK_REFUSED_MS 60000
+#define PARK_REFUSED_AGAIN_MS 1000
 static _Atomic int64_t g_ref_at[PARK_BG_SLOTS];            /* 0: free, else when it is */
+static _Atomic uint64_t g_ref_key[PARK_BG_SLOTS], g_ref_next[PARK_BG_SLOTS];      /* the zone that took it, and another one that was asked for since (0: none) */
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int64_t park_test_refused_ms;
+size_t park_test_refused_slot(const char *view, const char *zone) { return (size_t)(name_key(view, zone) % PARK_BG_SLOTS); }
 #endif
 void park_refused_fetch(const char *view, const char *zone) {
   int64_t every = PARK_REFUSED_MS;
 #ifdef KARIDNS_UNIT_TEST
   if (atomic_load_explicit(&park_test_refused_ms, memory_order_relaxed)) every = atomic_load_explicit(&park_test_refused_ms, memory_order_relaxed);
 #endif
-  _Atomic int64_t *const at = &g_ref_at[name_key(view, zone) % PARK_BG_SLOTS];
+  const uint64_t h = name_key(view, zone);
+  const size_t i = (size_t)(h % PARK_BG_SLOTS);
   const int64_t now = dns_mono_ms();
-  int64_t was = atomic_load_explicit(at, memory_order_relaxed);
-  if (now < was || !atomic_compare_exchange_strong_explicit(at, &was, now + every, memory_order_relaxed, memory_order_relaxed)) return;
-  if (!park_fetch_request_any(view, zone, KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_FULL)) atomic_store_explicit(at, was, memory_order_relaxed);      /* (no place: the next query asks) */
+  int64_t was = atomic_load_explicit(&g_ref_at[i], memory_order_relaxed);
+  const uint64_t next = atomic_load_explicit(&g_ref_next[i], memory_order_relaxed);
+  if (atomic_load_explicit(&g_ref_key[i], memory_order_relaxed) == h) {
+    if (now < was || (next != 0 && now < was + every)) return;      /* (the other one has as long again to be asked for) */
+  } else if (now < was) {
+    if (next != h) atomic_store_explicit(&g_ref_next[i], h, memory_order_relaxed);
+    return;
+  }
+  if (!atomic_compare_exchange_strong_explicit(&g_ref_at[i], &was, now + every, memory_order_relaxed, memory_order_relaxed)) return;
+  if (!park_fetch_request_any(view, zone, KDB_FETCH_PRIO_BACKGROUND | PARK_PRIO_REFUSED, KDB_FETCH_FULL)) {      /* (no place: the next query asks) */
+    atomic_store_explicit(&g_ref_at[i], was, memory_order_relaxed);
+    return;
+  }
+  atomic_store_explicit(&g_ref_key[i], h, memory_order_relaxed);
+  atomic_store_explicit(&g_ref_next[i], 0, memory_order_relaxed);
+}
+void park_refused_again(const char *view, const char *zone) {
+  const uint64_t h = name_key(view, zone);
+  const size_t i = (size_t)(h % PARK_BG_SLOTS);
+  if (atomic_load_explicit(&g_ref_key[i], memory_order_relaxed) == h) atomic_store_explicit(&g_ref_at[i], dns_mono_ms() + PARK_REFUSED_AGAIN_MS, memory_order_relaxed);
 }
 
 /* the same one-per-PARK_BG_MS rule for the background attach of a stored zone */
@@ -1997,12 +2018,15 @@ bool park_fetch_next(park_fetch_req_t *out) {
         *out = g_xfr_q[k];
         atomic_store_explicit(&g_xfr_st[k], 0, memory_order_release);
         out->claimed = false;
+        out->refused = (out->prio & PARK_PRIO_REFUSED) != 0;
+        out->prio &= (uint8_t)~PARK_PRIO_REFUSED;
         out->worker = -1;
         return true;
       }
     } else if (park_fetch_pop(&g_fetch[w], out)) {
       out->claimed = (out->prio & PARK_PRIO_CLAIMED) != 0;
       out->prio &= (uint8_t)~PARK_PRIO_CLAIMED;
+      out->refused = false;
       out->worker = (int16_t)w;
       return true;
     }

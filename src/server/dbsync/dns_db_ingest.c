@@ -205,6 +205,8 @@ typedef struct {
   bool answered;                         /* the loader read the database for this request: a body, a lookup's answer, or a verdict on the zone */
   bool probe;                            /* the one request for a view whose database could not be read, of the scan or the list (dbv_note()) */
   bool set_refused;                      /* 0.8: the settings that came with the zone, a primary, were refused here: the zone is refused as one that the loader fails */
+  bool ref;                              /* 0.8: the read behind the answers for a refused zone (park_refused_fetch()): counted in ing_t.nref */
+  bool body_refused;                     /* 0.8: the body arrived and was refused here, for what it is: the answer, not a failure to be made again */
   bool read_refused;                     /* 0.8: the loader read the zone and refused it (ZONE_FAILED with its source id; 0: the database has no such zone, or another one of that name) */
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
   bool busy;                             /* the loader answered "busy" (KDB_FETCH_BUSY_REASON): overload, not a failure of the zone: the queries that wait are dropped, not answered SERVFAIL (0.7) */
@@ -420,6 +422,7 @@ typedef struct {
   size_t fcfg_len;
   uint32_t nfreq;
   uint32_t nsum;                         /* ... of which summary fetches (D1a step 6) */
+  uint32_t nref;                         /* ... of which reads behind the answers for refused zones (ref_room()) */
   bool delta_failed;                     /* the last publication failed (out of memory): the delta interval paces the next try, whatever the garbage says */
   ing_freq_t freq[ING_FETCH_MAX];
   /* D1a milestone 4: the zones to read before a query asks (pins, apexes, the hot list).  The list is two queues in the order the items came (seq): the hot items, which are taken from
@@ -5888,6 +5891,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   if (done.timedout) g->dd_tmo++;                         /* (review #279, 2: the loader is behind; the request may still be in its queue, which drops it at its age, fq_drop_stale()) */
   else if (!done.busy && !done.quiet) dd_note(g, ok, why);    /* (0.7 first-fill latency: the reads that failed, for the line of dd_tick(); "busy" is overload, not a database that cannot be read) */
   dbv_note(g, &done, ok, why);
+  if (done.ref && g->nref) g->nref--;
   if (done.placed) park_place_give();                    /* (B2 W5: the one place of the fetch goes back, whichever way it ended: installed, failed, dropped, the loader gone) */
   g->nfreq--;
   atomic_store_explicit(&g_fq_inflight, g->nfreq, memory_order_relaxed);
@@ -5938,7 +5942,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     } else {
       db_recon_note_fetch(DBR_FETCH_FAILED, 1);
       if (done.loader_failed || done.unread) g->fs_fail++;              /* (review #279, 4, A: a read of the database that failed; a body the loader did not answer in time or answered busy is not one, it is the loader being behind) */
-      if (!done.loader_failed && !done.later && done.sec_res == SECR_NONE) g->bg_fail++;             /* (a busy or lost loader: the round is made again; a zone the loader cannot read is marked refused below) */
+      if (!done.loader_failed && !done.later && done.sec_res == SECR_NONE && (done.nonstore || !done.body_refused)) g->bg_fail++;             /* (a busy or lost loader: the round is made again; a zone the loader cannot read is marked refused below) */
     }
   }
   bool waits = false;                                    /* (asked for at its time, or not before something changes: no scan for it) */
@@ -5957,7 +5961,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
       if (ok) db_recon_took(done.view_name, done.zone, &done.st);
     }
   }
-  if (!ok && !waits && done.bulk && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);      /* (the scan asks for it once more; not for one that is on the list, whose answer is the end of it) */
+  if (!ok && !waits && done.bulk && (done.nonstore || !done.body_refused) && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);      /* (the scan asks for it once more; not for one that is on the list, whose answer is the end of it) */
   if (!waits && (done.dropped || ((ok || done.loader_failed) && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
     /* 0.7 M6: the body was dropped (job_execute(): it was for another stamp than the record has now, or the zone was changed since).  The scan of the wanted bodies skipped the zone while this fetch was in
      * flight, and nothing else would ask for it again: the record would stay STALE (or KNOWN) and the old image would be served for ever.  A record that is still wanted starts the scan again.  The same for a body that was installed while the database changed the zone again (the ingest thread recorded the new stamp after the install, db_store_commit_begin()):
@@ -6139,6 +6143,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
       r->answered = true;
       r->got_np = j->zkind != KDB_ZK_PRIMARY;
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
+      r->body_refused = !ok && !j->oom && !j->no_verdict;
       r->set_refused = !ok && j->skip && !j->oom && !j->np && !j->no_verdict;
       if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid) || (!j->oom && (dbreg_reject_flags(j->reason) & STORE_F_REJ_LIMIT))))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
       if (r->reqfetch) {                                 /* 0.7 WP7b: what became of the zone a reload asked for */
@@ -6510,6 +6515,12 @@ int db_ingest_test_fill_thr_ev(int ev, int64_t held_ns) {
   return t.fill_thr;
 }
 #endif
+/* 0.8: may a refused zone be read again behind its SERVFAIL now?  Whoever knows the names of refused zones has them read (once in 60 s each), and they can be big: they took every place of fetch-concurrency, and the
+ * queries for other zones waited.  Two at a time (one with fetch-concurrency 2, the least there is), none while a query waits, and none that takes the last place */
+static bool ref_room(const ing_t *g) {
+  const uint32_t conc = atomic_load_explicit(&g_fetch_conc, memory_order_relaxed);
+  return g->nref < (conc <= 2 ? 1u : 2u) && g->nwq == 0 && park_places_used() + 1 < conc;
+}
 static void fetch_issue(ing_t *g) {
   park_fetch_req_t q;
   bool warm = false;
@@ -6634,6 +6645,10 @@ static void fetch_issue(ing_t *g) {
      * worker (the completion), or fails them all (fetch_refuse()).  This request would be a second one for the same zone, so it is dropped. */
     if (!q.claimed && !warm && q.mode == KDB_FETCH_FULL && q.worker >= 0 && park_claim_held(park_claim_key(q.view, q.zone))) {
       park_claim_note_worker(park_claim_key(q.view, q.zone), q.worker);       /* (this worker waits for the claimed request too: it is told when that one ends) */
+      continue;
+    }
+    if (!bulk && !warm && q.refused && !ref_room(g)) {
+      park_refused_again(q.view, q.zone);
       continue;
     }
     if (q.mode == KDB_FETCH_SUMMARY) {
@@ -6793,6 +6808,8 @@ static void fetch_issue(ing_t *g) {
     r->prio = q.prio < KDB_FETCH_PRIO_N ? q.prio : KDB_FETCH_PRIO_QUERY;
     r->mode = q.mode <= KDB_FETCH_SUMMARY ? q.mode : KDB_FETCH_FULL;
     r->quiet = warm && r->mode == KDB_FETCH_SUMMARY;
+    r->ref = !bulk && !warm && q.refused;
+    g->nref += r->ref;
     if (hot) {
       r->hot = true;
       r->hrank = g->hot_issued++;
@@ -6808,7 +6825,7 @@ static void fetch_issue(ing_t *g) {
     if (g->nfreq > atomic_load_explicit(&g_fq_peak, memory_order_relaxed)) atomic_store_explicit(&g_fq_peak, g->nfreq, memory_order_relaxed);
     logev_post(LOGC_DATABASE, 2, NULL, 0, "[DB] fetch %llu: zone '%s' (view '%s'), %s, %s%s; %u in flight", (unsigned long long)r->id, r->zone, r->view_name,
                r->mode == KDB_FETCH_SUMMARY ? "summary (the apex)" : "whole zone", r->prio == KDB_FETCH_PRIO_WARM ? "warm-up" :
-               r->prio == KDB_FETCH_PRIO_BACKGROUND ? "background (CNAME or glue)" : "for a query", hot ? ", hot list" : "", (unsigned)g->nfreq);
+               r->prio == KDB_FETCH_PRIO_BACKGROUND ? r->ref ? "background (a refused zone again)" : "background (CNAME or glue)" : "for a query", hot ? ", hot list" : "", (unsigned)g->nfreq);
     if (!fetch_send_req(g, r)) fetch_complete(g, r, false, "the loader's fetch stream is not connected");
   }
   fetch_release(&hold_place, &hold_tok, &hold_key);
