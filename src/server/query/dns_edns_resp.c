@@ -228,7 +228,7 @@ void assemble_edns_opt(uint8_t *res, size_t max_res_len,
         
         uint16_t flags = 0;
         if (edns && edns->dnssec_ok) flags |= 0x8000;
-        if (edns && edns->delegation_ext) flags |= DNS_EDNS_FLAG_DE;   /* (draft-ietf-dnsop-delext-14 §4: MUST be copied into the response) */
+        if (edns && __builtin_expect(edns->delegation_ext, 0)) flags |= DNS_EDNS_FLAG_DE;   /* (draft-ietf-dnsop-delext-14 §4: MUST be copied into the response) */
         res[offset++] = flags >> 8; res[offset++] = flags & 0xFF;
         
         res[offset++] = rdlen >> 8; res[offset++] = rdlen & 0xFF; // RDLENGTH
