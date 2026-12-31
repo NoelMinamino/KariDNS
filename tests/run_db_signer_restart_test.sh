@@ -535,6 +535,13 @@ run_bodies() {
         [ ! -s "$T/kc.out" ] && kill -0 $K 2>/dev/null && pass "karictl reload does not answer before the body is here" || fail "karictl reload answered: $(cat "$T/kc.out")"
         rm -f "$FHOLD"; wait $K
         grep -q "^OK zone sg.test.*applied" "$T/kc.out" && [ "$(qa www.sg.test)" = 192.0.2.50 ] && pass "...then it says applied, and the version is served" || fail "karictl reload: '$(cat "$T/kc.out")', served '$(qa www.sg.test)'"
+        echo "== bodies, karictl: P6 the body of the version before is being read when the reload comes"
+        stop_reads "$FHOLD"; next_sg 192.0.2.48
+        i=0; while [ $i -lt 200 ] && [ ! -e "$FHOLD.on" ]; do sleep 0.1; i=$((i + 1)); done      # (the loader has seen the signature by itself)
+        next_sg 192.0.2.50; sleep 1
+        $KCTL reload sg.test > "$T/kc.out" 2>&1 & K=$!
+        sleep 2; rm -f "$FHOLD"; wait $K
+        grep -q "^OK zone sg.test" "$T/kc.out" && [ "$(qa www.sg.test)" = 192.0.2.50 ] && pass "karictl reload waits for the version that was asked for: $(cat "$T/kc.out")" || fail "karictl reload: '$(cat "$T/kc.out")', served '$(qa www.sg.test)'"
         for p in "P1 $FPAUSE before" "P2 $FHOLD after"; do
             set -- $p
             echo "== bodies, karictl: $1 a change $3 the body is read"

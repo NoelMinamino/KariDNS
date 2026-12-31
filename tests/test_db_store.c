@@ -5740,6 +5740,36 @@ static int run_proto(int phase, const char *dir) {
             CHECK_MSG(have && rr.id == r3 && !rr.ok && strstr(rr.text, "changed again") != NULL, "a reload whose body was out of date when it came: '%s'", rr.text);
             for (int w = 0; w < 20 && sv_is(p_sid(300), n300, 1, 10, true) != KDB_SV_SERVED; w++) (void)serve_fetches(&fetchc, f[0], &e, 500, -1, -1);
             CHECK(sv_is(p_sid(300), n300, 1, 10, true) == KDB_SV_SERVED);
+            /* ... but a reload that finds the read of the version before on its way (the zone changed before the reload, and not since) has the zone read once more, and says what came of that (it was "changed again") */
+            c1[0].gen = 4;
+            c1[0].time = 40;
+            p_batch_begin(a[0], &e, 23, KDB_BATCH_AUTO, 0);
+            p_changes(a[0], &e, 23, 0, false, c1, 1);
+            p_batch_end(a[0], &e, 23, 1, 0);
+            uint64_t q4 = 0, q5 = 0;
+            while (!q4 && ch_next(&fetchc, &m, ANSWER_WAIT_MS))
+                if (m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, n300) == 0) q4 = m.u.fetch_req.request_id;
+            CHECK(q4 != 0 && p_result(&mainc, &m, ANSWER_WAIT_MS));
+            const uint64_t r4 = db_ingest_reload(false, "default", "m0300.test.", false);
+            got3 = false;
+            while (!got3 && ch_next(&mainc, &m, ANSWER_WAIT_MS)) got3 = m.type == KDB_T_RELOAD_REQ;
+            CHECK(got3 && m.u.reload_req.request_id == r4);
+            c1[0].gen = 1;
+            c1[0].time = 10;
+            p_batch_begin(a[0], &e, 24, KDB_BATCH_ZONE, r4);
+            p_changes(a[0], &e, 24, 0, false, c1, 1);
+            p_batch_end(a[0], &e, 24, 1, 0);
+            CHECK(!p_result(&mainc, &m, 300));
+            if (q4) send_zone(f[0], &e, n300, 1, q4, p_sid(300));
+            while (!q5 && ch_next(&fetchc, &m, ANSWER_WAIT_MS))
+                if (m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, n300) == 0) q5 = m.u.fetch_req.request_id;
+            CHECK(q5 != 0 && q5 != q4);
+            if (q5) send_zone(f[0], &e, n300, 1, q5, p_sid(300));
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+            have = false;
+            for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
+            CHECK_MSG(have && rr.id == r4 && rr.ok && strstr(rr.text, "applied") != NULL, "a reload while the version before was being read: '%s'", rr.text);
+            CHECK(sv_is(p_sid(300), n300, 1, 10, true) == KDB_SV_SERVED);
         }
 
         /* -- H3. the root zone, which the store cannot name: no record; the Backend asks for the body like a secondary zone's (it becomes a zone of the heap directory), counts it

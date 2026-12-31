@@ -377,6 +377,11 @@ typedef struct {
   char rf_reason[KDB_REASON_LEN];
   bool req_wait;               /* the zone of the request the batch answers is being fetched: the batch is not answered before it is here */
   uint64_t req_fetch_id;
+  bool req_again;              /* ... by a read of a version before the one that the request is for: when it is over the zone is read once more, for the request (req_fetch_done()) */
+  uint64_t req_seq;            /* ... the last read that was asked for before the request came, and when that was */
+  int64_t req_ms;
+  int64_t req_sid;             /* ... what the read of its own is asked for with */
+  bool req_nonstore;
   uint64_t bc_seq;             /* the records of the batch that has ended are being made durable by the reconcile thread (db_recon_post_commit()); 0: no.  BATCH_RESULT and what follows wait for it, the frames of the first stream too */
   kdb_batch_end_t bc_end;      /* ... its BATCH_END; view_err points to bc_view_err */
   uint8_t bc_view_err[(KARIDNS_DB_MAX_VIEWS + 7) / 8];
@@ -759,6 +764,15 @@ static void snapshot_cfg(ing_cfg_t *c) {
   rcu_aux_read_lock();
   fill_snap(acquire_config_snapshot(), c);
   rcu_aux_read_unlock();
+}
+
+/* how long who asked for a reload waits (database { db-reload-timeout }) */
+static int64_t reload_timeout_ms(void) {
+  rcu_aux_read_lock();
+  const server_config_t *const cfg = acquire_config_snapshot();
+  const uint32_t s = cfg && cfg->database.db_reload_timeout ? cfg->database.db_reload_timeout : 30;
+  rcu_aux_read_unlock();
+  return (int64_t)s * 1000;
 }
 
 /* Only printable ASCII goes into a TLV `str` (the loader refuses anything else): other bytes become '?'. */
@@ -5423,11 +5437,12 @@ static ing_freq_t *fetch_find(ing_t *g, uint64_t id) {
 }
 
 /* a late request for a version that the database has changed since: what comes is not taken (the record has another stamp), so the zone is not on its way */
-static bool freq_outdated(const ing_freq_t *r) {
+static bool freq_older(const ing_freq_t *r) {             /* (late or not) */
   db_stamp_t now;
   int64_t sid;
-  return r->late && r->st_valid && dbdir() && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && (now.gen != r->st.gen || now.time != r->st.time || now.np != r->st.np);
+  return r->st_valid && dbdir() && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && (now.gen != r->st.gen || now.time != r->st.time || now.np != r->st.np);
 }
+static bool freq_outdated(const ing_freq_t *r) { return r->late && freq_older(r); }
 /* the request in flight for the zone in this mode (the whole zone, or its summary: the two do not stand in for each other, see fetch_issue()).  One outdated request does not count, so that the newer version is asked
  * for beside it; two do: a zone that changes faster than it can be read had a request out for each change, each read by a worker, and the newest was the last.  (A query's own request, which does not join a body of the fill, can be a third.)  The end of either starts the scan (fetch_complete()) */
 static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode) {
@@ -5989,8 +6004,23 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
 
 /* 0.7 WP7b: `karictl reload <zone>` with the store protocol.  The loader's CHANGES entry (FORCE) made the record want its body; the zone is read now, not when the scan comes to it, and the
  * answer of the request (and BATCH_RESULT, which the loader waits for) comes when it is here, so that the operator is told what became of the zone, as with the inventory. */
+static void req_fetch_ask(ing_t *g, const char *view_name, const char *zone);
 static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, int64_t sid, bool nonstore) {
-  if (g->fetch_fd < 0 || g->req_wait) return;
+  if (g->req_wait) return;
+  g->req_seq = g->fseq;
+  g->req_ms = dns_mono_ms();
+  g->req_sid = sid;
+  g->req_nonstore = nonstore;
+  req_fetch_ask(g, view_name, zone);
+}
+/* The body for the request: that of a read under way, or of one of its own.  A read that was asked for before the zone changed to the version that the request is for brings the version before, which is thrown away: the
+ * request waits for its end (one body of a zone at a time) and has the zone read once more then.  Only for a read from before the request (req_seq: there are few, and none is added): when the zone changes after the
+ * request came, the answer is that it changed again. */
+static void req_fetch_ask(ing_t *g, const char *view_name, const char *zone) {
+  const int64_t sid = g->req_sid;
+  const bool nonstore = g->req_nonstore;
+  g->req_again = false;
+  if (g->fetch_fd < 0) return;
   /* (the view's index in the newest table, which the loader's fetch stream and every other request use: the CHANGES message may be of a batch with an older CONFIG generation, numbered
    * otherwise.  A view that is gone is not fetched: the request fails, as with no free place, changes_flush()) */
   const int vi = view_db_index(g, view_name);
@@ -6004,6 +6034,7 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   }
   if (e) {                                               /* already on its way (the scan or a query asked): the answer waits for that one */
     e->reqfetch = true;
+    g->req_again = e->id <= g->req_seq && freq_older(e);
     g->req_wait = true;
     g->req_fetch_id = e->id;
     g->rf_has = false;
@@ -6042,6 +6073,17 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
 static void req_fetch_done(ing_t *g, const ing_freq_t *done, bool ok, const char *why) {
   if (!g->req_wait || done->id != g->req_fetch_id) return;
   g->req_wait = false;
+  if (g->req_again && freq_older(done) && dns_mono_ms() - g->req_ms < reload_timeout_ms()) {      /* (nobody waits for the answer after that) */
+    g->rf_has = false;
+    req_fetch_ask(g, done->view_name, done->zone);
+    if (g->req_wait) return;
+    if (g->req_outcome == ROUT_NONE) {
+      g->req_outcome = ROUT_FAILED;
+      snprintf(g->req_reason, sizeof(g->req_reason), "%s", "the zone cannot be read now; it is read in the background, and the version before serves until then");
+    }
+    if (g->defer_end) batch_finish(g, g->defer_batch);
+    return;
+  }
   if (g->rf_has && g->rf_id == done->id) {
     g->rf_has = false;
     switch (g->rf_status) {
