@@ -200,10 +200,19 @@ static void moments(void) {
     /* a moment that goes to another process of the host as its age and its mark is the same one there, however long it was under way: before the start of the host too, and where the marks begin again */
     for (int i = 0; i < 200000; i++) {
         const uint32_t mod = i & 1 ? CTL_MARK32 : CTL_MARK24;
-        const int64_t sent = 1 + (int64_t)(t_rand() % (i % 3 ? 100000 : 1ull << 40)), when = sent - (int64_t)(t_rand() % (i % 5 ? 5000 : 1ull << 35)), under_way = (int64_t)(t_rand() % (i % 7 ? 3000 : mod - 1000));
+        const int64_t sent = 1 + (int64_t)(t_rand() % (i % 3 ? 100000 : 1ull << 40)), when = sent - (int64_t)(t_rand() % (i % 5 ? 5000 : 1ull << 35)), under_way = (int64_t)(t_rand() % (i % 7 ? 3000 : mod - CTL_MARK_AHEAD - 2000));
         const uint32_t age = ctl_age(sent, when), mark = ctl_when_mark(sent, when, mod);
         CHECK(mark && ctl_when_marked(sent + under_way, 0, age, mark, mod) == when && ctl_when_marked(sent + under_way, 0, age ? age : 1, mark, mod) == when);
         CHECK(ctl_when_marked(sent, sent - 7, age, 0, mod) == ctl_when(sent - 7, age));
+    }
+    /* the clock of the reader is behind that of the writer: the moment is just now there, as far as the age lets it be, also where the marks begin again */
+    for (int i = 0; i < 200000; i++) {
+        const uint32_t mod = i & 1 ? CTL_MARK32 : CTL_MARK24;
+        const int64_t sent = i % 3 ? (int64_t)mod * (int64_t)(t_rand() % 5) + (int64_t)(t_rand() % 8000) - 1000 : (int64_t)(t_rand() % (1ull << 40)), when = sent - (int64_t)(i % 5 ? t_rand() % 3 : t_rand() % 5000);
+        const int64_t behind = i % 7 ? 1 + (int64_t)(t_rand() % 5) : 1 + (int64_t)(t_rand() % 5000);
+        const uint32_t age = ctl_age(sent, when) ? ctl_age(sent, when) : 1, mark = ctl_when_mark(sent, when, mod);
+        const ctl_when_t most = ctl_when(sent - behind, age - 1);
+        CHECK(ctl_when_marked(sent - behind, 0, age, mark, mod) == ctl_when_most(when, most) && most >= when - behind);
     }
     CHECK(ctl_when_marked(5, 5, CTL_AGE_NONE, 3, CTL_MARK32) == CTL_WHEN_NEVER && ctl_when_mark(5, CTL_WHEN_NEVER, CTL_MARK32) == 0 && ctl_when_mark(5, 7, CTL_MARK32) == ctl_when_mark(5, 5, CTL_MARK32));
     CHECK(ctl_when_later(CTL_WHEN_NEVER, -5) == -5 && ctl_when_later(7, -5) == 7);

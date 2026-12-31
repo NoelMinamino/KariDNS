@@ -50,6 +50,7 @@ static inline bool ctl_when_after(ctl_when_t a, ctl_when_t b, int64_t ms) {
  * it waits in a pipe.  0: it is not said */
 #define CTL_MARK32 0xffffffffu
 #define CTL_MARK24 0xffffffu
+#define CTL_MARK_AHEAD 60000
 static inline uint32_t ctl_when_mark(int64_t now_ms, ctl_when_t when, uint32_t mod) {
     if (when == CTL_WHEN_NEVER) return 0;
     const int64_t m = ctl_when_most(when, now_ms) % (int64_t)mod;            /* (one that is still to come is now, as in ctl_age()) */
@@ -59,8 +60,10 @@ static inline uint32_t ctl_when_mark(int64_t now_ms, ctl_when_t when, uint32_t m
 static inline ctl_when_t ctl_when_marked(int64_t now_ms, int64_t base_ms, uint32_t age, uint32_t mark, uint32_t mod) {
     if (age == CTL_AGE_NONE || !mark || age == CTL_AGE_MAX) return ctl_when(base_ms, age);
     const ctl_when_t most = age ? ctl_when(now_ms, age - 1) : now_ms;                /* (the age was rounded up) */
-    const int64_t over = (int64_t)ctl_when_mark(most, most, mod) - (int64_t)mark;
-    return most - (over < 0 ? over + (int64_t)mod : over);
+    int64_t over = (int64_t)ctl_when_mark(most, most, mod) - (int64_t)mark;
+    if (over < 0) over += (int64_t)mod;
+    /* (a reader whose clock is behind that of the writer, by a millisecond or on another CPU: for it the moment is just now, and not one of mod ms ago.  Nothing waits for as long as mod less a minute) */
+    return over > (int64_t)mod - CTL_MARK_AHEAD ? most : most - over;
 }
 
 /* The same moment by the clock of the wall, as the entry of a zone and its record on the disk have it.  Never 0 or less: that means "never transferred" there, and such a zone does not expire.
