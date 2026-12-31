@@ -8,6 +8,10 @@
 #   S  not changed: a secondary of the database before its first transfer is not answered, and one whose settings were refused is no zone here (the zone above answers)
 #   L  a zone over max-records, too; after a start with a higher limit it is served
 #   R  repaired: served; refused again: the version before is served; deleted: the zone above answers; there again and refused: SERVFAIL; repaired: served
+#   A  asked again: a zone refused for a record that ends (countdown) is good when that is over: the first question gets SERVFAIL and has it read, the next ones the data; with the store also over a restart, with no question
+#   K  the settings of a primary name a key that is not defined: SERVFAIL; `karictl reconfig` with the key: served
+#   M  memory-limit: with store none the zones come without their data, and the defect is found when a question has one read
+#   D  DS at the apex of a good zone below the refused one: that zone answers, as below the zone file
 #   B  after a restart: refused again; with the database away: with the store still SERVFAIL (the record knows it), without it no answer (nothing has been read)
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -49,7 +53,7 @@ install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader" 2>/dev/null || {
 
 soa() { printf '$ORIGIN %s.\n$TTL 300\n@ SOA ns1 h 1 3600 600 86400 300\n@ NS ns1\nns1 A 192.0.2.1\n' "$1"; }
 { soa fbad.test; echo 'www A 192.0.2.80'; echo 'w A 192.0.2.2'; echo 'w CNAME ns1'; } > "$T/z/fbad"
-{ soa test; } > "$T/z/test"
+{ soa test; } > "$T/z/test"; soa ch.fbad.test > "$T/z/ch"
 { soa into.test; for x in f d; do echo "c$x CNAME www.${x}bad.test."; echo "n$x DNAME ${x}bad.test."; echo "*.w$x CNAME www.${x}bad.test."; echo "m$x MX 10 www.${x}bad.test."; echo "s$x NS ns1.${x}bad.test."; done; } > "$T/z/into"
 
 # the same request for fbad.test and dbad.test: every answer in hex, with the one name written as the other
@@ -112,15 +116,20 @@ part() { # part DRIVER on|none ext|pdns
     serial() { echo "UPDATE records SET content = 'ns1.$1 h.$1 $2 3600 600 86400 300' WHERE name = '$1' AND type = 'SOA'"; }
     many=""; i=0; while [ $i -lt 30 ]; do many="$many; $(rr dbig.test "h$i.dbig.test" A 192.0.2.3)"; i=$((i + 1)); done
     # (xbad.alone: no zone above it)
+    sq "$(zone ch.dbad.test); $(zone key.test); INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'TSIG-ALLOW-AXFR', 'ghost' FROM domains WHERE name = 'key.test'"
     sq "$(zone good.test); $(zone xbad.alone); $(bad xbad.alone); $(zone dbad.test); $(bad dbad.test); $(zone dbig.test)$many; INSERT INTO domains (name, type, master) VALUES ('snew.test', 'SLAVE', '127.0.0.1:$DEAD'); INSERT INTO domains (name, type) VALUES ('sbad.test', 'SLAVE')"
     rm -rf "$T/st/db"; chown nobody "$T/st" "$T/db"; [ "$2" = on ] && ST="store \"$T/st/db\";" || ST="store none;"
+    # KEYS: the keys of karidns.conf; DBX: more statements of the database block
+    KEYS=""; DBX=""
+    ending() { # ending ZONE TIME: a zone with an A beside a CNAME that ends then
+        echo "$(zone "$1"); $(bad "$1"); INSERT INTO karidns_record_tinydns (record_id, ttd, countdown) SELECT id, $2, $([ $F = 0 ] && echo 1 || echo true) FROM records WHERE name = 'w.$1' AND type = 'CNAME'; UPDATE records SET ttl = 0 WHERE name = 'w.$1' AND type = 'CNAME'"; }
     conf() { # conf MAX-RECORDS
         { [ -n "$TLS" ] && echo "tls own { cert-file \"$T/k.crt\"; key-file \"$T/k.key\"; };"
-          echo "options { user \"nobody\"; group \"nobody\"; port $P; listen-on { 127.0.0.1; }; ${TLS:+listen-on port $PT tls own { 127.0.0.1; \}; tls-proxy-path \"$T/karidns-tls\";} pid-file \"none\"; notify no; max-records $1; minimal-any no;"
+          echo "$KEYS"; echo "options { user \"nobody\"; group \"nobody\"; port $P; listen-on { 127.0.0.1; }; ${TLS:+listen-on port $PT tls own { 127.0.0.1; \}; tls-proxy-path \"$T/karidns-tls\";} pid-file \"none\"; notify no; max-records $1; minimal-any no;"
           echo "  allow-transfer { 127.0.0.1; }; allow-update { 127.0.0.1; };"
-          echo "  database { $DS loader-path \"$T/karidns-dbloader\"; $ST auto-reload yes; poll-interval 1; coalesce 100; acl-ceiling { any; }; }; };"
+          echo "  database { $DS loader-path \"$T/karidns-dbloader\"; $ST auto-reload yes; poll-interval 1; coalesce 100; acl-ceiling { any; }; $DBX }; };"
           echo "control-channel { socket \"$T/ctl.sock\"; secret \"$SECRET\"; };"
-          for z in fbad test into; do n=$z.test; [ $z = test ] && n=test; echo "zone \"$n\" { type primary; file \"$T/z/$z\"; };"; done; } > "$T/s.conf"
+          for z in fbad test into ch; do n=$z.test; [ $z = test ] && n=test; [ $z = ch ] && n=ch.fbad.test; echo "zone \"$n\" { type primary; file \"$T/z/$z\"; };"; done; } > "$T/s.conf"
     }
     conf 20; start; loaded
     served "a good zone of the database" www.good.test "NOERROR A 192.0.2.80"
@@ -139,6 +148,18 @@ part() { # part DRIVER on|none ext|pdns
     is "S: a secondary before its first transfer" "$(ask www.snew.test A 2)" ""
     is "S: a secondary whose settings were refused" "$(ask www.sbad.test A)" NXDOMAIN
     served "L: over max-records" www.dbig.test SERVFAIL
+    for z in f d; do is "D: DS below ${z}bad.test" "$(./dag @127.0.0.1 -p "$P" ch.${z}bad.test DS +nohexdump +time=5 +tries=2 2>/dev/null | awk '/status:/ { sub(/.*status: /, ""); sub(/,.*/, ""); s = $0 } /^[^;].*SOA/ { a = $1 } END { print s, a }')" "NOERROR ch.${z}bad.test."; done
+    served "K: a key that is not defined" www.key.test SERVFAIL
+    KEYS="key \"ghost\" { algorithm hmac-sha256; secret \"$SECRET\"; };"; conf 20; $KCTL reconfig > "$T/rc" 2>&1; grep -q "applied, but 1 zone(s) failed to load: fbad.test" "$T/rc" || fail "reconfig: $(cat "$T/rc")"
+    [ "$2" = on ] || $KCTL reload key.test > /dev/null 2>&1         # (store none has no list of what waits for another configuration)
+    served "K: ... it is" www.key.test "NOERROR A 192.0.2.80"
+    if [ "$3" = ext ]; then
+        E=$(($(date +%s) + 6)); sq "$(ending cnt.test "$E")"; kari_wait_log "$LOG" "cnt.test.*CNAME and other data" 15 || fail "cnt.test is not refused"
+        while [ "$(date +%s)" -le "$E" ]; do sleep 0.5; done
+        is "A: the first question after the end" "$(ask w.cnt.test A 5)" SERVFAIL
+        i=0; while [ $i -lt 100 ] && [ "$(ask w.cnt.test A 1)" != "NOERROR A 192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
+        is "A: ... has the zone read" "$(ask w.cnt.test A)" "NOERROR A 192.0.2.2"
+    fi
 
     sq "DELETE FROM records WHERE name = 'w.dbad.test' AND type = 'CNAME'; $(serial dbad.test 2)"
     served "R: repaired" w.dbad.test "NOERROR A 192.0.2.2"
@@ -162,7 +183,13 @@ part() { # part DRIVER on|none ext|pdns
     served "R: ... and the others are refused still" www.dbad.test SERVFAIL
     sq "$(zone xbad.alone); $(bad xbad.alone)"
 
-    stop; start; loaded
+    if [ "$3" = ext ]; then E=$(($(date +%s) + 8)); sq "$(ending cnu.test "$E")"; kari_wait_log "$LOG" "cnu.test.*CNAME and other data" 15 || fail "cnu.test is not refused"; fi
+    stop; [ "$3" = ext ] && while [ "$(date +%s)" -le "$E" ]; do sleep 0.5; done
+    start; loaded
+    if [ "$3" = ext ]; then
+        i=0; while [ $i -lt 150 ] && ! $KCTL dbstatus cnu.test 2>&1 | grep -q "status applied"; do sleep 0.1; i=$((i + 1)); done
+        is "A: a restart after the end, the first question" "$(ask w.cnu.test A 5)" "NOERROR A 192.0.2.2"
+    fi
     served "B: after a restart" www.dbad.test SERVFAIL
     if [ "$1" = sqlite3 ]; then
         stop; mv "$DB" "$DB.away"; start; sleep 2
@@ -170,6 +197,17 @@ part() { # part DRIVER on|none ext|pdns
         else is "B: with the database away" "$(ask www.xbad.alone A 2)" ""; fi
         stop; mv "$DB.away" "$DB"; start; loaded
         served "B: ... and back" www.dbad.test SERVFAIL
+    fi
+    if [ "$2" = none ]; then
+        stop; DBX="memory-limit 64m;"; conf 20; start; loaded
+        wait_ask www.dbad.test A SERVFAIL && pass "M: a zone that came without its data" || fail "M: a zone that came without its data"
+        is "M: ... from then on at once" "$(ask good.dbad.test A 1)" SERVFAIL
+        $KCTL dbstatus dbad.test > "$T/dbst" 2>&1; grep -q "status rejected.*CNAME and other data" "$T/dbst" && pass "M: dbstatus has the reason" || { fail "M: dbstatus dbad.test"; sed 's/^/         /' "$T/dbst" | cut -c1-250; }
+        DBX=""
+        sq "UPDATE domains SET type = 'SLAVE' WHERE name = 'dbad.test'"; [ "$3" = ext ] || $KCTL reload dbad.test > /dev/null 2>&1      # (without a change log only a serial says that a zone has changed)
+        served "S: a refused zone that becomes a secondary without a master is none" www.dbad.test NXDOMAIN
+        sq "UPDATE domains SET type = 'NATIVE' WHERE name = 'dbad.test'"; [ "$3" = ext ] || $KCTL reload dbad.test > /dev/null 2>&1
+        served "S: ... and back" www.dbad.test SERVFAIL
     fi
     stop; conf 100; start; loaded
     served "L: with a higher limit after a start" www.dbig.test "NOERROR A 192.0.2.80"

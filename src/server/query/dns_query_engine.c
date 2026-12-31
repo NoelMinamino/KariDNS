@@ -74,9 +74,13 @@ static _Thread_local bool t_resolve_deleg_only;
  * (the engine on its own, a tool). */
 void (*g_query_bg_fetch)(const char *view_name, const char *zone) = NULL;
 void (*g_query_bg_attach)(const char *view_name, const char *zone) = NULL;
+void (*g_query_refused)(const char *view_name, const char *zone) = NULL;
 static void bg_fetch_nonresident(const view_snapshot_t *view, const zref_t *pel) {
   if (!pel || !view || !view->name || pel->entry || !zref_present(pel) || pel->busy) return;
-  if (pel->refused) return;                          /* (read, and refused: nothing to read until the database has another version) */
+  if (pel->refused) {                                /* (what refused it may be over: read again behind the answer, not more often than park_refused_fetch() says) */
+    if (g_query_refused) g_query_refused(pel->hview ? pel->hview : view->name, zref_name(pel));
+    return;
+  }
   if (zref_state(pel) != ZDIR_ST_ABSENT) return;     /* (LOADING: on its way; ERROR: nothing to read) */
   const char *hv = pel->hview ? pel->hview : view->name;
   if (!pel->el && pel->zstate == ZREF_ST_ABSENT) {     /* 0.7 S3: a zone of the store with its image: a store thread attaches it */
@@ -2086,6 +2090,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         /* a database zone that was refused and has no version to answer with: as a zone whose file could not be loaded (below), its allow-query first */
         t_resolve_crossed_zone = true;
         t_resolve_xzone_nodata = !refused_zone_denies(cfg, view, &new_pel, client_ip);
+        bg_fetch_nonresident(view, &new_pel);
         WC_PROOFS_AT_STOP();
         return;
       }
@@ -4455,7 +4460,7 @@ static void qe_own_route(zone_db_snapshot_t *snap, server_config_t *cfg, const u
      * next query finds it in memory) */
     if (!route->entry && zref_present(pel) && !*not_ready_zone) {
       *not_ready_zone = pel;
-      bg_fetch_nonresident(route->view, pel);
+      if (!pel->refused) bg_fetch_nonresident(route->view, pel);      /* (a refused one: after its allow-query, process_query_body()) */
     }
     route->tsig = done ? tsig : NULL;
     route->pre = NULL;                                     /* (C1-c: the caller of the transport parsed no question) */
@@ -4952,7 +4957,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
     /* 0.8: the zone was refused and has no version to answer with: it goes the way of a zone whose file could not be loaded (the built-in CHAOS zones, BADCOOKIE, ANY, a class without a zone: below), to its SERVFAIL.
      * Nobody waits for it, and not-ready-answer has no say: nothing is being loaded */
-    if (not_ready_zone->refused) goto refused_zone;
+    if (not_ready_zone->refused) {
+      bg_fetch_nonresident(view, not_ready_zone);
+      goto refused_zone;
+    }
     /* 0.7: ANY over UDP without a valid server cookie is answered empty with TC=1 (RFC 8482 §4.4, as for a zone in memory below): it neither
      * waits for the zone nor makes the server read it.  As there (and BIND's ns__query_start()), a server cookie that is not valid (or a client
      * cookie alone with require-server-cookie) is BADCOOKIE first (RFC 7873 §5.2.3), and a signed answer is built within the client's limit

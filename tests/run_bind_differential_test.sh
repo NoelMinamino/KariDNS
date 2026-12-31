@@ -61,6 +61,9 @@ d DNAME broken.test.
 m MX 10 ns1.broken.test.
 EOF
 
+# a good zone below the broken one: who asks for its DS gets its answer
+sed 's/broken\.test/ch.broken.test/g; /^w /d' "${TMP_DIR}/broken.zone" > "${TMP_DIR}/child.zone"
+
 # Start KariDNS (user/group: karidns refuses to run as root without them)
 cat > "${TMP_DIR}/karidns.conf" <<EOF
 options {
@@ -78,6 +81,7 @@ zone "wildcard.test" {
 };
 zone "broken.test" { type master; file "${TMP_DIR}/broken.zone"; };
 zone "into.test" { type master; file "${TMP_DIR}/into.zone"; };
+zone "ch.broken.test" { type master; file "${TMP_DIR}/child.zone"; };
 EOF
 
 ./karidns -f "${TMP_DIR}/karidns.conf" > "${TMP_DIR}/karidns.log" 2>&1 &
@@ -99,6 +103,7 @@ zone "wildcard.test" {
 };
 zone "broken.test" { type master; file "${TMP_DIR}/broken.zone"; };
 zone "into.test" { type master; file "${TMP_DIR}/into.zone"; };
+zone "ch.broken.test" { type master; file "${TMP_DIR}/child.zone"; };
 EOF
 
 named -c "${TMP_DIR}/named.conf" -g > "${TMP_DIR}/named.log" 2>&1 &
@@ -177,7 +182,7 @@ nodata() { # nodata PORT NAME TYPE [OPTION]...
              END { print s aa rd a }'
 }
 for q in "ns1.broken.test A" "broken.test SOA" "c.into.test A" "cc.into.test A" "n.d.into.test A" "n.x.into.test A" \
-         "c.into.test CNAME" "m.into.test MX"; do
+         "c.into.test CNAME" "m.into.test MX" "ch.broken.test DS" "ns1.ch.broken.test A"; do
     for o in "+norec" "+rec" "+norec +tcp" "+rec +tcp"; do
         KARI_OUT=$(nodata "${KARI_PORT}" $q $o)
         BIND_OUT=$(nodata "${BIND_PORT}" $q $o)

@@ -363,6 +363,8 @@ bool park_fetch_pending(void);
 bool park_fetch_request_any(const char *view, const char *zone, uint8_t prio, uint8_t mode);
 /* D1a step 8: the query path asks for a zone in the background (g_query_bg_fetch of dns_query_engine.h): one request for a zone in 5 s, priority background. */
 void park_bg_fetch(const char *view, const char *zone);
+/* 0.8: the same for a refused zone without a version (g_query_refused): one request for a zone in 60 s */
+void park_refused_fetch(const char *view, const char *zone);
 /* ingest side: the next request from any worker or from park_fetch_request_any() (round robin), false when there is none */
 bool park_fetch_next(park_fetch_req_t *out);
 

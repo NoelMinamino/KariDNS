@@ -50,6 +50,7 @@ static udp_ipc_t mk_ipc(int tag) {
   return i;
 }
 
+extern _Atomic int64_t park_test_refused_ms;
 static void test_table(void) {
   printf("[park table]\n");
   park_table_t t;
@@ -453,6 +454,36 @@ static void test_any(void) {
   }
   CHECK(bg_n == 15 + 1 && bg_got == 1);
   CHECK(!park_fetch_next(&q));
+  /* park_refused_fetch(): one request for a zone in the interval (here 400 ms), of background priority; one that found no slot is made by the next call; however many zones are asked for, not more than there are places in its table */
+  {
+    atomic_store(&park_test_refused_ms, 400);
+    for (int i = 0; i < 16; i++) {
+      snprintf(zn, sizeof(zn), "f%d.test.", i);
+      CHECK(park_fetch_request_any("v1", zn, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+    }
+    park_refused_fetch("v1", "ref.test.");
+    int n = 0;
+    while (park_fetch_next(&q)) n += strcmp(q.zone, "ref.test.") == 0;
+    CHECK(n == 0);
+    for (int round = 0; round < 2; round++) {
+      n = 0;
+      const int64_t t0 = dns_mono_ms();
+      for (int i = 0; i < 1000; i++) park_refused_fetch("v1", "ref.test.");
+      const int64_t dt = dns_mono_ms() - t0;
+      while (park_fetch_next(&q)) n += strcmp(q.zone, "ref.test.") == 0 && strcmp(q.view, "v1") == 0 && q.prio == KDB_FETCH_PRIO_BACKGROUND && q.mode == KDB_FETCH_FULL;
+      CHECK(n == 1 || dt >= 400);
+      usleep(450000);
+    }
+    n = 0;
+    atomic_store(&park_test_refused_ms, 600000);
+    for (int i = 0; i < 20000; i++) {
+      snprintf(zn, sizeof(zn), "r%d.test.", i);
+      park_refused_fetch("v1", zn);
+      while (park_fetch_next(&q)) n++;
+    }
+    CHECK(n > 1000 && n <= 4096);
+    atomic_store(&park_test_refused_ms, 0);
+  }
   /* four producers, one consumer: every request arrives once, whole */
   pthread_t th[AW], cons;
   pthread_create(&cons, NULL, any_consumer, NULL);

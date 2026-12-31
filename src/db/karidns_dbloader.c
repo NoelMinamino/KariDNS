@@ -644,6 +644,7 @@ typedef struct {
     /* diff reload (B6a) */
     uint64_t req_id;                  /* the RELOAD_REQ this batch answers, 0 = none (BATCH_BEGIN tag 4) */
     bool force;                       /* read and send the zone even when the Backend has this exact version */
+    bool refused;                     /* 0.8: a reload of one zone that the Backend refused: read with its data, also when the Backend has its summary only */
     bool reconcile;                   /* compare every zone (digest) instead of trusting serials and the change log */
     bool fetch_sigw;                  /* 0.7 signer-wait, the fetch stream: the store protocol and signer-wait are on (the fetch's own copy of the configuration): run_view() marks the bodies */
     bool hold_one;                    /* 0.8: a reload of one zone (a request, a row of karidns_reload_requests) holds a version that waits for the signer: signer-wait and auto-reload are on, no `force` */
@@ -731,7 +732,7 @@ typedef struct {
     size_t nviews;
 } lcfg_t;
 
-typedef struct { uint64_t id; bool force; char view[256]; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;      /* view: its name in the CONFIG that stood before the request ("" = none): a newer one can number the views anew before the request is done */
+typedef struct { uint64_t id; bool force, refused; char view[256]; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;      /* refused: the Backend refused the zone (RELOAD_REQ force 2); view: its name in the CONFIG that stood before the request ("" = none): a newer one can number the views anew before the request is done */
 
 /* D1a: a FETCH_REQ waiting for the fetch thread (priority 0 = a parked query waits, 1 = warm-up, 2 = background) */
 typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int64_t source_id; int64_t at; char zone[DNS_NAME_TEXT_SIZE];
@@ -1152,7 +1153,9 @@ static void fev_drain(struct lio *io, int comparing) {
         fev_t *nx = f->next;
         int slot = vslot_find(io, f->view);              /* (a view the CONFIG never named gets no slot from a fetch result) */
         inv_ent_t *ie = slot >= 0 ? inv_get(&io->inv, (uint16_t)slot, f->name) : NULL;
-        if (ie) {
+        if (ie && !ie->known && ie->refused) {
+            ie->fetched = true;              /* (a zone that was refused and is read again for a question: whether this body was taken nobody has said, so it is offered as before) */
+        } else if (ie) {
             const bool other = ie->known && !ie->has_pend &&
                                (ie->source_id != f->source_id || ie->serial != f->serial || (ie->resident && memcmp(ie->digest, f->digest, KDB_DIGEST_LEN) != 0));      /* (an entry without data has no digest) */
             if (other || ie->changed_at > f->change_seq) {
@@ -4766,6 +4769,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         /* D1a: a zone that is not in the Backend's memory (INVENTORY resident 0) is not sent by a full comparison: the Backend fetches it
          * when it needs it (the second stream).  A zone that changed (serial, change log) is still sent, as before. */
         bool cold = e && e->known && !e->resident;
+        const bool whole = only_zone && x->refused;           /* (0.8: the Backend took the summary of this zone and refused its body since: read with its data) */
         z->g_ok = e && e->known && !e->dirty;
         if (z->g_ok) {
             z->g_source = e->source_id;
@@ -4780,7 +4784,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         } else {
             /* B7b: a secondary zone has no SOA of its own to compare (what the Backend transferred is its business, and its inventory
              * serial is the 0 it was sent with); the change log, the digest and the source id decide */
-            bool base = (compare_all && !cold) || !e || !e->known || e->dirty || e->source_id != z->id;
+            bool base = (compare_all && !cold) || whole || !e || !e->known || e->dirty || e->source_id != z->id;
             bool moved = !base && (changed || sigw_has(vs, z->id) || (!zone_sec_kind(z->type) && !zinfo_is_producer(z) && (!z->has_serial || z->serial != e->serial)));      /* (e is there when base is false; a catalog's serial is made, not the database's: only a change of it or of its members counts) */
             z->want = base || moved;
             /* 0.6.0 item C (signer-wait): a zone the signer keeps signed (metadata X-KARIDNS-SIGNER=1) that changed in the database is not read because of
@@ -4812,7 +4816,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         /* D1a milestone 4 (design 3.3, 6.3): with memory-limit the Backend keeps the data of the zones that are asked for, not of all of them.  A zone it
          * has no data of (new to it, or in its directory only) is sent as a summary: settings, serial, SOA timers.  The data comes when a query, a transfer
          * or the warm-up asks for it (the fetch stream).  A zone it has in memory is sent whole, as before. */
-        z->summary = x->dir_only && z->want && z->canon && z->has_serial && !zone_type_reason(z->type) && zone_sec_kind(z->type) == KDB_ZK_PRIMARY &&
+        z->summary = x->dir_only && z->want && !whole && z->canon && z->has_serial && !zone_type_reason(z->type) && zone_sec_kind(z->type) == KDB_ZK_PRIMARY &&
                      !(e && e->known && e->resident) && !zinfo_is_producer(z);      /* (a catalog's serial is made from its members: it is sent whole) */
     }
     free(wset.v);
@@ -8312,6 +8316,7 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
             for (size_t i = 0; i < c->nviews; i++)
                 if (c->views[i].index == m.u.reload_req.view) snprintf(r->view, sizeof(r->view), "%s", c->views[i].name);
             r->force = m.u.reload_req.force != 0;
+            r->refused = m.u.reload_req.force == 2;
             snprintf(r->zone, sizeof(r->zone), "%s", m.u.reload_req.zone);
         }
         break;
@@ -10661,7 +10666,9 @@ static int run_stream(int fd) {
             bool vauto = false;
             for (size_t i = 0; i < io->cfg.nviews; i++)
                 if (strcmp(io->cfg.views[i].name, r.view) == 0) { vi = io->cfg.views[i].index; vauto = io->cfg.views[i].auto_reload; }
+            x.refused = r.refused;
             const int rc = do_load(&x, io, KDB_BATCH_ZONE, vi >= 0 ? vi : IDX_SLOTS, vi >= 0 ? r.zone : NULL, r.id, r.force, false);      /* (a view that left: an empty batch is the answer) */
+            x.refused = false;
             if (rc < 0) {
                 if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;

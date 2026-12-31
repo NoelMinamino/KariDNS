@@ -2022,8 +2022,10 @@ static void set_known_by_name_locked(const char *view, const char *zone, int64_t
   if (store_set_known(st, (uint16_t)vid, name, nlen, &m, NULL) == 0) atomic_fetch_add(&G.wt_invalidated, 1);
 }
 
+static void ref_read_note(uint32_t zid);
 static void dir_note_flags(uint32_t zid, uint16_t set, uint16_t clear) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (st && (set & STORE_F_REJECTED_NEW)) ref_read_note(zid);
   if (st) (void)store_set_flags(st, zid, set, clear);
 }
 
@@ -3676,6 +3678,7 @@ static struct {
   bits_t sec_hold;                 /* the zones whose settings were refused, or whose body or settings could not be had and are asked for at a time of their own (db_recon_hold()): the scan passes them over */
   bits_t np_have;                  /* 0.8: ... whose settings were taken as the record wants them (db_recon_took()); cleared with np_done */
   bits_t sec_ref;                  /* 0.8: of the zones of sec_hold: refused, not only put off */
+  bits_t ref_read;                 /* 0.8: the refused primaries without a version that were read since the start: the scan asks for the others once (what refused them may be over: a tinydns end, an older KariDNS) */
   bits_t rec_fail;                 /* 0.8: the last entry of the zone could not be recorded: the record is not what the database has (db_store_served()) */
   bits_t wr_hold;                  /* the zones whose version the store did not take (db_recon_write_hold()): the scan passes them over until a write works */
   /* signer-wait: the records held for the signer (DBR_HELD) since the loader connected (db_recon_held_reset()) */
@@ -4241,6 +4244,11 @@ static void rec_fail_mark(uint32_t zid, bool on) {
   rc_lock();
   if (on) (void)bits_set(&RC.rec_fail, zid);
   else bits_clear(&RC.rec_fail, zid);
+  rc_unlock();
+}
+static void ref_read_note(uint32_t zid) {
+  rc_lock();
+  (void)bits_set(&RC.ref_read, zid);
   rc_unlock();
 }
 static void np_clear(uint32_t zid) {
@@ -5248,13 +5256,14 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, bool full, db_scan_item_t *
         }
       }
     }
-    else if (z.flags & STORE_F_REJECTED_NEW) want = (z.flags & STORE_F_REJ_LIMIT) != 0;      /* (over a limit: it is held, below, until the configuration changes) */
+    else if (z.flags & STORE_F_REJECTED_NEW) want = (z.flags & STORE_F_REJ_LIMIT) || (z.state == STORE_STATE_KNOWN && !rec_np(z.flags) && !(z.flags & STORE_F_SIGNER_HELD));      /* (over a limit: it is held, below, until the configuration changes.  0.8: without a version it is read once after a start, ref_read below) */
     else if ((z.flags & STORE_F_SIGNER_HELD) && sig_held_now(z.zid)) want = false;      /* (held for this loader, or for the one before until this one has said which zones wait: the image or the version in memory keeps serving, KNOWN or not; a query for a zone that has neither reads it, and says so: db_store_signer_commit()) */
     else want = z.state == STORE_STATE_KNOWN || (z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) != 0;      /* (a held record of an earlier loader is read as it is) */
     if (full && !np && !rec_np(z.flags)) want = false;      /* (the body of a primary waits for the room) */
     if (want && !np) {
       rc_lock();
       want = !bits_get(&RC.sec_hold, z.zid) && !bits_get(&RC.wr_hold, z.zid);
+      if (want && vn && (z.flags & STORE_F_REJECTED_NEW) && !(z.flags & STORE_F_REJ_LIMIT)) want = !bits_get(&RC.ref_read, z.zid) && bits_set(&RC.ref_read, z.zid);
       rc_unlock();
     }
     if (!want || !vn) continue;
@@ -5288,6 +5297,9 @@ void db_recon_scan_retry(uint32_t zid) {
     return;
   }
   np_clear(zid);
+  rc_lock();
+  bits_clear(&RC.ref_read, zid);
+  rc_unlock();
 }
 
 /* ---- a fetched body is installed only for the stamp it was asked for ---- */
@@ -5811,7 +5823,9 @@ int db_store_bring(const char *view, const char *zone, bool last) {
 void db_store_mark_refused(const char *view, const char *zone, uint16_t set, uint16_t clear) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   store_zone_t z;
-  if (ho_look(st, view, zone, &z)) (void)store_set_flags(st, z.zid, set, clear);
+  if (!ho_look(st, view, zone, &z)) return;
+  if (set & STORE_F_REJECTED_NEW) ref_read_note(z.zid);
+  (void)store_set_flags(st, z.zid, set, clear);
 }
 
 /* inside db_store_commit_begin() .. _end() (or with the records lock taken here): the record is marked.  *made: it was not before.  false: it could not be written */

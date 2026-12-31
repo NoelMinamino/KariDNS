@@ -7461,14 +7461,21 @@ as a zone whose file could not be loaded, whatever \fBnot\-ready\-answer\fR
 says: SERVFAIL with Extended DNS Error 14 and AA=0, at once, also for the names
 below it when a zone above it is served here; AXFR, IXFR and UPDATE get
 SERVFAIL, a NOTIFY NOERROR; a CNAME or DNAME chain into it ends there (NOERROR
-for a query with RD=0, SERVFAIL for RD=1). It ends when the database has a
-version that can be served, or no such zone any more. While a changed version is
-read the zone counts as being loaded. After a restart the zone store knows the
-refusal at once, also with the database away; with \fBstore none;\fR the zone is
-refused again when the loader has read it, and until then it is not known. Not
-among them: a zone that waits for \fBkaridns\-signer\fR, and a secondary
-(\fBSLAVE\fR, \fBCONSUMER\fR) whose settings were refused, which is no zone of
-the server (REFUSED, or the answer of the zone above it).
+for a query with RD=0, SERVFAIL for RD=1; so for each chain that comes to it,
+while BIND 9.20 with \fBrecursion no\fR answers NOERROR also for RD=1 when the
+chain goes through another zone before). A DS question for a zone right below it
+is answered by that zone. It ends when the database has a version that can be
+served, or no such zone any more. A question for such a zone also has it read
+again in the background, at most once in 60 s for a zone, and after a start each
+of them is read once: what refused it can be over without a change in the
+database (a record that has ended, a limit or a key that is defined now, a newer
+KariDNS). While a changed version is read the zone counts as being loaded. After
+a restart the zone store knows the refusal at once, also with the database away;
+with \fBstore none;\fR the zone is refused again when the loader has read it,
+and until then it is not known. Not among them: a zone that waits for
+\fBkaridns\-signer\fR, and a secondary (\fBSLAVE\fR, \fBCONSUMER\fR) whose
+settings were refused, which is no zone of the server (REFUSED, or the answer of
+the zone above it).
 .PP
 \fBThe manifest pass: the reconcile thread and group commit.\fR The list of the
 zones that the loader sends (a pass: pages of up to 16,384 entries) is not

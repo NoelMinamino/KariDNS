@@ -1952,6 +1952,25 @@ void park_bg_fetch(const char *view, const char *zone) {
   atomic_store_explicit(&g_bg_key[i], h, memory_order_relaxed);
 }
 
+/* 0.8: a query for a refused zone was answered (SERVFAIL): the zone is read again behind it, as what refused it may be over (a record that ends, a database row whose view changed) and nothing else would read it.  At most
+ * once in PARK_REFUSED_MS for a zone.  A slot is of the zone that took it, for that time: two zones that share one take turns, so that never more than PARK_BG_SLOTS zones are read in that time, whatever is asked */
+#define PARK_REFUSED_MS 60000
+static _Atomic int64_t g_ref_at[PARK_BG_SLOTS];            /* 0: free, else when it is */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int64_t park_test_refused_ms;
+#endif
+void park_refused_fetch(const char *view, const char *zone) {
+  int64_t every = PARK_REFUSED_MS;
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load_explicit(&park_test_refused_ms, memory_order_relaxed)) every = atomic_load_explicit(&park_test_refused_ms, memory_order_relaxed);
+#endif
+  _Atomic int64_t *const at = &g_ref_at[name_key(view, zone) % PARK_BG_SLOTS];
+  const int64_t now = dns_mono_ms();
+  int64_t was = atomic_load_explicit(at, memory_order_relaxed);
+  if (now < was || !atomic_compare_exchange_strong_explicit(at, &was, now + every, memory_order_relaxed, memory_order_relaxed)) return;
+  if (!park_fetch_request_any(view, zone, KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_FULL)) atomic_store_explicit(at, was, memory_order_relaxed);      /* (no place: the next query asks) */
+}
+
 /* the same one-per-PARK_BG_MS rule for the background attach of a stored zone */
 void park_bg_attach(const char *view, const char *zone) {
   uint64_t h = name_key(view, zone) ^ 0x9E3779B97F4A7C15ull;

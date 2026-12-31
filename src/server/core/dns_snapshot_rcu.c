@@ -889,10 +889,14 @@ static unsigned zref_labels(const char *name, size_t len) {
 /* 0.8, without the store: how many zones are refused and have no version to answer with (all views): the lookup probes for them only when there are any */
 static _Atomic size_t g_refused_n;
 size_t dbreg_refused_count(void) { return atomic_load_explicit(&g_refused_n, memory_order_relaxed); }
-static bool zref_probe_refused(const view_snapshot_t *vs, const char *key, size_t klen, unsigned labels, zref_t *out) {
+/* the refused zone of that name (the key without the trailing dot), NULL: none */
+static zdir_elem_t *zref_refused_elem(const view_snapshot_t *vs, const char *key, size_t klen, unsigned labels) {
   const zdir_t *const d = vs->db_none ? NULL : atomic_load_explicit(&vs->refd, memory_order_acquire);
   const zdir_tab_t *const t = d ? atomic_load_explicit(&d->tab, memory_order_acquire) : NULL;
-  zdir_elem_t *const e = t && labels <= atomic_load_explicit(&t->dmax, memory_order_acquire) ? zdir_tab_find(t, calc_fnv1a_strn(key, klen), key, klen) : NULL;
+  return t && labels <= atomic_load_explicit(&t->dmax, memory_order_acquire) ? zdir_tab_find(t, calc_fnv1a_strn(key, klen), key, klen) : NULL;
+}
+static bool zref_probe_refused(const view_snapshot_t *vs, const char *key, size_t klen, unsigned labels, zref_t *out) {
+  zdir_elem_t *const e = zref_refused_elem(vs, key, klen, labels);
   if (!e) return false;
   zref_clear(out);
   zref_from_elem(out, e, vs->name);
@@ -969,6 +973,7 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
     zdir_elem_t *hit = heap ? zdir_tab_find(t, h, cursor, remaining) : NULL;
     if (hit) {
       zref_from_elem(out, hit, view->name);
+      if (__builtin_expect(!out->entry && db && !ops, 0)) out->refused = out->refused || zref_refused_elem(view, cursor, remaining, labels);      /* (it is in the index still, and is being read again: refused until that is over) */
       return true;
     }
     /* a name the view shares by in-view from another view's database hides a zone of that name in the view's own database, as a zone { } block does (D-PRIO): the stub is asked
@@ -979,6 +984,7 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
       hit = st ? zdir_tab_find(st, h, cursor, remaining) : NULL;
       if (hit) {
         zref_from_elem(out, hit, src->name ? src->name : view->name);
+        if (__builtin_expect(!out->entry && db && !ops, 0)) out->refused = out->refused || zref_refused_elem(src, cursor, remaining, labels);
         return true;
       }
       if (db && zref_probe_store(src, &w, qname, cursor, remaining, labels, out)) return true;
@@ -1115,11 +1121,17 @@ zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const server_co
   zref_t par;
   (void)zref_find_suffix(view, parent, &par);
   zone_db_entry_t *p = par.entry;
+  /* 0.8: a parent that has no data and gets none by waiting (a refused zone of the database, a zone file that could not be loaded) says nothing of the child: that answers, as with BIND 9.20.32 (measured: NOERROR, its SOA) */
+  if (par.refused) return entry;
   if (par.cold || (zref_present(&par) && !p)) {          /* (0.7: a parent the no-fault lookup could not tell without the disk is not "no parent": the worker hands the name to a store thread) */        /* the parent is in the directory and not in memory (or the store could not say now): the answer comes from it, so it is the zone to wait for */
     *z = par;
     return NULL;
   }
   if (!p || p == entry || p->kind == ZONE_KIND_FORWARD) return entry;
+  if (p->kind == ZONE_KIND_PRIMARY && !p->is_secondary) {
+    const zone_version_t *const pv = zone_version_for(p, cfg);
+    if (!pv || !pv->image || pv->image->n_rrs == 0) return entry;
+  }
   if (qtype == DNS_TYPE_DELEG && !parent_has_deleg(p, cfg, qname)) return entry;
   *z = par;
   return p;
@@ -3879,7 +3891,7 @@ static void refused_drop_locked(dbreg_view_t *rv, const char *name) {
     atomic_fetch_sub_explicit(&g_refused_n, 1, memory_order_relaxed);
 }
 /* the zone of the registry has a version again (in memory or not) */
-static bool refused_over(const dbreg_zone_t *z) { return zdir_entry(z) || !zdir_st_failed(atomic_load_explicit(&z->state, memory_order_relaxed)); }
+static bool refused_over(const dbreg_zone_t *z) { return zdir_entry(z) || z->last_result == DBREG_APPLIED; }      /* (not by the state: a refused zone that is being read again is refused still) */
 /* the names of zones that have a version again and were waiting for the index: a rebuild of the index has just been published (the lock is held) */
 static void refused_sweep_locked(void) {
     for (size_t v = 0; v < g_dbreg_nviews; v++) {
@@ -3899,6 +3911,7 @@ static void refused_link_locked(view_snapshot_t *vs) {
     zdir_ref(rv->refd);
     atomic_store_explicit(&vs->refd, rv->refd, memory_order_release);
 }
+static bool refused_has(const dbreg_view_t *rv, const char *name) { return rv->refd && zdir_lookup(rv->refd, name); }
 /* (no memory: the zone is not there for the queries, as before 0.8) */
 static void refused_note_locked(dbreg_view_t *rv, const dbreg_zone_t *z) {
     if (!rv->refd && !(rv->refd = zdir_new())) return;
@@ -6050,8 +6063,8 @@ uint16_t dbreg_reject_flags(const char *reason) {
     return STORE_F_REJECTED_NEW;
 }
 
-bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) { return dbreg_reject_zone(view, name, source_id, reason, mark_record, mark_record); }
-bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record, bool data) {
+bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) { return dbreg_reject_zone(view, name, source_id, reason, mark_record, mark_record ? DBREG_REJ_DATA : DBREG_REJ_NONE); }
+bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record, int verdict) {
     const zone_seen_t was = zone_seen(view, name);
     bool ok = false;
     uint32_t zid = 0xFFFFFFFFu;
@@ -6064,6 +6077,15 @@ bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, co
     if (rv) {
         uint32_t h = zdir_name_hash(name);
         dbreg_zone_t *z = dbreg_find(rv, name, h);
+        /* (a zone that was a primary, out of memory, and is no zone now: its element leaves the index, where a query would find it and wait, and another one keeps the reason) */
+        if (z && !ops && verdict == DBREG_REJ_KIND && !zdir_entry(z) && ((z->flags & ZDIR_F_QUEUED) || zdir_lookup(dbreg_active_dir_locked(view), z->name) == z) &&
+            dbreg_queue_reserve(&rv->removes, rv->n_removes, &rv->cap_removes)) {
+            dbreg_unlink(rv, z);
+            z->flags |= ZDIR_F_DELETED;
+            rv->removes[rv->n_removes++] = z;
+            atomic_fetch_add_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
+            z = NULL;
+        }
         if (!z && !ops) z = dbreg_add(rv, name, h);
         if (z) {
             z->flags &= (uint16_t)~ZDIR_F_BUSY;                 /* the install that marked it is over */
@@ -6073,10 +6095,11 @@ bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, co
                 if (ops && (z->kind & ZDIR_K_STORED) && ops->attach_get(z->zid) != z && !(z->flags & ZDIR_F_DELETED)) {
                     store_elem_drop_locked(rv, z);               /* (nothing is in memory and nothing else holds the element: it only said "loading") */
                     z = NULL;
-                } else if (data && !ops) {
+                } else if (!ops && (verdict == DBREG_REJ_DATA || (verdict == DBREG_REJ_NONE && refused_has(rv, name)))) {      /* (no verdict on this version: the one before is refused still, and the zone is there) */
                     atomic_store_explicit(&z->state, ZDIR_ST_REFUSED, memory_order_release);
                     refused_note_locked(rv, z);
-                } else if (atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_REFUSED) {      /* (no verdict on this version: the one before is refused still) */
+                } else {
+                    if (verdict == DBREG_REJ_KIND) refused_drop_locked(rv, name);
                     atomic_store_explicit(&z->state, ZDIR_ST_ERROR, memory_order_release);
                 }
             }
@@ -6338,21 +6361,26 @@ void dbreg_fetch_end(const char *view, const char *zone) {
     dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
     if (z && !zdir_entry(z) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_LOADING) {
         if ((z->kind & ZDIR_K_STORED) && z->last_result == DBREG_APPLIED) store_elem_drop_locked(rv, z);      /* (a zone of the store that is not in memory has no element) */
-        else atomic_store_explicit(&z->state, ZDIR_ST_ABSENT, memory_order_release);
+        else atomic_store_explicit(&z->state, refused_has(rv, zone) ? ZDIR_ST_REFUSED : ZDIR_ST_ABSENT, memory_order_release);      /* (a refused zone that was read again, to no end: refused still) */
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
 
-void dbreg_fetch_refused(const char *view, const char *zone) {
+void dbreg_fetch_refused(const char *view, const char *zone, bool has, int64_t source_id, uint32_t serial, const char *reason) {
     if (dbdir()) return;
+    bool noted = false;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
-    if (z && !zdir_entry(z) && !(z->flags & ZDIR_F_DELETED) && z->last_result == DBREG_REJECTED && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_ABSENT) {
+    const uint8_t st = z ? atomic_load_explicit(&z->state, memory_order_relaxed) : ZDIR_ST_ERROR;
+    if (z && !zdir_entry(z) && !(z->flags & ZDIR_F_DELETED) && (st == ZDIR_ST_ABSENT || st == ZDIR_ST_REFUSED) && has && z->source_id == source_id && zdir_serial(z) == serial) {
         atomic_store_explicit(&z->state, ZDIR_ST_REFUSED, memory_order_release);
+        z->last_result = DBREG_REJECTED;                /* (a zone that came as a summary was taken for good until now) */
         refused_note_locked(rv, z);
+        noted = true;
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    if (noted) dbreg_err_note_st(view, zone, 0xFFFFFFFFu, 0, reason && reason[0] ? reason : "rejected");
 }
 
 #ifdef KARIDNS_UNIT_TEST
@@ -8234,6 +8262,15 @@ int dbreg_delete(const char *view, const char *name, int64_t source_id) {
     if (rc == 1 && atomic_load(&g_catalog_skipped) != 0) atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);      /* D17-1: a catalog may list the name: its member is made now (catalog_recheck_tick()) */
     if (rc == 1) replica_name_free();
     return rc;
+}
+
+bool dbreg_is_refused(const char *view, const char *name) {
+    if (dbreg_refused_count() == 0) return false;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const dbreg_view_t *const rv = dbreg_view_get(view, false);
+    const bool r = rv && refused_has(rv, name);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    return r;
 }
 
 void dbreg_refused_offer(void) {

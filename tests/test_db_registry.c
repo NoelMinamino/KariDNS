@@ -1010,8 +1010,8 @@ static void test_refused_zones(void) {
         release_zone_snapshot(s);
     }
     /* no verdict on a version (no memory, a database that could not be read) or settings that were refused (a secondary): no zone, as before; what was refused stays so */
-    CHECK(dbreg_reject_zone("default", "nv.test.", 402, "out of memory", false, false) && dbreg_reject_zone("default", "sec.test.", 403, "no masters", true, false));
-    CHECK(dbreg_reject_zone("default", "rf.test.", 401, "out of memory", false, false));
+    CHECK(dbreg_reject_zone("default", "nv.test.", 402, "out of memory", false, DBREG_REJ_NONE) && dbreg_reject_zone("default", "sec.test.", 403, "no masters", true, DBREG_REJ_KIND));
+    CHECK(dbreg_reject_zone("default", "rf.test.", 401, "out of memory", false, DBREG_REJ_NONE));
     CHECK(dbreg_refused_count() == 1);
     RF_IS("default", "www.nv.test.", 'E', "test.");
     RF_IS("default", "www.sec.test.", 'E', "test.");
@@ -1038,7 +1038,7 @@ static void test_refused_zones(void) {
     /* refused again: the version before is served.  When that has left memory there is none: refused, and also when it is the fetch that says so */
     CHECK(dbreg_reject("default", "rf.test.", 401, "CNAME and other data") && dbreg_refused_count() == 0);
     RF_IS("default", "www.rf.test.", 'E', "rf.test.");
-    dbreg_fetch_refused("default", "rf.test.");                                            /* (it has a version) */
+    dbreg_fetch_refused("default", "rf.test.", true, 401, 2, "bad");                       /* (it has a version) */
     CHECK(dbreg_refused_count() == 0);
     (void)e;
     gc_snapshot_wait_idle();
@@ -1046,15 +1046,31 @@ static void test_refused_zones(void) {
     RF_IS("default", "www.rf.test.", 'N', "rf.test.");                                     /* (it is read again: nobody has said that this will be refused) */
     CHECK(dbreg_fetch_begin("default", "rf.test.") == DBREG_FETCH_STARTED);
     dbreg_fetch_end("default", "rf.test.");
-    dbreg_fetch_refused("default", "rf.test.");
+    dbreg_fetch_refused("default", "rf.test.", false, 0, 0, "bad");                        /* (nothing is known of what was read; another version than the one of now) */
+    dbreg_fetch_refused("default", "rf.test.", true, 401, 1, "bad");
+    dbreg_fetch_refused("default", "rf.test.", true, 400, 2, "bad");
+    CHECK(dbreg_refused_count() == 0);
+    dbreg_fetch_refused("default", "rf.test.", true, 401, 2, "bad");
     CHECK(dbreg_refused_count() == 1);
     RF_IS("default", "www.rf.test.", 'R', "rf.test.");
-    dbreg_fetch_refused("default", "good.test.");
-    dbreg_fetch_refused("default", "nosuch.test.");
-    dbreg_fetch_refused("nosuchview", "rf.test.");
+    dbreg_fetch_refused("default", "good.test.", true, 404, 1, "bad");
+    dbreg_fetch_refused("default", "nosuch.test.", true, 1, 1, "bad");
+    dbreg_fetch_refused("nosuchview", "rf.test.", true, 401, 2, "bad");
     CHECK(dbreg_refused_count() == 1);
+    /* it is read again (a query asked for it): refused while that goes on, in the index and out of it, and after it, whatever comes of it but a version */
+    CHECK(name_in_index("default", "rf.test.") && dbreg_fetch_begin("default", "rf.test.") == DBREG_FETCH_STARTED);
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    dbreg_fetch_end("default", "rf.test.");
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
     rebuild(load_conf(RF_CONF, path, "zone \"x.test\" { type master; file \"rf.zone\"; };"));    /* (it leaves the index, and is refused still) */
     CHECK(!name_in_index("default", "rf.test."));
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    CHECK(dbreg_fetch_begin("default", "rf.test.") == DBREG_FETCH_STARTED);
+    rebuild(load_conf(RF_CONF, path, "zone \"z.test\" { type master; file \"rf.zone\"; };"));    /* (... and a rebuild meanwhile) */
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    CHECK(dbreg_reject_zone("default", "rf.test.", 401, "the database is away", true, DBREG_REJ_NONE));
+    dbreg_fetch_end("default", "rf.test.");
+    rebuild(load_conf(RF_CONF, path, "zone \"zz.test\" { type master; file \"rf.zone\"; };"));
     RF_IS("default", "www.rf.test.", 'R', "rf.test.");
     /* a version that is not kept in memory is one: the query waits for it */
     uint8_t dg[32] = { 3 };
@@ -1081,6 +1097,60 @@ static void test_refused_zones(void) {
     RF_IS("default", "www.rb.test.", 'E', "rb.test.");
     CHECK(dbreg_refused_count() == 0);
 
+    /* a zone that came as a summary (memory-limit), and whose body is refused when a query has it read: that is the first word that there is something wrong */
+    CHECK(dbreg_commit_cold("default", "cold.test.", 420, 7, dg, NULL) == 0);
+    (void)snapshot_apply_db_delta();
+    RF_IS("default", "www.cold.test.", 'N', "cold.test.");
+    CHECK(dbreg_fetch_begin("default", "cold.test.") == DBREG_FETCH_STARTED);
+    dbreg_fetch_end("default", "cold.test.");
+    dbreg_fetch_refused("default", "cold.test.", true, 420, 7, "CNAME and other data");
+    RF_IS("default", "www.cold.test.", 'R', "cold.test.");
+    {
+        dbreg_info_t in[1];
+        CHECK(dbreg_find_info("default", "cold.test.", in, 1) == 1 && in[0].last_result == DBREG_REJECTED && strstr(in[0].error, "CNAME and other data"));
+    }
+    CHECK(dbreg_commit_cold("default", "cold.test.", 420, 8, dg, NULL) == 0);                 /* (another version) */
+    RF_IS("default", "www.cold.test.", 'N', "cold.test.");
+    /* it is refused, in the index, and becomes a secondary whose settings are refused: it leaves the index with the next delta */
+    dbreg_fetch_refused("default", "cold.test.", true, 420, 8, "CNAME and other data");
+    CHECK(name_in_index("default", "cold.test.") && dbreg_is_refused("default", "cold.test.") && !dbreg_is_refused("default", "good.test.") && !dbreg_is_refused("v1", "cold.test."));
+    RF_IS("default", "www.cold.test.", 'R', "cold.test.");
+    CHECK(dbreg_reject_zone("default", "cold.test.", 420, "no masters", true, DBREG_REJ_KIND) && dbreg_refused_count() == 0);
+    (void)snapshot_apply_db_delta();
+    RF_IS("default", "www.cold.test.", 'E', "test.");
+    dbreg_fetch_refused("default", "cold.test.", true, 420, 8, "a read that was on its way");
+    RF_IS("default", "www.cold.test.", 'E', "test.");
+    {
+        dbreg_info_t in[1];
+        CHECK(dbreg_find_info("default", "cold.test.", in, 1) == 1 && in[0].last_result == DBREG_REJECTED && strstr(in[0].error, "no masters"));
+    }
+    CHECK(dbreg_delete("default", "cold.test.", 420) == 1);
+    (void)snapshot_apply_db_delta();
+
+    /* a refused primary that becomes a secondary, whose settings are refused too: no zone here */
+    CHECK(dbreg_reject("default", "kd.test.", 421, "bad") && dbreg_refused_count() == 1);
+    CHECK(dbreg_reject_zone("default", "kd.test.", 421, "no masters", true, DBREG_REJ_KIND) && dbreg_refused_count() == 0);
+    RF_IS("default", "www.kd.test.", 'E', "test.");
+
+    /* DS at the apex of a good zone below a refused one, and below a zone file that could not be loaded: the child answers (BIND 9.20.32); a name of the parent does not */
+    (void)add_zone("default", "ch.pa.test.", 1, 1, 422);
+    (void)snapshot_apply_db_delta();
+    CHECK(dbreg_reject("default", "pa.test.", 423, "bad"));
+    for (int k = 0; k < 2; k++) {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        zref_t z;
+        const zone_db_entry_t *e = find_zone_for_query_zref(snapshot_find_view(s, "default"), NULL, "ch.pa.test.", 43, &z);
+        CHECK(e && strcmp(e->domain, "ch.pa.test.") == 0 && z.entry == e);
+        release_zone_snapshot(s);
+        if (k == 0) {
+            CHECK(dbreg_delete("default", "pa.test.", 423) == 1);
+            rebuild(load_conf(RF_CONF, path, "zone \"pa.test\" { type master; file \"/nonexistent/pa.zone\"; };"));
+        }
+    }
+    CHECK(dbreg_delete("default", "ch.pa.test.", 422) == 1);
+    (void)snapshot_apply_db_delta();
+    rebuild(load_conf(RF_CONF, path, "zone \"q.test\" { type master; file \"rf.zone\"; };"));
+
     /* deleted; and those that a loader that starts again does not offer any more */
     CHECK(dbreg_reject("default", "d1.test.", 406, "bad") && dbreg_reject("default", "d2.test.", 407, "bad") && dbreg_reject("v1", "d2.test.", 408, "bad"));
     CHECK(dbreg_refused_count() == 3);
@@ -1094,10 +1164,19 @@ static void test_refused_zones(void) {
         snprintf(nm, sizeof(nm), "m%03d.test.", i);
         CHECK(dbreg_reject("default", nm, 500 + i, "bad"));
     }
+    CHECK(dbreg_reject("default", "unread.test.", 700, "bad"));
+    dbreg_refused_offer();
+    for (int i = 0; i < 200; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "m%03d.test.", i);
+        CHECK(dbreg_reject("default", nm, 500 + i, "bad"));
+    }
+    CHECK(dbreg_reject_zone("default", "unread.test.", 700, "the database could not be read", true, DBREG_REJ_NONE));      /* (it is there: the new loader has named it) */
     dbreg_refused_gone("nosuchview");
-    CHECK(dbreg_refused_count() == 202);
+    CHECK(dbreg_refused_count() == 203);
     dbreg_refused_gone("default");
-    CHECK(dbreg_refused_count() == 201);
+    CHECK(dbreg_refused_count() == 202);
+    RF_IS("default", "www.unread.test.", 'R', "unread.test.");
     RF_IS("default", "www.d2.test.", 'E', "test.");
     RF_IS("default", "www.m123.test.", 'R', "m123.test.");
     RF_IS("v1", "www.d2.test.", 'R', "d2.test.");

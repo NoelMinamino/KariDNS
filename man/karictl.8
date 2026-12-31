@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-30" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-31" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -277,7 +277,7 @@ loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 \fBOK zone <z> (view <v>): unchanged, serial <n>\fR: the loader found the
 content equal to the served version. With memory-limit, \fB (not in memory)\fR
 follows for a zone whose data is out of memory; it is not read, also with
-\fBforce\fR.
+\fBforce\fR (a zone that was refused is).
 .IP \(bu 2
 \fBOK zone <z> (view <v>): held for the signer: the version in the database is
 not signed yet, the signed version keeps serving (reload <zone> force reads it

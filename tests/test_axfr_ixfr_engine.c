@@ -1922,6 +1922,8 @@ static void test_not_ready_any_udp_tc(void) {
 
 /* 0.8: a database zone that was refused for its data and has no version (zref_t.refused): every answer is final, also to the probe of a worker (nobody waits), and none depends on not-ready-answer; the
  * zone's and the view's allow-query come first */
+static int g_nrr_asked;
+static void nrr_ask(const char *view, const char *zone) { g_nrr_asked += strcmp(view, "default") == 0 && strcmp(zone, "nr.example.com.") == 0; }
 static void test_not_ready_refused(void) {
     printf("[TEST] Query engine: a refused database zone without a version: SERVFAIL + EDE 14 at once, whatever not-ready-answer says...\n");
     zdir_apex_t *apex = nr_apex(4242);
@@ -1939,6 +1941,8 @@ static void test_not_ready_refused(void) {
     atomic_store(&g_config_db.active, &rcfg);
     const uint64_t dropped = atomic_load(&g_not_ready_dropped_total);
     uint8_t req[512], res[1024];
+    void (*const ask0)(const char *, const char *) = g_query_refused;
+    g_query_refused = nrr_ask;                                                                    /* (each query for a refused zone asks for a read behind its answer: g_nrr_asked) */
     for (int how = 0; how < 16; how++) {
         const bool refused = how & 1, probe = how & 2, tcp = how & 4, store = how & 8;
         zref_t z;
@@ -1977,6 +1981,8 @@ static void test_not_ready_refused(void) {
         }
     }
     assert(atomic_load(&g_not_ready_dropped_total) == dropped + 2 * 5 && "only the queries for the zone that was not refused are dropped: 2 transports, 3 types with the store and 2 without");
+    assert(g_nrr_asked == 8 * 3 && "one for each query for a refused zone, none for the others, a NOTIFY or an UPDATE");
+    g_query_refused = ask0;
     atomic_store(&g_config_db.active, cfg0);
     free(apex);
     free(el);

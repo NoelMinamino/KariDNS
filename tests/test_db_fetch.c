@@ -222,12 +222,14 @@ static void send_notify_zone(int fd, kdb_enc_t *e, uint16_t view, const char *zo
     ch_send(fd, e);
 }
 
-static void send_failed_why(int fd, kdb_enc_t *e, uint16_t view, const char *zone, uint64_t req, const char *why) {
+static void send_failed_id(int fd, kdb_enc_t *e, uint16_t view, const char *zone, uint64_t req, int64_t id, const char *why) {
     kdb_enc_begin(e, KDB_T_ZONE_FAILED);
-    kdb_enc_u16(e, 1, view); kdb_enc_name(e, 2, zone); kdb_enc_i64(e, 3, 0); kdb_enc_str(e, 4, why); kdb_enc_u64(e, 5, req);
+    kdb_enc_u16(e, 1, view); kdb_enc_name(e, 2, zone); kdb_enc_i64(e, 3, id); kdb_enc_str(e, 4, why); kdb_enc_u64(e, 5, req);
     kdb_enc_end(e);
     ch_send(fd, e);
 }
+
+static void send_failed_why(int fd, kdb_enc_t *e, uint16_t view, const char *zone, uint64_t req, const char *why) { send_failed_id(fd, e, view, zone, req, 0, why); }
 
 /* a number of the "fetchq:" line of dbstatus (B2 W3); name "hist" with idx picks one of the five bucket counts; ~0 when the line or field is missing */
 static unsigned long long fq_field(const char *name, int idx) {
@@ -2243,6 +2245,18 @@ int main(void) {
     send_failed(f[0], &e, 0, "r.test.", m.u.fetch_req.request_id);
     CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && k.failed);
     CHECK(zdir_entry(elem_of("default", "r.test.")) == NULL && atomic_load(&elem_of("default", "r.test.")->state) == ZDIR_ST_ABSENT);
+    /* 0.8: "no such zone" (source id 0) says nothing of its data; with the id of the zone it was read and refused: refused, until a body comes that is good */
+    CHECK(!dbreg_is_refused("default", "r.test."));
+    CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+    CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
+    send_failed_id(f[0], &e, 0, "r.test.", m.u.fetch_req.request_id, 11, "CNAME and other data");
+    CHECK(wake_next(&k, 5000) && k.failed);
+    CHECK(dbreg_is_refused("default", "r.test.") && atomic_load(&elem_of("default", "r.test.")->state) == ZDIR_ST_REFUSED);
+    CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_FULL));
+    CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
+    send_zone(f[0], &e, 0, "r.test.", 7, m.u.fetch_req.request_id, 11);
+    CHECK(wake_next(&k, 5000) && !k.failed && zdir_entry(elem_of("default", "r.test.")) != NULL && !dbreg_is_refused("default", "r.test."));
+    evict("r.test.");
 
     /* -- B2 W3, dbstatus "fetchq:": the loader's "busy" reply is told from other failures; a fetch that is installed lands in the histogram; none is in flight at rest */
     {

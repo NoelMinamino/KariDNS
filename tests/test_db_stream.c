@@ -835,6 +835,16 @@ static void test_backend_direction_rejects(void) {
     kdb_enc_reset(&e); m_reload_req(&e, true);
     CHECK_RC("reload view 1 of 1", decode_backend(&e, 1), KDB_E_RANGE);
     CHECK_RC("reload view 1 of 2", decode_backend(&e, 2), KDB_OK);
+    /* 0.8: force 2 (the Backend refused the zone) is for one zone */
+    for (int sc = 0; sc < 2; sc++) {
+        for (uint8_t fo = 2; fo < 4; fo++) {
+            kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_RELOAD_REQ);
+            kdb_enc_u64(&e, 1, 1); kdb_enc_u8(&e, 2, (uint8_t)sc);
+            if (sc) { kdb_enc_u16(&e, 3, 1); kdb_enc_name(&e, 4, ZN); }
+            kdb_enc_u8(&e, 5, fo); kdb_enc_end(&e);
+            CHECK_RC("reload force 2, 3", decode_backend(&e, 2), sc == 1 && fo == 2 ? KDB_OK : KDB_E_RANGE);
+        }
+    }
     /* INVENTORY entry: bad name, view out of range, digest length */
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_INVENTORY);
     kdb_enc_nest_begin(&e, 1); kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "rel"); kdb_enc_i64(&e, 3, 1); kdb_enc_u32(&e, 4, 1);

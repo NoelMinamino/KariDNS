@@ -195,7 +195,8 @@
  *                     14 served u8 O (0/1; 0.8: the Backend answers SERVED_ASK; sent only to a loader whose HELLO features have KDB_FEAT_SERVED, with the store protocol, and a loader asks only when
  *                     it got this tag)
  *   RELOAD_REQ (0x8002) 1 request_id u64 R | 2 scope u8 R (0 all, 1 one zone) | 3 view view O | 4 zone name O |
- *                     5 force u8 R (0/1); scope 1 needs tags 3 and 4, scope 0 forbids them.  The view is the one of the CONFIG that stands before the request in the stream.
+ *                     5 force u8 R (0/1; 0.8, scope 1, without the store protocol: 2 = the Backend refused this zone: forced, and with its data although the inventory says "not resident"; only to a
+ *                     loader of 0.8, which is one with KDB_FEAT_SERVED: an older one takes 1 at most); scope 1 needs tags 3 and 4, scope 0 forbids them.  The view is the one of the CONFIG that stands before the request in the stream.
  *                     Store protocol: scope 0 with force = 1 is a MANIFEST pass of every source (`karictl reload -force`); scope 0 without it drains the change log; scope 1
  *                     answers with a CHANGES entry (op 1, flag FORCE) for the zone, or a ZONE_DELETE (source id 0: by name) when the database has no such zone.
  *   INVENTORY (0x8003) 1 ENTRY nested, repeatable: 1 view view R | 2 zone name R | 3 source_id i64 R |

@@ -172,6 +172,8 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
 /* D1a step 8: the hook the engine calls (view name, zone name) for a zone that a CNAME chain or the glue of a name server leads into and that is in the directory
  * without its data: it asks for the zone in the background.  Set by the server (dns_server_core.c); NULL = none. */
 extern void (*g_query_bg_fetch)(const char *view_name, const char *zone);
+/* 0.8: the same for a database zone that was refused and has no version (zref_t.refused), which was asked for: it is read again behind the SERVFAIL, now and then (dns_park.c park_refused_fetch()) */
+extern void (*g_query_refused)(const char *view_name, const char *zone);
 /* 0.7 store S3: the same for a zone of the store that is not in memory and whose image is stored: it is attached from the store (dns_park.c park_bg_attach()), not fetched */
 extern void (*g_query_bg_attach)(const char *view_name, const char *zone);
 

@@ -1869,13 +1869,16 @@ void dbreg_err_stats(size_t *n, uint64_t *noted, uint64_t *dropped);
 #ifdef KARIDNS_UNIT_TEST
 void dbreg_err_reset_for_test(void);
 #endif
-bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record);      /* (dbreg_reject_zone() with data = mark_record) */
-/* data: the version was read and refused for what it is, as a primary zone: without the store a zone with no other version is answered as refused (zref_t.refused).  Not for lack of memory, a database that could not be
- * read, or the settings of a secondary */
-bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record, bool data);
-/* without the store: the loader read a zone that is out of memory and refused it; when its last version was refused there is nothing to answer with (the older one left memory) */
-void dbreg_fetch_refused(const char *view, const char *zone);
+bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record);      /* (dbreg_reject_zone(): DATA when mark_record, else NONE) */
+/* What was refused, without the store.  DATA: the version of a primary zone, which was read, for what it is: with no other version the zone is answered as refused (zref_t.refused).  KIND: the settings of a secondary or
+ * catalog zone: it is no zone here, also when it was a refused primary before.  NONE: no verdict (no memory, a database that could not be read): what was refused before stays so */
+enum { DBREG_REJ_NONE = 0, DBREG_REJ_DATA, DBREG_REJ_KIND };
+bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record, int verdict);
+/* without the store: a zone that is out of memory was read by itself, for a query, and refused for what it is: there is nothing to answer with.  has, source_id, serial: the version that the directory had when the read was
+ * asked for (dbreg_zone_version()); another one came since: nothing is said of that */
+void dbreg_fetch_refused(const char *view, const char *zone, bool has, int64_t source_id, uint32_t serial, const char *reason);
 size_t dbreg_refused_count(void);
+bool dbreg_is_refused(const char *view, const char *name);
 /* ... every zone is offered from here on; and: the refused zones of the view (without a version to answer with) that have not been refused again since are gone from the database, and from here */
 void dbreg_refused_offer(void);
 void dbreg_refused_gone(const char *view);

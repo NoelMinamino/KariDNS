@@ -102,7 +102,7 @@ static const kdb_tspec_t sp_config[] = {
     S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1) };
 TDEF(td_config, "CONFIG", sp_config);
 static const kdb_tspec_t sp_reload_req[] = {
-    S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U16, KS_VIEW, 0), S(KT_NAME, 0, 0), S(KT_U8, KS_REQ | KS_MAXV, 1) };
+    S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U16, KS_VIEW, 0), S(KT_NAME, 0, 0), S(KT_U8, KS_REQ | KS_MAXV, 2) };
 TDEF(td_reload_req, "RELOAD_REQ", sp_reload_req);
 static const kdb_tspec_t sp_inv_entry[] = {
     S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_U32, KS_REQ, 0),
@@ -652,6 +652,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         r->scope = (uint8_t)V(2).u;
         r->force = (uint8_t)V(5).u;
         bool hv = V(3).present, hz = V(4).present;
+        if (r->scope == 0 && r->force > 1) FAIL(why, wl, KDB_E_RANGE, "RELOAD_REQ: force 2 is for one zone");
         if (r->scope == 1 && !(hv && hz)) FAIL(why, wl, KDB_E_TLV_MISSING, "RELOAD_REQ: scope 1 needs view and zone");
         if (r->scope == 0 && (hv || hz)) FAIL(why, wl, KDB_E_RANGE, "RELOAD_REQ: scope 0 takes no view or zone");
         if (hv) r->view = (uint16_t)V(3).u;

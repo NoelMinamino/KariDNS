@@ -5770,6 +5770,37 @@ static int run_proto(int phase, const char *dir) {
             for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
             CHECK_MSG(have && rr.id == r4 && rr.ok && strstr(rr.text, "applied") != NULL, "a reload while the version before was being read: '%s'", rr.text);
             CHECK(sv_is(p_sid(300), n300, 1, 10, true) == KDB_SV_SERVED);
+            /* ... not when that read has taken so long that another one like it would end after db-reload-timeout (2 s here): nobody waits for its answer then, and the loader's first stream would */
+            server_config_t *const tcfg = atomic_load(&g_config_db.active);
+            const uint32_t tmo0 = tcfg->database.db_reload_timeout;
+            tcfg->database.db_reload_timeout = 2;
+            c1[0].gen = 5;
+            c1[0].time = 50;
+            p_batch_begin(a[0], &e, 25, KDB_BATCH_AUTO, 0);
+            p_changes(a[0], &e, 25, 0, false, c1, 1);
+            p_batch_end(a[0], &e, 25, 1, 0);
+            uint64_t q6 = 0;
+            while (!q6 && ch_next(&fetchc, &m, ANSWER_WAIT_MS))
+                if (m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, n300) == 0) q6 = m.u.fetch_req.request_id;
+            CHECK(q6 != 0 && p_result(&mainc, &m, ANSWER_WAIT_MS));
+            const uint64_t r5 = db_ingest_reload(false, "default", "m0300.test.", false);
+            got3 = false;
+            while (!got3 && ch_next(&mainc, &m, ANSWER_WAIT_MS)) got3 = m.type == KDB_T_RELOAD_REQ;
+            CHECK(got3 && m.u.reload_req.request_id == r5);
+            c1[0].gen = 1;
+            c1[0].time = 10;
+            p_batch_begin(a[0], &e, 26, KDB_BATCH_ZONE, r5);
+            p_changes(a[0], &e, 26, 0, false, c1, 1);
+            p_batch_end(a[0], &e, 26, 1, 0);
+            CHECK(!p_result(&mainc, &m, 1200));
+            if (q6) send_zone(f[0], &e, n300, 1, q6, p_sid(300));
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+            have = false;
+            for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
+            CHECK_MSG(have && rr.id == r5 && !rr.ok && strstr(rr.text, "changed again") != NULL, "a reload whose time is nearly over when the read of the version before ends: '%s'", rr.text);
+            tcfg->database.db_reload_timeout = tmo0;
+            for (int w = 0; w < 20 && sv_is(p_sid(300), n300, 1, 10, true) != KDB_SV_SERVED; w++) (void)serve_fetches(&fetchc, f[0], &e, 500, -1, -1);
+            CHECK(sv_is(p_sid(300), n300, 1, 10, true) == KDB_SV_SERVED);
         }
 
         /* -- H3. the root zone, which the store cannot name: no record; the Backend asks for the body like a secondary zone's (it becomes a zone of the heap directory), counts it
@@ -14111,6 +14142,17 @@ static void kc_leave(void) {
     /* r1: the change is recorded, the settings have not come */
     kc_sec("r1.test.", KR_SID(0), 2);
     CHECK(kc_want("r1.test.", 10000) != NULL);
+    /* rx, ry: primaries without a version, refused for what they are; the next start is of a server that takes rx (a rule that was too strict; a record that has ended since) */
+    for (int i = 0; i < 2; i++) {
+        const char *const zn = i ? "ry.test." : "rx.test.";
+        store_zone_t z;
+        kc_change(zn, KR_SID(4 + i), KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+        kc_send_failed(kc_want(zn, 10000), false);
+        for (int w = 0; w < 400 && !(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW)); w++) kc_poll(5);
+        CHECK_MSG(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW) && z.state == STORE_STATE_KNOWN, "%s: the case shows nothing, %s", zn, kc_recstr(zn));
+    }
+    CHECK(kc_scan_over(10000) && kc_count("rx.test.") == 1 && kc_count("ry.test.") == 1);      /* (refused in this run: not read again by the scan) */
+    kc_settle();
     /* r2: the process ends between the handover and the change of the record */
     kc_sec("r2.test.", KR_SID(3), 2);
     kc_req_t *r = kc_want("r2.test.", 10000);
@@ -14133,6 +14175,7 @@ static void kc_leave(void) {
     CHECK(kc_finish("r2.test.", KR_SID(3), 20000));
 }
 
+static char ku_look(const char *zone);
 static void kc_restarted(void) {
     for (int i = 0; i < 4; i++) printf("    after the restart, no loader: %-9s %s, the secondary's copy serial %u\n", g_kr_zone[i], kc_recstr(g_kr_zone[i]), (unsigned)kc_copy_serial(g_kr_zone[i]));
     const int a1 = kc_ask_cold("r1.test."), a4 = kc_ask_cold("r4.test.");
@@ -14149,7 +14192,13 @@ static void kc_restarted(void) {
     }
     CHECK_MSG(a2 == 81, "r2, stopped between the handover and the record: %s (want 192.0.2.81), %s", kc_str(a2), kc_recstr("r2.test."));
     CHECK_MSG(a3 == 83 && !old3, "r3, stopped after its first transfer: %s (want the transferred 192.0.2.83), the old data was served %d, %s", kc_str(a3), old3, kc_recstr("r3.test."));
+    CHECK(ku_look("rx.test.") == 'R' && ku_look("ry.test.") == 'R');        /* (the record says so, whether there is a loader or not) */
     kc_hello();
+    /* 0.8: a refused zone without a version is read once after a start, with no question for it */
+    kc_send_pri(kc_want("rx.test.", 10000), KR_SID(4), 1);
+    kc_send_failed(kc_want("ry.test.", 10000), false);
+    for (int w = 0; w < 1000 && ku_look("rx.test.") == 'R'; w++) usleep(10000);
+    CHECK_MSG(kc_ask_cold("rx.test.") == 81, "rx, refused by the server before: %s", kc_recstr("rx.test."));
     static const int want[4] = { 81, 83, 81, 81 };
     for (int i = 0; i < 4; i++) {
         const bool rej = i == 2;
@@ -14158,6 +14207,8 @@ static void kc_restarted(void) {
         CHECK_MSG(f && b == want[i] && kc_secondary(g_kr_zone[i]) == (rej ? 0 : 1), "%s with the loader: done %d, %s (want 192.0.2.%d), entry %d, %s", g_kr_zone[i], f, kc_str(b), want[i],
                   kc_secondary(g_kr_zone[i]), kc_recstr(g_kr_zone[i]));
     }
+    CHECK(kc_scan_over(10000));
+    CHECK_MSG(kc_count("ry.test.") == 1 && ku_look("ry.test.") == 'R', "ry, refused again: read %d time(s), a query finds '%c'", kc_count("ry.test."), ku_look("ry.test."));
 }
 
 /* phases 3 and 4: every write of the store on the way fails once, with and without a transfer after it, and the process ends.  After the restart, with no loader: (a) the zone answers with some data of it;
