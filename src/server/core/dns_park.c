@@ -1979,12 +1979,9 @@ void park_refused_fetch(const char *view, const char *zone) {
     return;
   }
   if (!atomic_compare_exchange_strong_explicit(&g_ref_at[i], &was, now + every, memory_order_relaxed, memory_order_relaxed)) return;
-  if (!park_fetch_request_any(view, zone, KDB_FETCH_PRIO_BACKGROUND | PARK_PRIO_REFUSED, KDB_FETCH_FULL)) {      /* (no place: the next query asks) */
-    atomic_store_explicit(&g_ref_at[i], was, memory_order_relaxed);
-    return;
-  }
-  atomic_store_explicit(&g_ref_key[i], h, memory_order_relaxed);
+  atomic_store_explicit(&g_ref_key[i], h, memory_order_relaxed);      /* (before the request, whose hand-over is a release: the ingest thread can be at park_refused_again() at once) */
   atomic_store_explicit(&g_ref_next[i], 0, memory_order_relaxed);
+  if (!park_fetch_request_any(view, zone, KDB_FETCH_PRIO_BACKGROUND | PARK_PRIO_REFUSED, KDB_FETCH_FULL)) atomic_store_explicit(&g_ref_at[i], was, memory_order_relaxed);      /* (no place: the next query asks) */
 }
 void park_refused_again(const char *view, const char *zone) {
   const uint64_t h = name_key(view, zone);
