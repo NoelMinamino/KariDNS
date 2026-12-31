@@ -66,10 +66,11 @@ sub note {
 }
 
 # An edit: $what is 'data' or 'gone'.  Its number is that of all edits, and stands in the zone.  Nobody may give it before begun() says where it is.
+# $as: it is there again as it was, with the number that it had.  Only when every server has seen that it was gone: an answer with that number does not say of which time it is.
 sub edit {
-    my ($m, $z, $what, $expire, $text) = @_;
+    my ($m, $z, $what, $expire, $text, $as) = @_;
     my $h = $m->{H}{$z} ||= { v => [ { n => 0, what => 'gone' } ], idx => { 0 => 0 } };
-    my $n = ++$m->{n};
+    my $n = $as // ++$m->{n};
     push @{ $h->{v} }, { n => $n, what => $what, expire => $expire, text => $text // '' };
     $h->{idx}{$n} = $#{ $h->{v} };
     return $n;

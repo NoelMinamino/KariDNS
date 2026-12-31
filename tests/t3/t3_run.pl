@@ -138,6 +138,8 @@ my @many = map { "m$_.test" } 0 .. 199;
 # with two feeds, while no origin runs: so many with long names that the list of those that are older than their feed has several frames for each feed, and the frames of the two mix.  (They are looked at less
 # often than the others: a secondary begins 100 refreshes in a second, and a zone x that has to wait for its turn counts as healthy for up to a minute)
 my @long = $set->{feeds} ? map { "l$_." . join('.', ('o' x 60) x 3) . '.test' } 0 .. 1199 : ();
+# with two relays that give the same feed (elsewhere()): that these go has room in one answer to REPL_CHANGES (64 KiB), and that they are there again has not, so a step ends between the two
+my @steps = $setup eq 'cross' ? map { "l$_." . ('o' x 50) . '.test' } 0 .. 699 : ();
 sub made { my ($z) = @_; return $Z{$z} ||= { name => $z, serial => 1, there => 0, rec => $z =~ /^big/ ? [ (0) x 3000 ] : [], expire => $z =~ /^x/ ? $set->{expire} : 86400, open => 1 } }
 sub filler { my ($i, $n) = @_; my $x = ($i * 40503 + $n * 7919 + 1) % 4294967291; my $t = ''; for (1 .. 6) { $x = ($x * 1664525 + 1013904223) % 4294967291; $t .= sprintf '%08x', $x } return $t }
 sub soa { my ($z) = @_; return "e$z->{n}.ns.$z->{name}. h.$z->{name}. $z->{serial} " . ($z->{name} =~ /^l/ ? '20 15' : '5 2') . " $z->{expire} 60" }        # (an EXPIRE below refresh + retry would not be used)
@@ -180,7 +182,7 @@ sub sql_gone { my ($z) = @_; return join("", map { "DELETE FROM $_ WHERE domain_
 
 # ---- the edits.  Each origin has a queue, so that it gets them in their order, one origin a little later than the other
 sub put_file { my ($f, $t) = @_; open my $h, '>', "$f.new" or die "$f.new: $!\n"; print $h $t; close $h or die "$f.new: $!\n"; rename "$f.new", $f or die "$f: $!\n" }
-# @do: [ zone, what, one ]: 'data' (one: the only record that changes), 'gone', 'broken' (a file that cannot be read; the zone stays as it is)
+# @do: [ zone, what, one ]: 'data' (one: the only record that changes), 'gone', 'again' (as it was before it went), 'broken' (a file that cannot be read; the zone stays as it is)
 sub edit {
     my ($text, $wait, @do) = @_;
     for my $f (sort keys %FEEDS) { my @l = grep { feed_of($_->[0]) eq $f } @do; edit_feed($f, $text, $wait, @l) if @l }
@@ -195,7 +197,10 @@ sub edit_feed {
         my ($name, $what, $one) = @$_;
         my $z = made($name);
         if ($what eq 'broken') { $file{$name} = "this is no zone file (\n"; push @begin, [ $name, undef ]; next }
-        $z->{n} = $m->edit($name, $what, $z->{expire}, $text);
+        my $as = $what eq 'again' ? $z->{was} : undef;
+        $what = 'data' if defined $as;
+        $z->{was} = $z->{n} if $what eq 'gone';
+        $z->{n} = $m->edit($name, $what, $z->{expire}, $text, $as);
         push @begin, [ $name, $z->{n} ];
         @$z{qw(there broken)} = ($what eq 'data', 0);
         if ($what eq 'gone') { $has{$name} = undef; $sql .= sql_gone($z); next }
@@ -487,14 +492,24 @@ sub kill_part {     # one that the server starts again
     $m->disturb($s->{name}, now(), "$s->{name}: kill -9 $name");
     return 1;
 }
-sub halt {          # its Backend stands still for so long, as on a busy host: what comes for it waits in the pipes
-    my ($s, $for) = @_;
+sub halt {          # its Backend, its karidns-ctrl, or the whole server stands still for so long, as on a busy host: what comes for it waits in the pipes and the sockets
+    my ($s, $for, $what) = @_;
+    $what //= 'Backend';
     return 0 unless $s->{alive};
-    my ($p) = grep { $_->[1] eq 'Backend' } family($s) or return 0;
-    kill 'STOP', $p->[0];
-    @$s{qw(answers since)} = (0, now());
-    delete $s->{asked};
-    later($for, sub { kill 'CONT', $p->[0] });
+    my @p = map { $_->[0] } grep { $what eq 'all' || $_->[1] eq $what } family($s) or return 0;
+    kill 'STOP', @p;
+    if ($what ne 'karidns-ctrl') { @$s{qw(answers since)} = (0, now()); delete $s->{asked} }
+    $m->disturb($s->{name}, now(), "$s->{name} stands still: $what");
+    later($for, sub { kill 'CONT', @p; $m->disturb($s->{name}, now(), "$s->{name} goes on: $what") });
+    return 1;
+}
+sub what_halts { my ($r) = @_; return pick($r, 'Backend', 'karidns-ctrl', 'karidns-ctrl', 'all') }
+# a server stands still, and its upstream ends, or the way to it is cut, before it goes on
+sub halt_beside {
+    my ($s, $for, $what, $after, $end, $pause) = @_;
+    halt($s, $for, $what) or return 0;
+    my $u = $s->{up}[0] // return 1;
+    later($after, sub { $end ? can_end($S{$u}) && kill9($S{$u}, 'all', $pause) : cut("$s->{name}_$u", $pause) });
     return 1;
 }
 sub stop { my ($s, $pause) = @_; return 0 unless $s->{alive} && $s->{pid}; down($s, 'stopped'); kill 'TERM', $s->{pid}; @$s{qw(ending pause)} = (now() + 20, $pause); return 1 }
@@ -581,6 +596,8 @@ sub fault {
         [ 14, 'bad', 'a bad way', sub { poor($w, 5 + $r[3] * 30, loss => int(1 + $r[4] * 12), delay => int($r[5] * 120), dup => int($r[6] * 5), late => int($r[7] * 8)) } ],
         [ 8, 'full', 'a full disk', sub { fill($s, $r[4] < 0.6 ? 'state' : 'store', 5 + $r[3] * 25) } ],
         [ 8, 'clock', 'a clock that jumps', sub { jump($s, ($r[4] < 0.5 ? -1 : 1) * int(60 * 43200 ** $r[5]), 2 + $r[3] * 30) } ],
+        [ 12, 'halt', 'a server that stands still', sub { halt($s, 1 + 14 * $r[3], what_halts($r[4])) } ],
+        [ 12, 'halt', 'a server that stands still while its upstream goes', sub { halt_beside($s, 1 + 14 * $r[3], what_halts($r[4]), 3 * $r[5], $r[6] < 0.5, 5 + 90 * $r[7]) } ],
     );
     my $x = 0;
     $x += $_->[0] for @k;
@@ -750,13 +767,51 @@ sub elsewhere {
         kill9($next, 'all', 0, 0);
         turns(30, sub { $next->{answers} });
     }
+    # the next upstream has seen zones go, and stands still when they come back: what it knows is older than what $s has, however long its words wait in a pipe, and nobody may go back to it
+    my $half = @steps && $next->{kind} eq 'relay';
+    if ($half) {
+        made($_)->{serial}++ for @steps;
+        edit('zones with long names come', 0, map { [ $_, 'data' ] } @steps);
+        rest(150, 'the zones with long names') or return 0;
+        my @r = map { rand } 1 .. 4;
+        # asked by itself and at once: the round over all zones takes seconds
+        my $all = sub {
+            my ($n, @z) = @_;
+            for my $x (@S{@$n}) {
+                for my $z (@z) {
+                    my $l = $m->last_of($z);
+                    my $t = now();
+                    my $is = now_gives($x, $z);
+                    judge($x, $z, $t, now(), $is =~ /^n(\d+)$/ ? ('data', $1) : $is) if $is =~ /^(?:n\d+|gone)$/;
+                    return 0 if $is ne ($l->{what} eq 'gone' ? 'gone' : "n$l->{n}");
+                }
+            }
+            return 1;
+        };
+        my $what = what_halts($r[1]);
+        edit('... and go', 0, map { [ $_, 'gone' ] } @steps);
+        if ($what eq 'karidns-ctrl') {           # just when its Backend says that they have gone, and how old that is
+            turns(60, sub { now_gives($next, $steps[-1]) eq 'gone' });
+            turns(1.2 * $r[0]);
+            halt($next, 9 + 6 * $r[2], $what);
+        }
+        turns(60, sub { $all->(\@names, @steps) }) or return fail('the zones with long names do not go: ' . join(', ', map { "$_->{name}: " . tail($_, 2) } @S{@takers}));
+        if ($what ne 'karidns-ctrl') { turns(3 * $r[0]); halt($next, 6 + 9 * $r[2], $what) }
+        edit('... and are back as they were', 0, map { [ $_, 'again' ] } @steps);      # (the feed is as it was: the list of $s is one that the other relay has had)
+        turns(12, sub { $all->([ $s->{name} ], @steps) });
+        turns(2 * $r[3]);
+        talk(sprintf("%s has stood still (%s), and has not heard of that; %.2f %.2f %.2f %.2f", $next->{name}, $what, @r));
+    }
     cut($w, 1e6);
     $_->{serial}++ for map { made($_) } 'b1.test', @short;
     my $t = now();
     edit("$s->{name} cannot reach $s->{up}[0]", 0, map { [ $_, 'data' ] } 'b1.test', @short);
     my $ok = turns(130, sub { return !busy_origins() && !grep { $_->[1] ne $not } $m->behind($t) });
     $ok ? pass(sprintf('%s has it from %s after %.0f s', $s->{name}, $s->{up}[1], now() - $t)) : fail("$s->{name} does not go to $s->{up}[1] within 130 s: " . tail($s));
-    return rest(300, "$w is open again");
+    rest(300, "$w is open again") or return 0;
+    return 1 if !$half;
+    edit('the zones with long names go', 0, map { [ $_, 'gone' ] } @steps);
+    return rest(150, 'the zones with long names have gone');
 }
 
 # ---- zones that go from one feed to the other, while each feed has zones that are older than it.  The model does not know them, because it has one origin for each zone: they are asked for here.  R and L give

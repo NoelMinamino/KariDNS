@@ -98,6 +98,22 @@ for ([ 'the clock was 4 hours behind until just before the start', 'right', sub 
     run_to($m, 211, 400);
     is_kind($m->see('L', 'x', 400, 400.1, 'expired'), 'early', "... and when it has heard of the origin again");
 }
+# a zone is back as it was, with the number that it had
+{
+    my $m = two();
+    my $a = put($m, 'z', 'data', 1);
+    run_to($m, 0, 5);
+    $m->see('L', 'z', 4, 4.1, 'data', $a);
+    put($m, 'z', 'gone', 6);
+    is_kind($m->see('L', 'z', 8, 8.1, 'gone'), 'right', "gone");
+    is_kind($m->see('L', 'z', 9, 9.1, 'data', $a), 'back', "... and there again before anybody has brought it back");
+    my $b = $m->edit('z', 'data', 86400, '', $a);
+    $m->begun('O', 'z', $b, 10);
+    ok($b == $a, "it has the number that it had");
+    is_kind($m->see('L', 'z', 11, 11.1, 'gone'), 'right', "not back yet");
+    is_kind($m->see('L', 'z', 12, 12.1, 'data', $a), 'right', "back as it was");
+    is_kind($m->see('L', 'z', 13, 13.1, 'gone'), 'missing', "... and gone again: nobody did that");
+}
 # behind a secondary the bound is another one: that of the secondary itself is not, and it does not grow with the way
 {
     my $m = T3Model->new(servers => [ ['P'], [ 'S', 'P', 'lazy' ], [ 'R', 'S' ], [ 'L', 'R' ] ]);
