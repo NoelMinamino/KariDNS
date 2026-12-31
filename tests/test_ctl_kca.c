@@ -119,14 +119,21 @@ static void backend(void) {
     n = ctl_kca_put_state(b, 2, g_id, 0x01020304);
     whole();
     CHECK(f.type == CTL_KCA_STATE && f.sub == 2 && f.age == 0x01020304 && memcmp(f.id, g_id, 48) == 0);
-    BAD(3, 0); BAD(56, 1); BAD(59, 1); BAD_LEN(59); BAD_LEN(61);
+    CHECK(f.mark == 0);
+    BAD(3, 0); BAD(59, 1); BAD_LEN(59); BAD_LEN(61);
+    ctl_kca_put_mark(b, 1ll << 40, 0x1234567);
+    whole();
+    CHECK(!f.had && f.mark == 0x234567 + 2);                             /* (modulo 0xffffff, and one more) */
     n = ctl_kca_put_state(b, 2, NULL, CTL_AGE_NONE);                     /* no manifest yet */
     whole();
     CHECK(ctl_is_zero(f.id, 48) && f.age == CTL_AGE_NONE && !f.had);
     n = ctl_kca_put_had(b, 2, g_id, 7);                                  /* none, and the one of before the start */
     whole();
     CHECK(f.type == CTL_KCA_STATE && f.had && f.sub == 2 && f.age == 7 && memcmp(f.id, g_id, CTL_KCA_HAD) == 0 && ctl_is_zero(f.id + CTL_KCA_HAD, 48 - CTL_KCA_HAD));
-    BAD(16, 1); BAD(55, 1); BAD(56, 1); BAD(58, 1); BAD(59, 2);
+    BAD(16, 1); BAD(55, 1); BAD(59, 2);
+    ctl_kca_put_mark(b, 100, 5);
+    whole();
+    CHECK(f.had && f.mark == 6 && f.age == 7);
     const uint8_t no[CTL_KCA_HAD] = { 0 };
     n = ctl_kca_put_had(b, 2, no, 7);
     CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
@@ -179,7 +186,10 @@ static void fetcher(void) {
     n = ctl_kca_put_fresh(b, 4, g_id, 60);
     whole();
     CHECK(f.type == CTL_KCA_FRESH && f.sub == 4 && f.age == 60 && memcmp(f.id, g_id, 48) == 0);
-    BAD(3, 0); BAD(56, 1); BAD_LEN(59);
+    BAD(3, 0); BAD_LEN(59);
+    ctl_kca_put_mark(b, 1000000, 123456);
+    whole();
+    CHECK(f.age == 60 && f.mark == 123457);
     n = ctl_kca_put_fresh(b, 4, g_id, CTL_AGE_NONE);                     /* what nobody has confirmed is not fresh */
     CHECK(ctl_kca_next(b, n, from, false, &f) == CTL_ERR);
     n = ctl_kca_put_link(b, 4, 3, 0, "no answer for 60 s\n\x1b[31m\xff");

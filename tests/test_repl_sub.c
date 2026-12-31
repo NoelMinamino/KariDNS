@@ -192,6 +192,7 @@ typedef struct {
     ctl_kca_up_t up[4];
     uint8_t state[48];
     uint32_t state_age, first_age;               /* of the last STATE, and of the first one */
+    ctl_when_t state_when;                       /* ... the moment itself */
     bool first_had;                              /* the first one had the id of the manifest from before the start */
     unsigned states;
     up_t *from;                                  /* whose zones it has; NULL: nobody answers */
@@ -293,6 +294,7 @@ static void take(void) {
             CHECK(s);
             memcpy(s->state, f->id, 48);
             s->state_age = f->age;
+            s->state_when = ctl_when_marked(dns_mono_ms(), 0, f->age, f->mark, CTL_MARK24);
             if (s->states == 0) s->first_age = f->age, s->first_had = f->had;
             s->states++;
             if (s->from && memcmp(s->state, s->from->id, 48) == 0 && g_age != CTL_AGE_NONE) fresh_age(s, g_age);      /* (as karidns-ctrl does it: it has the answer already) */
@@ -2352,6 +2354,34 @@ static void steps(void) {
     go(60);
 }
 
+/* A FRESH with its mark: the moment is here what it was at karidns-ctrl, and goes back to the next one as that */
+static void exact(void) {
+    csub_t *s = sub_named("one");
+    has(&U[0], "y9.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("y9.test.", 1));
+    const ctl_when_t when = dns_mono_ms() + 1234;                        /* (later than what it had before) */
+    usleep(1300000);
+    uint8_t b[CTL_KCA_HDR + 100];
+    const size_t n = ctl_kca_put_fresh(b, s->num, s->from->id, ctl_age(dns_mono_ms(), when));
+    ctl_kca_put_mark(b, dns_mono_ms(), when);
+    put_out(b, n);
+    go(100);
+    up_t *const from = s->from;
+    hello();
+    UNTIL(D.lists == 1 && sub_named("one")->states == 1);
+    s = sub_named("one");
+    s->from = from;
+    if (s->state_when != when) printf("%lld ms too late\n", (long long)(s->state_when - when));
+    CHECK(s->state_when == when);
+    has_not(&U[0], "y9.test.");
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "y9.test.").in);
+    go(60);
+}
+
 /* What kd-repl is told of a feed that it gives on */
 static uint64_t g_state;
 static ctl_when_t g_confirmed;
@@ -3866,6 +3896,7 @@ int main(void) {
     RUN(lists_at_random);
     RUN(soa_times);
     RUN(steps);
+    RUN(exact);
     RUN(relay);
     RUN(status);
     RUN(names);

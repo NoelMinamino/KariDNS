@@ -24,6 +24,9 @@ static int w_fstatfs(int fd, struct statfs *b);
 #include "../src/ctrld/ctrl_repl.c"
 #undef fstatfs
 
+/* the process waits, and there is nothing in its pipe: what is written now is read at once */
+void w_waits(ctrl_repl_t *r);
+void w_waits(ctrl_repl_t *r) { if (r->ilen == 0) r->empty = w_now().mono; }
 /* the id of the manifest of the first feed */
 void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]);
 void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]) { memcpy(id, r->feed[0].id, KRM_ID_LEN); }

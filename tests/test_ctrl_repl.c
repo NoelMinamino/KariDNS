@@ -141,7 +141,10 @@ static void turn(void) {
     }
     CHECK(!"it comes to an end");
 }
+static bool g_stands;                            /* the process gets no CPU: what is written to it waits */
 static void raw(const uint8_t *b, size_t n) {
+    struct pollfd p = { .fd = R->in, .events = POLLIN };
+    if (!g_stands && R->ilen == 0 && poll(&p, 1, 0) == 0) R->empty = g_mono;
     while (n) {
         const ssize_t k = write(g_to, b, n);
         if (k < 0) {
@@ -1898,6 +1901,89 @@ static int64_t age_of(uint64_t number, unsigned i) {
     ages_free(&a);
     return r;
 }
+/* karidns-ctrl gets no CPU, and what the server says of ages waits in the pipe meanwhile: nothing gets younger by that.  A feed, a zone that is older, the version of a zone that is given, and until when there was
+ * a manifest */
+static void stands(void) {
+    uint8_t first[48];
+    const nm_t n1 = nm(1);
+    start();
+    feed(0, "one", 0, 1);
+    feeds(1);
+    for (unsigned i = 0; i < 500; i++) zone(0, i, 1, 100);
+    say_age(0, 5);
+    complete(0);
+    memcpy(first, R->feed[0].id, 48);
+    g_mono += 70 * CTL_SEC;
+    turn();
+    g_stands = true;
+    old(0, 2, 100);
+    uint8_t b[64];
+    raw(b, ctl_kcr_put_age(b, 0, 1));
+    g_mono += 40 * CTL_SEC;
+    look(0);
+    CHECK(H.age == 41 && age_of(H.times, 2) == 140);
+    raw(b, ctl_kcr_put_age_at(b, 0, (int64_t)(g_mono / 1000), (int64_t)(g_mono / 1000) - 300));      /* (with its mark nothing is lost: 40.3 s, and not 1 and 40) */
+    g_mono += 40 * CTL_SEC + 700 * CTL_MSEC;
+    look(0);
+    CHECK(H.age == 41);
+    raw(b, ctl_kcr_put_age_at(b, 0, (int64_t)(g_mono / 1000), (int64_t)(g_mono / 1000)));            /* (just now, and still never 0) */
+    look(0);
+    CHECK(H.aged && H.age == 1);
+    g_stands = false;
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    turn();
+    g_stands = true;
+    g_begin = 7;
+    begin();
+    g_mono += 40 * CTL_SEC;
+    data(1, 100);
+    end(CTL_KCR_OK, 1, 1, 100);
+    turn();
+    CHECK(status(0) == CTL_ST_OK && ctl_get32(got(0, CTL_T_ZONES, NULL) + n1.n + 48) == 47);
+    g_stands = false;
+    g_begin = 0;
+    stop();
+    /* the server has written all that before this process has read its keys and its spool: 20 s here */
+    g_mono += 100 * CTL_SEC;
+    open_repl();
+    ctrl_repl_began(R, g_mono);
+    g_stands = true;
+    raw(b, ctl_kcr_put_hello(b));
+    feed(0, "one", 0, 1);
+    feeds(1);
+    zone(0, 1, 1, 100);
+    zone(0, 2, 1, 100);
+    old(0, 2, 100);
+    raw(b, ctl_kcr_put_age(b, 0, 3));
+    g_mono += 20 * CTL_SEC;
+    CHECK(asked() == CTL_KCR_HELLO);
+    complete(0);
+    look(0);
+    CHECK(H.age == 23 && age_of(H.times, 2) == 120);
+    g_stands = false;
+    /* where the zones begin: two manifests, and it stood still when the first change after the first one was said */
+    feed(0, "two", 0, 1);
+    feeds(1);
+    for (unsigned i = 0; i < 500; i++) zone(0, i, 1, 100);
+    complete(0);
+    memcpy(first, R->feed[0].id, 48);
+    for (unsigned v = 2; v < 4; v++) {
+        turn();
+        g_stands = v == 3;
+        zone(0, 0, v, 100);
+        if (v == 3) g_mono += 40 * CTL_SEC;
+        turn();
+        g_stands = false;
+        for (unsigned i = 1; i < 500; i++) zone(0, i, v, 100);
+        complete(0);
+    }
+    req("two");
+    with(CTL_T_MANIFEST, first, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_LEFT, NULL) && ctl_get32(got(0, CTL_T_AGE, NULL)) == 40);
+    stop();
+}
 static void ages(void) {
     uint8_t ms[4], none[48] = { 0 };
     ages_t a = { .n = 0 };
@@ -2227,6 +2313,7 @@ int main(void) {
     RUN(standing);
     RUN(steps_of);
     RUN(named);
+    RUN(stands);
     RUN(ages);
     RUN(differences);
     RUN(wrong);

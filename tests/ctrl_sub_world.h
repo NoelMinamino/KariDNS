@@ -17,6 +17,7 @@
 #include <ftw.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -45,6 +46,7 @@ extern const ctrl_repl_t *w_full;                /* the one whose file system ha
 const ctrl_repl_t *w_full;
 bool w_feed_changes(const ctrl_repl_t *r, const uint8_t *from, uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);      /* (there as well) */
 void w_feed_id(const ctrl_repl_t *r, uint8_t id[KRM_ID_LEN]);
+void w_waits(ctrl_repl_t *r);
 
 /* === zones ============================================================================================================================================ */
 
@@ -116,6 +118,7 @@ typedef struct wup {
     bool greeted;
     bool holds;                                  /* a zone that is asked for has to wait */
     bool secret;                                 /* its server says of no zone how old it is */
+    bool stands;                                 /* its karidns-ctrl gets no CPU */
     int sock;                                    /* the other end of the socket to it; -1: none */
     uint64_t changes;                            /* REPL_CHANGES; not in rpcs */
     uint64_t cancels;                            /* a zone that was asked for, and that nobody waits for any more */
@@ -248,6 +251,8 @@ static void u_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resum
 
 static uint64_t u_turn(wup_t *u);
 static void u_raw(wup_t *u, const uint8_t *b, size_t n) {
+    int waiting = 0;
+    if (!u->stands && ioctl(u->ends[0], FIONREAD, &waiting) == 0 && waiting == 0) w_waits(u->rp);
     for (int i = 0; n; i++) {
         const ssize_t k = write(u->to, b, n);
         if (k < 0) {
@@ -284,8 +289,7 @@ static void u_old(wup_t *u, unsigned feed, unsigned i) {
 }
 static void u_age(wup_t *u, unsigned feed) {
     uint8_t b[32];
-    const uint32_t age = u->f[feed].aged ? ctl_age(w_ms(), u->f[feed].when) : 0;
-    u_raw(u, b, ctl_kcr_put_age(b, (uint16_t)feed, u->f[feed].aged && age == 0 ? 1 : age));              /* (0 is said only where the zones begin) */
+    u_raw(u, b, u->f[feed].aged ? ctl_kcr_put_age_at(b, (uint16_t)feed, w_ms(), u->f[feed].when) : ctl_kcr_put_age(b, (uint16_t)feed, 0));
 }
 /* A new version of a zone, and the difference from the one before.  What it says is of no matter here: "KRD1", both ids, and any octets */
 static void u_diff(wup_t *u, unsigned feed, unsigned i, unsigned version, size_t size, size_t diff) {
@@ -574,7 +578,9 @@ static void b_state(const bsub_t *x) {
     uint8_t b[128];
     ctl_when_t t = ctl_when_later(x->known, x->reach);
     for (unsigned z = 0; z < W_ZONES && !x->have; z++) if (x->held[z]) t = ctl_when_later(t, x->when[z]);
-    b_put(b, !x->have && x->had ? ctl_kca_put_had(b, x->number, x->id, ctl_age(w_ms(), t)) : ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t)));
+    const size_t n = !x->have && x->had ? ctl_kca_put_had(b, x->number, x->id, ctl_age(w_ms(), t)) : ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t));
+    ctl_kca_put_mark(b, w_ms(), t);
+    b_put(b, n);
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
@@ -943,7 +949,8 @@ static void b_frame(const ctl_kca_t *f) {
             x->fresh_at = g_now.mono;
             memcpy(x->fresh_id, f->id, 48);
             if (!x->have || memcmp(x->id, f->id, 48) != 0) return;
-            x->known = x->heard ? ctl_when_later(x->known, ctl_when(w_ms(), f->age)) : ctl_when(w_ms(), f->age);         /* (a manifest that is new here can have been confirmed earlier) */
+            x->zwhen = ctl_when_marked(w_ms(), w_ms(), f->age, f->mark, CTL_MARK32);
+            x->known = x->heard ? ctl_when_later(x->known, x->zwhen) : x->zwhen;         /* (a manifest that is new here can have been confirmed earlier) */
             x->heard = true;
             for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && x->listed[z] && !x->marked[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], x->known);
             return;

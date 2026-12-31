@@ -19,7 +19,7 @@
  *             zone: with kind 1 the size of the difference, and the id of the version that it makes
  *   WANT      karidns-ctrl: token (8), feed (2), reserved (6), the content id it wants (48), the one that the peer has or 0 (48), name
  *   CANCEL    karidns-ctrl: token (8)
- *   AGE       Backend: feed (2), reserved (2), age (4).  The zones of the feed that OLD does not name were confirmed so long ago; without this frame it is 0 (13.5).  It goes on from there
+ *   AGE       Backend: feed (2), reserved (2), age (4), mark (4), ctl_when_mark(), CTL_MARK32.  The zones of the feed that OLD does not name were confirmed so long ago; without this frame it is 0 (13.5).  It goes on from there
  *   OLD       Backend: feed (2), state (1), reserved (1), age (4), name.  State 1: this zone was confirmed so long ago; 0: it is as all others again, and the age is 0
  *   DIFF      Backend: feed (2), reserved (2), content id of the version before (48), that of the present one (48), size (8), name: there is a difference between the two, of so many octets.
  *             It holds until the next ZONE or GONE of this zone, or a DIFF with size 0 and ids of 0: there is none any more
@@ -59,6 +59,7 @@ typedef struct {
     uint8_t kind;                                /* BEGIN */
     uint32_t serial;
     uint32_t age;                                /* AGE, OLD, BEGIN */
+    uint32_t mark;                               /* AGE */
     uint64_t size, token;
     const uint8_t *id, *has;                     /* ZONE, END, WANT, DIFF: 48 octets; WANT, DIFF: the version of the peer, the one before */
     const uint8_t *zone;                         /* ZONE, GONE, WANT, OLD, DIFF: in the buffer */
@@ -90,6 +91,8 @@ size_t ctl_kcr_put_data(uint8_t *out, uint64_t token, size_t len);
 size_t ctl_kcr_put_end(uint8_t *out, uint64_t token, uint8_t status, uint64_t size, const uint8_t *id);
 size_t ctl_kcr_put_want(uint8_t *out, uint64_t token, uint16_t feed, const uint8_t *zone, size_t zone_len, const uint8_t want[CTL_KCR_ID], const uint8_t *has);
 size_t ctl_kcr_put_age(uint8_t *out, uint16_t feed, uint32_t age);
+/* ... of a feed whose zones do not begin here: 1 at least, with its mark */
+size_t ctl_kcr_put_age_at(uint8_t *out, uint16_t feed, int64_t now_ms, ctl_when_t when);
 /* age CTL_AGE_NONE: the zone is as all others again */
 size_t ctl_kcr_put_old(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t age);
 /* size 0: there is none any more, and the ids are not looked at */

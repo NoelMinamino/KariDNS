@@ -90,7 +90,9 @@ static bool body_get(const uint8_t *p, size_t n, ctl_kca_t *f) {
             f->age = ctl_get32(p + 4);
             f->had = f->type == CTL_KCA_STATE && p[MANIFEST_LEN - 1] == 1;
             if (f->had && (ctl_is_zero(f->id, CTL_KCA_HAD) || !ctl_is_zero(f->id + CTL_KCA_HAD, CTL_KCA_ID - CTL_KCA_HAD))) return false;
-            return f->sub != 0 && (f->type == CTL_KCA_STATE || f->age != CTL_AGE_NONE) && ctl_is_zero(p + 8 + CTL_KCA_ID, 3) && p[MANIFEST_LEN - 1] == f->had;
+            f->mark = ctl_get32(p + 8 + CTL_KCA_ID);
+            if (f->type == CTL_KCA_STATE) f->mark >>= 8;
+            return f->sub != 0 && (f->type == CTL_KCA_FRESH ? f->age != CTL_AGE_NONE : p[MANIFEST_LEN - 1] == f->had);
         case CTL_KCA_NEED:
             f->need = f->sub;
             f->sub = ctl_get32(p + 4);
@@ -219,6 +221,12 @@ size_t ctl_kca_put_had(uint8_t *out, uint32_t sub, const uint8_t id[CTL_KCA_HAD]
     return n;
 }
 size_t ctl_kca_put_fresh(uint8_t *out, uint32_t sub, const uint8_t id[CTL_KCA_ID], uint32_t age) { return put_manifest(out, CTL_KCA_FRESH, sub, id, age); }
+
+void ctl_kca_put_mark(uint8_t *frame, int64_t now_ms, ctl_when_t when) {
+    uint8_t *const p = frame + CTL_KCA_HDR + 8 + CTL_KCA_ID;
+    if (frame[4] == CTL_KCA_FRESH) ctl_put32(p, ctl_when_mark(now_ms, when, CTL_MARK32));
+    else ctl_put32(p, ctl_when_mark(now_ms, when, CTL_MARK24) << 8 | p[3]);
+}
 
 size_t ctl_kca_put_begin(uint8_t *out, uint64_t token, uint32_t sub, uint32_t need, uint8_t object, const ctl_kca_zone_t *z, const uint8_t id[CTL_KCA_ID], const uint8_t *zone, size_t zone_len) {
     uint8_t *const p = out + CTL_KCA_HDR;

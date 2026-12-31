@@ -37,7 +37,7 @@ static void header(void) {
     n = ctl_kcr_put_hello(b);
     CHECK(n == 16 && memcmp(b, "KCR1\1\0\0\0\0\0\0\4\0\2\0\0", 16) == 0);
     whole();
-    CHECK(f.version == 2);
+    CHECK(f.version == CTL_KCR_VERSION);
     from = CTL_KCR_DAEMON;
     whole();
     for (int i = 0; i < 4; i++) {                /* the magic is looked at from the first octet on */
@@ -151,7 +151,14 @@ static void ages(void) {
     n = ctl_kcr_put_age(b, 3, 0x01020304);
     whole();
     CHECK(f.type == CTL_KCR_AGE && f.feed == 3 && f.age == 0x01020304);
-    BAD(13, 16); BAD(14, 1); BAD(15, 1); BAD_LEN(4); BAD_LEN(9);
+    CHECK(f.mark == 0);
+    BAD(13, 16); BAD(14, 1); BAD(15, 1); BAD_LEN(4); BAD_LEN(8); BAD_LEN(13);
+    n = ctl_kcr_put_age_at(b, 3, 100000, 100000);                        /* (0 is said only where the zones begin) */
+    whole();
+    CHECK(f.age == 1 && ctl_when_marked(100000, 0, f.age, f.mark, CTL_MARK32) == 100000);
+    n = ctl_kcr_put_age_at(b, 3, 100000, CTL_WHEN_NEVER);
+    whole();
+    CHECK(f.age == CTL_AGE_NONE && f.mark == 0);
     n = ctl_kcr_put_age(b, 3, CTL_AGE_NONE);
     whole();
     CHECK(f.age == CTL_AGE_NONE);
@@ -190,6 +197,24 @@ static void moments(void) {
     CHECK(ctl_when(now, CTL_AGE_NONE) == CTL_WHEN_NEVER && ctl_age(now, CTL_WHEN_NEVER) == CTL_AGE_NONE && ctl_age(INT64_MAX, CTL_WHEN_NEVER) == CTL_AGE_NONE);
     CHECK(ctl_age(now, now) == 0 && ctl_age(now, now + 5000) == 0 && ctl_age(now, now - 1) == 1 && ctl_age(now, now - 1000) == 1 && ctl_age(now, now - 1001) == 2);
     CHECK(ctl_age(INT64_MAX, CTL_WHEN_NEVER + 1) == CTL_AGE_MAX);
+    /* a moment that goes to another process of the host as its age and its mark is the same one there, however long it was under way: before the start of the host too, and where the marks begin again */
+    for (int i = 0; i < 200000; i++) {
+        const uint32_t mod = i & 1 ? CTL_MARK32 : CTL_MARK24;
+        const int64_t sent = 1 + (int64_t)(t_rand() % (i % 3 ? 100000 : 1ull << 40)), when = sent - (int64_t)(t_rand() % (i % 5 ? 5000 : 1ull << 35)), under_way = (int64_t)(t_rand() % (i % 7 ? 3000 : mod - CTL_MARK_AHEAD - 2000));
+        const uint32_t age = ctl_age(sent, when), mark = ctl_when_mark(sent, when, mod);
+        CHECK(mark && ctl_when_marked(sent + under_way, 0, age, mark, mod) == when && ctl_when_marked(sent + under_way, 0, age ? age : 1, mark, mod) == when);
+        CHECK(ctl_when_marked(sent, sent - 7, age, 0, mod) == ctl_when(sent - 7, age));
+    }
+    /* the clock of the reader is behind that of the writer: the moment is just now there, as far as the age lets it be, also where the marks begin again */
+    for (int i = 0; i < 200000; i++) {
+        const uint32_t mod = i & 1 ? CTL_MARK32 : CTL_MARK24;
+        const int64_t sent = i % 3 ? (int64_t)mod * (int64_t)(t_rand() % 5) + (int64_t)(t_rand() % 8000) - 1000 : (int64_t)(t_rand() % (1ull << 40)), when = sent - (int64_t)(i % 5 ? t_rand() % 3 : t_rand() % 5000);
+        const int64_t behind = i % 7 ? 1 + (int64_t)(t_rand() % 5) : 1 + (int64_t)(t_rand() % 5000);
+        const uint32_t age = ctl_age(sent, when) ? ctl_age(sent, when) : 1, mark = ctl_when_mark(sent, when, mod);
+        const ctl_when_t most = ctl_when(sent - behind, age - 1);
+        CHECK(ctl_when_marked(sent - behind, 0, age, mark, mod) == ctl_when_most(when, most) && most >= when - behind);
+    }
+    CHECK(ctl_when_marked(5, 5, CTL_AGE_NONE, 3, CTL_MARK32) == CTL_WHEN_NEVER && ctl_when_mark(5, CTL_WHEN_NEVER, CTL_MARK32) == 0 && ctl_when_mark(5, 7, CTL_MARK32) == ctl_when_mark(5, 5, CTL_MARK32));
     CHECK(ctl_when_later(CTL_WHEN_NEVER, -5) == -5 && ctl_when_later(7, -5) == 7);
     CHECK(ctl_when_most(7, -5) == -5 && ctl_when_most(-5, 7) == -5 && ctl_when_most(CTL_WHEN_NEVER, 7) == CTL_WHEN_NEVER && ctl_when_most(7, CTL_WHEN_NEVER) == CTL_WHEN_NEVER);
     /* the order of two moments: never is not later than anything, and is no number */

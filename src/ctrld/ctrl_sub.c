@@ -194,6 +194,7 @@ typedef struct {
     bool goal_later;                             /* `named` is of an answer to that, for the last step: it was asked when the step was here already, and is later */
     bool takes;                                  /* what the upstream in use has may take the place of that: before, nothing is asked of it but its manifest */
     says_t says, led;                            /* the last answer of the upstream in use; the one that has led to the last root */
+    uint8_t own[CTL_KCA_ID];                     /* the last manifest in force that came from this upstream, or was its present one: its changes lead forward from there.  Zeros: none did */
     bool confirmed;                              /* the server has had a FRESH for `says` */
     ctl_when_t when;                             /* of the zones of the manifest in force that are in no list; CTL_WHEN_NEVER: that is not known yet */
     bool sure;                                   /* ... and it is what the upstream in use has said of just this manifest */
@@ -1330,6 +1331,7 @@ static void fresh_go_on(ctrl_subs_t *s, sub_t *x) {
         return;
     }
     x->confirmed = x->fresh = true;
+    memcpy(x->own, x->in_force, CTL_KCA_ID);
     x->times_pause = 0;
     memcpy(x->fresh_id, x->says.id, CTL_KCA_ID);
     x->fresh_when = x->when = x->sure ? ctl_when_later(x->when, x->says.when) : x->says.when;        /* (both are of this manifest) */
@@ -1442,7 +1444,8 @@ static void changes_go_on(ctrl_subs_t *s, sub_t *x) {
     }
     /* (a feed can be again as it was.  An upstream that has seen it only the first time finds the manifest in force there in its changes, and they lead through all that came after it: back, and forward
      * again.  Such a step is older than what is here, or nobody knows how old it is.  One to the end has been looked at above) */
-    const bool back = any && behind && !(aged && ctl_when_after(y.when, here(x), -CTL_WHEN_SLACK - 1));
+    const bool own = memcmp(x->root_from, x->own, CTL_KCA_ID) == 0;
+    const bool back = any && behind && !(aged && ctl_when_after(y.when, here(x), own ? -CTL_WHEN_SLACK - 1 : CTL_WHEN_SLACK));
     uint8_t *const mem = any && !stays && !back && zones.len > 0 ? malloc(CTL_KCA_ID + zones.len) : NULL;
     if (mem) {
         small_drop(&x->root);
@@ -1576,6 +1579,7 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     x->takes = x->told = x->still = x->sure = x->leads = false;  /* (another upstream can have another list with the same manifest) */
     x->said = CTL_WHEN_NEVER;
     x->says = x->led = (says_t){ .any = false };
+    memset(x->own, 0, CTL_KCA_ID);
     fetch_drop(&x->root.f);
     if (x->root_is == R_AGAIN) memcpy(x->base, x->in_force, CTL_KCA_ID);                    /* (the next one is not asked with a manifest that the server has not taken) */
     if (!(x->root_is == R_OUT && out_whole(&x->out))) {
@@ -1932,7 +1936,7 @@ static void sub_frame(ctrl_subs_t *s, const ctl_kca_t *f) {
     for (unsigned i = 0; i < f->nup; i++) ctl_kca_up(f, i, &c->up[i]);
 }
 
-static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t age) {
+static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t age, uint32_t mark) {
     if (!x->stated) x->looked = s->now.mono;
     if (memcmp(x->in_force, id, CTL_KCA_ID) != 0) {
         x->no_way = false;
@@ -1941,10 +1945,11 @@ static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t ag
     x->taken = false;
     x->stated = true;
     memcpy(x->in_force, id, CTL_KCA_ID);
-    x->have = ctl_when(ages_ms(s->now.mono), age);
+    x->have = ctl_when_marked(ages_ms(s->now.mono), ages_ms(s->now.mono), age, mark, CTL_MARK24);          /* (neither too late nor too early: both would be wrong here) */
     const says_t *const y = x->says.any && memcmp(x->says.id, id, CTL_KCA_ID) == 0 ? &x->says : x->led.any && memcmp(x->led.id, id, CTL_KCA_ID) == 0 ? &x->led : NULL;
     x->sure = y && !y->step;
     x->when = x->sure ? y->when : CTL_WHEN_NEVER;
+    if (y) memcpy(x->own, id, CTL_KCA_ID);
     if (y) x->reach = ctl_when_later(x->reach, y->when);
     if (x->out.state > O_BEGIN) x->out.stated = true;
     x->told = x->confirmed = x->fresh = false;   /* another manifest: the marks of its zones, and the word that they are the present ones, once more */
@@ -1994,7 +1999,7 @@ static void frame(ctrl_subs_t *s, const ctl_kca_t *f) {
     if (f->type == CTL_KCA_STATE) {
         static const uint8_t none[CTL_KCA_ID];
         memcpy(x->had, f->had ? f->id : none, CTL_KCA_HAD);
-        state_frame(s, x, f->had ? none : f->id, f->age);
+        state_frame(s, x, f->had ? none : f->id, f->age, f->mark);
     }
     else need_frame(s, x, f);
 }
@@ -2033,7 +2038,9 @@ static size_t frame_next(ctrl_subs_t *s, sub_t *x) {
     }
     if (x->fresh) {
         x->fresh = false;
-        return ctl_kca_put_fresh(s->ob, x->number, x->fresh_id, ctl_age(ages_ms(s->now.mono), x->fresh_when));
+        const size_t n = ctl_kca_put_fresh(s->ob, x->number, x->fresh_id, ctl_age(ages_ms(s->now.mono), x->fresh_when));
+        ctl_kca_put_mark(s->ob, ages_ms(s->now.mono), x->fresh_when);
+        return n;
     }
     if (x->link_due) {
         x->link_due = false;

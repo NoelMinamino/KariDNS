@@ -1487,7 +1487,7 @@ static void frame_not_there(const ctl_kca_t *f) {
 static void frame_fresh(const ctl_kca_t *f) {
   sub_t *const s = sub_of(f->sub);
   if (!s || !s->now || memcmp(repl_manifest_id(s->now), f->id, CTL_KCA_ID) != 0) return;
-  const ctl_when_t when = ctl_when(L.empty, f->age);
+  const ctl_when_t when = ctl_when_marked(dns_mono_ms(), L.empty, f->age, f->mark, CTL_MARK32);
   hurdle_over(s);
   s->when = s->heard ? ctl_when_later(s->when, when) : when;
   s->heard = s->fresh = true;
@@ -1909,10 +1909,10 @@ static void clock_look(void) {
 static uint32_t sub_age(const sub_t *s) { return ctl_age(dns_mono_ms(), s->when); }
 /* ... and what STATE says, which karidns-ctrl compares other lists with: a manifest can have come with a step that nothing has confirmed yet, and an older list would take it back.  No zone comes with a later
  * time than its manifest; one that came over from another feed can have one, and says nothing of this feed.  Without a manifest there are only the zones */
-static uint32_t sub_newest(const sub_t *s) {
+static ctl_when_t sub_newest(const sub_t *s) {
   ctl_when_t t = ctl_when_later(s->when, s->reach);
   for (const zone_t *z = s->now ? NULL : s->zones; z; z = z->next) t = ctl_when_later(t, z->k.when);
-  return ctl_age(dns_mono_ms(), t);
+  return t;
 }
 
 /* The manifest that is whole now comes into force, or waits */
@@ -2124,8 +2124,12 @@ static void say(int64_t now) {
       s->state_at = 0;
     }
     if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(L.ob)) {
-      if (s->now || ctl_is_zero(s->list.id, CTL_KCA_HAD)) out_put(ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, sub_newest(s)));
-      else out_put(ctl_kca_put_had(out_tail(), s->num, s->list.id, sub_newest(s)));
+      const ctl_when_t when = sub_newest(s);
+      const int64_t ms = dns_mono_ms();
+      const uint32_t age = ctl_age(ms, when);
+      const size_t n = s->now || ctl_is_zero(s->list.id, CTL_KCA_HAD) ? ctl_kca_put_state(out_tail(), s->num, s->now ? repl_manifest_id(s->now) : NULL, age) : ctl_kca_put_had(out_tail(), s->num, s->list.id, age);
+      ctl_kca_put_mark(out_tail(), ms, when);
+      out_put(n);
       s->state = false;
     }
     sub_ask(s, now);
