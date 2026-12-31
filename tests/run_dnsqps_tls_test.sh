@@ -258,6 +258,7 @@ is "$RC" -eq 0 && is "$(js completed)" -eq 2000 || fail "a run with 1000 kept co
 run $T -c 4 -T 1 -N 1000 -t 10
 CMAX=$(sed -n 's/.*"connect_s":{"avg":[0-9.]*,"max":\([0-9.]*\).*/\1/p' "$W/r.json")
 is "$RC" -eq 0 && is "$(js completed)" -eq 1000 && is "$(js connect_failures)" -eq 0 && is "$(echo "${CMAX:-9} 0.9" | awk '{ print ($1 < $2) ? 1 : 0 }')" -eq 1 || fail "the run after it: the longest connect ${CMAX:-?} s: $(seen)"
+: > "$W/r.err"
 "$DQ" -r -s 127.0.0.1 -p "$MP" --tls -d "$W/q.txt" --json $T +keepopen -c 100 -T 1 -Q 100 -l 60 > "$W/r.json" 2> "$W/r.err" &
 KPID=$!
 kari_wait_log "$W/r.err" '^\[Status\] TLSv1' 10 || fail "the run that is interrupted did not start: $(cat "$W/r.err")"

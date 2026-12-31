@@ -134,6 +134,7 @@ else
     compare() {         # compare LABEL
         { echo "options { directory \"$T\"; listen-on port $BPORT { 127.0.0.1; }; listen-on-v6 { none; }; pid-file none; session-keyfile none; recursion no; notify no; dnssec-validation no; minimal-responses no; };"
           echo "controls { };"; echo "zone \"a.test\" { type primary; file \"$T/a.zone\"; };"; } > "$T/named.conf"
+        : > "$T/named.log"
         "$NAMED" -g -n 1 -c "$T/named.conf" > "$T/named.log" 2>&1 &
         PIDS="$PIDS $!"
         kari_wait_log "$T/named.log" "running" 15 || { fail "named did not start"; tail -5 "$T/named.log"; }

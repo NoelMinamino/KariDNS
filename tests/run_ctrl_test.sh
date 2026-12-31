@@ -72,7 +72,7 @@ tty_enroll() {
     CODE=$(tr -d '\r' < "$W/tty.out" | sed -n 's/^  \([A-Z2-7 ]\{71\}\)$/\1/p')
 }
 hang_up() { exec 6>&-; _i=0; while kari_alive "$EPID" && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done; kari_kill_tree "$EPID"; wait "$EPID" 2>/dev/null; EPID=""; }
-client_enroll() { echo "$CODE" | ctrl_client "$1" enroll --server "$CIP:$CP" --name ns1 --timeout "${2:-20}" > "$W/client.out" 2>&1 & CL=$!; }
+client_enroll() { : > "$W/client.out"; echo "$CODE" | ctrl_client "$1" enroll --server "$CIP:$CP" --name ns1 --timeout "${2:-20}" > "$W/client.out" 2>&1 & CL=$!; }
 tty_enroll web1; echo y >&6              # typed before there is anything to compare: no answer
 client_enroll web1
 kari_wait_log "$W/tty.out" 'Approve? \[y/N\]' 10 && kari_wait_log "$W/client.out" 'Fingerprint of this host' 10

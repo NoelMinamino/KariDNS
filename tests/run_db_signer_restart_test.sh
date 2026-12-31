@@ -292,6 +292,7 @@ run_mode() {   # run_mode on|none
     # is older than the signature; by the generation it is newer.  Before the fix the running server held the edit (its drain holds every change of a signer
     # zone), but a start read the signer's state by the times, named no zone as waiting and served the edit (store: instead of the signed image).
     rm -f "$T/go" "$T/go1"
+    : > "$T/lw.out"
     {
         echo "BEGIN;"
         [ "$SIGNER_DB" = pg ] && echo "SELECT 'lw-begun';"

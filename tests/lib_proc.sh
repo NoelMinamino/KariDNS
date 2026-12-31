@@ -394,6 +394,8 @@ fi
 # kari_wait_log LOG PATTERN SECONDS [COUNT] : wait until LOG has COUNT (default 1) lines matching PATTERN (grep basic regex), at
 # most SECONDS.  A LOG that does not exist yet has no line: grep -c prints nothing for it, so the count is taken as 0 (an empty
 # operand of [ -ge ] is "[: : bad number").
+# A LOG that an earlier start wrote is emptied (: > LOG) directly before the next "cmd > LOG ... &": the new process empties
+# it only after the script has gone on, so the wait can find the old line and what is read next is empty.
 kari_wait_log() {
     _kwl_i=0
     while [ "$_kwl_i" -lt $(($3 * 10)) ]; do
