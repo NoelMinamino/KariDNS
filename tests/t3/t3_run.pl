@@ -525,6 +525,7 @@ sub empty { my ($s) = @_; return unless $s->{filled}; unlink $s->{filled}; $s->{
 sub fill {
     my ($s, $what, $for) = @_;
     return 0 if !$s->{disk}{$what} || $s->{filled};
+    return 0 if $what eq 'store' && $m->is_empty($s->{name}) && !$s->{answers};       # (a new disk is not full before the server has made its store there: without room for that it does not start, and says so)
     $s->{filled} = "$s->{dir}/$what/fill";
     $m->full($s->{name}, now());
     if (open my $h, '>', $s->{filled}) { my $b = "\1" x (1 << 20); 1 while syswrite $h, $b; close $h }
