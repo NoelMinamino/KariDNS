@@ -33,7 +33,7 @@ static bool hdr_ok(uint8_t type, size_t n, ctl_kcr_side_t from, bool first) {
         case CTL_KCR_BEGIN: return n == 16;
         case CTL_KCR_DATA: return n > 8 && n <= 8 + CTL_KCR_DATA_MAX;
         case CTL_KCR_END: return n == END_LEN;
-        case CTL_KCR_AGE: return n == 8;
+        case CTL_KCR_AGE: return n == 12;
         case CTL_KCR_OLD: return n > OLD_FIX && n <= OLD_FIX + CTL_KCR_NAME_MAX;
         case CTL_KCR_DIFF: return n > DIFF_FIX && n <= DIFF_FIX + CTL_KCR_NAME_MAX;
         default: return false;
@@ -120,6 +120,7 @@ int ctl_kcr_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first, 
             break;
         case CTL_KCR_AGE:
             f->age = ctl_get32(p + 4);
+            f->mark = ctl_get32(p + 8);
             ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 2, 2);
             break;
         case CTL_KCR_OLD:
@@ -202,7 +203,14 @@ size_t ctl_kcr_put_cancel(uint8_t *out, uint64_t token) {
 size_t ctl_kcr_put_age(uint8_t *out, uint16_t feed, uint32_t age) {
     (void)put_number(out, CTL_KCR_AGE, feed);
     ctl_put32(out + CTL_KCR_HDR + 4, age);
-    return hdr_put(out, CTL_KCR_AGE, 8);
+    ctl_put32(out + CTL_KCR_HDR + 8, 0);
+    return hdr_put(out, CTL_KCR_AGE, 12);
+}
+size_t ctl_kcr_put_age_at(uint8_t *out, uint16_t feed, int64_t now_ms, ctl_when_t when) {
+    const uint32_t age = ctl_age(now_ms, when);
+    const size_t n = ctl_kcr_put_age(out, feed, age ? age : 1);
+    ctl_put32(out + CTL_KCR_HDR + 8, ctl_when_mark(now_ms, when, CTL_MARK32));
+    return n;
 }
 
 size_t ctl_kcr_put_old(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t age) {

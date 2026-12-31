@@ -1462,8 +1462,7 @@ static bool ages_say(unsigned i, int64_t now, bool set) {
   if (origin ? !f->aged : !set && f->aged && when == f->age) return true;
   f->aged = !origin;
   f->age = when;
-  const uint32_t age = origin ? 0 : ctl_age(dns_mono_ms(), when);
-  return put(b, ctl_kcr_put_age(b, (uint16_t)i, !origin && age == 0 ? 1 : age));      /* (0 is said only where the zones begin) */
+  return put(b, origin ? ctl_kcr_put_age(b, (uint16_t)i, 0) : ctl_kcr_put_age_at(b, (uint16_t)i, dns_mono_ms(), when));      /* (0 is said only where the zones begin) */
 }
 
 static int id_sink(void *ud, const uint8_t *data, size_t len) {

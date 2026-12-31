@@ -134,7 +134,7 @@ struct ctrl_repl {
     bool again;                                  /* this turn has left something to do: an answer to be sent, a batch that can be begun */
     uint64_t later;                              /* a manifest waits for a descriptor: not before then; 0: none does */
     uint64_t empty;                              /* the last moment when everything that had come was looked at, and there was nothing more in the pipe: what is looked at now was said after it.  An age counts from it: it can
-                                                  * have waited in the pipe, or here because a manifest was being made, for as long as this process stood still.  0: there was none yet */
+                                                  * have waited in the pipe, or here because a manifest was being made, for as long as this process stood still.  At first: when this process began */
     int fd_max;                                  /* a transfer gets no descriptor from this one on */
     /* the feeds by number, and the list that is coming */
     ctrl_feed_t feed[CTL_KCR_FEEDS];
@@ -798,10 +798,15 @@ static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
 
 /* How old the present manifest is, and with `list` the number of the list of those of its zones that are older: both hold for the manifest that is in force now, as f->id does */
 #define NOW_ROOM (2 * CTL_TLV_HDR + 4 + 8)
+/* 0 is said only by a server where the zones begin, and whoever hears it takes what this one has, always */
+static uint32_t age_out(const feed_age_t *a, uint64_t mono, ctl_when_t when) {
+    const uint32_t age = ctl_age(ages_ms(mono), when);
+    return a->now.aged && !age ? 1 : age;
+}
 static void age_put(const ctrl_repl_t *r, const ctrl_feed_t *f, uint64_t mono, bool list, uint8_t *t, size_t cap, size_t *n) {
     const feed_age_t *const a = &r->age[f - r->feed];
     uint8_t no[8];
-    if (a->now.aged) (void)ctl_tlv_put_u32(t, cap, n, CTL_T_AGE, ctl_age(ages_ms(mono), a->now.when));       /* (never 0, because the Backend has said 1 or more: 0 is said only by a server where the zones begin) */
+    if (a->now.aged) (void)ctl_tlv_put_u32(t, cap, n, CTL_T_AGE, age_out(a, mono, a->now.when));
     if (!list || !a->number) return;
     ctl_put64(no, a->number);
     (void)ctl_tlv_put(t, cap, n, CTL_T_TIMES, no, 8);
@@ -879,7 +884,7 @@ static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f
     o = front + n;
     const bool end = memcmp(to, f->id, KRM_ID_LEN) == 0;
     if (end || until == CTL_WHEN_NEVER) age_put(r, f, mono, end, t, sizeof(t), &o);
-    else (void)ctl_tlv_put_u32(t, sizeof(t), &o, CTL_T_AGE, ctl_age(ages_ms(mono), until));
+    else (void)ctl_tlv_put_u32(t, sizeof(t), &o, CTL_T_AGE, age_out(&r->age[f - r->feed], mono, until));
     if (!end) (void)ctl_tlv_put_u32(t, sizeof(t), &o, CTL_T_LEFT, left ? left : 1);      /* (0 would say that this is the end) */
     finish(r, k, mono, CTL_ST_OK, t, o);
 }
@@ -1357,7 +1362,8 @@ static void feed_until(ctrl_repl_t *r, unsigned i, uint64_t mono) {
     if (f->until == CTL_WHEN_NEVER) f->until = now->aged ? ctl_when_most(now->when, ages_ms(mono)) : ages_ms(mono);
 }
 
-static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t len, uint64_t mono) {
+/* mono: it was said after this moment; read: it is read now */
+static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t len, uint64_t mono, uint64_t read) {
     feed_age_t *const a = f->feed < CTL_KCR_FEEDS ? &r->age[f->feed] : NULL;           /* (only for the types that have a feed) */
     switch (f->type) {
         case CTL_KCR_HELLO:
@@ -1381,7 +1387,7 @@ static void frame(ctrl_repl_t *r, const ctl_kcr_t *f, const uint8_t *p, size_t l
             break;
         case CTL_KCR_AGE:
             if (f->feed >= r->nfeeds) return broken(r, "the age of a feed that is not there");
-            a->next = (age_t){ f->age != 0, ctl_when(ages_ms(mono), f->age) };
+            a->next = (age_t){ f->age != 0, ctl_when_marked(ages_ms(read), ages_ms(mono), f->age, f->mark, CTL_MARK32) };
             a->staged = true;
             if (r->feed[f->feed].open) break;    /* (it holds with the set that it belongs to) */
             if (f->age == CTL_AGE_NONE) {        /* nobody knows it any more: that has to wait for nothing */
@@ -1446,7 +1452,7 @@ static bool work(ctrl_repl_t *r, uint64_t mono) {
             broken(r, "what it sent of its zones is no frame");
             break;
         }
-        frame(r, &f, r->ib + used, (size_t)n, said);
+        frame(r, &f, r->ib + used, (size_t)n, said, mono);
         used += (size_t)n;
     }
     memmove(r->ib, r->ib + used, r->ilen - used);
@@ -1615,6 +1621,7 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
 }
 
 void ctrl_repl_attach(ctrl_repl_t *r, ctl_resp_t *resp) { r->resp = resp; }
+void ctrl_repl_began(ctrl_repl_t *r, uint64_t mono) { r->empty = mono; }
 
 /* After ctl_resp_free(), which ends the sessions and with them every transfer */
 void ctrl_repl_free(ctrl_repl_t *r) {

@@ -11,7 +11,7 @@
  *   SUB        Backend: sub (4), upstreams (1), reserved (3), feed (64), then each upstream: profile (64), family (1) 4 or 6, reserved (1), port (2), address (16)
  *   SUBS       Backend: how many there are (4).  The list is whole now: a sub that is not in it is gone
  *   STATE      Backend: sub (4), age (4), id of the manifest that is in force, or 0 (48), reserved (4).  The age (ctl_age.h) is that of what this server has, also after a start from its
- *              stored copies, without a manifest; CTL_AGE_NONE: it has nothing.  1 in the last octet of the frame: no manifest is in force, and the first 8 octets of the id are those of the one that
+ *              stored copies, without a manifest; CTL_AGE_NONE: it has nothing.  The first three of the reserved octets: ctl_when_mark(), CTL_MARK24.  1 in the last octet of the frame: no manifest is in force, and the first 8 octets of the id are those of the one that
  *              was, before the start; the others are 0
  *   NEED       Backend: need (4), sub (4), object (1), reserved (3), id wanted (48), the one that is held or 0 (48), name
  *   BEGIN      karidns-ctrl: token (8), sub (4), need (4), object (1), kind (1), listed (1), reserved (1), id (48), age (4), reserved (4), name.  Kind 1: the zone comes as KRD1, the difference
@@ -21,7 +21,7 @@
  *   END        karidns-ctrl: token (8), status (1), reserved (3)
  *   DONE       Backend: token (8), result (1), reserved (3)
  *   NOT_THERE  karidns-ctrl: need (4), sub (4)
- *   FRESH      karidns-ctrl: sub (4), age (4), id of a manifest (48), reserved (4).  The zones that the last TIMES of this sub does not name were confirmed so long ago
+ *   FRESH      karidns-ctrl: sub (4), age (4), id of a manifest (48), mark (4), ctl_when_mark(), CTL_MARK32.  The zones that the last TIMES of this sub does not name were confirmed so long ago
  *   LINK       karidns-ctrl: sub (4), upstream (1), state (1), reserved (2), a text of at most 200 printable ASCII characters
  *
  * Three objects come without a need, because nobody asks for them.  ROOT: a manifest.  CHANGES: how the one that is in force becomes the one with the id of BEGIN: the id of the former (48),
@@ -72,6 +72,7 @@ typedef struct {
     uint32_t sub;                                /* its number; SUBS_ARE: how many */
     uint32_t need;                               /* BEGIN: 0 for what nobody asks for */
     uint32_t age;                                /* STATE, FRESH, BEGIN */
+    uint32_t mark;                               /* STATE, FRESH */
     uint8_t nup;                                 /* SUB; ctl_kca_up() */
     char feed[CTL_NAME_LEN];                     /* SUB */
     const uint8_t *ups;
@@ -114,6 +115,8 @@ size_t ctl_kca_put_done(uint8_t *out, uint64_t token, uint8_t result);
 size_t ctl_kca_put_not_there(uint8_t *out, uint32_t need, uint32_t sub);
 /* age: not CTL_AGE_NONE */
 size_t ctl_kca_put_fresh(uint8_t *out, uint32_t sub, const uint8_t id[CTL_KCA_ID], uint32_t age);
+/* A STATE or FRESH that was made with the age of this moment gets the mark of it */
+void ctl_kca_put_mark(uint8_t *frame, int64_t now_ms, ctl_when_t when);
 /* a character that is not printable becomes '?', and what is too long is cut */
 size_t ctl_kca_put_link(uint8_t *out, uint32_t sub, uint8_t up, uint8_t state, const char *text);
 

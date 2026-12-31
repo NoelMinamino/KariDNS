@@ -2,7 +2,6 @@
  * ctrl_sub.c - the zones that this server takes from the feeds of others.  See ctrl_sub.h.
  */
 #include <errno.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -284,7 +283,6 @@ struct ctrl_subs {
     const char *why;
     uint8_t *ib, *ob;
     size_t ilen, olen, oat;
-    uint64_t empty;                              /* the last moment when there was nothing more to read there: what a STATE says of the age was said after it.  0: there was none yet */
     ctl_now_t now;
     uint64_t next;                               /* when the next turn is due */
     size_t left;                                 /* of TURN_OCTETS */
@@ -1938,7 +1936,7 @@ static void sub_frame(ctrl_subs_t *s, const ctl_kca_t *f) {
     for (unsigned i = 0; i < f->nup; i++) ctl_kca_up(f, i, &c->up[i]);
 }
 
-static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t age) {
+static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t age, uint32_t mark) {
     if (!x->stated) x->looked = s->now.mono;
     if (memcmp(x->in_force, id, CTL_KCA_ID) != 0) {
         x->no_way = false;
@@ -1947,7 +1945,7 @@ static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id, uint32_t ag
     x->taken = false;
     x->stated = true;
     memcpy(x->in_force, id, CTL_KCA_ID);
-    x->have = ctl_when(ages_ms(s->empty ? s->empty : s->now.mono), age);
+    x->have = ctl_when_marked(ages_ms(s->now.mono), ages_ms(s->now.mono), age, mark, CTL_MARK24);          /* (neither too late nor too early: both would be wrong here) */
     const says_t *const y = x->says.any && memcmp(x->says.id, id, CTL_KCA_ID) == 0 ? &x->says : x->led.any && memcmp(x->led.id, id, CTL_KCA_ID) == 0 ? &x->led : NULL;
     x->sure = y && !y->step;
     x->when = x->sure ? y->when : CTL_WHEN_NEVER;
@@ -2001,7 +1999,7 @@ static void frame(ctrl_subs_t *s, const ctl_kca_t *f) {
     if (f->type == CTL_KCA_STATE) {
         static const uint8_t none[CTL_KCA_ID];
         memcpy(x->had, f->had ? f->id : none, CTL_KCA_HAD);
-        state_frame(s, x, f->had ? none : f->id, f->age);
+        state_frame(s, x, f->had ? none : f->id, f->age, f->mark);
     }
     else need_frame(s, x, f);
 }
@@ -2040,7 +2038,9 @@ static size_t frame_next(ctrl_subs_t *s, sub_t *x) {
     }
     if (x->fresh) {
         x->fresh = false;
-        return ctl_kca_put_fresh(s->ob, x->number, x->fresh_id, ctl_age(ages_ms(s->now.mono), x->fresh_when));
+        const size_t n = ctl_kca_put_fresh(s->ob, x->number, x->fresh_id, ctl_age(ages_ms(s->now.mono), x->fresh_when));
+        ctl_kca_put_mark(s->ob, ages_ms(s->now.mono), x->fresh_when);
+        return n;
     }
     if (x->link_due) {
         x->link_due = false;
@@ -2267,8 +2267,6 @@ uint64_t ctrl_subs_turn(ctrl_subs_t *s, ctl_now_t now) {
             i++;
         }
     }
-    struct pollfd p = { .fd = s->in, .events = POLLIN };
-    if (s->ilen == 0 && poll(&p, 1, 0) == 0) s->empty = now.mono;                /* (once a second at least) */
     if (s->moved || !s->left) s->next = now.mono;
     for (unsigned i = 0; i < PEERS; i++) if (s->peer[i].u) (void)due(s, ctrl_up_flush(s->peer[i].u, now.mono));
     return s->next;

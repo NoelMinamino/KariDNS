@@ -46,6 +46,23 @@ static inline bool ctl_when_after(ctl_when_t a, ctl_when_t b, int64_t ms) {
     return b == CTL_WHEN_NEVER || a > b + ms;
 }
 
+/* Between two processes of one host, which have the same clock: beside the age goes what the moment is, in ms modulo something, and then nothing is lost, neither by the rounding of the age nor by the time that
+ * it waits in a pipe.  0: it is not said */
+#define CTL_MARK32 0xffffffffu
+#define CTL_MARK24 0xffffffu
+static inline uint32_t ctl_when_mark(int64_t now_ms, ctl_when_t when, uint32_t mod) {
+    if (when == CTL_WHEN_NEVER) return 0;
+    const int64_t m = ctl_when_most(when, now_ms) % (int64_t)mod;            /* (one that is still to come is now, as in ctl_age()) */
+    return (uint32_t)(m < 0 ? m + (int64_t)mod : m) + 1;
+}
+/* base: the age was said after this moment, for one that comes without a mark.  now: it is read; with a mark that is right when it has waited for less than mod ms (4.6 hours, 49 days) */
+static inline ctl_when_t ctl_when_marked(int64_t now_ms, int64_t base_ms, uint32_t age, uint32_t mark, uint32_t mod) {
+    if (age == CTL_AGE_NONE || !mark || age == CTL_AGE_MAX) return ctl_when(base_ms, age);
+    const ctl_when_t most = age ? ctl_when(now_ms, age - 1) : now_ms;                /* (the age was rounded up) */
+    const int64_t over = (int64_t)ctl_when_mark(most, most, mod) - (int64_t)mark;
+    return most - (over < 0 ? over + (int64_t)mod : over);
+}
+
 /* The same moment by the clock of the wall, as the entry of a zone and its record on the disk have it.  Never 0 or less: that means "never transferred" there, and such a zone does not expire.
  * What is older than 1970, or was never confirmed, is the second 1: expired long ago */
 static inline time_t ctl_when_wall(int64_t now_ms, ctl_when_t when, time_t wall_now) {

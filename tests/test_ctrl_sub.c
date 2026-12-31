@@ -1092,7 +1092,7 @@ static void stood(void) {
     g_now.mono += 20 * CTL_SEC;
     run(CTL_MSEC);
     if (R->sub[0]->have > t + 1000 || R->sub[0]->have <= t - 3000) printf("%lld ms after that of the server\n", (long long)(R->sub[0]->have - t));
-    CHECK(R->sub[0]->have <= t + 1000 && R->sub[0]->have > t - 3000);            /* (the server has it in whole seconds) */
+    CHECK(R->sub[0]->have <= t + 1000 && R->sub[0]->have >= t);                  /* (exactly that, or what the upstream has said: the server here has that in whole seconds) */
     world_end();
 }
 static void lost_origin(void) {

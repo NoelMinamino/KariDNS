@@ -1922,6 +1922,13 @@ static void stands(void) {
     g_mono += 40 * CTL_SEC;
     look(0);
     CHECK(H.age == 41 && age_of(H.times, 2) == 140);
+    raw(b, ctl_kcr_put_age_at(b, 0, (int64_t)(g_mono / 1000), (int64_t)(g_mono / 1000) - 300));      /* (with its mark nothing is lost: 40.3 s, and not 1 and 40) */
+    g_mono += 40 * CTL_SEC + 700 * CTL_MSEC;
+    look(0);
+    CHECK(H.age == 41);
+    raw(b, ctl_kcr_put_age_at(b, 0, (int64_t)(g_mono / 1000), (int64_t)(g_mono / 1000)));            /* (just now, and still never 0) */
+    look(0);
+    CHECK(H.aged && H.age == 1);
     g_stands = false;
     plan_of(0, 0, "one", 1, 1);
     CHECK(asked() == CTL_KCR_WANT);
@@ -1936,6 +1943,25 @@ static void stands(void) {
     CHECK(status(0) == CTL_ST_OK && ctl_get32(got(0, CTL_T_ZONES, NULL) + n1.n + 48) == 47);
     g_stands = false;
     g_begin = 0;
+    stop();
+    /* the server has written all that before this process has read its keys and its spool: 20 s here */
+    g_mono += 100 * CTL_SEC;
+    open_repl();
+    ctrl_repl_began(R, g_mono);
+    g_stands = true;
+    raw(b, ctl_kcr_put_hello(b));
+    feed(0, "one", 0, 1);
+    feeds(1);
+    zone(0, 1, 1, 100);
+    zone(0, 2, 1, 100);
+    old(0, 2, 100);
+    raw(b, ctl_kcr_put_age(b, 0, 3));
+    g_mono += 20 * CTL_SEC;
+    CHECK(asked() == CTL_KCR_HELLO);
+    complete(0);
+    look(0);
+    CHECK(H.age == 23 && age_of(H.times, 2) == 120);
+    g_stands = false;
     /* where the zones begin: two manifests, and it stood still when the first change after the first one was said */
     feed(0, "two", 0, 1);
     feeds(1);

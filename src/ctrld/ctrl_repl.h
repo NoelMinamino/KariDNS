@@ -47,6 +47,8 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
 void ctrl_repl_free(ctrl_repl_t *r);
 /* After ctl_resp_new(): where the calls are, and the names of the peers */
 void ctrl_repl_attach(ctrl_repl_t *r, ctl_resp_t *resp);
+/* The server writes at once, also while this process is still reading its keys and its spool: what it has said was said after this moment */
+void ctrl_repl_began(ctrl_repl_t *r, uint64_t mono);
 /* one of the operations with CTL_OPF_FEED: it is answered here, at once or by a later ctrl_repl_turn() */
 void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len);
 /* the pipe has something */

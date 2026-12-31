@@ -289,8 +289,7 @@ static void u_old(wup_t *u, unsigned feed, unsigned i) {
 }
 static void u_age(wup_t *u, unsigned feed) {
     uint8_t b[32];
-    const uint32_t age = u->f[feed].aged ? ctl_age(w_ms(), u->f[feed].when) : 0;
-    u_raw(u, b, ctl_kcr_put_age(b, (uint16_t)feed, u->f[feed].aged && age == 0 ? 1 : age));              /* (0 is said only where the zones begin) */
+    u_raw(u, b, u->f[feed].aged ? ctl_kcr_put_age_at(b, (uint16_t)feed, w_ms(), u->f[feed].when) : ctl_kcr_put_age(b, (uint16_t)feed, 0));
 }
 /* A new version of a zone, and the difference from the one before.  What it says is of no matter here: "KRD1", both ids, and any octets */
 static void u_diff(wup_t *u, unsigned feed, unsigned i, unsigned version, size_t size, size_t diff) {
@@ -579,7 +578,9 @@ static void b_state(const bsub_t *x) {
     uint8_t b[128];
     ctl_when_t t = ctl_when_later(x->known, x->reach);
     for (unsigned z = 0; z < W_ZONES && !x->have; z++) if (x->held[z]) t = ctl_when_later(t, x->when[z]);
-    b_put(b, !x->have && x->had ? ctl_kca_put_had(b, x->number, x->id, ctl_age(w_ms(), t)) : ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t)));
+    const size_t n = !x->have && x->had ? ctl_kca_put_had(b, x->number, x->id, ctl_age(w_ms(), t)) : ctl_kca_put_state(b, x->number, x->have ? x->id : NULL, ctl_age(w_ms(), t));
+    ctl_kca_put_mark(b, w_ms(), t);
+    b_put(b, n);
 }
 /* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
 static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
@@ -948,7 +949,8 @@ static void b_frame(const ctl_kca_t *f) {
             x->fresh_at = g_now.mono;
             memcpy(x->fresh_id, f->id, 48);
             if (!x->have || memcmp(x->id, f->id, 48) != 0) return;
-            x->known = x->heard ? ctl_when_later(x->known, ctl_when(w_ms(), f->age)) : ctl_when(w_ms(), f->age);         /* (a manifest that is new here can have been confirmed earlier) */
+            x->zwhen = ctl_when_marked(w_ms(), w_ms(), f->age, f->mark, CTL_MARK32);
+            x->known = x->heard ? ctl_when_later(x->known, x->zwhen) : x->zwhen;         /* (a manifest that is new here can have been confirmed earlier) */
             x->heard = true;
             for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && x->listed[z] && !x->marked[z] && memcmp(x->id_of[z], x->want[z], 48) == 0) x->when[z] = ctl_when_later(x->when[z], x->known);
             return;
