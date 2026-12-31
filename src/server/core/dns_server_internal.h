@@ -933,7 +933,10 @@ typedef struct zdir zdir_t;
 
 /* zdir_elem_t.state */
 enum { ZDIR_ST_ABSENT = 0, ZDIR_ST_RESIDENT, ZDIR_ST_LOADING, ZDIR_ST_ERROR,
+       ZDIR_ST_REFUSED,        /* as ERROR, and the last version was read and refused for what it is (without the store): the zone is answered as one whose file could not be loaded (zref_t.refused) until a version comes */
        ZDIR_ST_REPLACED };     /* an element of the attach table whose zone a published element of the heap directory has: it answers the queries that were under way then, and goes; the lists of the zones skip it */
+/* no version to answer with, and none on its way */
+static inline bool zdir_st_failed(uint8_t st) { return st == ZDIR_ST_ERROR || st == ZDIR_ST_REFUSED; }
 /* zdir_elem_t.flags */
 #define ZDIR_F_PRESIGNED 0x0001u   /* the image holds a DNSSEC chain (NSEC / NSEC3): a presigned zone */
 #define ZDIR_F_ALIAS     0x0002u   /* the image has an ALIAS RRset */
@@ -1138,6 +1141,9 @@ typedef struct view_snapshot {
   /* "database none;": the view takes no zone of the database.  Its elements of the registry are hidden (DBREG_SH_VIEW) and the lookup does not ask the store, which may have the zones of a
    * time when the view took them (zref_view_sid()) */
   bool db_none;
+  /* 0.8, without the store: the refused zones of the view (dbreg_view_t.refd: elements of their own, ZDIR_ST_REFUSED, no entry), which the lookup asks at every suffix after `dir`, as it asks the store.  One reference
+   * for each snapshot; NULL: none was refused yet.  Set under g_zone_db_rebuild_lock, also in the snapshot that is in force */
+  _Atomic(zdir_t *) refd;
   uint64_t rrl_scope;            /* rrl_view_scope(name): the rate-limit accounts of this view */
 } view_snapshot_t;
 
@@ -1160,13 +1166,15 @@ typedef struct zref {
   int16_t sview;                 /* the view's id in the store, -1: none */
   uint8_t zstate;                /* ZREF_ST_* */
   bool busy;                     /* the store had a cell that was being written: the zone is not known now (a worker parks the query for a store thread; it never waits) */
+  bool refused;                  /* 0.8: no version can be served, and the one that the database has was read and refused for its data (CNAME and other data, a limit, ...): answered as a zone whose file could not be loaded
+                                  * (SERVFAIL, whatever not-ready-answer says); nobody waits for it and nothing is read for it.  Never with entry, busy or cold */
   bool cold;                     /* 0.7: the lookup (a worker's, in the no-fault mode: store_reader_nofault()) met a page of the store's tables that is not in memory: which zone holds the name is not known without the disk.
                                   * Not "present": the worker hands the whole name to a store thread (dns_server_core.c), it neither parks for this suffix nor treats the name as having no zone */
   const char *hview;             /* the name of the view that holds the zone (the owner's for a zone shared by in-view) */
   char name[ZREF_NAME_SIZE];     /* a store zone that is not in memory: its canonical name with the trailing dot (use zref_name()) */
 } zref_t;
 static inline void zref_clear(zref_t *z) {
-  z->entry = NULL; z->el = NULL; z->zid = ZREF_NOZID; z->serial = 0; z->settings = 0; z->flags = 0; z->sview = -1; z->zstate = ZREF_ST_NONE; z->busy = false; z->cold = false; z->hview = NULL; z->name[0] = '\0';
+  z->entry = NULL; z->el = NULL; z->zid = ZREF_NOZID; z->serial = 0; z->settings = 0; z->flags = 0; z->sview = -1; z->zstate = ZREF_ST_NONE; z->busy = false; z->refused = false; z->cold = false; z->hview = NULL; z->name[0] = '\0';
 }
 static inline bool zref_present(const zref_t *z) { return z->el != NULL || z->zid != ZREF_NOZID || z->busy; }
 static inline const char *zref_name(const zref_t *z) { return z->el ? z->el->name : z->name; }
@@ -1240,6 +1248,8 @@ static inline const dbdir_ops_t *dbdir(void) { return atomic_load_explicit(&g_db
 bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *out);
 bool zref_store_walk(int sid, const char *qname, zref_t *out);      /* 0.7: a store thread walks a cold name (dns_snapshot_rcu.c) */
 bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *out);
+/* 0.8, without the store: the refused zone named exactly domain that zref_find_exact() did not find (it is in no directory): out->refused */
+bool zref_find_refused(const view_snapshot_t *view, const char *domain, zref_t *out);
 /* the store's id of the view (looked up once and kept in the view of the snapshot): -1 none */
 int zref_view_sid(const view_snapshot_t *view);
 /* find_zone_for_query_ex() with a zref_t; the DS rule of R-32 as there.  qtype: dns_type_for_route() of the QTYPE (43 also stands for a Delegation Type that a client asks for with DE).
@@ -1859,7 +1869,16 @@ void dbreg_err_stats(size_t *n, uint64_t *noted, uint64_t *dropped);
 #ifdef KARIDNS_UNIT_TEST
 void dbreg_err_reset_for_test(void);
 #endif
-bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record);
+bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record);      /* (dbreg_reject_zone() with data = mark_record) */
+/* data: the version was read and refused for what it is, as a primary zone: without the store a zone with no other version is answered as refused (zref_t.refused).  Not for lack of memory, a database that could not be
+ * read, or the settings of a secondary */
+bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record, bool data);
+/* without the store: the loader read a zone that is out of memory and refused it; when its last version was refused there is nothing to answer with (the older one left memory) */
+void dbreg_fetch_refused(const char *view, const char *zone);
+size_t dbreg_refused_count(void);
+/* ... every zone is offered from here on; and: the refused zones of the view (without a version to answer with) that have not been refused again since are gone from the database, and from here */
+void dbreg_refused_offer(void);
+void dbreg_refused_gone(const char *view);
 /* how the store's record of a version that was refused for this reason is marked: STORE_F_REJECTED_NEW, and STORE_F_REJ_LIMIT when another configuration may take it */
 uint16_t dbreg_reject_flags(const char *reason);
 /* the install that dbreg_lookup_entry_busy() marked ended without dbreg_commit() or dbreg_reject(): the busy mark goes */

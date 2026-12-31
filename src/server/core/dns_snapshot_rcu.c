@@ -868,6 +868,7 @@ static void zref_from_elem(zref_t *out, zdir_elem_t *el, const char *hview) {
   out->el = el;
   out->entry = zdir_entry(el);
   out->hview = hview;
+  if (__builtin_expect(!out->entry, 0)) out->refused = atomic_load_explicit(&el->state, memory_order_acquire) == ZDIR_ST_REFUSED;      /* (no entry a moment ago: a version that comes now is what the next lookup finds) */
   if (el->kind & ZDIR_K_STORED) {
     out->zid = el->zid;
     out->sview = (int16_t)el->sview;
@@ -885,6 +886,19 @@ static unsigned zref_labels(const char *name, size_t len) {
   return c;
 }
 
+/* 0.8, without the store: how many zones are refused and have no version to answer with (all views): the lookup probes for them only when there are any */
+static _Atomic size_t g_refused_n;
+size_t dbreg_refused_count(void) { return atomic_load_explicit(&g_refused_n, memory_order_relaxed); }
+static bool zref_probe_refused(const view_snapshot_t *vs, const char *key, size_t klen, unsigned labels, zref_t *out) {
+  const zdir_t *const d = vs->db_none ? NULL : atomic_load_explicit(&vs->refd, memory_order_acquire);
+  const zdir_tab_t *const t = d ? atomic_load_explicit(&d->tab, memory_order_acquire) : NULL;
+  zdir_elem_t *const e = t && labels <= atomic_load_explicit(&t->dmax, memory_order_acquire) ? zdir_tab_find(t, calc_fnv1a_strn(key, klen), key, klen) : NULL;
+  if (!e) return false;
+  zref_clear(out);
+  zref_from_elem(out, e, vs->name);
+  return true;
+}
+
 /* One probe of `view`'s own zones (the heap directory, then the store) and of `owner`'s when the view shares the name by in-view.  The folded name and the depth
  * information are of the store lookup only. */
 typedef struct {
@@ -896,6 +910,7 @@ typedef struct {
 
 static bool zref_probe_sid(int sid, zref_walk_t *w, const char *qname, const char *cursor, size_t remaining, unsigned labels, zref_t *out);
 static bool zref_probe_store(const view_snapshot_t *vs, zref_walk_t *w, const char *qname, const char *cursor, size_t remaining, unsigned labels, zref_t *out) {
+  if (!w->ops) return zref_probe_refused(vs, cursor, remaining, labels, out);
   int sid = zref_view_sid(vs);
   if (sid < 0 || !zref_probe_sid(sid, w, qname, cursor, remaining, labels, out)) return false;
   out->hview = vs->name;
@@ -937,7 +952,8 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
   const zdir_tab_t *t = zdir_tab_of(view);
   const dbdir_ops_t *ops = dbdir();
   const bool iv = view->ivdb_n != 0;
-  if (!t && !iv && !ops) return false;
+  const bool db = ops || __builtin_expect(dbreg_refused_count() != 0, 0);      /* (what is asked after the heap directory: the store, or the names of the refused zones) */
+  if (!t && !iv && !db) return false;
   zref_walk_t w;                 /* (not zero-filled: fn[] is 1 KiB and is read only up to fn_len after fold_done; the memset was 2 % of a worker, 0.7 form A profile) */
   w.ops = ops;
   w.fn_len = 0;
@@ -965,8 +981,8 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
         zref_from_elem(out, hit, src->name ? src->name : view->name);
         return true;
       }
-      if (ops && zref_probe_store(src, &w, qname, cursor, remaining, labels, out)) return true;
-    } else if (ops && zref_probe_store(view, &w, qname, cursor, remaining, labels, out)) {
+      if (db && zref_probe_store(src, &w, qname, cursor, remaining, labels, out)) return true;
+    } else if (db && zref_probe_store(view, &w, qname, cursor, remaining, labels, out)) {
       return true;
     }
     const char *dot = strchr_unescaped(cursor, '.');
@@ -991,8 +1007,8 @@ bool zref_find_suffix(const view_snapshot_t *view, const char *qname, zref_t *ou
         zref_from_elem(out, root, rsrc->name ? rsrc->name : view->name);
         return true;
       }
-      if (ops && zref_probe_store(rsrc, &w, qname, "", 0, 0, out)) return true;
-    } else if (ops && zref_probe_store(view, &w, qname, "", 0, 0, out)) {
+      if (db && zref_probe_store(rsrc, &w, qname, "", 0, 0, out)) return true;
+    } else if (db && zref_probe_store(view, &w, qname, "", 0, 0, out)) {
       return true;
     }
   }
@@ -1054,6 +1070,14 @@ bool zref_find_exact(const view_snapshot_t *view, const char *domain, zref_t *ou
     return ops && zref_probe_store(src, &w, domain, domain, klen, zref_labels(domain, klen), out);
   }
   return ops && zref_probe_store(view, &w, domain, domain, klen, zref_labels(domain, klen), out);
+}
+
+bool zref_find_refused(const view_snapshot_t *view, const char *domain, zref_t *out) {
+  if (!view || !domain || dbdir() || dbreg_refused_count() == 0) return false;
+  const size_t klen = zone_key_len(domain);
+  const uint32_t h = calc_fnv1a_strn(domain, klen);
+  const view_snapshot_t *const src = view->ivdb_n ? zdir_ivdb_src(view, h, domain, klen) : NULL;
+  return zref_probe_refused(src ? src : view, domain, klen, zref_labels(domain, klen), out);
 }
 
 zone_db_entry_t *find_zone_in_view(view_snapshot_t *view, const char *qname) {
@@ -1440,6 +1464,8 @@ static void snapshot_release_views(zone_db_snapshot_t *snap) {
     if (snap->match_dst) aml_unref(snap->match_dst[v]);
     zdir_unref(vs->dir);
     vs->dir = NULL;
+    zdir_unref(atomic_load_explicit(&vs->refd, memory_order_relaxed));
+    atomic_store_explicit(&vs->refd, NULL, memory_order_relaxed);
     view_ivdb_free(vs);
   }
   free(snap->match_dst);
@@ -3335,6 +3361,7 @@ typedef struct {
     size_t n_sold, cap_sold;
     uint64_t fold[ZCTR_N];              /* 0.7 store S5: the counters of the zones that left memory (fold_entry_locked()) */
     uint64_t fold_zones;
+    zdir_t *refd;                       /* without the store: the names of the refused zones that have no version to answer with (refused_note_locked()); view_snapshot_t.refd has references of it */
     bool gone;                          /* with the store: the snapshot has no such view, and its primaries of the heap directory are charged as pinned (pin_charge_heap_view_locked()) */
 } dbreg_view_t;
 
@@ -3840,6 +3867,64 @@ static dbreg_zone_t *dbreg_find(const dbreg_view_t *rv, const char *name, uint32
     return NULL;
 }
 
+/* ---- 0.8, without the store: the zones that were refused and have no version to answer with ----
+ * With the store the record says it (STORE_F_REJECTED_NEW and no image).  Without it nobody but the registry knew the zone, which has its name in no index: the queries got REFUSED, or the answer of a zone above it.  The
+ * names are in a directory of their own beside that of the view, so that whoever else has the name (a zone of karidns.conf, a member of a catalog, a zone of a feed) answers before it, and nothing that walks or counts
+ * the zones of a view meets them.  A name goes as soon as a version is registered, or the zone leaves the registry. */
+static uint32_t g_refused_offer;            /* (the registry lock) dbreg_refused_offer(); a name keeps the one it was refused in last, in t_load */
+static void refused_drop_locked(dbreg_view_t *rv, const char *name) {
+    zdir_elem_t *const e = rv->refd ? zdir_lookup(rv->refd, name) : NULL;
+    if (!e || !zdir_remove(rv->refd, e)) return;
+    garb_elem(&g_garb, e);
+    atomic_fetch_sub_explicit(&g_refused_n, 1, memory_order_relaxed);
+}
+/* the zone of the registry has a version again (in memory or not) */
+static bool refused_over(const dbreg_zone_t *z) { return zdir_entry(z) || !zdir_st_failed(atomic_load_explicit(&z->state, memory_order_relaxed)); }
+/* the names of zones that have a version again and were waiting for the index: a rebuild of the index has just been published (the lock is held) */
+static void refused_sweep_locked(void) {
+    for (size_t v = 0; v < g_dbreg_nviews; v++) {
+        dbreg_view_t *const rv = &g_dbreg_views[v];
+        zdir_tab_t *const t = rv->refd ? atomic_load_explicit(&rv->refd->tab, memory_order_relaxed) : NULL;
+        for (size_t i = 0; t && i < t->cap; i++) {
+            zdir_elem_t *const e = atomic_load_explicit(&t->slot[i], memory_order_relaxed);
+            const dbreg_zone_t *const z = e && e != ZDIR_TOMB ? dbreg_find(rv, e->name, e->hash) : NULL;
+            if (z && refused_over(z) && !(z->flags & ZDIR_F_QUEUED)) refused_drop_locked(rv, e->name);
+        }
+    }
+}
+/* the snapshot's view gets its reference (the lock is held) */
+static void refused_link_locked(view_snapshot_t *vs) {
+    const dbreg_view_t *const rv = vs && vs->name && !atomic_load_explicit(&vs->refd, memory_order_relaxed) ? dbreg_view_get(vs->name, false) : NULL;
+    if (!rv || !rv->refd) return;
+    zdir_ref(rv->refd);
+    atomic_store_explicit(&vs->refd, rv->refd, memory_order_release);
+}
+/* (no memory: the zone is not there for the queries, as before 0.8) */
+static void refused_note_locked(dbreg_view_t *rv, const dbreg_zone_t *z) {
+    if (!rv->refd && !(rv->refd = zdir_new())) return;
+    refused_link_locked(snapshot_find_view(atomic_load_explicit(&g_zone_db_active, memory_order_acquire), rv->name));
+    zdir_elem_t *const there = zdir_lookup(rv->refd, z->name);
+    if (there) {
+        there->t_load = g_refused_offer;
+        there->source_id = z->source_id;
+        return;
+    }
+    if (!zdir_reserve(rv->refd, 1)) return;
+    const size_t l = strlen(z->name);
+    zdir_elem_t *const e = calloc(1, sizeof(*e) + l + 1);
+    if (!e) return;
+    memcpy(e->name, z->name, l + 1);
+    e->hash = z->hash;
+    e->klen = z->klen;
+    e->kind = ZDIR_K_OWNED;
+    e->source_id = z->source_id;
+    e->zid = ZREF_NOZID;
+    e->t_load = g_refused_offer;
+    atomic_init(&e->state, ZDIR_ST_REFUSED);
+    (void)zdir_insert(rv->refd, e);
+    atomic_fetch_add_explicit(&g_refused_n, 1, memory_order_relaxed);
+}
+
 /* The generations of the registry that a walk (dbreg_walk()) looks at: a zone left a chain / the tables were rehashed since the cursor was set. */
 static _Atomic uint64_t g_walk_unlink_gen, g_walk_grow_gen;
 
@@ -4078,6 +4163,7 @@ static void zdir_set_serial_locked(dbreg_zone_t *z, uint32_t serial) {
 }
 
 static void dbreg_unlink(dbreg_view_t *rv, dbreg_zone_t *z) {
+    refused_drop_locked(rv, z->name);
     if (z->loose) {
         z->loose = false;
         g_heap_loose--;
@@ -4198,7 +4284,7 @@ static uint8_t dbreg_config_hidden_by_locked(const char *view) {
  * limit: state ABSENT or LOADING, with the digest the loader sent).  An element that was only ever rejected (state ERROR) is not one.  Everything that
  * lists the zones of a view for a rebuild, a count or a catalog check uses this, not the entry alone: a zone out of memory must not leave the index. */
 static inline bool dbreg_zone_known(const dbreg_zone_t *z) {
-    return zdir_entry(z) != NULL || (z->digest != NULL && atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_ERROR);
+    return zdir_entry(z) != NULL || (z->digest != NULL && !zdir_st_failed(atomic_load_explicit(&z->state, memory_order_relaxed)));
 }
 
 /* ---- 0.7 store S5 (design 6.7): the errors of rejected zones ----
@@ -5579,6 +5665,7 @@ retry_store:
         atomic_fetch_add_explicit(&g_cache_marked, 1, memory_order_relaxed);
     }
     if (held_by) dbreg_holder_yields_locked(rv, held_by);
+    if (zdir_entry(z) && !(z->flags & ZDIR_F_QUEUED)) refused_drop_locked(rv, name);      /* (a zone that waits for the index is refused until it is there: snapshot_apply_db_delta()) */
     err_sink = dbreg_err_forget(rv->name, z->name);                 /* (the file ring of the sink is written after the lock, as in dbreg_commit_store()) */
     err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu;
     rc = 0;
@@ -5866,6 +5953,7 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
         atomic_fetch_add_explicit(&g_cache_cold, 1, memory_order_relaxed);
     }
     if (held_by) dbreg_holder_yields_locked(rv, held_by);
+    if (!(z->flags & ZDIR_F_QUEUED)) refused_drop_locked(rv, name);
     err_sink = dbreg_err_forget(rv->name, z->name);
     err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : ZREF_NOZID;
     rc = 0;
@@ -5962,7 +6050,8 @@ uint16_t dbreg_reject_flags(const char *reason) {
     return STORE_F_REJECTED_NEW;
 }
 
-bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) {
+bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) { return dbreg_reject_zone(view, name, source_id, reason, mark_record, mark_record); }
+bool dbreg_reject_zone(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record, bool data) {
     const zone_seen_t was = zone_seen(view, name);
     bool ok = false;
     uint32_t zid = 0xFFFFFFFFu;
@@ -5984,7 +6073,10 @@ bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, cons
                 if (ops && (z->kind & ZDIR_K_STORED) && ops->attach_get(z->zid) != z && !(z->flags & ZDIR_F_DELETED)) {
                     store_elem_drop_locked(rv, z);               /* (nothing is in memory and nothing else holds the element: it only said "loading") */
                     z = NULL;
-                } else {
+                } else if (data && !ops) {
+                    atomic_store_explicit(&z->state, ZDIR_ST_REFUSED, memory_order_release);
+                    refused_note_locked(rv, z);
+                } else if (atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_REFUSED) {      /* (no verdict on this version: the one before is refused still) */
                     atomic_store_explicit(&z->state, ZDIR_ST_ERROR, memory_order_release);
                 }
             }
@@ -6247,6 +6339,18 @@ void dbreg_fetch_end(const char *view, const char *zone) {
     if (z && !zdir_entry(z) && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_LOADING) {
         if ((z->kind & ZDIR_K_STORED) && z->last_result == DBREG_APPLIED) store_elem_drop_locked(rv, z);      /* (a zone of the store that is not in memory has no element) */
         else atomic_store_explicit(&z->state, ZDIR_ST_ABSENT, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
+void dbreg_fetch_refused(const char *view, const char *zone) {
+    if (dbdir()) return;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    dbreg_view_t *rv = dbreg_view_get(view, false);
+    dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
+    if (z && !zdir_entry(z) && !(z->flags & ZDIR_F_DELETED) && z->last_result == DBREG_REJECTED && atomic_load_explicit(&z->state, memory_order_relaxed) == ZDIR_ST_ABSENT) {
+        atomic_store_explicit(&z->state, ZDIR_ST_REFUSED, memory_order_release);
+        refused_note_locked(rv, z);
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
@@ -8132,6 +8236,36 @@ int dbreg_delete(const char *view, const char *name, int64_t source_id) {
     return rc;
 }
 
+void dbreg_refused_offer(void) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    g_refused_offer++;
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
+void dbreg_refused_gone(const char *view) {
+    size_t at = 0;
+    while (dbreg_refused_count() != 0) {
+        char name[256];
+        int64_t id = 0;
+        bool found = false;
+        pthread_mutex_lock(&g_zone_db_rebuild_lock);
+        dbreg_view_t *const rv = dbreg_view_get(view, false);
+        zdir_tab_t *const t = rv && rv->refd ? atomic_load_explicit(&rv->refd->tab, memory_order_relaxed) : NULL;
+        for (; t && at < t->cap && !found; at++) {
+            const zdir_elem_t *const e = atomic_load_explicit(&t->slot[at], memory_order_relaxed);
+            if (!e || e == ZDIR_TOMB || e->t_load == g_refused_offer) continue;
+            const dbreg_zone_t *const z = dbreg_find(rv, e->name, e->hash);
+            if (!z || refused_over(z)) continue;
+            snprintf(name, sizeof(name), "%s", z->name);
+            id = z->source_id;
+            found = true;
+        }
+        pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+        if (!found) return;
+        if (dbreg_delete(view, name, id) > 0) syslog(LOG_INFO, "[DB] zone '%s' (view '%s'), which was refused, is not in the database any more", name, view);
+    }
+}
+
 size_t dbreg_pending_count(void) {
     return atomic_load_explicit(&g_dbreg_pending, memory_order_relaxed) + (atomic_load_explicit(&g_garb_force, memory_order_acquire) ? 1u : 0u);
 }
@@ -8311,6 +8445,7 @@ static zone_db_snapshot_t *snap_clone_locked(const zone_db_snapshot_t *old) {
             zdir_ref(ov->dir);
             vs->dir = ov->dir;
         }
+        refused_link_locked(vs);
         if (ok && ov->ivdb_n) {            /* the names shared from the database of another view (D1a phase 2): the owner views are the new snapshot's */
             ok = view_ivdb_alloc(vs, ov->ivdb_n);
             for (size_t i = 0; ok && i < ov->ivdb_cap; i++) {
@@ -8547,7 +8682,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
     /* additions that are still wanted and not in the index yet */
     for (size_t i = 0; ok && i < rv->n_adds; i++) {
         zdir_elem_t *a = rv->adds[i];
-        if ((a->flags & ZDIR_F_DELETED) || (a->kind & ZDIR_K_STORED) || (!zdir_entry(a) && atomic_load_explicit(&a->state, memory_order_relaxed) == ZDIR_ST_ERROR) || a->shadowed || dbreg_find(rv, a->name, a->hash) != a) continue;
+        if ((a->flags & ZDIR_F_DELETED) || (a->kind & ZDIR_K_STORED) || (!zdir_entry(a) && zdir_st_failed(atomic_load_explicit(&a->state, memory_order_relaxed))) || a->shadowed || dbreg_find(rv, a->name, a->hash) != a) continue;
         zdir_elem_t *ex = zdir_lookup(d, a->name);
         if (ex == a) continue;
         if (ex && !(p->nrem && ptr_in_sorted(p->rem, p->nrem, ex))) {
@@ -8631,6 +8766,11 @@ int snapshot_apply_db_delta(void) {
     free(plans);
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, ns);
     old_snap->retire_epoch = retire_epoch;
+    for (size_t v = 0; v < g_dbreg_nviews; v++) {                  /* (the index has them now) */
+        dbreg_view_t *const rv = &g_dbreg_views[v];
+        for (size_t i = 0; rv->refd && i < rv->n_adds; i++)
+            if (refused_over(rv->adds[i]) && dbreg_find(rv, rv->adds[i]->name, rv->adds[i]->hash) == rv->adds[i]) refused_drop_locked(rv, rv->adds[i]->name);      /* (not one that left, whose name is refused since) */
+    }
     dbreg_pending_drop_locked();
     (void)sold_published_locked(retire_epoch);    /* (round 3 review, Low 1: the elements of the store that the published ones replaced go when the readers from before are gone) */
     gc_retire_locked(old_snap);
@@ -9267,6 +9407,7 @@ void dbreg_reset(void) {
             dbreg_zone_t *z = rv->tab[b];
             while (z) {
                 dbreg_zone_t *nx = z->next;
+                refused_drop_locked(rv, z->name);
                 if (z->kind & ZDIR_K_STORED) {
                     if (dbdir()) dbdir()->attach_remove(z);          /* 0.7 S3 */
                 } else if (d) {
@@ -9282,6 +9423,7 @@ void dbreg_reset(void) {
         free(rv->adds);
         free(rv->removes);
         free(rv->sold);
+        zdir_unref(rv->refd);
     }
     free(g_dbreg_views);
     g_dbreg_views = NULL;
@@ -9704,6 +9846,7 @@ static bool view_copy_from_old(zone_db_snapshot_t *snap, view_snapshot_t *vs, co
     vs->rrl_scope = rrl_view_scope(v->name);
     zdir_ref(ov->dir);
     vs->dir = ov->dir;
+    refused_link_locked(vs);
     burst_yield_t by = BURST_YIELD_INIT;
     rcu_aux_read_lock();       /* B7a: a DB zone's settings block can be replaced (and freed after a grace period) meanwhile */
     if (ov->dir->replicas) {   /* (0.8 B3: as replicas_carry() does for them) */
@@ -10574,6 +10717,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 abort_rebuild_snapshot(new_snap, "vs->dir");
                 return NULL;
             }
+            refused_link_locked(vs);
 
             /* the members of the catalog zones that stay, which no zone { } of this view replaces (the old view's elements: a zone shared from
              * another view is not one of them) */
@@ -11137,6 +11281,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_seq_cst);
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, new_snap);
     if (applies) nz->in_force(active_config, true);           /* (after the snapshot: who reads the configuration alone has the old one a moment longer) */
+    if (active_config) refused_sweep_locked();
     if (active_config)
         for (size_t v = 0; v < g_dbreg_nviews; v++) pin_charge_heap_view_locked(&g_dbreg_views[v], dbreg_active_dir_locked(g_dbreg_views[v].name) == NULL);
     atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_release);   /* (after the publish: a reader of the generation that sees it count finds this snapshot or a later one) */

@@ -275,7 +275,7 @@ dbst noacl.test | grep -q "settings: none" && pass "dbstatus noacl.test: no sett
 echo "== a TSIG key that karidns.conf does not define"
 OUT=$(dbst nokey.test)
 printf '%s\n' "$OUT" | grep -q "status rejected (no version loaded), last error: the settings name the TSIG key 'ghost', which is not defined in karidns.conf" && pass "nokey.test is rejected: no version, the reason in dbstatus" || { fail "dbstatus nokey.test"; printf '%s\n' "$OUT" | sed 's/^/         /'; }
-$DAG www.nokey.test A +nohexdump 2>/dev/null | grep -q "status: REFUSED" && pass "nokey.test is not served" || fail "nokey.test answers"
+$DAG www.nokey.test A +nohexdump 2>/dev/null | grep -q "status: SERVFAIL" && pass "nokey.test is not served" || fail "nokey.test answers"
 xfr_ok "chg.test (key xfr): transfer with the key" chg.test 127.0.0.3 "xfr:$S_XFR"
 sq "UPDATE domainmetadata SET content = 'ghost' WHERE kind = 'TSIG-ALLOW-AXFR' AND domain_id = (SELECT id FROM domains WHERE name = 'chg.test')"
 OUT=$($KCTL reload chg.test 2>&1); RC=$?
@@ -318,7 +318,7 @@ dbst evil.test | grep -q "last error: profile text: 'include' is not allowed in 
 dbst evil2.test | grep -q "last error: profile text: statement 'file' is not allowed in the settings of a database zone" && pass "profile text with file / type is refused" || { fail "evil2.test"; dbst evil2.test | sed 's/^/         /'; }
 dbst evil3.test | grep -q "last error: profile text: " && pass "a profile that leaves a block open is refused on its own (it cannot swallow the zone's statements)" || { fail "evil3.test"; dbst evil3.test | sed 's/^/         /'; }
 for z in evil evil2 evil3 unkprof; do
-    $DAG www.$z.test A +nohexdump 2>/dev/null | grep -q "status: REFUSED" && pass "$z.test is not served" || fail "$z.test is served"
+    $DAG www.$z.test A +nohexdump 2>/dev/null | grep -q "status: SERVFAIL" && pass "$z.test is not served" || fail "$z.test is served"
 done
 [ -r /etc/passwd ] && ! grep -q "passwd" "$T/srv.log" && pass "the Backend never tried to read the included file" || fail "the log mentions the included file"
 

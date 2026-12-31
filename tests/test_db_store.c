@@ -12590,6 +12590,17 @@ static bool ku_marked(const char *zone) {
     return kc_rec(zone, &z) && (z.flags & STORE_F_REJECTED_NEW);
 }
 
+/* what a query for a name of the zone finds: '-' no zone, 'E' its data, 'R' refused (zref_t.refused), 'N' not ready */
+static char ku_look(const char *zone) {
+    char q[300];
+    snprintf(q, sizeof(q), "www.%s", zone);
+    zref_t z;
+    rcu_aux_read_lock();
+    const bool there = zref_find_suffix(snapshot_find_view(acquire_zone_snapshot(), "default"), q, &z);
+    rcu_aux_read_unlock();
+    return !there ? '-' : z.entry ? 'E' : z.refused ? 'R' : z.busy ? 'B' : 'N';
+}
+
 /* the database cannot be read for a while: no verdict on a zone */
 /* the zones that may be asked for in ms milliseconds after the view was found away: one after 1, 3, 7, 15 ... seconds (pauses of 1, 2, 4, 8 ...), and one more for what the look itself is late */
 static int ku_probes(int64_t ms) {
@@ -13655,9 +13666,33 @@ static void kc_cases(void) {
                 const int told = atomic_load(&g_rf_told);
                 CHECK_MSG(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW) && z.state != STORE_STATE_STORED, "%s: the case shows nothing, %s", zn, kc_recstr(zn));
                 CHECK_MSG(k ? told == 0 : told > 0, "%s, without a version, refused (%d): the feeds were told %d time(s)", zn, k + 1, told);
+                CHECK_MSG(ku_look(zn) == 'R', "%s, without a version, refused (%d): a query finds '%c' (want it refused)", zn, k + 1, ku_look(zn));
             }
         }
         CHECK(kc_scan_over(10000));
+        /* 0.8: which records without an image are answered as refused: the data of a primary, not the settings of a secondary or catalog zone, and not a version that waits for the signer; a zone with an image never is */
+        {
+            static const struct { uint16_t set, clear; char want; const char *what; } f[] = {
+                { 0, 0, 'R', "a primary" },
+                { STORE_F_SIGNER_HELD, 0, 'N', "... whose version waits for the signer" },
+                { STORE_F_KIND_CHG, STORE_F_SIGNER_HELD, 'N', "... that is to become a secondary" },
+                { STORE_F_NONSTORE, 0, 'R', "a secondary that is to become a primary" },
+                { 0, STORE_F_KIND_CHG, '-', "a secondary" },
+                { STORE_F_REJ_LIMIT, STORE_F_NONSTORE, 'R', "a primary over a limit" },
+                { 0, STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT, 'N', "a primary that has not been read" },
+                { STORE_F_REJECTED_NEW, 0, 'R', "... and is refused" } };
+            CHECK(kc_rec("rn1.test.", &z));
+            for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+                CHECK(store_set_flags(db_store_handle(), z.zid, f[i].set, f[i].clear) == 0);
+                const char c = ku_look("rn1.test.");
+                CHECK_MSG(c == f[i].want, "the record of %s: a query finds '%c', want '%c' (%s)", f[i].what, c, f[i].want, kc_recstr("rn1.test."));
+            }
+            store_zone_t o;
+            CHECK(kc_rec("rr1.test.", &o) && o.state == STORE_STATE_STORED && store_set_flags(db_store_handle(), o.zid, STORE_F_REJECTED_NEW, 0) == 0);
+            CHECK(!in_memory("rr1.test.") || evict_zone("rr1.test."));
+            CHECK_MSG(ku_look("rr1.test.") == 'N', "a zone with an image whose next version was refused: a query finds '%c', want 'N' (it is read from the store)", ku_look("rr1.test."));
+            CHECK(store_set_flags(db_store_handle(), o.zid, 0, STORE_F_REJECTED_NEW) == 0);
+        }
         /* 0.8 B3: a zone that a query brings into memory again is no news for the feeds */
         CHECK(!in_memory("rr1.test.") || evict_zone("rr1.test."));
         atomic_store(&g_rf_any, 0);

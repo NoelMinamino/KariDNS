@@ -1107,11 +1107,14 @@ and caches no error. \fBservfail\fR answers SERVFAIL with Extended DNS Error 14,
 Not Ready (RFC 8914 4.15), AA=0, as BIND does (a resolver may cache it for up to
 5 minutes, RFC 2308 7.1). Not changed by it: zone transfers (AXFR, IXFR) and
 UPDATE always get SERVFAIL + EDE 14; a zone whose file failed to load is
-SERVFAIL; a query dropped for overload (the park table or the wait queue full,
-\fBrate\-limit\fR) is dropped. The value is read only when a query cannot be
-answered: answered queries do not look at it. Without the zone store it also
-decides what a name that no zone covers gets while the database is starting (see
-"The state of the start" under "The first fill and the queries").
+SERVFAIL, and so is a database zone that was refused for its data and has no
+older version to serve (see "Refused database zones" under "A database that
+cannot be read"): nothing is being loaded for it; a query dropped for overload
+(the park table or the wait queue full, \fBrate\-limit\fR) is dropped. The value
+is read only when a query cannot be answered: answered queries do not look at
+it. Without the zone store it also decides what a name that no zone covers gets
+while the database is starting (see "The state of the start" under "The first
+fill and the queries").
 .TP 8
 \fBresponse\-cache\-size <size>;\fR
 \fIDefault:\fR \fB32M\fR
@@ -7449,6 +7452,24 @@ works, so a view of which nothing is wanted says it at the next one. An unlogged
 first fill does not wait for such a view: when only its zones are left to read
 for a minute, the store keeps its journal again.
 .PP
+\fBRefused database zones (0.8).\fR A zone that the server or the loader has
+read and refused for its data (\fBdb.zone.rejected\fR: a CNAME beside other
+data, a record that is not valid, no SOA, a limit such as \fBmax\-records\fR),
+or a primary for its settings (a TSIG key or a profile that is not defined),
+goes on with its last good version when there is one. Without one it is answered
+as a zone whose file could not be loaded, whatever \fBnot\-ready\-answer\fR
+says: SERVFAIL with Extended DNS Error 14 and AA=0, at once, also for the names
+below it when a zone above it is served here; AXFR, IXFR and UPDATE get
+SERVFAIL, a NOTIFY NOERROR; a CNAME or DNAME chain into it ends there (NOERROR
+for a query with RD=0, SERVFAIL for RD=1). It ends when the database has a
+version that can be served, or no such zone any more. While a changed version is
+read the zone counts as being loaded. After a restart the zone store knows the
+refusal at once, also with the database away; with \fBstore none;\fR the zone is
+refused again when the loader has read it, and until then it is not known. Not
+among them: a zone that waits for \fBkaridns\-signer\fR, and a secondary
+(\fBSLAVE\fR, \fBCONSUMER\fR) whose settings were refused, which is no zone of
+the server (REFUSED, or the answer of the zone above it).
+.PP
 \fBThe manifest pass: the reconcile thread and group commit.\fR The list of the
 zones that the loader sends (a pass: pages of up to 16,384 entries) is not
 decoded and recorded on the thread that answers the fetches and the lookups of
@@ -9992,21 +10013,33 @@ directory away (with its copies) starts \fBsettings.dat\fR anew.
 .IP \(bu 2
 \fBRemoval.\fR A zone that leaves the configuration, changes to another type or
 leaves its catalog loses its copy (the copies of a catalog's members are kept
-until every catalog zone of the view has refreshed once after a start, so that a
-catalog whose own copy could not be used does not take them with it). A change
-of ownership of a member (\fBcoo\fR) with the same unique-id (RFC 9432
-\[u00A7]4.3.1) keeps it; another unique-id, in the same catalog or in the new
-one, makes a new zone of the member (\[u00A7]5.4), as with BIND 9.20. The copy
-of a \fBmember that leaves its catalog\fR, and of a database secondary whose row
-is deleted, goes before the zone does (0.8), or right after it for a member
-whose catalog zone was deleted from the database or whose name a zone of the
-database took: a zone that is back a moment later is a new one and answers when
-its transfer has ended. The copy of a \fBzone\fR block that is taken out goes a
-moment afterwards: a block that a reconfiguration puts back soon enough starts
-from it. One limit: a copy that the store cannot delete (a full disk, an I/O
-error, a first fill that is being written) is not used by the running server and
-is deleted later; when the server is killed before that, the next start can
-answer from it until the zone has refreshed.
+until, after a start, every catalog zone of the view has refreshed once \fBand
+has had a usable version\fR, so that a catalog whose own copy could not be used,
+or that is broken, does not take them with it: the members of a catalog that is
+broken when the server starts are not served, as with BIND 9.20, and answer from
+their copies when a good version comes. As long as one catalog zone of the view
+stays broken, the copies of the members that left any of them while the server
+was stopped stay on disk too; take a catalog zone that is no longer used out of
+the configuration, or delete its row from the database). In a view that takes
+zones of the database this also needs the loader: until it has sent the catalog
+consumers after a start, the copies of members stay. A catalog consumer of the
+database that a zone of the configuration with its name, or \fBdatabase
+none;\fR, \fBhides\fR is like a catalog that is taken out of the configuration:
+its members are not served from that \fBreconfig\fR on. Its row is still there,
+so the copies of its members stay, and when it is shown again they answer from
+them within seconds. A change of ownership of a member (\fBcoo\fR) with the same
+unique-id (RFC 9432 \[u00A7]4.3.1) keeps it; another unique-id, in the same
+catalog or in the new one, makes a new zone of the member (\[u00A7]5.4), as with
+BIND 9.20. The copy of a \fBmember that leaves its catalog\fR, and of a database
+secondary whose row is deleted, goes before the zone does (0.8), or right after
+it for a member whose catalog zone was deleted from the database or whose name a
+zone of the database took: a zone that is back a moment later is a new one and
+answers when its transfer has ended. The copy of a \fBzone\fR block that is
+taken out goes a moment afterwards: a block that a reconfiguration puts back
+soon enough starts from it. One limit: a copy that the store cannot delete (a
+full disk, an I/O error, a first fill that is being written) is not used by the
+running server and is deleted later; when the server is killed before that, the
+next start can answer from it until the zone has refreshed.
 .IP \(bu 2
 \fBDatabase secondaries.\fR Their copies are kept like the others, with the id
 of the zone's settings (\fBsettings.dat\fR in the store directory) and the
@@ -10066,14 +10099,16 @@ NOERROR also for RD=1): the target of a CNAME, DNAME or wildcard CNAME in it is
 not read when that zone does not serve stale: a query with RD=1 gets SERVFAIL +
 EDE 24 (as a query for that zone does; BIND 9.20 answers SERVFAIL there too), a
 query with RD=0 (a resolver asking an authoritative server) gets the chain up to
-that zone with NOERROR and no EDE (BIND does not chase it either), and the glue
-of a delegation, MX, SRV or NS target (\fBadditional\-from\-auth yes\fR) is left
-out; when it serves stale, its data is used and the answer carries EDE 3. A zone
-transfer out of an expired secondary (AXFR, IXFR including the up-to-date SOA
-answer and the AXFR-style fallback, Extended AXFR, over TCP; an IXFR over UDP is
-answered by the query path) follows the same rule as a query: while the zone is
-answered from its stale data the transfer is made and its first message carries
-EDE 3 (counted in \fBsecondary.stale_answers\fR); once queries get SERVFAIL
+that zone with NOERROR and no EDE (BIND does not chase it either; the same, with
+EDE 14, for a chain into a zone that has no data because its file could not be
+loaded or its first transfer has not come), and the glue of a delegation, MX,
+SRV or NS target (\fBadditional\-from\-auth yes\fR) is left out; when it serves
+stale, its data is used and the answer carries EDE 3. A zone transfer out of an
+expired secondary (AXFR, IXFR including the up-to-date SOA answer and the
+AXFR-style fallback, Extended AXFR, over TCP; an IXFR over UDP is answered by
+the query path) follows the same rule as a query: while the zone is answered
+from its stale data the transfer is made and its first message carries EDE 3
+(counted in \fBsecondary.stale_answers\fR); once queries get SERVFAIL
 (\fBserve\-stale no\fR, or \fBsecondary\-stale\-max\fR passed) the transfer gets
 the one error message of RFC 5936 \[u00A7]2.2, SERVFAIL without AA and EDE 24,
 and none of the zone's records (\fBxfer\-out\fR log: \fBrequest denied: the zone

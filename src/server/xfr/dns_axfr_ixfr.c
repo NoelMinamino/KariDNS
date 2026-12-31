@@ -3706,7 +3706,17 @@ void *axfr_worker_thread(void *arg) {
    * No zone in time: the one error message of RFC 5936 2.2 (SERVFAIL, EDE 14 Not Ready, RFC 8914 4.15; the connection is not just dropped, 4.1.2). */
   bool answered = false;
   uint8_t log_rcode = 0;
-  if (!entry && args->elem) {
+  if (!entry && args->refused) {                 /* 0.8: as a zone whose file could not be loaded */
+    xfr_log(LOG_LVL_WARNING, args->client_ip, args->client_port, args->qname, "%s request denied: the database zone was refused and has no data (SERVFAIL, Not Ready)", args->qtype == 251 ? "IXFR" : "AXFR");
+    release_zone_snapshot(args->snap);
+    args->snap = NULL;
+    xfr_out_count(args->out.transport, XFR_OUT_REJECTED);
+    xfr_arm_out_limits(args);
+    axfr_send_error(&args->out, args->req, args->req_len, 2, false, args->send_ede, 14, "Zone not loaded", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
+                    args->client_len, &args->server_addr, args->has_server_addr);
+    answered = true;
+    log_rcode = 2;
+  } else if (!entry && args->elem) {
     if (!args->recheck_acl && axfr_send_up_to_date_from_apex(args, pkey, &log_rcode)) {            /* (an apex that is read before the zone's own ACL is known answers nobody) */
       answered = true;
     } else if (args->await && (entry = args->await(args->elem, args->view_name)) == NULL) {
@@ -3832,6 +3842,7 @@ int xfr_out_start(const xfr_out_req_t *r) {
   strlcpy(args->store_zone, r->store_zone ? r->store_zone : "", sizeof(args->store_zone));
   args->await_zone = r->store_zone ? r->await_zone : NULL;
   args->recheck_acl = r->recheck_acl;
+  args->refused = r->refused;
   args->rules_gen = r->rules_gen;
   args->zone_rules = r->zone_rules;
   args->cert = r->cert;

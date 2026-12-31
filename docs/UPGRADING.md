@@ -14,9 +14,9 @@ From 0.6.2: first the part "Upgrading from 0.6.2 to 0.7" at the end of this page
 1. **0.8 refuses some data that 0.7.2 took.** What happens to such a zone:
    - a zone file of a primary: SERVFAIL after the restart (at a reload the old data stays);
    - a zone of the database with a CNAME beside other data (the most likely case): the version in the zone store is not used either. **Queries for the zone get
-     no answer at all** (the client times out; SERVFAIL with `not-ready-answer servfail;`), and the start logs `store.damaged` and `db.zone.rejected`;
+     SERVFAIL**, as for a zone file, and the start logs `store.damaged` and `db.zone.rejected`;
    - a zone of the database with other refused data, with the zone store (the default): the version in the store goes on being served, **no later change of the
-     zone is served**, and the start logs nothing about it. With `store none;` no refused zone of the database is served (REFUSED);
+     zone is served**, and the start logs nothing about it. With `store none;` no refused zone of the database is served (SERVFAIL; 0.7: REFUSED);
    - a secondary: its stored copy is not served (it stays on disk), the same data from the primary is rejected, and the zone is not answered.
 2. **Some configurations that 0.7.2 started with do not start** (see "What 0.8 refuses"), **and a zone of the database takes no `allow-transfer` or
    `allow-update` from `options` and `view` any more** (see "Do this before").

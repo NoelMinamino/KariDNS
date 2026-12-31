@@ -241,7 +241,8 @@ for case in "nokey.test:TSIG key 'ghost'" "nomaster.test:domains.master is NULL"
     OUT=$(dbst "$z")
     if printf '%s\n' "$OUT" | grep -q "status rejected (no version loaded), last error: .*$why"; then pass "$z: rejected, dbstatus says '$why'"
     else fail "$z: dbstatus"; printf '%s\n' "$OUT" | sed 's/^/         /'; fi
-    [ "$(rcode "$z")" = REFUSED ] && pass "$z: not served (REFUSED)" || fail "$z: answers"
+    want=REFUSED; [ $z = prod.test ] && want=SERVFAIL        # (a primary, refused for its data: as a zone file that could not be loaded; the settings of a secondary: no zone)
+    r=$(rcode "$z"); [ "$r" = $want ] && pass "$z: not served ($want)" || fail "$z: $r, want $want"
 done
 [ "$(ans www.slv.test A)" = "192.0.2.10" ] && pass "the other zones are not affected" || fail "slv.test lost"
 # A secondary that has not transferred yet (its master does not answer) is registered but empty: SERVFAIL with EDE 14 (RFC 8914 4.15).

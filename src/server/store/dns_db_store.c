@@ -1618,13 +1618,16 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
      * (db_store_secondaries_came()) such a zone is known and not ready, and the query gets what not-ready-answer says.  (It was passed over: a zone of the store above it answered NXDOMAIN for its names, as long
      * as the database could not be read.)  Later, one without an entry is a zone whose settings were refused, which is no zone here */
     const bool heap_zone = (z.flags & STORE_F_NONSTORE) != 0;
-    if (heap_zone && ((z.flags & STORE_F_REJECTED_NEW) || (atomic_load_explicit(&g_sec_came, memory_order_acquire) & 1))) continue;
+    const bool rej = (z.flags & STORE_F_REJECTED_NEW) != 0;
+    if (heap_zone && (rej ? rec_np(z.flags) : (atomic_load_explicit(&g_sec_came, memory_order_acquire) & 1))) continue;
     out->zid = z.zid;
     out->sview = (int16_t)sid;
     out->serial = z.serial;
     out->settings = z.settings;
     out->flags = z.flags;
     out->zstate = z.state == STORE_STATE_STORED && !heap_zone ? ZREF_ST_ABSENT : ZREF_ST_KNOWN;
+    /* 0.8: the version that the database has was refused for its data, and there is no older one here.  (Not the settings of a secondary; nor a version that waits for the signer) */
+    out->refused = rej && out->zstate == ZREF_ST_KNOWN && !rec_np(z.flags) && !(z.flags & STORE_F_SIGNER_HELD);
     memcpy(out->name, fname, len);
     out->name[len] = '.';
     out->name[len + 1] = '\0';

@@ -433,6 +433,7 @@ typedef struct inv_ent {
     bool known;                       /* the Backend has a version (source_id, serial, digest) */
     bool resident;                    /* D1a: the Backend has the data of the zone in memory (false: only its entry in the directory; the digest is then zero) */
     bool dirty;                       /* the last version offered was rejected / unreadable: offer the zone again */
+    bool refused;                     /* 0.8: a version was refused and the Backend has none (not known): it answers the zone as refused, so it is told when the zone is gone */
     bool fetched;                     /* D1a: a fetch of the zone was served since the load began: which version came last nobody knows */
     bool has_pend;
     bool p_changed;                   /* what was sent went out because the change log names the zone */
@@ -2293,6 +2294,7 @@ static uint64_t zreq(const ctx_t *x, const zinfo_t *zi) {
 }
 
 static void lg_refused(const char *view, const char *zone, const char *why);
+static uint8_t zone_sec_kind(const char *type);
 /* The ZONE_FAILED of a zone the loader cannot give the Backend (the Backend refuses any name but the canonical one: a
  * name that cannot be written as one is only reported on stderr / syslog). */
 static int send_failed(ctx_t *x, const zinfo_t *zi, const char *reason) {
@@ -2312,14 +2314,21 @@ static int send_failed(ctx_t *x, const zinfo_t *zi, const char *reason) {
         return 0;
     }
     if (x->io && !x->fetch) {       /* the Backend keeps its last good version; offer the zone again at the next load */
-        inv_ent_t *e = inv_find(&x->io->inv, x->vslot, name);
-        if (e && e->known) e->dirty = true;
+        inv_ent_t *e = x->io->cfg.store_proto ? inv_find(&x->io->inv, x->vslot, name) : inv_get(&x->io->inv, x->vslot, name);
+        if (e && e->known) {
+            e->dirty = true;
+        } else if (e) {
+            e->refused = true;
+            e->source_id = zi->id;
+        }
     }
     x->n_failed++;
     clean_reason(reason, why, sizeof(why));
+    const uint8_t kind = zone_sec_kind(zi->type);
     if (kdb_enc_begin(&x->enc, KDB_T_ZONE_FAILED) != 0 || kdb_enc_u16(&x->enc, 1, x->view) != 0 ||
         kdb_enc_name(&x->enc, 2, name) != 0 || kdb_enc_i64(&x->enc, 3, zi->id) != 0 || kdb_enc_str(&x->enc, 4, why) != 0 ||
-        (x->fetch && kdb_enc_u64(&x->enc, 5, zreq(x, zi)) != 0) || kdb_enc_end(&x->enc) != 0)
+        (x->fetch && kdb_enc_u64(&x->enc, 5, zreq(x, zi)) != 0) ||
+        (kind != KDB_ZK_PRIMARY && x->io && !x->fetch && x->io->cfg.catprod && kdb_enc_u8(&x->enc, 7, kind) != 0) || kdb_enc_end(&x->enc) != 0)
         return -1;
     fw_lock(x);
     int rc = send_enc(x);
@@ -4849,7 +4858,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
     inv_ent_t *one = (only_zone && have_only) ? inv_find(&io->inv, x->vslot, only_canon) : NULL;
     for (size_t b = 0; b < (only_zone ? (one ? 1u : 0u) : io->inv.nb); b++) {
         for (inv_ent_t *e = only_zone ? one : io->inv.tab[b]; e; e = only_zone ? NULL : e->next) {
-            if (e->vslot != x->vslot || e->mark == gen || !e->known) continue;
+            if (e->vslot != x->vslot || e->mark == gen || !(e->known || e->refused)) continue;
             const zinfo_t *there = zinfo_by_id(x, e->source_id);
             if (there && there->bad && !there->canon) continue;      /* its domain is listed with a name that is no value: not deleted, it keeps the data of before */
             if (only_zone && one_unreadable(x, e->name, e->source_id > 0 ? e->source_id : 0) != 0) {      /* (a one-zone reload looks for the name: the domain may be there and its name be no value) */
@@ -8242,8 +8251,12 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
                 break;
             case KDB_ST_REJECTED:                    /* its last version stays; offer the zone again at the next load */
                 ie->has_pend = false;
-                if (ie->known) ie->dirty = true;
-                else inv_del(&io->inv, ie);
+                if (ie->known) {
+                    ie->dirty = true;
+                } else {
+                    ie->refused = true;
+                    ie->source_id = ie->p_source_id;
+                }
                 break;
             default:                                 /* deleted (or unknown to the Backend): nothing to remember */
                 inv_del(&io->inv, ie);

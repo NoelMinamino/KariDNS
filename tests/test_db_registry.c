@@ -954,6 +954,216 @@ static void test_own_zone_wins(void) {
 
 /* "database none;" by a reconfiguration: the zones of the database that the view has are not found any more, nor one that is committed after it, and they are back when the line goes */
 static zone_db_entry_t *new_secondary_entry(const char *view, const char *zone, zone_ext_shared_t *sh, int kind);
+/* what a query for qname finds: '-' no zone, 'E' a zone with data, 'R' a refused zone, 'N' one that is not ready; zone: its name (cap 64) */
+static char rf_look(const char *view, const char *qname, char *zone) {
+    zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+    view_snapshot_t *v = snapshot_find_view(s, view);
+    zref_t z;
+    const zone_db_entry_t *e = v ? find_zone_for_query_zref(v, NULL, qname, 1, &z) : NULL;
+    const char r = !v || (!e && !zref_present(&z)) ? '-' : e ? 'E' : z.refused ? 'R' : 'N';
+    if (zone) snprintf(zone, 64, "%s", r == '-' ? "" : e ? e->domain : zref_name(&z));
+    zref_t x;
+    /* (the directory does not list it: who walks, counts or notifies the zones does not meet it; a transfer asks for it by its own call) */
+    if (r == 'R') CHECK(zdir_find_exact(v, zref_name(&z)) || (!zref_find_exact(v, zref_name(&z), &x) && zref_find_refused(v, zref_name(&z), &x) && x.refused && x.el == z.el));
+    release_zone_snapshot(s);
+    return r;
+}
+#define RF_IS(view, q, c, name) do { char zn_[64]; const char c_ = rf_look(view, q, zn_); g_checks++; \
+    if (c_ != (c) || strcmp(zn_, name) != 0) { g_failed++; printf("  [FAIL] %s:%d: %s in %s: '%c' %s, want '%c' %s\n", __FILE__, __LINE__, q, view, c_, zn_, c, name); } } while (0)
+
+/* 0.8, without the store: a zone that was refused for its data and has no version is found, as refused, in front of the zones above it, until it has a version or leaves the database */
+static void test_refused_zones(void) {
+    printf("[TEST] DB registry: a refused zone without a version is found as refused...\n");
+    dbreg_reset();
+    char path[300];
+    snprintf(path, sizeof(path), "%s/rf.zone", g_dir);
+    FILE *f = fopen(path, "w");
+    fputs("$TTL 300\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.1\n", f);
+    fclose(f);
+#define RF_CONF "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store none; }; };\n" \
+                "view \"v1\" { match-clients { 192.0.2.1; }; };\nview \"default\" { match-clients { any; }; zone \"test\" { type master; file \"%s\"; }; %s };\n"
+    server_config_t *c1 = load_conf(RF_CONF, path, ""), *c2 = load_conf(RF_CONF, path, "zone \"rf.test\" { type master; file \"rf.zone\"; };"), *c3 = load_conf(RF_CONF, path, "database none;"),
+                    *c4 = load_conf(RF_CONF, path, "");
+    rebuild(c1);
+    CHECK(dbreg_refused_count() == 0);
+    RF_IS("default", "www.rf.test.", 'E', "test.");
+
+    /* refused: at once, no delta is needed; the zone above it does not answer for its names; the other view does not know it */
+    CHECK(dbreg_reject("default", "rf.test.", 401, "CNAME and other data"));
+    CHECK(dbreg_refused_count() == 1 && dbreg_pending_count() == 0);
+    RF_IS("default", "www.RF.test.", 'R', "rf.test.");
+    RF_IS("default", "rf.test.", 'R', "rf.test.");
+    RF_IS("default", "www.other.test.", 'E', "test.");
+    RF_IS("v1", "www.rf.test.", '-', "");
+    CHECK(dbreg_reject("default", "rf.test.", 401, "again") && dbreg_refused_count() == 1);
+    CHECK(!name_in_index("default", "rf.test."));
+    CHECK(dbreg_own_zone("default", "rf.test.", false) == DBREG_OWN_KNOWN);               /* (a member or a zone of a feed may have the name) */
+    size_t total, rej, shd;
+    dbreg_counts(&total, &rej, &shd);
+    CHECK(total == 0 && rej == 1);
+    /* a DS question for its apex is the parent's to answer */
+    {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        zref_t z;
+        const zone_db_entry_t *e = find_zone_for_query_zref(snapshot_find_view(s, "default"), NULL, "rf.test.", 43, &z);
+        CHECK(e && strcmp(e->domain, "test.") == 0);
+        release_zone_snapshot(s);
+    }
+    /* no verdict on a version (no memory, a database that could not be read) or settings that were refused (a secondary): no zone, as before; what was refused stays so */
+    CHECK(dbreg_reject_zone("default", "nv.test.", 402, "out of memory", false, false) && dbreg_reject_zone("default", "sec.test.", 403, "no masters", true, false));
+    CHECK(dbreg_reject_zone("default", "rf.test.", 401, "out of memory", false, false));
+    CHECK(dbreg_refused_count() == 1);
+    RF_IS("default", "www.nv.test.", 'E', "test.");
+    RF_IS("default", "www.sec.test.", 'E', "test.");
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+
+    /* over a rebuild, a delta, a zone of karidns.conf with the name, and a view that takes no zones of the database */
+    rebuild(c2);
+    RF_IS("default", "www.rf.test.", 'E', "rf.test.");
+    rebuild(c3);
+    RF_IS("default", "www.rf.test.", 'E', "test.");
+    rebuild(c4);
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    (void)add_zone("default", "good.test.", 1, 1, 404);
+    (void)snapshot_apply_db_delta();
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    RF_IS("default", "www.good.test.", 'E', "good.test.");
+
+    /* repaired: refused until the delta has it in the index, then served */
+    zone_db_entry_t *e = add_zone("default", "rf.test.", 2, 1, 401);
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    (void)snapshot_apply_db_delta();
+    RF_IS("default", "www.rf.test.", 'E', "rf.test.");
+    CHECK(dbreg_refused_count() == 0);
+    /* refused again: the version before is served.  When that has left memory there is none: refused, and also when it is the fetch that says so */
+    CHECK(dbreg_reject("default", "rf.test.", 401, "CNAME and other data") && dbreg_refused_count() == 0);
+    RF_IS("default", "www.rf.test.", 'E', "rf.test.");
+    dbreg_fetch_refused("default", "rf.test.");                                            /* (it has a version) */
+    CHECK(dbreg_refused_count() == 0);
+    (void)e;
+    gc_snapshot_wait_idle();
+    CHECK(dbreg_test_evict("default", "rf.test."));
+    RF_IS("default", "www.rf.test.", 'N', "rf.test.");                                     /* (it is read again: nobody has said that this will be refused) */
+    CHECK(dbreg_fetch_begin("default", "rf.test.") == DBREG_FETCH_STARTED);
+    dbreg_fetch_end("default", "rf.test.");
+    dbreg_fetch_refused("default", "rf.test.");
+    CHECK(dbreg_refused_count() == 1);
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    dbreg_fetch_refused("default", "good.test.");
+    dbreg_fetch_refused("default", "nosuch.test.");
+    dbreg_fetch_refused("nosuchview", "rf.test.");
+    CHECK(dbreg_refused_count() == 1);
+    rebuild(load_conf(RF_CONF, path, "zone \"x.test\" { type master; file \"rf.zone\"; };"));    /* (it leaves the index, and is refused still) */
+    CHECK(!name_in_index("default", "rf.test."));
+    RF_IS("default", "www.rf.test.", 'R', "rf.test.");
+    /* a version that is not kept in memory is one: the query waits for it */
+    uint8_t dg[32] = { 3 };
+    CHECK(dbreg_commit_cold("default", "rf.test.", 401, 5, dg, NULL) == 0);
+    (void)snapshot_apply_db_delta();
+    CHECK(dbreg_refused_count() == 0);
+    RF_IS("default", "www.rf.test.", 'N', "rf.test.");
+    CHECK(dbreg_delete("default", "rf.test.", 401) == 1);
+    (void)snapshot_apply_db_delta();
+    RF_IS("default", "www.rf.test.", 'E', "test.");
+
+    /* a zone that leaves before the index has it, and whose name is refused then */
+    (void)add_zone("default", "rq.test.", 1, 1, 410);
+    CHECK(dbreg_delete("default", "rq.test.", 410) == 1 && dbreg_reject("default", "rq.test.", 411, "bad"));
+    (void)snapshot_apply_db_delta();
+    RF_IS("default", "www.rq.test.", 'R', "rq.test.");
+    CHECK(dbreg_delete("default", "rq.test.", 411) == 1 && dbreg_refused_count() == 0);
+
+    /* a version that comes with a rebuild and not with a delta */
+    CHECK(dbreg_reject("default", "rb.test.", 405, "bad"));
+    (void)add_zone("default", "rb.test.", 1, 1, 405);
+    CHECK(dbreg_refused_count() == 1);
+    rebuild(load_conf(RF_CONF, path, "zone \"y.test\" { type master; file \"rf.zone\"; };"));
+    RF_IS("default", "www.rb.test.", 'E', "rb.test.");
+    CHECK(dbreg_refused_count() == 0);
+
+    /* deleted; and those that a loader that starts again does not offer any more */
+    CHECK(dbreg_reject("default", "d1.test.", 406, "bad") && dbreg_reject("default", "d2.test.", 407, "bad") && dbreg_reject("v1", "d2.test.", 408, "bad"));
+    CHECK(dbreg_refused_count() == 3);
+    CHECK(dbreg_delete("default", "d1.test.", 999) == 0 && dbreg_refused_count() == 3 && dbreg_delete("default", "d1.test.", 406) == 1 && dbreg_refused_count() == 2);
+    RF_IS("default", "www.d1.test.", 'E', "test.");
+    dbreg_refused_gone("default");                                                         /* (both were refused since the last offer) */
+    CHECK(dbreg_refused_count() == 2);
+    dbreg_refused_offer();
+    for (int i = 0; i < 200; i++) {                                                        /* (the table grows and has holes meanwhile) */
+        char nm[32];
+        snprintf(nm, sizeof(nm), "m%03d.test.", i);
+        CHECK(dbreg_reject("default", nm, 500 + i, "bad"));
+    }
+    dbreg_refused_gone("nosuchview");
+    CHECK(dbreg_refused_count() == 202);
+    dbreg_refused_gone("default");
+    CHECK(dbreg_refused_count() == 201);
+    RF_IS("default", "www.d2.test.", 'E', "test.");
+    RF_IS("default", "www.m123.test.", 'R', "m123.test.");
+    RF_IS("v1", "www.d2.test.", 'R', "d2.test.");
+    dbreg_refused_offer();
+    dbreg_refused_gone("default");
+    CHECK(dbreg_refused_count() == 1);
+    RF_IS("default", "www.m123.test.", 'E', "test.");
+    /* the root zone; and nothing is left after a reset */
+    CHECK(dbreg_reject("v1", ".", 409, "bad"));
+    RF_IS("v1", "www.example.", 'R', ".");
+    dbreg_reset();
+    CHECK(dbreg_refused_count() == 0);
+    RF_IS("v1", "www.example.", '-', "");
+#undef RF_CONF
+}
+
+/* readers beside zones that are refused, repaired and deleted: a name is refused, has its data, or is not there */
+static _Atomic bool g_rf_stop;
+static _Atomic int g_rf_bad;
+static void *rf_reader(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_rf_stop)) {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        view_snapshot_t *v = snapshot_find_view(s, "default");
+        for (int i = 0; v && i < 16; i++) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "www.c%02d.rc.", i);
+            zref_t z;
+            const zone_db_entry_t *e = find_zone_for_query_zref(v, NULL, nm, 1, &z);
+            if (e && !atomic_load_explicit(&e->rcu.active, memory_order_acquire)) atomic_fetch_add(&g_rf_bad, 1);
+            if (!e && z.refused && strlen(zref_name(&z)) != 7) atomic_fetch_add(&g_rf_bad, 1);
+        }
+        release_zone_snapshot(s);
+    }
+    return NULL;
+}
+static void test_refused_concurrent(void) {
+    printf("[TEST] DB registry: readers beside zones that are refused, repaired and deleted...\n");
+    dbreg_reset();
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    pthread_t t[3];
+    atomic_store(&g_rf_stop, false);
+    for (int i = 0; i < 3; i++) CHECK(pthread_create(&t[i], NULL, rf_reader, NULL) == 0);
+    for (int r = 0; r < 60; r++) {
+        char nm[32];
+        for (int i = 0; i < 16; i++) {
+            snprintf(nm, sizeof(nm), "c%02d.rc.", i);
+            CHECK(dbreg_reject("default", nm, 600 + i, "bad"));
+        }
+        for (int i = 0; i < 16; i += 1 + r % 2) {
+            snprintf(nm, sizeof(nm), "c%02d.rc.", i);
+            (void)add_zone("default", nm, 1 + (uint32_t)r, 1, 600 + i);
+        }
+        (void)snapshot_apply_db_delta();
+        for (int i = 0; i < 16; i++) {
+            snprintf(nm, sizeof(nm), "c%02d.rc.", i);
+            CHECK(dbreg_delete("default", nm, 600 + i) == 1);
+        }
+        (void)snapshot_apply_db_delta();
+        CHECK(dbreg_refused_count() == 0);
+    }
+    atomic_store(&g_rf_stop, true);
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    CHECK(atomic_load(&g_rf_bad) == 0);
+}
+
 static void test_view_database_none(void) {
     printf("[TEST] DB registry: a view that gets \"database none;\" serves none of its DB zones, and all of them when it loses it...\n");
     dbreg_reset();
@@ -4327,6 +4537,8 @@ int main(void) {
     test_own_zone_wins();
     test_feeds_hear();
     test_view_database_none();
+    test_refused_zones();
+    test_refused_concurrent();
     test_dbcfg();
     test_zcfg_cache();
     test_zcfg_cache_reload();

@@ -508,7 +508,7 @@ EOF
     grep -q "ENABLE-LUA-RECORDS" "$T/db.log" && pass "ENABLE-LUA-RECORDS=1 rejects the zone (reason logged)" || fail "no ENABLE-LUA-RECORDS rejection in the log"
     grep -q "an A or AAAA record" "$T/db.log" && pass "ALIAS beside A rejects the zone (reason logged)" || fail "no ALIAS + A rejection in the log"
     grep -q "PRESIGNED and has an ALIAS" "$T/db.log" && pass "ALIAS in a PRESIGNED zone rejects the zone (reason logged)" || fail "no PRESIGNED + ALIAS rejection in the log"
-    check "a.conflict.test is not served" "REFUSED" "$($DAG @127.0.0.1 -p $P_DB a.conflict.test A +noall +comments +nohexdump 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)"
+    check "a.conflict.test is not served" "SERVFAIL" "$($DAG @127.0.0.1 -p $P_DB a.conflict.test A +noall +comments +nohexdump 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)"
     # default mode: the database zone answers like the file zone
     bad=0; n=0
     for name in $NAMES; do for t in A AAAA TXT ANY TYPE65401 TYPE65402; do

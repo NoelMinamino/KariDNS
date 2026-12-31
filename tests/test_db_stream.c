@@ -2715,6 +2715,13 @@ static void test_store_proto(void) {
         CHECK_RC("ZONE_FAILED not_read", dec_loader(&e, &m, why), v > 1 ? KDB_E_RANGE : KDB_OK);
         if (v <= 1) CHECK(m.u.zone_failed.not_read == (v == 1) && m.u.zone_failed.request_id == 7);
     }
+    /* ZONE_FAILED tag 7 (0.8): the zone is a secondary or a catalog consumer; without it a primary */
+    for (int v = -1; v <= 3; v++) {
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_FAILED);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "f.test."); kdb_enc_i64(&e, 3, 5); kdb_enc_str(&e, 4, "x"); if (v >= 0) kdb_enc_u8(&e, 7, (uint8_t)v); kdb_enc_end(&e);
+        CHECK_RC("ZONE_FAILED zone_kind", dec_loader(&e, &m, why), v > 2 ? KDB_E_RANGE : KDB_OK);
+        if (v <= 2) CHECK(m.u.zone_failed.zone_kind == (v < 0 ? KDB_ZK_PRIMARY : v) && !m.u.zone_failed.not_read);
+    }
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CONFIG); kdb_enc_u64(&e, 1, 8); kdb_enc_str(&e, 2, "sqlite3");
     kdb_enc_nest_begin(&e, 4);
     kdb_enc_u16(&e, 1, 0); kdb_enc_str(&e, 2, "a"); kdb_enc_u8(&e, 5, 0); kdb_enc_u32(&e, 6, 2); kdb_enc_u32(&e, 7, 1000); kdb_enc_u64(&e, 8, 10); kdb_enc_u64(&e, 9, 20);

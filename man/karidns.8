@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-30" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-31" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -1668,11 +1668,10 @@ a zone in which a name has a CNAME and a record of another type is refused, as
 by BIND 9.20 (\fBCNAME and other data\fR), from every source: a zone file (the
 log names the file and the line), tinydns data, a database, a transfer, a feed
 of another server (\fBreplicate\fR), the copies in the zone store. The version
-before stays in service. Without one a zone file is answered SERVFAIL, a
-secondary and a database zone in the zone store as \fBnot\-ready\-answer\fR
-says, and a database zone without the store is not there (REFUSED). RRSIG and
-NSEC may stand beside a CNAME (RFC 4035 \[u00A7]2.5). Records that no client
-sees together are no error: another tinydns location, another \fB$LOCATION\fR or
+before stays in service. Without one a zone file and a database zone are
+answered SERVFAIL, a secondary as \fBnot\-ready\-answer\fR says. RRSIG and NSEC
+may stand beside a CNAME (RFC 4035 \[u00A7]2.5). Records that no client sees
+together are no error: another tinydns location, another \fB$LOCATION\fR or
 \fB$ECS\-SUBNET\fR tag, a tinydns record that ends before the other begins, or
 whose end is over (a line left behind when an address was changed at a
 time). The end is compared with the clock when the zone is loaded, so a zone

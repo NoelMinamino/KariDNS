@@ -144,6 +144,7 @@ typedef struct ing_job {
   bool oom;                              /* the zone is refused for lack of memory, not for what it is: no verdict on this version, so the store's record is not marked refused (it is asked for again) */
   bool no_verdict;                       /* (round 3 review L1) refused for the way it came, not for what it is: the registry is not told (as a zone nobody asked for) */
   int again_err;                         /* (round 3, rcu-log#2 / EXTRA-1) no verdict, and the version is sent again: the errno that BATCH_RESULT tag 7 gives the loader (it reads the changes of the batch again), 0 none */
+  bool np;                                /* the ZONE_BEGIN was of a secondary or catalog zone (zkind says so only when its settings were taken) */
   uint8_t zkind;                          /* B7b: KDB_ZK_*; secondary (SLAVE) and catalog (CONSUMER) zones have no data: the masters are in the settings */
   zone_ext_shared_t *shared;             /* B7a: the interned settings of the zone (this job holds a reference), NULL = none */
   uint8_t status;                        /* KDB_ST_* */
@@ -938,8 +939,8 @@ static void list_batch_cut(void) {
 }
 /* dbreg_reject_ex() for every zone of a batch that does not come in: when the registry does not know the zone afterwards, the list lacks it until a later batch has looked at all zones again.  (A
  * name whose text is longer than the registry takes was never in the list) */
-static void reject_note(const char *view, const char *zone, int64_t source_id, const char *reason, bool mark_record) {
-  if (dbreg_reject_ex(view, zone, source_id, reason, mark_record) || strlen(zone) > 255) return;
+static void reject_note(const char *view, const char *zone, int64_t source_id, const char *reason, bool mark_record, bool data) {      /* (data: dbreg_reject_zone()) */
+  if (dbreg_reject_zone(view, zone, source_id, reason, mark_record, data) || strlen(zone) > 255) return;
   pthread_mutex_lock(&g_list.mu);
   g_list.lost = true;
   g_list.losses++;
@@ -949,6 +950,9 @@ static void reject_note(const char *view, const char *zone, int64_t source_id, c
 static void list_batch_end(ing_t *g) {
   const bool whole = !g->b_one_view && !g->b_store_err && (g->batch_kind == KDB_BATCH_STARTUP || g->batch_kind == KDB_BATCH_FULL || g->batch_kind == KDB_BATCH_DIFF);
   const uint64_t gen = g->b_gen ? g->b_gen : g->view_gen;
+  /* 0.8, without the store: a loader that has just started is not told of the zones that were refused (inv_cb()), and has offered every one that the database has: the others are gone */
+  for (uint32_t i = 0; whole && g->batch_kind == KDB_BATCH_STARTUP && i < g->b_n; i++)
+    if (g->b_names[i][0] && !view_was_bad(&g->bc_end, i)) dbreg_refused_gone(g->b_names[i]);
   pthread_mutex_lock(&g_list.mu);
   for (uint32_t i = 0; whole && i < g->b_n; i++) {
     list_view_t *const v = g->b_names[i][0] && !view_was_bad(&g->bc_end, i) ? list_find_locked(g->b_names[i]) : NULL;
@@ -1665,7 +1669,7 @@ again:
 rejected:
   if (prim) xfr_entry_release(prim);
   if (j->oom) j->sec_again = want != NULL;
-  reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
+  reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom, false);      /* (out of memory is no verdict: not marked) */
 }
 
 /* (the entry the zone has is held: the reconcile thread may delete the zone meanwhile, and its settings are changed here) */
@@ -1686,7 +1690,7 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
-    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
+    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom, !j->oom && !j->np);
     return;
   }
   if (j->summary) {                                      /* D1a: serial and SOA timers for the directory; nothing to install */
@@ -1724,7 +1728,7 @@ static void job_execute(ing_job_t *j) {
       /* 0.7 store S2: a summary that comes after the first batch means the loader found the zone changed (a change log entry, a reload): what the store holds of it is not trusted any more */
     } else {
       job_oom(j, "out of memory registering the zone");
-      reject_note(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
+      reject_note(j->view_name, j->zone, j->source_id, j->reason, false, false);      /* (no verdict: not marked) */
     }
     return;
   }
@@ -1979,7 +1983,7 @@ rejected:
     /* A fetched body that was refused marks the store's record (STORE_F_REJECTED_NEW: this version is not asked for again) only when the record still has the stamp the body was asked for: the database may have
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
     const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
-    reject_note(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
+    reject_note(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom, !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
   job_drop_image(j);
@@ -3221,6 +3225,7 @@ static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   g->b_applied = g->b_rejected = g->b_shadowed = g->b_deleted = g->b_failed = g->b_unchanged = 0;
   g->b_store_err = 0;
   g->ch_failed = false;
+  if (g->batch_kind == KDB_BATCH_STARTUP) dbreg_refused_offer();
   clear_profiles(g);                                     /* B7a: the profiles of the previous batch */
   g->rejects_logged = 0;
   g->shadows_logged = 0;
@@ -3363,6 +3368,7 @@ static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, const cha
   j->view = zb->view;
   snprintf(j->zone, sizeof(j->zone), "%s", zb->name);
   j->source_id = zb->source_id;
+  j->np = zb->zone_kind != KDB_ZK_PRIMARY;
   j->batch_kind = of_batch && g->in_batch ? g->batch_kind : KDB_BATCH_STARTUP;
   j->serial = zb->serial;
   j->rr_count = zb->rr_count;
@@ -3485,7 +3491,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
-    reject_note(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
+    reject_note(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir(), !zf->not_read && zf->zone_kind == KDB_ZK_PRIMARY);      /* (the database could not be read: no verdict, the record of the store is not marked) */
   }
   if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;
@@ -4989,7 +4995,7 @@ static bool apexw_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   apexw_t *c = ud;
   if (++c->chunk > REEVAL_CHUNK || c->n >= APEXW_BATCH) return false;      /* stop before this zone: the next step starts at it */
   if ((z->kind & ZDIR_K_STORED) || zdir_entry(z) || atomic_load_explicit((_Atomic(zdir_apex_t *) *)&z->apex, memory_order_relaxed) || (z->flags & (ZDIR_F_DELETED | ZDIR_F_WARM | ZDIR_F_NOAPEX)) || !z->digest || z->shadowed ||
-      atomic_load_explicit((_Atomic uint8_t *)&z->state, memory_order_relaxed) == ZDIR_ST_ERROR || strlen(z->name) > PARK_ZONE_MAX || strlen(view) > PARK_VIEW_MAX)
+      zdir_st_failed(atomic_load_explicit((_Atomic uint8_t *)&z->state, memory_order_relaxed)) || strlen(z->name) > PARK_ZONE_MAX || strlen(view) > PARK_VIEW_MAX)
     return true;
   if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, zdir_settings(z, NULL))) return true;
   snprintf(c->item[c->n].view, sizeof(c->item[0].view), "%s", view);
@@ -5886,6 +5892,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
                         (fetch_other_full(g, r) || park_claim_held(park_claim_key(done.view_name, done.zone)));
   if (done.mode != KDB_FETCH_SUMMARY) {
     if (!shadowed) dbreg_fetch_end(done.view_name, done.zone);
+    if (!ok && done.loader_failed) dbreg_fetch_refused(done.view_name, done.zone);
   } else {                                               /* (a summary is not a fetch of the data: it took no LOADING state) */
     g->nsum--;
     atomic_fetch_add_explicit(&g_apex_answered, 1, memory_order_relaxed);
@@ -8001,7 +8008,7 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view) {
     }
     const uint8_t st = atomic_load_explicit(&el->state, memory_order_acquire);
     const int64_t now = dns_mono_ms();
-    if (st == ZDIR_ST_ERROR || now >= end) break;       /* no usable version in the registry (a rejected zone), or the time is up */
+    if (zdir_st_failed(st) || now >= end) break;       /* no usable version in the registry (a rejected zone), or the time is up */
     if (st == ZDIR_ST_ABSENT && now >= next_ask) {
       /* (the ingest thread keeps the request in its wait queue for a place, a token or room, as it does for a query, and drops it after park-timeout;
        * the transfer asks again until its time is up) */
@@ -8321,7 +8328,7 @@ static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z
             zdir_entry(z) ? (zdir_entry(z)->is_secondary ? atomic_load_explicit(&zdir_entry(z)->serial, memory_order_relaxed) : zdir_serial(z)) : zdir_serial(z), st);
   if (z->shadowed) st_append(c, "%s", shadow_why(z->shadow_by));
   if (rejected && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
-  if (!zdir_entry(z)) st_append(c, z->digest && atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_ERROR
+  if (!zdir_entry(z)) st_append(c, z->digest && !zdir_st_failed(atomic_load_explicit(&z->state, memory_order_relaxed))
                                        ? (z->shadowed ? " (the data is out of memory)" : " (the data is out of memory: it is read when a query needs it)") : " (no version loaded)");
   {
     char errtxt[192];

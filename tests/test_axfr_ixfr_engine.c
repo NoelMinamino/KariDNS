@@ -1920,6 +1920,69 @@ static void test_not_ready_any_udp_tc(void) {
     printf("  -> ANY over UDP for a zone out of memory passed.\n");
 }
 
+/* 0.8: a database zone that was refused for its data and has no version (zref_t.refused): every answer is final, also to the probe of a worker (nobody waits), and none depends on not-ready-answer; the
+ * zone's and the view's allow-query come first */
+static void test_not_ready_refused(void) {
+    printf("[TEST] Query engine: a refused database zone without a version: SERVFAIL + EDE 14 at once, whatever not-ready-answer says...\n");
+    zdir_apex_t *apex = nr_apex(4242);
+    zdir_elem_t *el = nr_elem("nr.example.com.", 4242, apex);
+    view_snapshot_t v;
+    memset(&v, 0, sizeof(v));
+    v.name = "default";
+    query_route_t route = { .view = &v };
+    zone_db_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    server_config_t *cfg0 = atomic_load(&g_config_db.active);
+    server_config_t rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.send_extended_errors = true;
+    atomic_store(&g_config_db.active, &rcfg);
+    const uint64_t dropped = atomic_load(&g_not_ready_dropped_total);
+    uint8_t req[512], res[1024];
+    for (int how = 0; how < 16; how++) {
+        const bool refused = how & 1, probe = how & 2, tcp = how & 4, store = how & 8;
+        zref_t z;
+        zref_clear(&z);
+        if (store) {                                                                              /* (a record of the store: no element) */
+            z.zid = 7;
+            z.zstate = ZREF_ST_KNOWN;
+            snprintf(z.name, sizeof(z.name), "nr.example.com.");
+        } else {
+            z.el = el;
+        }
+        z.hview = "default";
+        z.refused = refused;
+        static const uint16_t types[] = { 1, 6, 28 };
+        for (size_t k = 0; k < sizeof(types) / sizeof(types[0]); k++) {
+            const size_t n = nr_request(req, sizeof(req), "nr.example.com.", types[k], -1, true, false);
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            const int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", types[k], "127.0.0.1", &cc, tcp, NULL, &snap, &route, &z, probe);
+            if (!refused) {                                                                      /* (as ever: it waits, is dropped, or its SOA is answered from the summary) */
+                assert(types[k] == 6 && !store ? len > 12 && (res[3] & 0x0F) == 0 : len == (probe ? DNS_NR_PERMITTED : DNS_NR_DROP));
+                continue;
+            }
+            assert(len > 12 && (res[3] & 0x0F) == 2 && !(res[2] & 0x06) && res[7] == 0 && res[9] == 0 && res[11] == 1);
+            const size_t o = 12 + 16 + 4;                                                         /* the OPT: its first option is EDE 14 */
+            assert(res[o + 11] == 0 && res[o + 12] == 15 && res[o + 15] == 0 && res[o + 16] == 14);
+        }
+        if (!refused) continue;
+        for (int op = 4; op <= 5; op++) {                                                        /* NOTIFY: as a primary; UPDATE: nobody may (no allow-update) */
+            const size_t n = nr_request(req, sizeof(req), "nr.example.com.", 6, -1, false, false);
+            req[2] = (uint8_t)(op << 3);
+            compress_ctx_t cc;
+            compress_ctx_init(&cc);
+            const int len = process_dns_not_ready_routed(req, n, res, 512, sizeof(res), "nr.example.com.", 6, "127.0.0.1", &cc, tcp, NULL, &snap, &route, &z, probe);
+            assert(len >= 12 && (res[3] & 0x0F) == (op == 4 ? 0 : 5));
+        }
+    }
+    assert(atomic_load(&g_not_ready_dropped_total) == dropped + 2 * 5 && "only the queries for the zone that was not refused are dropped: 2 transports, 3 types with the store and 2 without");
+    atomic_store(&g_config_db.active, cfg0);
+    free(apex);
+    free(el);
+    printf("  -> a refused database zone passed.\n");
+}
+
 /* 0.7, RFC 7873 5.2.3: the answers for a zone that is not in memory (a NOTIFY refused, an UPDATE, a query answered SERVFAIL + EDE 14) carry a
  * server cookie this server made, not the request's COOKIE echoed (a client cookie alone got no server cookie, a forged one was sent back) */
 static void test_not_ready_cookie(void) {
@@ -11025,6 +11088,7 @@ int main(void) {
     test_handle_axfr_event_and_worker_thread();
     test_axfr_worker_zone_out_of_memory();
     test_not_ready_any_udp_tc();
+    test_not_ready_refused();
     test_not_ready_cookie();
     test_axfr_worker_recheck_acl();
     test_r11_stalled_transfer_holds_nothing_but_its_version();

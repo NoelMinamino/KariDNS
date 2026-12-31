@@ -89,7 +89,9 @@
  *   ZONE_ABORT (7)    1 reason str<=255 R
  *   ZONE_FAILED (8)   1 view view R | 2 zone name R | 3 source_id i64 R (0: a request for a zone the database may not have; not negative) | 4 reason str<=255 R | 5 request_id u64 O (D1a: fetch stream only, required there) |
  *                     6 not_read u8 O (0/1; 0.7: the database could not be read, which is no verdict on the zone: the Backend marks nothing and asks for it again; absent or 0: the zone is
- *                         refused as the database has it (no such zone, no SOA, a cell that is no value); for a lookup no zone is.  Sent only when CONFIG had tag 12)
+ *                         refused as the database has it (no such zone, no SOA, a cell that is no value); for a lookup no zone is.  Sent only when CONFIG had tag 12) |
+ *                     7 zone_kind u8 O (as in ZONE_BEGIN; 0.8: the zone is a secondary or a catalog consumer, so what was refused is its settings; absent = 0, a primary, or not known.  Not on the fetch
+ *                         stream, whose requests know the zone; sent only when CONFIG had tag 13, as both came with 0.8)
  *   ZONE_DELETE (9)   1 view view R | 2 zone name R | 3 source_id i64 R (0: by name; not negative)
  *   PROFILE (10)      1 name str ne <=255 R | 2 settings text<=65535 R
  *   BATCH_END (11)    1 batch_id u64 R | 2 n_zones u32 R | 3 n_failed u32 R | 4 n_deleted u32 R | 5 flags u8 O (0.7, bit0 KDB_BEF_SIGNER_SET: the batch said which
@@ -453,7 +455,7 @@ typedef struct {
 typedef struct { const uint8_t *body; uint32_t len; } kdb_zone_image_t;     /* 0.7 M3: the octets of one ZONE_IMAGE message (points into the frame) */
 typedef struct { uint64_t rr_count; } kdb_zone_end_t;
 typedef struct { kdb_str_t reason; } kdb_zone_abort_t;
-typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; kdb_str_t reason; uint64_t request_id; /* 0 = absent */ bool not_read; /* tag 6 */ } kdb_zone_failed_t;
+typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; kdb_str_t reason; uint64_t request_id; /* 0 = absent */ bool not_read; /* tag 6 */ uint8_t zone_kind; /* tag 7, KDB_ZK_*; 0 = absent */ } kdb_zone_failed_t;
 typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; } kdb_zone_delete_t;
 typedef struct { kdb_str_t name, settings; } kdb_profile_t;
 typedef struct { uint64_t batch_id; uint32_t n_zones, n_failed, n_deleted; uint8_t flags; /* tag 5 (KDB_BEF_*); 0 = absent */ kdb_str_t view_err; /* tag 6 (0.8 K6): the views that could not be read, one bit a view number (bit n of octet n/8, low bit first); p == NULL: absent */ } kdb_batch_end_t;
