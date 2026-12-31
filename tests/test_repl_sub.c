@@ -149,6 +149,7 @@ static krs_build_t *t_build_new(const char *apex, uint64_t records, uint64_t byt
 #undef xfr_store_replica_delete
 #include <openssl/evp.h>
 #include "ctl_test.h"
+#include "no_fsync.h"                          /* (a clock of the wall that stands still, beside one that runs: a disk that takes seconds is a time that is seconds too early) */
 #include "sweep_watchdog.h"
 
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
