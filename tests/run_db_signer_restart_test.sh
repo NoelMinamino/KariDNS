@@ -99,6 +99,8 @@ if [ "$SIGNER_DB" = pg ]; then
     sq() { pq "$1" > /dev/null; }
     sqv() { pq "$1"; }
     newdb() { pq "DROP SCHEMA public CASCADE; CREATE SCHEMA public" > /dev/null; pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null; }
+    zsql() { ./tests/db/zone2sql --dialect pgsql "$T/z/$1.zone" 2>/dev/null; }
+    sqf() { pf "$1" > /dev/null; }
     loadz() { ./tests/db/zone2sql --dialect pgsql "$T/z/$1.zone" > "$T/z/$1.sql" 2>/dev/null && pf "$T/z/$1.sql" > /dev/null; }
     NOW="extract(epoch FROM now())::bigint"
     TS() { printf 'to_timestamp(%s)' "$1"; }
@@ -109,13 +111,15 @@ else
     sq() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; chmod 666 "$DB"* 2>/dev/null; }
     sqv() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; }
     newdb() { rm -f "$DB" "$DB-wal" "$DB-shm"; sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$DB" < db/karidns_ext.sqlite3.sql; chmod 666 "$DB"; }
+    zsql() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null; }
+    sqf() { sqlite3 -bail -cmd ".timeout 10000" "$DB" < "$1"; chmod 666 "$DB"*; }
     loadz() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 -cmd ".timeout 10000" "$DB"; chmod 666 "$DB"*; }
     NOW="CAST(strftime('%s','now') AS INTEGER)"
     TS() { printf '%s' "$1"; }
     SERIES() { printf 'WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < %s) SELECT i FROM n' "$(($1 - 1))"; }
     DBSTMT() { printf 'driver sqlite3; database-file "%s"; loader-user "nobody";' "$DB"; }
 fi
-mkzone() {   # mkzone NAME SERIAL WWW-ADDRESS
+zonefile() {   # zonefile NAME SERIAL WWW-ADDRESS
     cat > "$T/z/$1.zone" <<EOF
 \$ORIGIN $1.
 \$TTL 300
@@ -124,18 +128,31 @@ mkzone() {   # mkzone NAME SERIAL WWW-ADDRESS
 ns1 A 192.0.2.1
 www A $3
 EOF
+}
+mkzone() {   # mkzone NAME SERIAL WWW-ADDRESS
+    zonefile "$1" "$2" "$3"
     loadz "$1"
 }
 # a zone of the signer, signed by it: the metadata and its state row (the serial it wrote, signed a second from now)
 addsigner() {   # addsigner NAME SERIAL ADDRESS
     mkzone "$1" "$2" "$3"
-    sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = '$1'"
+    sq "$(meta_sql "$1")"
     signed "$1" "$2"
 }
+meta_sql() { printf "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = '%s'" "$1"; }
+state_sql() {   # state_sql NAME SERIAL SECONDS
+    printf "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT d.id, %s, %s,
+          (SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = d.id) FROM domains d WHERE d.name = '%s'" "$(TS "$NOW + $3")" "$2" "$1"
+}
 signed() {   # signed NAME SERIAL [SECONDS]: what the signer writes after it has signed the zone (signed_at SECONDS from now, default 1; 0.7: the generation it left)
-    sq "DELETE FROM karidns_signer_state WHERE domain_id = (SELECT id FROM domains WHERE name = '$1')"
-    sq "INSERT INTO karidns_signer_state (domain_id, signed_at, signed_serial, signed_generation) SELECT d.id, $(TS "$NOW + ${3:-1}"), $2,
-          (SELECT z.generation FROM karidns_zone_state z WHERE z.domain_id = d.id) FROM domains d WHERE d.name = '$1'"
+    sq "BEGIN; DELETE FROM karidns_signer_state WHERE domain_id = (SELECT id FROM domains WHERE name = '$1'); $(state_sql "$1" "$2" "${3:-1}"); COMMIT"
+}
+# a zone of the signer that somebody has changed after the signature, all of it in ONE transaction: the loader, which runs, never sees the signed version (with a transaction for each step it can read that one
+# on a slow machine, and then rightly holds the change: CI, PR #562)
+addsigner_changed() {   # addsigner_changed NAME SERIAL ADDRESS NEW-SERIAL NEW-ADDRESS
+    zonefile "$1" "$2" "$3"
+    { echo "BEGIN;"; zsql "$1" | grep -vx -e "BEGIN;" -e "COMMIT;"; echo "$(meta_sql "$1");"; echo "$(state_sql "$1" "$2" 1);"; change_sql "$1" "$2" "$4" "$5"; echo "COMMIT;"; } > "$T/z/$1.one.sql"
+    sqf "$T/z/$1.one.sql"
 }
 # a gap in the change log, in one transaction with the statements given (if any): two rows of another zone are written and every row but the last goes, so the log
 # starts at least two rows above the cursor (SQLite3) and has a first row above 1 with nothing left below the cursor (PostgreSQL), whatever number of rows a change wrote
@@ -156,8 +173,7 @@ change_sql() {   # change_sql NAME OLD-SERIAL NEW-SERIAL ADDRESS: the statements
     printf "UPDATE records SET content = '%s' WHERE name = 'www.%s' AND type = 'A'; UPDATE records SET content = replace(content, ' %s 3600', ' %s 3600') WHERE type = 'SOA' AND name = '%s';" "$4" "$1" "$2" "$3" "$1"
 }
 change() {   # change NAME OLD-SERIAL NEW-SERIAL ADDRESS: somebody else changes the zone (the signer has not signed it)
-    sq "UPDATE records SET content = '$4' WHERE name = 'www.$1' AND type = 'A'"
-    sq "UPDATE records SET content = replace(content, ' $2 3600', ' $3 3600') WHERE type = 'SOA' AND name = '$1'"
+    sq "BEGIN; $(change_sql "$1" "$2" "$3" "$4") COMMIT"
 }
 # the loader, behind a wrapper (the supervisor clears the environment): KARIDNS_SIGNER_STUCK_MS makes the warning of a signer that keeps zones waiting come after 2 s
 install -o root -g wheel -m 755 "$LOADER" "$T/kdl" 2>/dev/null || { cp "$LOADER" "$T/kdl"; chown 0:0 "$T/kdl"; chmod 755 "$T/kdl"; }
@@ -753,8 +769,7 @@ run_hold() {   # run_hold on|none
     change plain.test 10 11 192.0.2.11
     ask plain.test
     wait_ans www.plain.test 192.0.2.11 10 && pass "a zone that is not the signer's is read" || fail "plain.test: got '$(qa www.plain.test)'"
-    addsigner new.test 1 192.0.2.30
-    change new.test 1 2 192.0.2.31
+    addsigner_changed new.test 1 192.0.2.30 2 192.0.2.31
     ask new.test
     wait_ans www.new.test 192.0.2.31 10 && pass "a zone that is new here is served as it is" || fail "new.test: got '$(qa www.new.test)'"
     signed new.test 2
@@ -768,7 +783,9 @@ run_hold() {   # run_hold on|none
 
     echo "== store $1: H5 many zones are signed, no reload comes"
     n=0; while [ $n -lt 70 ]; do addsigner "m$n.test" 1 192.0.2.40; n=$((n + 1)); done
-    wait_ans www.m69.test 192.0.2.40 30 && wait_ans www.m0.test 192.0.2.40 30 && pass "70 zones are served" || fail "the 70 zones are not served"
+    # (each of them: a zone whose body has not been read is new here, and its change is not held)
+    bad=""; n=0; while [ $n -lt 70 ] && [ ${#bad} -lt 9 ]; do wait_ans "www.m$n.test" 192.0.2.40 30 || bad="$bad m$n"; n=$((n + 1)); done
+    [ -z "$bad" ] && pass "70 zones are served" || fail "not served:$bad (and maybe more)"
     sleep 3
     sq "UPDATE records SET content = '192.0.2.41' WHERE type = 'A' AND name LIKE 'www.m%.test'"
     wait_dbst "waiting for the signer: 70 zone(s)" 60 && pass "their change waits" || { fail "the 70 zones do not wait"; dbst | grep waiting | sed 's/^/         /'; }
