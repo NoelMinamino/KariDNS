@@ -4153,6 +4153,7 @@ static cfg_look_t dbreg_config_look(const char *view, const char *name) {
     return l;
 }
 static bool dbreg_config_shadows(const char *view, const char *name) { return dbreg_config_look(view, name).hides; }
+bool dbreg_config_hides(const char *view, const char *name) { return dbreg_config_shadows(view, name); }
 
 /* "database none;": the view takes no zone of the database.  The store may still have the records of a time when it did: no loader says that they are gone. */
 bool view_database_none(const char *view) {
@@ -4162,6 +4163,15 @@ bool view_database_none(const char *view) {
     release_config_snapshot(cfg);
     rcu_aux_read_unlock();
     return none;
+}
+
+/* does the snapshot of the view hide a zone of the database of this name: a zone { } block, a zone of another view, a name shared from another view's database, or "database none;" */
+static bool snap_view_hides_db(const view_snapshot_t *vs, const char *name) {
+    if (vs->db_none) return true;
+    const zdir_elem_t *el = vs->dir ? zdir_lookup(vs->dir, name) : NULL;
+    if (el && (el->kind & (ZDIR_K_STATIC | ZDIR_K_SHARED))) return true;
+    const size_t klen = zone_key_len(name);
+    return zdir_ivdb_src(vs, calc_fnv1a_strn(name, klen), name, klen) != NULL;
 }
 
 /* The same decision with the registry lock held, from the look the caller made before it took the lock.  What counts is the snapshot that is served: its rebuild has marked the registry's elements
@@ -4175,11 +4185,7 @@ static bool dbreg_config_hides_locked(const cfg_look_t *l, const char *view, con
     if (!snap || !snap->built_cfg || !l->cfg || (snap->built_cfg == l->cfg && snap->built_gen == l->gen)) return l->hides;
     const view_snapshot_t *vs = snapshot_find_view(snap, view);
     if (!vs) return false;                                          /* (a view of the new configuration: it has no zones yet) */
-    if (vs->db_none) return true;
-    const zdir_elem_t *el = vs->dir ? zdir_lookup(vs->dir, name) : NULL;
-    if (el && (el->kind & (ZDIR_K_STATIC | ZDIR_K_SHARED))) return true;
-    const size_t klen = zone_key_len(name);
-    return zdir_ivdb_src(vs, calc_fnv1a_strn(name, klen), name, klen) != NULL;
+    return snap_view_hides_db(vs, name);
 }
 
 /* why a zone that dbreg_config_hides_locked() says is hidden is (for the status of the zone); the lock is held */
@@ -8203,6 +8209,7 @@ static void store_unhide_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
            "the next reconfiguration", z->name, rv->name);
 }
 
+static bool g_secondary_shown;                 /* a rebuild shows a secondary of the database again: when it is published the catalogs are processed again (under the lock) */
 /* The registry's elements of one view that the new configuration does not hide (beta design 4.5); the lock is held.
  * vc: the view of the new configuration; one that takes no zones of the database ("database none;") hides them all.  *out: a malloc'ed array of the elements.  Updates the
  * shadowed flags and logs the changes.  (size_t)-1: out of memory. */
@@ -8231,8 +8238,9 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, zdir_elem_t ***
             z->shadowed = sh;
             z->shadow_by = by;
             if (turned || by != by_before) pin_charge_set_locked(z, zdir_entry(z));
-            if (!sh && turned && by_before == DBREG_SH_VIEW && zdir_entry(z) && zdir_entry(z)->is_secondary) {
+            if (!sh && turned && (by_before == DBREG_SH_VIEW || by_before == DBREG_SH_CONFIG) && zdir_entry(z) && zdir_entry(z)->is_secondary) {
                 zone_x_t *const zx = zone_x(zdir_entry(z));             /* (a catalog consumer is back without its members, which the tick makes: until its next refresh the GC keeps their copies, as after a start) */
+                g_secondary_shown = true;
                 if (zx) {
                     atomic_store_explicit(&zx->xfr_refreshed, false, memory_order_release);
                     atomic_store_explicit(&zx->xfr_first_pass, false, memory_order_release);      /* (... and that refresh asks for the pass that deletes those of the members it does not list) */
@@ -8339,6 +8347,7 @@ typedef struct {
     size_t nhide, caphide;
     const char *vname;                  /* the view (for the log) */
     bool member_left;                   /* a catalog member leaves the index: the GC of its stored copy is asked for */
+    bool catalog_left;                  /* ... a catalog consumer of the database: the same for its members, when the snapshot without it is published */
     char **left;                        /* ... their names (xfr_store_ops_t.leave_begin()) */
     size_t nleft, capleft;
     bool alias_touch;                   /* set by dplan_apply(): an element that carries ALIAS records goes in or out of the index (0.7 B2) */
@@ -8494,6 +8503,16 @@ static bool dplan_drop_members(dplan_t *p, const char *vname, zone_db_entry_t *c
     return true;
 }
 
+/* a catalog consumer of the database, whether it has members or not */
+static bool entry_is_db_consumer(const zone_db_entry_t *e) {
+    if (!dbreg_entry_is_db_secondary(e)) return false;
+    rcu_aux_read_lock();
+    const zone_config_t *const dc = atomic_load_explicit(&e->dbcfg, memory_order_acquire);
+    const bool cat = dc && dc->is_catalog;
+    rcu_aux_read_unlock();
+    return cat;
+}
+
 /* The plan for the queued changes of one view.  false: out of memory.  Nothing is changed by it: what has to be put in force with the
  * change (the CoO intentions of a consumer that leaves, the DB zones that an element of the index hides) is recorded in the plan. */
 static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
@@ -8510,12 +8529,14 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
         if (zdir_lookup(d, r->name) != r) continue;
         ok = dplan_push(&p->rem, &p->nrem, &p->caprem, r);
         zone_db_entry_t *en = zdir_entry(r);
+        p->catalog_left = p->catalog_left || entry_is_db_consumer(en);
         if (en && zone_xr(en)->catalog_member_count > 0) gone[p->ngone++] = en;
     }
     for (const zdir_gent_t *n = rv->repl; ok && n; n = n->next) {
         if (n->served) {
             p->full_tick = true;                            /* a kind of zone may have changed with the entry */
             p->repl_changes += 2;
+            p->catalog_left = p->catalog_left || entry_is_db_consumer(n->entry);
         }
         if (n->served && zone_xr(n->entry)->catalog_member_count > 0) gone[p->ngone++] = n->entry;
     }
@@ -8577,7 +8598,7 @@ int snapshot_apply_db_delta(void) {
     }
     /* nothing can fail from here on */
     int changes = 0;
-    bool alias_touch = false, member_left = false;
+    bool alias_touch = false, member_left = false, catalog_left = false;
     struct { char *view; char **z; size_t n; } *left = NULL;
     size_t nleft = 0;
     for (size_t v = 0; v < old_snap->view_count; v++) {
@@ -8604,6 +8625,7 @@ int snapshot_apply_db_delta(void) {
         dplan_apply(p);
         alias_touch = alias_touch || p->alias_touch;
         member_left = member_left || p->member_left;
+        catalog_left = catalog_left || p->catalog_left;
         dplan_free(p);
     }
     free(plans);
@@ -8624,10 +8646,8 @@ int snapshot_apply_db_delta(void) {
         free(left[i].view);
     }
     free(left);
-    if (member_left) {
-        dbreg_db_secondary_gone();
-        replica_name_free();
-    }
+    if (member_left || catalog_left) dbreg_db_secondary_gone();      /* (now that the snapshot does not have it: the pass that dbreg_delete() asked for may have seen the consumer there, whose members were not known) */
+    if (member_left) replica_name_free();
 
     gc_start_pending();
     return changes;
@@ -9604,7 +9624,7 @@ void db_settings_reset(void) {                      /* unit tests: drop the tabl
 /* Did the last full-configuration rebuild change the entry set of a view (zones added, removed or recreated)?  The
  * glue of dependents is then looked at again (rebuild_zone_db_from_config_ext()); a reload that reused every view did
  * not, and publications set g_glue_dirty by themselves. */
-static bool g_rebuild_sets_changed = true;
+static _Atomic bool g_rebuild_sets_changed = true;       /* (written under the lock of the rebuilds, read after it) */
 
 /* The reload fast path (zone-change latency): can the view of the new configuration take over the old view as it is?
  * Yes when every zone { } of the view is an entry of the old view of the same name and kind that is neither a DB zone
@@ -10458,14 +10478,16 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
         
         if (old_snap && old_snap->views) {
             for (size_t v = 0; v < old_snap->view_count; v++) {
-                const bool db_none = config_view_database_none(active_config, old_snap->views[v].name);
+                const view_config_t *nv = active_config->views;
+                while (nv && !(nv->name && old_snap->views[v].name && strcasecmp(nv->name, old_snap->views[v].name) == 0)) nv = nv->next;
                 zdir_iter_t it;
                 zdir_iter_init(&it, &old_snap->views[v]);
                 for (zdir_elem_t *el; (el = zdir_iter_next(&it));) {
                     zone_db_entry_t *entry = zdir_entry(el);
                     if (!entry || !view_owns_elem(el)) continue;
                     burst_yield(&by);
-                    const bool leaves = db_none && entry->source == ZONE_SRC_DB;      /* (a catalog consumer of the database that "database none;" hides from this rebuild on: its members go with it) */
+                    /* (a catalog consumer of the database that "database none;", or a zone of the configuration with its name, hides from this rebuild on: its members go with it) */
+                    const bool leaves = entry->source == ZONE_SRC_DB && nv && (nv->database_none || view_cfg_has(nv, entry->domain));
                     if (atomic_load_explicit(&zone_xr(entry)->catalog_made, memory_order_relaxed) != 0) {      /* (0.8 B3: a catalog zone that is none any more; as one again it has to be read anew) */
                         const zone_config_t *const zc = zone_entry_config(active_config, entry);
                         if (!zc || !zc->is_catalog || leaves) atomic_store_explicit(&zone_x(entry)->catalog_made, 0, memory_order_release);
@@ -10688,7 +10710,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
         }
         if (old_snap) new_snap->ixfr_history = old_snap->ixfr_history;
         const view_snapshot_t *const hidden_in = catalog_entry_to_update->source == ZONE_SRC_DB ? snapshot_find_view(old_snap, catalog_view_name) : NULL;
-        if (hidden_in && hidden_in->db_none) {                            /* (a transfer of the consumer ended after the reconfiguration that hid it) */
+        if (hidden_in && snap_view_hides_db(hidden_in, catalog_entry_to_update->domain)) {      /* (a transfer of the consumer ended after the reconfiguration that hid it) */
             free_catalog_member_ids(new_desired_members, new_desired_count);
             free_zone_db_snapshot(new_snap);
             pthread_mutex_unlock(&g_zone_db_rebuild_lock);
@@ -11122,6 +11144,10 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
         zone_x_t *const cx = zone_x(catalog_entry_to_update);
         if (cx && !members_lost) atomic_store_explicit(&cx->catalog_made, catalog_order, memory_order_release);
         else atomic_store(&g_catalog_recheck, true);
+    }
+    if (active_config && g_secondary_shown) {                 /* (after the publish: the tick finds the catalog consumer in the snapshot) */
+        g_secondary_shown = false;
+        atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);
     }
     if (active_config && !reused) {                           /* (round 3 review, Low 1: after the publication of the registry's elements that replaced them; the other modes keep the queue, as above) */
         const size_t nsold = sold_published_locked(retire_epoch);

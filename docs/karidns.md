@@ -1890,7 +1890,11 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   that a catalog whose own copy could not be used, or that is broken, does not take them with it: the members of a catalog that is broken
   when the server starts are not served, as with BIND 9.20, and answer from their copies when a good version comes. As long as one catalog
   zone of the view stays broken, the copies of the members that left any of them while the server was stopped stay on disk too; take a
-  catalog zone that is no longer used out of the configuration). A change of ownership of a member (`coo`) with the same unique-id (RFC 9432 §4.3.1) keeps it; another
+  catalog zone that is no longer used out of the configuration, or delete its row from the database). In a view that takes zones of the
+  database this also needs the loader: until it has sent the catalog consumers after a start, the copies of members stay.
+  A catalog consumer of the database that a zone of the configuration with its name, or `database none;`, **hides** is like a catalog
+  that is taken out of the configuration: its members are not served from that `reconfig` on. Its row is still there, so the copies of
+  its members stay, and when it is shown again they answer from them within seconds. A change of ownership of a member (`coo`) with the same unique-id (RFC 9432 §4.3.1) keeps it; another
   unique-id, in the same catalog or in the new one, makes a new zone of the member (§5.4), as with BIND 9.20.
   The copy of a **member that leaves its catalog**, and of a database secondary whose row is deleted, goes before the zone does (0.8), or
   right after it for a member whose catalog zone was deleted from the database or whose name a zone of the database took: a

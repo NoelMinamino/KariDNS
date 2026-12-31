@@ -11,6 +11,8 @@
 #      no transfer: the copy is up to date); a row deleted while stopped, a row renamed (same domains.id) and a SLAVE made NATIVE take their copies with them
 #      (the zone goes, the renamed zone is transferred under its new name, the NATIVE zone answers from its rows);
 #   3b. (0.8) a broken catalog comes to the CONSUMER, a restart, the good one: the member's copy is still there and answers, although its primary has no such zone any more;
+#   3c. (0.8) a zone of the configuration hides the CONSUMER, and does not any more: its member goes and is back from its copy; the row of a CONSUMER that is broken since the start is
+#      deleted: the member's copy goes;
 #   4. purge_view: S reads the zones of another database file (the view's identity changes): the store drops the view's records and with them the copies of its
 #      secondaries, which are transferred again;
 #   5. (0.7 round 3, P1-B) a NATIVE zone becomes a SLAVE whose masters' serial is smaller (100 < 2026010110): it answers with its data throughout and takes the masters' AXFR;
@@ -267,6 +269,35 @@ kill -HUP "$P1"
 sleep 1
 $KCTL retransfer cat.test > /dev/null 2>&1
 wait_ans 192.0.2.41 www.m1.test A 20 && pass "the good catalog: m1.test answers from its copy, which its primary does not have any more" || fail "3b: m1.test does not answer"
+
+# ================================================================ 3c. the consumer is hidden and shown again, and its row is deleted while it is broken (0.8)
+echo "== 3c. a zone of the configuration with the name of the catalog consumer, and without it again; P1 does not have the member"
+cp "$T/s.conf" "$T/s.plain"
+echo 'zone "cat.test" { type forward; forwarders { 127.0.0.1 port 9; }; };' >> "$T/s.conf"
+$KCTL reconfig > "$T/ctl.out" 2>&1 || { fail "3c: reconfig"; cat "$T/ctl.out"; }
+wait_rcode REFUSED m1.test 10 && pass "the consumer is hidden: its member goes with it" || fail "3c: the member of the hidden consumer: $(rcode m1.test)"
+sleep 1
+[ "$(xfr xfr.records)" = 4 ] && pass "... and the member's copy stays" || fail "3c: xfr.records $(xfr xfr.records), want 4"
+cp "$T/s.plain" "$T/s.conf"
+$KCTL reconfig > "$T/ctl.out" 2>&1 || { fail "3c: reconfig"; cat "$T/ctl.out"; }
+wait_ans 192.0.2.41 www.m1.test A 15 && pass "the consumer is shown again: its member is back, from its copy" || fail "3c: the member is not back: $(rcode m1.test)"
+catz 4 ""
+kill -HUP "$P1"
+sleep 1
+$KCTL retransfer cat.test > /dev/null 2>&1
+i=0; until $KCTL -t 5 zonestatus cat.test 2>&1 | grep -q "^Store: copy serial 4, "; do i=$((i + 1)); kari_poll i 50 || break; sleep 0.2; done
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+start_s
+kari_wait_log "$T/s.log" "\[DB\] initial load complete" 20 || fail "3c: no 'initial load complete' line"
+CATID=$(sq "SELECT id FROM domains WHERE name = 'cat.test'")
+sleep 1
+[ "$(xfr xfr.records)" = 4 ] || fail "3c: xfr.records $(xfr xfr.records) with the broken catalog, want 4"
+sq "DELETE FROM domains WHERE id = $CATID"
+$KCTL reload > /dev/null 2>&1
+wait_xfr xfr.records -eq 2 20 && pass "the row of the consumer, broken since the start, is deleted: its copy goes, and that of its member" || fail "3c: xfr.records $(xfr xfr.records), want 2 (slv, ren2)"
+sq "INSERT INTO domains (name, master, type) VALUES ('cat.test', '127.0.0.1:$PM1', 'CONSUMER')"
+catz 5 'version TXT "2"
+'
 stop_pid "$P1" "$T/p1.conf"; P1=""
 cp "$T/p1.all" "$T/p1.conf"
 start_p1

@@ -2966,6 +2966,7 @@ static void send_config(ing_t *g, const char *why) {
     if (back || (gen != g->sec_gen && gen <= g->view_gen)) {
       if (gen <= g->view_gen) g->sec_gen = gen;
       g->sec_came = g->sec_asked = false;
+      xfr_store_db_known(false);
       bulk_kick(g);
     }
   }
@@ -3635,6 +3636,10 @@ static void batch_end_done(ing_t *g, const kdb_batch_end_t *b, int sr) {
       syslog(LOG_INFO, "[DB] initial load complete: %zu zone(s) served from the database", total);
     }
     if (k6_ended_now) k6_end_line(g);                                  /* (after `initial load complete`, which keeps its form) */
+    if (!g->store_proto && atomic_load_explicit(&g_k6_batch, memory_order_relaxed)) {      /* (the batch had every zone of every view; with the store protocol sec_settle() says it) */
+      apply_delta(g);
+      if (dbreg_pending_count() == 0) xfr_store_db_known(true);
+    }
   }
   if ((b->flags & KDB_BEF_SIGNER_SET) && g->sig_carry) signer_carry_end(g);
   if (g->batch_kind == KDB_BATCH_STARTUP || g->batch_kind == KDB_BATCH_FULL) {
@@ -3992,6 +3997,7 @@ static void sec_settle(ing_t *g) {
   if (g->delta_failed && dbreg_pending_count() > 0) return;      /* (no memory for the index: made again) */
   g->sec_came = true;
   db_store_secondaries_came(g->sec_gen);                 /* (not when a view is back that send_config() has not seen: it begins again there) */
+  xfr_store_db_known(true);
 }
 /* is a zone of the view on its way? */
 static bool dbv_out(const ing_t *g, const char *view) {

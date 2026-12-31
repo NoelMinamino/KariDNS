@@ -96,6 +96,7 @@ static struct {
   /* P3 (R3): the restore jobs of the `d` copies the start gave the ingest thread, the ones that ran; dbj_hold: one could not be given (the `d` copies are kept this run) */
   _Atomic uint64_t dbj_posted, dbj_done;
   _Atomic bool dbj_hold;
+  _Atomic bool db_known;                              /* 0.8: every secondary and catalog consumer of the database is registered, or refused (xfr_store_db_known()) */
   uint32_t *held;                                     /* (the restore thread's) the tags of the views that said "database none;" at the start: their `d` copies are restored when the line is gone, db_start_scan() */
   size_t n_held;
   /* P4 (R1): restores that put the settings of the primary in force again; restores whose settings were not kept, or are not in settings.dat any more (the whole zone is asked for) */
@@ -1631,6 +1632,12 @@ static bool cat_unknown(zone_db_entry_t *e) {
   return atomic_load_explicit(&x->catalog_made, memory_order_acquire) == 0 || (e->is_secondary && !atomic_load_explicit(&x->xfr_refreshed, memory_order_acquire));
 }
 
+/* The ingest thread: the loader has sent the secondaries and catalog consumers of the database, and the published snapshot has them (true), or they are to be sent (false: a start, a view takes zones of the database
+ * again).  Before that a member's copy may be one of a consumer that nobody knows of: its own copy could not be written, or cannot be read */
+void xfr_store_db_known(bool known) {
+  if (atomic_exchange_explicit(&X.db_known, known, memory_order_acq_rel) != known && known) ask_pass();
+}
+
 static uint64_t pass_run(bool *snap_deferred) {
   if (snap_deferred) *snap_deferred = false;
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
@@ -1638,6 +1645,7 @@ static uint64_t pass_run(bool *snap_deferred) {
   if (!st || vid < 0) return 0;
   /* (before the snapshot is taken: a rebuild counted by the end of the pass was published after this, so the snapshot may not hold it; one counted now is in it) */
   const uint64_t rebuild_gen0 = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
+  const bool db_known = atomic_load_explicit(&X.db_known, memory_order_acquire);      /* (before the snapshot: true, and the snapshot has the consumers) */
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   if (!snap) return 0;
   zone_db_entry_t **pend = NULL, **retry = NULL;
@@ -1651,6 +1659,8 @@ static uint64_t pass_run(bool *snap_deferred) {
   if (!dv) cur_ok = false;
   for (int i = 0; dv && i < dv->n; i++)
     if (held_has(dv->v[i].tag)) dv->v[i].none = true;  /* (the line is gone, and its copies have no restore jobs yet: the next pass) */
+  for (int i = 0; dv && !db_known && i < dv->n; i++)
+    if (!dv->v[i].none) cur_ok = hset_add(&exempt, (uint64_t)dv->v[i].tag + 1) && cur_ok;      /* (which catalogs the database has for the view is not known) */
   /* (the catalog zones of the configuration, primaries too; one that the snapshot does not have yet is as unknown) */
   for (const view_config_t *cv = cfg ? cfg->views : NULL; cv; cv = cv->next) {
     view_snapshot_t *const vs = cv->name ? snapshot_find_view(snap, cv->name) : NULL;
@@ -2495,6 +2505,7 @@ void xfr_store_stop(void) {
   free(X.held);
   X.held = NULL;
   X.n_held = 0;
+  atomic_store_explicit(&X.db_known, false, memory_order_relaxed);
   X.thr_started = false;
   atomic_store_explicit(&g_xfr_store_mode, XFRM_OFF, memory_order_release);
 }

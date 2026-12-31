@@ -1868,6 +1868,7 @@ void dbreg_busy_clear(const char *view, const char *name);
  * removed, 0: not registered or registered with another source id (nothing done), -1: the store could not delete the zone's record (the zone stays). */
 int dbreg_delete(const char *view, const char *name, int64_t source_id);
 enum { DBREG_OWN_NONE = 0, DBREG_OWN_KNOWN, DBREG_OWN_READY };
+bool dbreg_config_hides(const char *view, const char *name);      /* the configuration in force hides a zone of the database: "database none;", or a zone of its own with the name */
 bool view_database_none(const char *view);      /* the view of the configuration in force says "database none;" */
 int dbreg_own_zone(const char *view, const char *name, bool locked);     /* D17-1: does the database have a zone of this name, and can it answer (dns_snapshot_rcu.c) */
 /* Publish the queued additions and removals (beta design 4.4, D1a): the directory of each view is changed in place, element by

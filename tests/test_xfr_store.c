@@ -1883,13 +1883,8 @@ static int start18(bool cat2) {
   return 0;
 }
 /* a transfer of the catalog zone that has come (xfr_attempt(), axfr_bg_thread_func()) */
-static void cat18(const char *zone, uint32_t serial, int versions, const char *members) {
-  char text[1024];
-  zone_db_entry_t *e = ent(zone);
-  CHECK(e != NULL);
-  if (!e) return;
-  cat18_text(text, sizeof(text), zone, serial, versions, members);
-  install_image(e, zi_from_text_ex(zone, text, true), serial, XFR_ORIGIN_XFR, time(NULL), 0);
+static void cat18_come(zone_db_entry_t *e, zone_image_t *img, uint32_t serial) {
+  install_image(e, img, serial, XFR_ORIGIN_XFR, time(NULL), 0);
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   const zone_config_t *zc = zone_entry_config(cfg, e);
@@ -1900,6 +1895,14 @@ static void cat18(const char *zone, uint32_t serial, int versions, const char *m
   if (x) atomic_store(&x->xfr_refreshed, true);
   refresh_end(e, XFR_OUT_TRANSFERRED, time(NULL));
   wait_pass();
+}
+static void cat18(const char *zone, uint32_t serial, int versions, const char *members) {
+  char text[1024];
+  zone_db_entry_t *e = ent(zone);
+  CHECK(e != NULL);
+  if (!e) return;
+  cat18_text(text, sizeof(text), zone, serial, versions, members);
+  cat18_come(e, zi_from_text_ex(zone, text, true), serial);
 }
 static bool has18(const char *zone) {
   store_zone_t z;
@@ -2277,11 +2280,12 @@ static void db_hello(void) {
   CHECK(dch_next(&g_dmain, &m, 5000) && m.type == KDB_T_DEBUG);
 }
 typedef struct { uint16_t view; const char *zone; int64_t sid; uint8_t kind; } dz_t;
+static uint8_t g_dbatch_kind = KDB_BATCH_DIFF;                            /* of the batches of db_batch() */
 /* one batch of secondary zones (ZONE_BEGIN of a secondary kind without data, the masters in the settings text), then BATCH_END and the answers up to BATCH_RESULT */
 static void db_batch(uint64_t id, const dz_t *z, int n) {
   kdb_msg_t m;
   kdb_enc_begin(&g_denc, KDB_T_BATCH_BEGIN);
-  kdb_enc_u64(&g_denc, 1, id); kdb_enc_u8(&g_denc, 2, (uint8_t)KDB_BATCH_DIFF); kdb_enc_u64(&g_denc, 3, 0);
+  kdb_enc_u64(&g_denc, 1, id); kdb_enc_u8(&g_denc, 2, g_dbatch_kind); kdb_enc_u64(&g_denc, 3, 0);
   kdb_enc_end(&g_denc);
   dsend();
   for (int i = 0; i < n; i++) {
@@ -3128,6 +3132,125 @@ static int lifed16b(void) {
   db_store_stop();
   return g_failed;
 }
+/* life D18 (0.8): the members of a catalog consumer of the database, whose copies are in the store.  1. A pass before the loader has said which consumers there are: the consumer's own copy is missing here, and the
+ * copies of its members were deleted.  2. The row of a consumer that is broken since the start is deleted: the copies go, although the first pass still saw it.  3. The consumer is hidden by a zone of the
+ * configuration with its name, or by "database none;", and shown again: its members go with it, also when a transfer of it ends meanwhile, and they are back, from their copies, with the next tick of the control
+ * thread.  They answered on while it was hidden by a zone, and were refused for good, their copies deleted, when it was back. */
+static void reconf_d18(const char *dv1) {
+  server_config_t *c = calloc(1, sizeof(*c));                              /* (kept for the life of the child) */
+  static uint64_t n;
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), dv1, false);
+  if (!c || parse_named_conf(conf, c) != 0) { printf("  [FAIL] the configuration does not parse\n"); _exit(1); }
+  c->generation = g_dcfg.generation + ++n;
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  rebuild_zone_db_from_config(c, false);
+  wait_pass();
+}
+static bool dmem18(void) {
+  store_zone_t z;
+  return drec("v1", XFR_K_MEMBER, "ma.test.", &z, NULL);
+}
+static bool dmem18_gone(int ms) {
+  for (int i = 0; i <= ms / 10; i++) {
+    if (!dmem18()) return true;
+    usleep(10000);
+  }
+  return false;
+}
+static void dcat18(uint32_t serial, int versions, const char *members) {   /* a transfer of the consumer that has come */
+  char text[1024];
+  zone_db_entry_t *e = dent("v1", "c8.test.", 5000);
+  CHECK(e != NULL);
+  if (!e) return;
+  cat18_text(text, sizeof(text), "c8.test.", serial, versions, members);
+  cat18_come(e, zi_from_text_ex("c8.test.", text, true), serial);
+}
+static unsigned dserves18(void) {
+  zone_db_entry_t *e = entv("v1", "ma.test.");
+  return e && e->is_catalog_member ? (unsigned)atomic_load(&e->serial) : 0;
+}
+static int lifed18(void) {
+  printf("[life D18: the members of a catalog consumer of the database]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  static const dz_t c8 = { 0, "c8.test.", 801, KDB_ZK_CATALOG };
+  put_raw_member("ma.test.", "ua", 4);
+  reconf_d18("");
+  printf("  a pass before the loader is there: the copy of the member is %s\n", dmem18() ? "there" : "GONE");
+  CHECK(dmem18());
+  db_hello();
+  g_dbatch_kind = KDB_BATCH_STARTUP;
+  db_batch(1, &c8, 1);
+  g_dbatch_kind = KDB_BATCH_DIFF;
+  CHECK(dent("v1", "c8.test.", 5000) != NULL);
+  wait_pass();
+  CHECK(dmem18());
+  dcat18(2, 0, "a");
+  CHECK(dmem18() && dserves18() == 0);
+  db_delete(2, 0, "c8.test.", 801);
+  const bool gone = dmem18_gone(5000);
+  printf("  the row of the consumer, broken since the start, is deleted: the copy is %s\n", gone ? "gone" : "THERE");
+  CHECK(gone);
+  static const char *const hide[] = { "zone \"c8.test\" { type forward; forwarders { 192.0.2.9; }; };", "database none;" };
+  for (int i = 0; i < 2; i++) {
+    put_raw_member("ma.test.", "ua", 4);
+    db_batch(10 + (uint64_t)i * 10, &c8, 1);
+    dcat18(3, 1, "a");
+    CHECK(dserves18() == 4);
+    reconf_d18(hide[i]);
+    const unsigned hid = dserves18();
+    dcat18(4, 1, "a");                                                     /* (a transfer that began before) */
+    printf("  hidden by `%s`: ma serves %u, after a transfer of the hidden consumer %u; its copy is %s\n", hide[i], hid, dserves18(), dmem18() ? "there" : "GONE");
+    CHECK(hid == 0 && dserves18() == 0 && dmem18());
+    reconf_d18("");
+    catalog_recheck_tick();
+    wait_pass();
+    printf("  shown again: ma serves %u\n", dserves18());
+    CHECK(dserves18() == 4 && dmem18());
+    db_delete(11 + (uint64_t)i * 10, 0, "c8.test.", 801);
+    CHECK(dmem18_gone(5000));
+  }
+  db_store_stop();
+  return g_failed;
+}
+/* life 19 (TSan): a reload beside the change of a catalog's members (g_rebuild_sets_changed was read without the lock) */
+static _Atomic bool g_l19_done;
+static void *reload19(void *arg) {
+  rcu_aux_thread_pin();
+  for (int i = 0; i < 300; i++) rebuild_zone_db_from_config(arg, true);
+  atomic_store(&g_l19_done, true);
+  rcu_aux_thread_unpin();
+  return NULL;
+}
+static int life19(void) {
+  printf("[life 19: reloads beside the change of a catalog's members]\n");
+  rcu_aux_thread_pin();
+  if (life10_start(false, true) != 0) return 1;
+  zone_db_entry_t *cat = ent("cat.test.");
+  CHECK(cat != NULL);
+  pthread_t t;
+  if (!cat || pthread_create(&t, NULL, reload19, acquire_config_snapshot()) != 0) return 1;
+  int n = 0;
+  while (!atomic_load(&g_l19_done)) {
+    catalog_member_id_t *m = calloc(1, sizeof(*m));
+    snprintf(m->domain, sizeof(m->domain), "m.test.");
+    snprintf(m->unique_id, sizeof(m->unique_id), "u1");
+    rcu_aux_read_lock();
+    const zone_config_t *cc = zone_entry_config(acquire_config_snapshot(), cat);
+    rcu_aux_read_unlock();
+    (void)rebuild_catalog_members("v1", cat, cc, m, n & 1, 1);             /* (it takes the list) */
+    n++;
+  }
+  pthread_join(t, NULL);
+  printf("  %d changes of the members\n", n);
+  CHECK(n > 0);
+  db_store_stop();
+  return g_failed;
+}
+
 static int run_child(int (*fn)(void)) {
   fflush(stdout);
   pid_t pid = fork();
@@ -3209,6 +3332,8 @@ int main(int argc, char **argv) {
     snprintf(g_store, sizeof(g_store), "zone-store \"%s/store18%d\";", g_dir, i);
     run_child(l18[i]);
   }
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/store19\";", g_dir);
+  run_child(life19);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);
@@ -3235,6 +3360,8 @@ int main(int argc, char **argv) {
   run_child(lifed16);
   run_child(lifed16b);
   run_child(lifed17);
+  snprintf(g_dsdir, sizeof(g_dsdir), "%s/dbstore18", g_dir);
+  run_child(lifed18);
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
   if (system(cmd) != 0) printf("  (could not remove %s)\n", g_dir);
