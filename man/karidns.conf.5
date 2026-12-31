@@ -2484,7 +2484,9 @@ not help, because a feed comes from one upstream at a time.
 .PP
 \fBA wrong clock.\fR While the server runs, the age is counted by a clock that
 nobody can set: when the time of the host is set forward or back, by a month
-too, no zone expires for that reason, and none lives longer. Only a start needs
+too, no zone expires for that reason, and none lives longer. (When the time is
+set back, a zone that has expired already can be answered once more for up to
+about a second, until the server has made its times anew.) Only a start needs
 the right time, because the age of the stored copies is the time of the host
 when they were last confirmed. A host that starts with a clock that is behind
 takes them for younger than they are, at most for just confirmed; with one that
