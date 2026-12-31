@@ -667,9 +667,10 @@ struct zone_x_s {
   _Atomic(zone_version_t *) gate_old;
   _Atomic uint64_t gate_gen;                    /* (written after gate_old) */
 };
-/* (512 is a size of the allocator, and the next one is 640: a zone of karidns.conf has one of these) */
+/* Every zone that is not a light attach has one of these, a primary of karidns.conf too: with a million zones an octet of the allocator's block is a megabyte.  The blocks have 448, 512, 640 octets: in 0.7 the
+ * struct had 424 (a block of 448), now it has 504 (a block of 512) */
 #if UINTPTR_MAX > 0xffffffffu
-_Static_assert(sizeof(zone_x_t) <= 512, "the extension of an entry has the size that it had in 0.7");
+_Static_assert(sizeof(zone_x_t) <= 512, "zone_x_t: one for every zone, and the allocator's next block has 640 octets");
 #endif
 struct zone_db_entry_s {
   /* The apex, FQDN with the trailing dot.  0.7 (B2): not an array of 256 octets in every entry (a database zone's name is about 20): create_new_zone_entry()
