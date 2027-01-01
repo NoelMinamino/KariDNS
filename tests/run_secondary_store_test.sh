@@ -22,7 +22,8 @@
 # 11b. (0.8) the store directory is gone: the WARNING store.new with the number of the secondaries; also at the first start, not at a restart
 # 12. catalog zones (RFC 9432): restart with the primary down -> catalog and members answered; the catalog's copy unusable at the
 #     restart -> the members' copies are kept (GC exemption) and restored when the catalog arrives; a change of ownership with the same
-#     unique-id across a restart keeps the copy; a unique-id change while stopped resets that member
+#     unique-id across a restart keeps the copy; a unique-id change while stopped resets that member; (0.8) a broken catalog over a restart
+#     does not cost the members their copies, also with a second catalog, and what the good one does not list goes then
 # 16. zone-store none: no store; a config-only server: the store is made, Capsicum on, no ECAPMODE
 # 17. secondary-stale-max: EDE 3 up to the limit, then SERVFAIL + EDE 24 and the stale-limit ERROR
 # R1. (P4) the settings the primary sent are kept in settings.dat: in force at once after a restart, no whole transfer; R2 when the cap is reached (KARIDNS_TEST_XFR_RX_CAP)
@@ -224,17 +225,32 @@ q() { # name type [dag options]
     kari_dag_retry "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=10 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
 }
 serial_of() { q "$1" SOA +time=1; awk -v z="$1." '$4 == "SOA" && $1 == z { print $7 }' "$W/q.txt"; }
+# The checkpoint of a start runs behind the answers, seconds on a slow disk: a copy that is written meanwhile is put off until it is over, and is not written when the server stops before that
+settled() {
+    _st=0
+    while kari_poll _st 600 120; do
+        case "$(ctl -t 5 store -k 2>/dev/null | sed -n 's/^store.checkpoint.start_running_ms=//p')" in ""|0) return 0 ;; esac
+        sleep 0.2; _st=$((_st + 1))
+    done
+}
 wait_serial() { # zone serial seconds
     i=0
     while kari_poll i $(($3 * 5)) $(($3 + 60)); do
-        [ "$(serial_of "$1")" = "$2" ] && return 0
+        [ "$(serial_of "$1")" = "$2" ] && { settled; return 0; }
         sleep 0.2
         i=$((i + 1))
     done
     return 1
 }
 xfr() { ctl -t 5 store -k | awk -F= -v k="$1" '$1 == k { print $2 }'; }
+wait_copies() { # zone ...: each has a stored copy (the records are counted with those of the zones that were there before)
+    settled
+    for _wz in "$@"; do
+        i=0; until ctl -t 5 zonestatus "$_wz" | grep -q "^Store: copy serial"; do i=$((i + 1)); kari_poll i 50 || return 1; sleep 0.2; done
+    done
+}
 wait_xfr_ge() { # key value seconds
+    settled
     i=0
     while kari_poll i $(($3 * 5)) $(($3 + 60)); do
         v=$(xfr "$1")
@@ -368,7 +384,7 @@ zone sec.test 3 $LONG
 kill -HUP "$PPID_"
 start_secondary KARIDNS_TEST_XFR_PUT_FAIL=1000
 wait_serial sec.test 3 10 || fail "8: sec.test did not move to serial 3"
-wait_xfr_ge xfr.put_nospc 1 10 || fail "8: the put did not fail"
+wait_xfr_ge xfr.put_nospc 1 60 || fail "8: the put did not fail"
 kari_wait_log "$W/s.log" "no room for the copy of secondary zone" 5 || fail "8: no WARNING for the put without room"
 stop_secondary
 stop_primary
@@ -380,7 +396,7 @@ stop_secondary
 start_primary
 start_secondary KARIDNS_TEST_XFR_KILL_BEFORE_PUT=sec.test.
 i=0
-while kill -0 "$SPID" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while kill -0 "$SPID" 2>/dev/null && [ "$i" -lt 900 ]; do sleep 0.1; i=$((i + 1)); done      # (the put comes after the checkpoint of the start)
 grep -q "KARIDNS_TEST_XFR_KILL_BEFORE_PUT" "$W/s.log" || fail "9: the kill point was not reached"
 stop_secondary
 stop_primary
@@ -408,8 +424,8 @@ rix() { grep -c "transfer of .ri.test/IN.: Extended AXFR started (serial 1)" "$W
 write_secondary "$STORE" "$(szone ri.test 'request-ixfr no;')"
 start_secondary
 wait_serial ri.test 1 10 || fail "R2/ri: ri.test was not transferred"
-i=0; until ctl -t 5 zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); kari_poll i 50 || fail "R2/ri: the settings of the primary are not in force after the transfer"; sleep 0.2; done
-i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R1/ri: the copy and its settings were not stored"; }; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); kari_poll i 50 || fail "R2/ri: the settings of the primary are not in force after the transfer"; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R1/ri: the copy and its settings were not stored"; }; sleep 0.2; done
 stop_secondary
 RI0=$(rix)
 start_secondary
@@ -428,7 +444,7 @@ stop_primary
 start_primary
 start_secondary KARIDNS_TEST_XFR_RX_CAP=0
 ctl retransfer ri.test > "$W/rc.txt" || { cat "$W/rc.txt"; fail "karictl retransfer ri.test"; }
-i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary not kept (a restart asks for the whole zone)$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R2/ri: the copy without its settings was not stored"; }; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary not kept (a restart asks for the whole zone)$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R2/ri: the copy without its settings was not stored"; }; sleep 0.2; done
 [ "$(xfr xfr.rx_capped)" -ge 1 ] || fail "R2/ri: xfr.rx_capped $(xfr xfr.rx_capped)"
 kari_wait_log "$W/s.log" "settings.dat holds as many settings received from primaries as it may" 5 || fail "R2/ri: no WARNING for the cap"
 stop_secondary
@@ -440,9 +456,9 @@ while [ "$(grep -c "transfer of .ri.test/IN.: Extended AXFR started (serial 1)" 
     i=$((i + 1)); kari_poll i 100 || { grep "ri.test" "$W/p.log" | tail -5; fail "R2/ri: the restored copy of a zone with request-ixfr no did not ask for the whole zone (the SOA check ended the refresh as up to date)"; }
     sleep 0.2
 done
-i=0; until ctl -t 5 zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); kari_poll i 50 || fail "R2/ri: the settings of the primary are not in force after the restart's whole transfer"; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); kari_poll i 50 || fail "R2/ri: the settings of the primary are not in force after the restart's whole transfer"; sleep 0.2; done
 [ "$(xfr xfr.rx_lost)" = 1 ] || fail "R2/ri: xfr.rx_lost $(xfr xfr.rx_lost)"
-i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R2/ri: the whole transfer (no cap now) did not keep the settings"; }; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R2/ri: the whole transfer (no cap now) did not keep the settings"; }; sleep 0.2; done
 stop_secondary
 pass "R2: the cap reached: request-ixfr no: the restored copy asks for the whole zone (the SOA check is skipped) and the settings of the primary are in force again (and kept from then on)"
 
@@ -454,7 +470,7 @@ pass "R2: the cap reached: request-ixfr no: the restored copy asks for the whole
 write_secondary "$STORE" "$(szone h1.test '')"
 start_secondary
 wait_serial h1.test 1 10 || fail "tick: h1.test was not transferred"
-i=0; until ctl -t 5 zonestatus h1.test | grep -q "^Store: copy serial 1"; do i=$((i + 1)); kari_poll i 50 || fail "tick: the copy was not stored"; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus h1.test | grep -q "^Store: copy serial 1"; do i=$((i + 1)); kari_poll i 50 || fail "tick: the copy was not stored"; sleep 0.2; done
 stop_secondary
 zone h1.test 2 $LONG
 kill -HUP "$PPID_"
@@ -494,7 +510,7 @@ start_secondary
 wait_serial d7.test 100 10 || fail "7: the file of d7.test was not loaded"
 ctl retransfer d7.test > "$W/rc.txt" || { cat "$W/rc.txt"; fail "karictl retransfer"; }
 wait_serial d7.test 50 10 || fail "7: karictl retransfer did not take the lower serial"
-i=0; until ctl -t 5 zonestatus d7.test | grep -q "^Store: copy serial 50"; do i=$((i + 1)); kari_poll i 50 || fail "7: the retransfer was not stored"; sleep 0.2; done
+settled; i=0; until ctl -t 5 zonestatus d7.test | grep -q "^Store: copy serial 50"; do i=$((i + 1)); kari_poll i 50 || fail "7: the retransfer was not stored"; sleep 0.2; done
 stop_secondary
 stop_primary
 start_secondary
@@ -557,7 +573,8 @@ write_secondary "$STORE serve-stale yes; transfers-per-ns 64; transfers-in 64;" 
     "$(for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21; do szone "s$i.test" ''; done)"
 start_secondary KARIDNS_TEST_STALE_LOG_INTERVAL=2
 wait_serial exp.test 1 10 || fail "D9: exp.test was not transferred"
-wait_serial s21.test 1 20 || fail "D9: s21.test was not transferred"
+# (every one of them: a zone that the primary has not sent when it stops never expires, and with 20 or fewer there is no summary: flake row 30)
+for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21; do wait_serial "s$i.test" 1 20 || fail "D9: s$i.test was not transferred"; done
 stop_primary
 kari_wait_log "$W/s.log" "secondary-expired: summary: 22 zone(s) expired (21 serving stale, 1 SERVFAIL), oldest '" 20 || {
     grep "secondary-expired:" "$W/s.log" | tail -n 4; echo "secondary.expired_zones=$(xfr secondary.expired_zones)"; fail "D9: no summary line above 20 expired zones"; }
@@ -576,7 +593,7 @@ write_secondary "$STORE" "$CATZ" "$CAT2Z"
 start_secondary
 wait_serial m1.test 1 15 || fail "12: the member m1.test was not transferred"
 wait_serial m2.test 1 15 || fail "12: the member m2.test was not transferred"
-wait_xfr_ge xfr.records 4 10 || fail "12: the catalog and its members were not stored"
+wait_copies cat.test m1.test m2.test || fail "12: the catalog and its members were not stored"
 stop_secondary
 stop_primary
 start_secondary
@@ -625,11 +642,100 @@ stop_secondary
 # a new unique-id while stopped (RFC 9432 §5.4: a removal and a new member): that member's copy goes when the catalog says so
 catalog 3 u2new "coo.u1.zones IN PTR cat2.test."
 start_primary
+T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 start_secondary
 wait_serial cat.test 3 15 || fail "12: catalog serial 3"
-wait_xfr_ge xfr.gc_deleted 1 15 || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | tail -25; fail "12: the member with a new unique-id kept the old copy"; }      # (0.8: the old member leaves its catalog: its copy goes then, not when the new one looks for a copy)
+# (or the copy of the new member is over it already: both are put off while the checkpoint of the start runs, and a put needs no delete before it)
+saved12() { ctl zonestatus m2.test | sed -n 's/^Store: copy .* saved \([^ ,]*\).*/\1/p' | awk -v t="$T0" '{ r = ($1 >= t) } END { exit !r }'; }
+i=0; until [ "$(xfr xfr.gc_deleted)" -ge 1 ] || saved12; do i=$((i + 1)); kari_poll i 75 || break; sleep 0.2; done
+[ $i -lt 75 ] || { ctl store -k | grep "^xfr\." | tr "\n" " "; echo; grep -v "^\s*$" "$W/s.log" | tail -25; fail "12: the member with a new unique-id kept the old copy"; }      # (0.8: the old member leaves its catalog: its copy goes then, not when the new one looks for a copy)
 wait_serial m2.test 1 15 || fail "12: the reset member did not transfer"
 pass "12: a unique-id change while stopped resets that member (its old copy is deleted)"
+stop_secondary
+# 0.8: a broken catalog (no version record) comes, the server is started again, and one refresh of it ends: the members are not made, their copies stay (they were deleted, and the members had no data when
+# the good catalog was back while their primary was away)
+cat12() { # zone serial version-lines members...: a catalog zone file
+    _cz=$1; _cs=$2; _cv=$3; shift 3
+    {
+        printf '$ORIGIN %s.\n$TTL 60\n@ IN SOA ns1 hostmaster %s 1 1 %s 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' "$_cz" "$_cs" "$LONG"
+        [ "$_cv" = 0 ] || printf 'version IN TXT "2"\n'
+        for _m in "$@"; do printf 'u%s.zones IN PTR %s.test.\n' "$_m" "$_m"; done
+    } > "$W/p/$_cz.zone"
+}
+primary12() { # the primary again, without the zones of the members when $1 is "away"
+    stop_primary
+    write_primary
+    [ "${1:-}" != away ] || sed -i.bak -e '/^zone "m1.test"/d' -e '/^zone "m2.test"/d' -e '/^zone "h1.test"/d' "$W/primary.conf"
+    start_primary
+}
+refreshed12() { # zone: a refresh of the secondary has ended since the start, and a pass over the copies after it
+    settled
+    _a=0
+    while kari_poll _a 100; do
+        ctl zonestatus "$1" > "$W/zs.txt" 2>&1
+        _l=$(sed -n 's/^Last-refresh: \([^ ]*\).*/\1/p' "$W/zs.txt")
+        [ -n "$_l" ] && [ "$_l" != never ] && [ "$(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$_l" +%s 2>/dev/null || date -u -d "$_l" +%s 2>/dev/null || echo 0)" -gt "$T12" ] && { sleep 1; return 0; }
+        sleep 0.2
+        _a=$((_a + 1))
+    done
+    return 1
+}
+STORE12="zone-store \"$W/store12\";"
+for z in m1 m2 h1; do zone $z.test 1 $LONG; done
+cat12 cat.test 10 1 m1 m2 h1
+cat12 cat2.test 10 1
+primary12
+write_secondary "$STORE12" "$CATZ"
+start_secondary
+for z in m1 m2 h1; do wait_serial $z.test 1 15 || fail "12: the member $z.test was not transferred"; done
+wait_copies cat.test m1.test m2.test || fail "12: the catalog and its members were not stored"
+cat12 cat.test 11 0 m1
+kill -HUP "$PPID_"
+wait_serial cat.test 11 15 || fail "12: the broken catalog was not transferred"
+[ "$(serial_of m1.test)" = 1 ] && [ "$(serial_of m2.test)" = 1 ] || fail "12: a broken catalog took its members away while the server runs"
+stop_secondary
+primary12 away
+start_secondary
+T12=$(date +%s)
+refreshed12 cat.test || { cat "$W/zs.txt"; fail "12: no refresh of the broken catalog after the restart"; }
+q m1.test SOA; grep -q "status: REFUSED" "$W/q.txt" || fail "12: a member of a broken catalog was made at the start"
+[ "$(xfr xfr.gc_deleted)" = 0 ] && [ "$(xfr xfr.records)" = 4 ] || fail "12: the copies of the members of a broken catalog were deleted (xfr.gc_deleted $(xfr xfr.gc_deleted), xfr.records $(xfr xfr.records))"
+cat12 cat.test 12 1 m1 m2
+kill -HUP "$PPID_"
+wait_serial cat.test 12 15 || fail "12: the good catalog was not transferred"
+wait_serial m1.test 1 10 && wait_serial m2.test 1 10 || fail "12: the members do not answer from their copies (their primary does not have them)"
+wait_xfr_ge xfr.gc_deleted 1 15 && [ "$(xfr xfr.records)" = 3 ] || fail "12: the copy of a member that the good catalog does not list stayed (xfr.records $(xfr xfr.records))"
+pass "12: a broken catalog, a restart, the good one with the members' primary away: they answer from their copies, and the copy of the one that has left goes"
+stop_secondary
+# two catalog zones, the second one stays broken: nobody knows which copies are its members'; taken out of the configuration, it holds nothing any more
+cat12 cat.test 13 1 m1 h1
+cat12 cat2.test 13 1 m2
+primary12
+write_secondary "$STORE12" "$CATZ" "$CAT2Z"
+start_secondary
+for z in m1 m2 h1; do wait_serial $z.test 1 15 || fail "12: two catalogs: the member $z.test was not transferred"; done
+wait_xfr_ge xfr.records 5 10 || fail "12: two catalogs: the copies"
+cat12 cat2.test 14 0 m2
+kill -HUP "$PPID_"
+wait_serial cat2.test 14 15 || fail "12: the broken second catalog was not transferred"
+stop_secondary
+cat12 cat.test 14 1 m1
+primary12 away
+start_secondary
+T12=$(date +%s)
+wait_serial cat.test 14 15 || fail "12: the first catalog, serial 14"
+refreshed12 cat2.test || fail "12: no refresh of the broken second catalog"
+[ "$(serial_of m1.test)" = 1 ] || fail "12: the member of the good catalog"
+q m2.test SOA; grep -q "status: REFUSED" "$W/q.txt" || fail "12: the member of the broken second catalog was made"
+recs12() { [ "$(xfr xfr.records)" = "$1" ]; }
+settled; i=0; until recs12 4; do i=$((i + 1)); kari_poll i 50 || break; sleep 0.2; done
+recs12 4 || fail "12: the copies while the second catalog is broken: xfr.records $(xfr xfr.records), want 4 (cat, cat2, m1, m2; h1 left the good catalog while it runs)"
+write_secondary "$STORE12" "$CATZ"
+ctl reconfig > "$W/q.txt" 2>&1 || fail "12: reconfig without the second catalog"
+i=0; while kari_poll i 100 && ! recs12 2; do sleep 0.1; i=$((i + 1)); done
+recs12 2 || fail "12: the second catalog is out of the configuration: xfr.records $(xfr xfr.records), want 2 (cat, m1)"
+[ "$(serial_of m1.test)" = 1 ] || fail "12: the member of the good catalog after the reconfiguration"
+pass "12: two catalogs, one broken since the start: the copies wait for it, and go when it is taken out of the configuration"
 stop_secondary
 
 # =========================================================================================================== 11 (quarantine)

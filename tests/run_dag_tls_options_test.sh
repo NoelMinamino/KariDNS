@@ -154,6 +154,7 @@ sed -n 's/.*alpn_dot=\([0-9]*\) alpn_none=\([0-9]*\).*/\1 \2/p' "$W/mock.log" | 
 # The certificate of these servers has no name that dag looks at: with an empty name OpenSSL compared nothing, and any certificate of a trusted CA was good.
 B=$FAILED
 for h in "" --doh; do
+    : > "$W/mock.log"
     # shellcheck disable=SC2086
     "$MOCK" --serve "$W" --cert cn-only $h > "$W/mock.log" 2>&1 & MPID=$!
     kari_wait_log "$W/mock.log" '^port ' 10 || { cat "$W/mock.log"; echo "FAIL: dns_tls_mock did not start"; exit 1; }

@@ -39,6 +39,7 @@ start_of() { echo "$OUT" | sed -n 's/.* start=\([0-9]*\) .*/\1/p'; }
 # the same peer and key by way of the bad path: a profile that names its port
 bad_path() {
     bad_path_end
+    : > "$W/path.out"
     "$PERL" "$DIR/lib/udp_bad_path.pl" "$BP" "$CP" "$@" > "$W/path.out" 2>&1 & PATHPID=$!
     kari_wait_log "$W/path.out" ready 10 || fail "the bad path does not start: $(cat "$W/path.out")"
     sed "s/:$CP\"/:$BP\"/; s/\"name\":\"ns1\"/\"name\":\"bad\"/" "$W/cl/web1/servers/ns1" > "$W/cl/web1/servers/bad"; chown nobody "$W/cl/web1/servers/bad"; chmod 600 "$W/cl/web1/servers/bad"

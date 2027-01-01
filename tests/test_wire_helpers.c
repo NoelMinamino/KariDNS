@@ -1395,6 +1395,34 @@ static void test_edns_option_karidns_ext_wire_format(void) {
     CHECK(off > 12);
 }
 
+/* An OPT without options is written by a short way of its own (0.8), every other one by the long way: the eleven octets are the same, and so is what happens when they do not fit */
+static void test_edns_opt_plain(void) {
+    printf("[TEST] Wire: assemble_edns_opt without options, by the short way and by the long one...\n");
+    for (int r = 0; r < 64; r++) {
+        const bool do_bit = r & 1, de = r & 2, size = r & 4, ext = r & 8, tcp = r & 16, long_way = r & 32;
+        edns_info_t e;
+        memset(&e, 0xFF, sizeof(e));
+        edns_info_reset(&e);
+        CHECK(!e.delegation_ext);
+        e.present = true;
+        e.dnssec_ok = do_bit;
+        e.delegation_ext = de;
+        e.server_udp_size = size ? 4096 : 0;
+        e.has_nsid_query = long_way;          /* (no nsid is configured: the option is not written, but it is looked at) */
+        const uint8_t want[11] = { 0, 0, 41, size ? 0x10 : 0x04, size ? 0x00 : 0xD0, ext ? 1 : 0, 0, (uint8_t)((do_bit ? 0x80 : 0) | (de ? 0x20 : 0)), 0, 0, 0 };
+        for (size_t room = 0; room <= 13; room++) {
+            uint8_t res[64];
+            memset(res, 0xEE, sizeof(res));
+            uint16_t off = 20, ar = 3;
+            assemble_edns_opt(res, 20 + room, &off, &ar, &e, ext ? 1 : 0, tcp, NULL);
+            const size_t n = room >= 11 ? 11 : 0;
+            CHECK(off == 20 + n && ar == 3 + (n != 0) && memcmp(res + 20, want, n) == 0);
+            for (size_t i = 0; i < sizeof(res); i++)
+                if (i < 20 || i >= 20 + n) CHECK(res[i] == 0xEE);
+        }
+    }
+}
+
 
 static void test_parse_u8_and_u16_validation(void) {
     printf("[TEST] Wire: parse_u8 and parse_u16 bounds and formatting...\n");
@@ -4525,6 +4553,7 @@ int main(void) {
     test_skip_name_inplace_pointers_and_loops();
     test_sig0_dnskey_keytag_calculation();
     test_edns_option_karidns_ext_wire_format();
+    test_edns_opt_plain();
     test_parse_u8_and_u16_validation();
     test_parse_ttl_value_suffixes();
     test_const_time_memcmp_full_matrix();

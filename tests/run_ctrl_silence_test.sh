@@ -47,6 +47,7 @@ if ! ifconfig lo0 | grep -q 'inet 127.0.0.2 '; then ifconfig lo0 alias 127.0.0.2
 capture() {
     [ -n "$CAP" ] && { kill "$CAP"; wait "$CAP" 2>/dev/null; }
     : > "$W/cap.txt"
+    : > "$W/cap.err"
     tcpdump -i lo0 -n -l -q --immediate-mode "(udp and src port $CP) or icmp or icmp6" > "$W/cap.txt" 2> "$W/cap.err" &
     CAP=$!
     kari_wait_log "$W/cap.err" 'listening on' 10 || { fail "tcpdump does not start: $(cat "$W/cap.err")"; exit 1; }

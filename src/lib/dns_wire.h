@@ -416,12 +416,12 @@ typedef struct {
 
 typedef struct {
     bool present;
+    bool delegation_ext;     /* the DE flag (draft-ietf-dnsop-delext-14 2.3): copied into the response, and the client takes Delegation Types in referrals.  (Here it fills a hole: no other field has moved for it) */
     uint16_t udp_payload_size;
     uint8_t ext_rcode;
     uint8_t version;
     bool dnssec_ok;
     bool compact_answers_ok;
-    bool delegation_ext;     /* the DE flag (draft-ietf-dnsop-delext-14 2.3): copied into the response, and the client takes Delegation Types in referrals */
     // 応答の OPT で通知する UDP ペイロードサイズ (udp-bufsize / zone-udp-bufsize)。
     // 0 なら既定の 1232。受信 OPT の解析では設定しない。
     uint16_t server_udp_size;
@@ -855,7 +855,7 @@ bool dns_find_opt_rr(const uint8_t *msg, size_t msg_len, size_t *opt_off, size_t
 /* dns_type_for_route() of a query whose OPT has not been read yet: it is looked for only when the QTYPE is a Delegation Type */
 bool dns_msg_has_de(const uint8_t *msg, size_t msg_len);
 static inline uint16_t dns_route_type(const uint8_t *msg, size_t msg_len, uint16_t qtype) {
-    return dns_type_is_delegation(qtype) ? dns_type_for_route(qtype, dns_msg_has_de(msg, msg_len)) : qtype;
+    return __builtin_expect(qtype >= 0xF000u, 0) && dns_type_is_delegation(qtype) ? dns_type_for_route(qtype, dns_msg_has_de(msg, msg_len)) : qtype;
 }
 // 応答を質問セクションまで切り詰める (AN/NS/AR を落とす) が、OPT RR があれば
 // 質問の直後へ移して残す (RFC 6891 §7)。TC ビットは呼び出し側で立てる。戻り値は新しい長さ。

@@ -49,7 +49,10 @@ SRC_INC_FLAGS = -Isrc/lib -Isrc/ctl -Isrc/ctrld -Isrc/tls -Isrc/config -Isrc/zon
 # distributable packages must be built with MARCH_FLAGS= (baseline ISA), or they
 # die with SIGILL on CPUs lacking the build host's extensions (e.g. AVX-512).
 MARCH_FLAGS ?= -march=native
-CFLAGS += -O3 -flto $(MARCH_FLAGS) -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS) $(SRC_INC_FLAGS)
+# Every function begins on a cache line.  A query runs through 300 lines of code, most of what the first instruction cache holds, and the kernel takes it over between two queries: how the functions lay on
+# their lines made more difference than the changes of a release, and any change moved them all.
+ALIGN_FLAGS ?= -falign-functions=64
+CFLAGS += -O3 -flto $(ALIGN_FLAGS) $(MARCH_FLAGS) -Wall -Wextra -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS) $(SRC_INC_FLAGS)
 LDFLAGS += -flto -pthread -lm $(BREW_LDFLAGS) $(DARWIN_LDFLAGS) $(HARDEN_LDFLAGS)
 
 

@@ -65,6 +65,8 @@ enum { XFR_COPY_NONE = 0, XFR_COPY_PRIMARY, XFR_COPY_TRANSFER };
 int xfr_store_db_copy_state(const char *view, const char *zone);
 /* a stored primary becomes a secondary (the ingest thread, before its record is marked): the copy it may have of an earlier life goes.  false: it could not be deleted */
 bool xfr_store_db_copy_clear(const char *view, const char *zone);
+/* does the published snapshot have every secondary and catalog consumer of the database (the ingest thread)?  Until it does no copy of a member is deleted in a view that takes zones of the database */
+void xfr_store_db_known(bool known);
 /* the image of a primary was stored for a record that had none: the GC looks at the copy the zone may have */
 void xfr_store_db_primary_stored(const char *view, const char *zone);
 /* no copies are kept in this run (xfr_store_active() is false): the records that keep the image of a primary that was becoming a secondary are primaries again */
@@ -149,6 +151,8 @@ extern void (*_Atomic xfr_store_test_restore_hook)(struct zone_db_entry_s *e);
 extern const char *_Atomic xfr_store_test_read_enomem;
 /* tests: the time the item in work may take beyond the safety net's 30 s (what the restore thread sets from the size of the image it reads) */
 void xfr_store_test_item_allow(int64_t ms);
+size_t xfr_store_test_late(void);                                    /* so many decisions of the restore, and deletes of copies that left, wait for that end */
+bool xfr_store_test_put_off(void);                                   /* a write waits for the end of the checkpoint of the start, or of a fill, or the pass that makes it is not over */
 void xfr_store_test_zs_add(uint32_t zid);                             /* a copy that a test wrote itself is one the GC knows */
 size_t xfr_store_test_gone(void);                                    /* how many lists of zones that left are kept */
 pthread_mutex_t *xfr_store_test_copy_lock(const char *key, size_t klen);      /* the lock of a copy, not taken */

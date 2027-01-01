@@ -137,7 +137,7 @@ if kari_wait_answer "$DAG" "$PB" all.test 30; then
 else echo "  FAIL: the server did not start"; tail -5 "$W/aq.log"; FAILED=1; fi
 if [ -n "$NAMED" ]; then
     "$NAMED" -g -c "$W/b/named.conf" > "$W/named.log" 2>&1 & PIDS="$PIDS $!"
-    if kari_wait_answer "$DAG" "$PB" self.test 30; then
+    if kari_wait_log "$W/named.log" "all zones loaded" 15 && kari_wait_answer "$DAG" "$PB" self.test 30; then
         perl "$W/t.pl" "$PB" named "$W/theirs" || FAILED=1
         cmp -s "$W/ours" "$W/theirs" && echo "  PASS: named says the same" || { echo "  FAIL: named says something else"; paste "$W/ours" "$W/theirs"; FAILED=1; }
     else echo "  FAIL: named did not start"; FAILED=1; fi

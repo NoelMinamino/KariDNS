@@ -66,6 +66,21 @@ ctrl_start() {
     ctrl_ready 'ready: remote control on' 30
 }
 
+# ctrl_answers ZONE [SECONDS]: until the server answers a question for the zone, whatever it says, at most SECONDS (90).  ctrl_start() waits for a line of karidns-ctrl; the Backend starts beside it and opens its zone
+# store meanwhile, with up to six fsync()s before the first answer: on a disk that is busy with other things that was 6 s and more (run_replicate_test.sh, round 5: "without an answer")
+ctrl_answers() {
+    _t1=$(date +%s)
+    until "$DAG" @127.0.0.1 -p "$P" "$1" SOA +tries=1 +time=1 2>/dev/null | grep -q 'status:'; do
+        if [ $(($(date +%s) - _t1)) -ge "${2:-90}" ]; then
+            echo "  (no answer to $1 SOA on port $P for ${2:-90} s after the start; its log: $(grep -E '\[(Store|Backend|DB)\]' "$W/s.log" | tail -4 | cut -c1-220))"
+            return 1
+        fi
+        sleep 0.1
+    done
+    _t1=$(($(date +%s) - _t1)); [ $_t1 -le 2 ] || echo "  (the first answer of the server on port $P came $_t1 s after the start of its karidns-ctrl; $(grep -m1 'was held for .* by store_open' "$W/s.log" | cut -c1-160))"
+    return 0
+}
+
 ctrl_stop() {
     [ -z "$PID" ] && return 0
     kill -TERM "$PID" 2>/dev/null

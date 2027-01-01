@@ -207,8 +207,10 @@ EOF
         } > "$T/named.conf"
         $M xfr-rdata --port "$NMPORT" --log "$T/mock-named.log" & PIDS="$PIDS $!"
         kari_wait_log "$T/mock-named.log" "READY port=" 15 || fail "the mock primary of named did not start" "$T/mock-named.log"
-        "$NAMED" -g -c "$T/named.conf" > "$T/named.log" 2>&1 & NPID=$!; PIDS="$PIDS $NPID"
-        kari_wait_log "$T/named.log" "running" 15 || fail "named did not start" "$T/named.log"
+        # -d 1: "no matching view", one way to REFUSED, is logged at debug 1 only (and -g ignores a logging statement)
+        "$NAMED" -g -d 1 -c "$T/named.conf" > "$T/named.log" 2>&1 & NPID=$!; PIDS="$PIDS $NPID"
+        # not "running": that matches the first line, "running on <system>", and named answers REFUSED until it has its views
+        kari_wait_log "$T/named.log" "all zones loaded" 15 || fail "named did not start" "$T/named.log"
     fi
     # the RCODE named 9.20.31 gives (measured): 0 for a case it takes, 2 for these faults, 1 for the others; NXT and NSEC3 updates BIND
     # refuses by policy (lib/ns/update.c: REFUSED), which is not RDATA and not compared
@@ -227,8 +229,10 @@ EOF
         got=$($M update --port "$PORT" --zone up.test --name "$c" --timeout 10)
         [ "$got" = "UPDATE rcode=$w" ] && pass || fail "UPDATE $c: karidns $got, BIND rcode=$w"
         if [ -n "$NAMED" ]; then
+            seen=$(wc -l < "$T/named.log")
             got=$($M update --port "$BPORT" --zone up.test --name "$c" --timeout 10)
-            [ "$got" = "UPDATE rcode=$w" ] && pass || fail "UPDATE $c: named $got, the case says rcode=$w"
+            [ "$got" = "UPDATE rcode=$w" ] && pass || { fail "UPDATE $c: named $got, the case says rcode=$w"
+                tail -n +$((seen + 1)) "$T/named.log" | grep -E 'client @|updat' | head -20 | sed 's/^/    | /'; }    # (what named says of it)
         fi
     done < "$T/cases"
     echo "  parts 1-3: $PASS checks passed"

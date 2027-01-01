@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-31" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2027-01-01" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -1107,11 +1107,14 @@ and caches no error. \fBservfail\fR answers SERVFAIL with Extended DNS Error 14,
 Not Ready (RFC 8914 4.15), AA=0, as BIND does (a resolver may cache it for up to
 5 minutes, RFC 2308 7.1). Not changed by it: zone transfers (AXFR, IXFR) and
 UPDATE always get SERVFAIL + EDE 14; a zone whose file failed to load is
-SERVFAIL; a query dropped for overload (the park table or the wait queue full,
-\fBrate\-limit\fR) is dropped. The value is read only when a query cannot be
-answered: answered queries do not look at it. Without the zone store it also
-decides what a name that no zone covers gets while the database is starting (see
-"The state of the start" under "The first fill and the queries").
+SERVFAIL, and so is a database zone that was refused for its data and has no
+older version to serve (see "Refused database zones" under "A database that
+cannot be read"): nothing is being loaded for it; a query dropped for overload
+(the park table or the wait queue full, \fBrate\-limit\fR) is dropped. The value
+is read only when a query cannot be answered: answered queries do not look at
+it. Without the zone store it also decides what a name that no zone covers gets
+while the database is starting (see "The state of the start" under "The first
+fill and the queries").
 .TP 8
 \fBresponse\-cache\-size <size>;\fR
 \fIDefault:\fR \fB32M\fR
@@ -7451,6 +7454,31 @@ works, so a view of which nothing is wanted says it at the next one. An unlogged
 first fill does not wait for such a view: when only its zones are left to read
 for a minute, the store keeps its journal again.
 .PP
+\fBRefused database zones (0.8).\fR A zone that the server or the loader has
+read and refused for its data (\fBdb.zone.rejected\fR: a CNAME beside other
+data, a record that is not valid, no SOA, a limit such as \fBmax\-records\fR),
+or a primary for its settings (a TSIG key or a profile that is not defined),
+goes on with its last good version when there is one. Without one it is answered
+as a zone whose file could not be loaded, whatever \fBnot\-ready\-answer\fR
+says: SERVFAIL with Extended DNS Error 14 and AA=0, at once, also for the names
+below it when a zone above it is served here; AXFR, IXFR and UPDATE get
+SERVFAIL, a NOTIFY NOERROR; a CNAME or DNAME chain into it ends there (NOERROR
+for a query with RD=0, SERVFAIL for RD=1; so for each chain that comes to it,
+while BIND 9.20 with \fBrecursion no\fR answers NOERROR also for RD=1 when the
+chain goes through another zone before). A DS question for a zone right below it
+is answered by that zone. It ends when the database has a version that can be
+served, or no such zone any more. A question for such a zone also has it read
+again in the background, at most once in 60 s for a zone and two zones at a
+time, and after a start each of them is read once: what refused it can be over
+without a change in the database (a record that has ended, a limit or a key that
+is defined now, a newer KariDNS). While a changed version is read the zone
+counts as being loaded. After a restart the zone store knows the refusal at
+once, also with the database away; with \fBstore none;\fR the zone is refused
+again when the loader has read it, and until then it is not known. Not among
+them: a zone that waits for \fBkaridns\-signer\fR, and a secondary (\fBSLAVE\fR,
+\fBCONSUMER\fR) whose settings were refused, which is no zone of the server
+(REFUSED, or the answer of the zone above it).
+.PP
 \fBThe manifest pass: the reconcile thread and group commit.\fR The list of the
 zones that the loader sends (a pass: pages of up to 16,384 entries) is not
 decoded and recorded on the thread that answers the fetches and the lookups of
@@ -7717,36 +7745,64 @@ writes no table page and makes no clean checkpoint at the stop, an ERROR is said
 once a minute and \fBkarictl dbstatus\fR / \fBkarictl store\fR show it; restart
 the server: the open replays what was written. The writer lock is then held only
 for the planning and the apply of a call (\fBstore.lock.writer_hold_p999_us\fR),
-not while the disk is slow. \fBThe tables in memory.\fR The tables of the store
-(\fBzt.1\fR, \fBzc.1\fR, \fBnx.1\fR, \fBix.N\fR, \fBsx.N\fR: the record of every
-zone, the long names and the two indexes) are mapped private: a page is read
-from its file when it is first needed and stays shared with the page cache until
-the server changes it; then the process has its own copy, which the kernel
-cannot drop. Only a checkpoint writes the files: it copies the pages that
-changed since the last one and writes the copy
-(\fBstore.checkpoint.table_bytes\fR, \fB.table_last_bytes\fR); it writes at most
-256 MiB a second (\fB.paced_us\fR), so that the journal appends of the writers
-do not queue behind it, so a write into a table never waits for the disk (with
-the files mapped shared, a write into a page that a checkpoint or the kernel was
-writing out waited for it: up to 2.7 s with the store's writer mutex held at 10
-million zones). The cost is memory: the changed pages
-(\fBstore.tables.private_bytes\fR) until a checkpoint has written them. They are
-bounded: a checkpoint that wrote its pages maps every page that nobody changed
-since from its file again, so the page is one of the page cache once more and
-the kernel may drop it (\fBstore.tables.released_bytes\fR), and a checkpoint is
-made whenever the changed pages grew by \fBstore.tables.private_max\fR (a 32nd
-of the RAM, at least 64 MiB and at most 1 GiB) since the last one gave its pages
-back (\fBstore.tables.private_checkpoints\fR), also during the first fill and
-its listing pass. Without the bound every page stayed private for the life of
-the process, about 180 to 225 bytes a zone during a first fill: 2.7 GB at 15
-million zones, and the first fill of 100 million zones on a 16 GB host was
-killed by the kernel at 57 million. The indexes: a new generation of \fBix.N\fR
-/ \fBsx.N\fR (a growth, the rebuild of a start) is made by the file builder as a
-file and mapped from it, so it is page cache and only the pages changed after it
-count (\fBstore.tables.private_index_bytes\fR); a small one (64 MiB or less)
-that fills up before the build outside the writer mutex ends is still grown
-inside the mutex in memory, private whole until a checkpoint wrote it. During
-the listing pass of a first fill no index grows: the new names go into an index
+not while the disk is slow. \fBThe start (0.8).\fR The zones of a store that was
+used before are answered as soon as its journal is replayed. The checkpoint that
+begins the session is made behind the first answers by a thread of its own;
+until it is on disk nothing is written to the store: what the loader sends
+waits, and the copies of secondaries are stored after it (a server that stops
+before it is over does not keep what was transferred since its start: the next
+one starts from the copy of before). It has an \fBfsync()\fR for each file that
+it writes and for each one that the server before it may have left unsynced
+(after a kill: its journal files, the segments they name), 8 to 12 in a small
+store: with a disk that takes 8 s for one that is 1 to 2 minutes. A slow disk so
+delays the changes, not the answers (up to 0.7 nobody was answered before that
+checkpoint was over). After 10 s a WARNING says so (\fBstore: the checkpoint of
+the start has been running for N s\fR), again every minute, and \fBkarictl
+store\fR, \fBdbstatus\fR and \fBreload\fR do. Not every start answers at once:
+one with a view that the store does not have yet, or whose database is another
+one than before, writes that to the store first and waits for the checkpoint,
+also with the zones of files. A store that is made, one whose tables are made
+again (after a power loss or a crash of the host) and one whose first fill goes
+on are made ready before the first answer, as before. When there is no room for
+the checkpoint the journal is \fBnospace\fR: the zones of the store are
+answered, and the checkpoint is tried again until there is room. When it fails
+otherwise (EIO) the journal is \fBfailed\fR until a restart: every zone goes on
+being answered with what the store has, and takes no change of the database
+(\fBkarictl reload\fR and \fBdbstatus <zone>\fR say so). See to the disk, or
+start the server with \fBstore none;\fR or with another directory. This differs
+from a store that cannot be opened at all: the server then runs without it and
+reads every zone from the database (up to 0.7 also when that checkpoint failed).
+.PP
+\fBThe tables in memory.\fR The tables of the store (\fBzt.1\fR, \fBzc.1\fR,
+\fBnx.1\fR, \fBix.N\fR, \fBsx.N\fR: the record of every zone, the long names and
+the two indexes) are mapped private: a page is read from its file when it is
+first needed and stays shared with the page cache until the server changes it;
+then the process has its own copy, which the kernel cannot drop. Only a
+checkpoint writes the files: it copies the pages that changed since the last one
+and writes the copy (\fBstore.checkpoint.table_bytes\fR,
+\fB.table_last_bytes\fR); it writes at most 256 MiB a second (\fB.paced_us\fR),
+so that the journal appends of the writers do not queue behind it, so a write
+into a table never waits for the disk (with the files mapped shared, a write
+into a page that a checkpoint or the kernel was writing out waited for it: up to
+2.7 s with the store's writer mutex held at 10 million zones). The cost is
+memory: the changed pages (\fBstore.tables.private_bytes\fR) until a checkpoint
+has written them. They are bounded: a checkpoint that wrote its pages maps every
+page that nobody changed since from its file again, so the page is one of the
+page cache once more and the kernel may drop it
+(\fBstore.tables.released_bytes\fR), and a checkpoint is made whenever the
+changed pages grew by \fBstore.tables.private_max\fR (a 32nd of the RAM, at
+least 64 MiB and at most 1 GiB) since the last one gave its pages back
+(\fBstore.tables.private_checkpoints\fR), also during the first fill and its
+listing pass. Without the bound every page stayed private for the life of the
+process, about 180 to 225 bytes a zone during a first fill: 2.7 GB at 15 million
+zones, and the first fill of 100 million zones on a 16 GB host was killed by the
+kernel at 57 million. The indexes: a new generation of \fBix.N\fR / \fBsx.N\fR
+(a growth, the rebuild of a start) is made by the file builder as a file and
+mapped from it, so it is page cache and only the pages changed after it count
+(\fBstore.tables.private_index_bytes\fR); a small one (64 MiB or less) that
+fills up before the build outside the writer mutex ends is still grown inside
+the mutex in memory, private whole until a checkpoint wrote it. During the
+listing pass of a first fill no index grows: the new names go into an index
 delta (memtables, sorted runs in scratch files \fBixr.N\fR, a Bloom filter:
 \fBstore.index.delta.*\fR, counted in \fBmemory\-limit\fR) and the indexes are
 built once after the pass (before, they grew with the names: 14.9 GB at 90
@@ -9994,21 +10050,33 @@ directory away (with its copies) starts \fBsettings.dat\fR anew.
 .IP \(bu 2
 \fBRemoval.\fR A zone that leaves the configuration, changes to another type or
 leaves its catalog loses its copy (the copies of a catalog's members are kept
-until every catalog zone of the view has refreshed once after a start, so that a
-catalog whose own copy could not be used does not take them with it). A change
-of ownership of a member (\fBcoo\fR) with the same unique-id (RFC 9432
-\[u00A7]4.3.1) keeps it; another unique-id, in the same catalog or in the new
-one, makes a new zone of the member (\[u00A7]5.4), as with BIND 9.20. The copy
-of a \fBmember that leaves its catalog\fR, and of a database secondary whose row
-is deleted, goes before the zone does (0.8), or right after it for a member
-whose catalog zone was deleted from the database or whose name a zone of the
-database took: a zone that is back a moment later is a new one and answers when
-its transfer has ended. The copy of a \fBzone\fR block that is taken out goes a
-moment afterwards: a block that a reconfiguration puts back soon enough starts
-from it. One limit: a copy that the store cannot delete (a full disk, an I/O
-error, a first fill that is being written) is not used by the running server and
-is deleted later; when the server is killed before that, the next start can
-answer from it until the zone has refreshed.
+until, after a start, every catalog zone of the view has refreshed once \fBand
+has had a usable version\fR, so that a catalog whose own copy could not be used,
+or that is broken, does not take them with it: the members of a catalog that is
+broken when the server starts are not served, as with BIND 9.20, and answer from
+their copies when a good version comes. As long as one catalog zone of the view
+stays broken, the copies of the members that left any of them while the server
+was stopped stay on disk too; take a catalog zone that is no longer used out of
+the configuration, or delete its row from the database). In a view that takes
+zones of the database this also needs the loader: until it has sent the catalog
+consumers after a start, the copies of members stay. A catalog consumer of the
+database that a zone of the configuration with its name, or \fBdatabase
+none;\fR, \fBhides\fR is like a catalog that is taken out of the configuration:
+its members are not served from that \fBreconfig\fR on. Its row is still there,
+so the copies of its members stay, and when it is shown again they answer from
+them within seconds. A change of ownership of a member (\fBcoo\fR) with the same
+unique-id (RFC 9432 \[u00A7]4.3.1) keeps it; another unique-id, in the same
+catalog or in the new one, makes a new zone of the member (\[u00A7]5.4), as with
+BIND 9.20. The copy of a \fBmember that leaves its catalog\fR, and of a database
+secondary whose row is deleted, goes before the zone does (0.8), or right after
+it for a member whose catalog zone was deleted from the database or whose name a
+zone of the database took: a zone that is back a moment later is a new one and
+answers when its transfer has ended. The copy of a \fBzone\fR block that is
+taken out goes a moment afterwards: a block that a reconfiguration puts back
+soon enough starts from it. One limit: a copy that the store cannot delete (a
+full disk, an I/O error, a first fill that is being written) is not used by the
+running server and is deleted later; when the server is killed before that, the
+next start can answer from it until the zone has refreshed.
 .IP \(bu 2
 \fBDatabase secondaries.\fR Their copies are kept like the others, with the id
 of the zone's settings (\fBsettings.dat\fR in the store directory) and the
@@ -10068,14 +10136,16 @@ NOERROR also for RD=1): the target of a CNAME, DNAME or wildcard CNAME in it is
 not read when that zone does not serve stale: a query with RD=1 gets SERVFAIL +
 EDE 24 (as a query for that zone does; BIND 9.20 answers SERVFAIL there too), a
 query with RD=0 (a resolver asking an authoritative server) gets the chain up to
-that zone with NOERROR and no EDE (BIND does not chase it either), and the glue
-of a delegation, MX, SRV or NS target (\fBadditional\-from\-auth yes\fR) is left
-out; when it serves stale, its data is used and the answer carries EDE 3. A zone
-transfer out of an expired secondary (AXFR, IXFR including the up-to-date SOA
-answer and the AXFR-style fallback, Extended AXFR, over TCP; an IXFR over UDP is
-answered by the query path) follows the same rule as a query: while the zone is
-answered from its stale data the transfer is made and its first message carries
-EDE 3 (counted in \fBsecondary.stale_answers\fR); once queries get SERVFAIL
+that zone with NOERROR and no EDE (BIND does not chase it either; the same, with
+EDE 14, for a chain into a zone that has no data because its file could not be
+loaded or its first transfer has not come), and the glue of a delegation, MX,
+SRV or NS target (\fBadditional\-from\-auth yes\fR) is left out; when it serves
+stale, its data is used and the answer carries EDE 3. A zone transfer out of an
+expired secondary (AXFR, IXFR including the up-to-date SOA answer and the
+AXFR-style fallback, Extended AXFR, over TCP; an IXFR over UDP is answered by
+the query path) follows the same rule as a query: while the zone is answered
+from its stale data the transfer is made and its first message carries EDE 3
+(counted in \fBsecondary.stale_answers\fR); once queries get SERVFAIL
 (\fBserve\-stale no\fR, or \fBsecondary\-stale\-max\fR passed) the transfer gets
 the one error message of RFC 5936 \[u00A7]2.2, SERVFAIL without AA and EDE 24,
 and none of the zone's records (\fBxfer\-out\fR log: \fBrequest denied: the zone

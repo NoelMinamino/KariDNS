@@ -93,7 +93,7 @@ uconf() {
 }
 TAKES="replicate \"all\" { upstreams { \"ns1\" 127.0.0.1 port $CP_1; \"ns2\" 127.0.0.1 port $CP_2; }; };"
 rconf() { { common "zone-store \"$W/store\";"; echo "$TAKES"; echo "$1"; } > "$W/s.conf"; }
-start() { at "$1" ctrl_start; _r=$?; eval "PID_$1=\$PID"; return $_r; }
+start() { at "$1" ctrl_start && ctrl_answers z0.test; _r=$?; eval "PID_$1=\$PID"; return $_r; }
 stop() { at "$1" ctrl_stop; eval "PID_$1=''"; }
 kill9() { at "$1" true; kari_kill_tree "$PID"; wait "$PID" 2>/dev/null; kari_kill_conf "$W/s.conf"; eval "PID_$1=''"; }
 whole() { at "$1" ctrl_ready "feed 'all' has its first complete set" "${2:-60}"; }
@@ -119,13 +119,22 @@ right() {
         sleep 0.25
     done
 }
-# (an answer that a busy host has lost is asked for again: dag says that on its output too)
+# R gives the data of server $1 for the large zone, 40,000 names: at most 90 s, for the server may have just been started, or read the zone.  What does not come is said with every answer that there was, and when
+large_is() { ask n39999.large.test TXT | awk '/status:/ { sub(/.*status: /, ""); sub(/,.*/, ""); s = $0 } /^[^;].*[ \t]TXT[ \t]/ { v = $NF } END { if (v != "") print v; else if (s != "") print s; else print "no answer" }'; }
 same_large() {
-    _j=0; while [ $_j -lt 10 ]; do
-        _a=$(at R ask n39999.large.test TXT +short); case $_a in \"*) [ "$_a" = "$(at "$1" ask n39999.large.test TXT +short)" ] && return 0 ;; esac
-        _j=$((_j + 1)); sleep 0.5
+    _t1=$(date +%s); _had=""; _was=""
+    while :; do
+        _a=$(at R large_is); _b=$(at "$1" large_is); _is="R $_a, server $1 $_b"
+        case $_a in \"*) [ "$_a" = "$_b" ] && return 0 ;; esac
+        _s1=$(($(date +%s) - _t1)); [ "$_is" = "$_was" ] || _had="$_had
+      after $_s1 s: $_is"; _was=$_is
+        [ $_s1 -lt 90 ] || break
+        sleep 0.5
     done
-    echo "  (n39999.large.test: R $_a, not $(at "$1" ask n39999.large.test TXT +short))"; return 1
+    echo "  (n39999.large.test is not the same within $_s1 s:$_had"
+    for _s1 in R "$1"; do echo "      zonestatus of $_s1: $(at "$_s1" kc zonestatus large.test 2>&1 | grep -iE 'serial|feed|store|error' | head -4 | cut -c1-160 | tr '\n' ';')"; done
+    echo "      the log of $1: $(eval "tail -3 \"\$W_$1/s.log\"" | cut -c1-200))"
+    return 1
 }
 # the server $1 ends by itself: a manager whose Backend was killed ends the others first, and that can take longer than a second on a busy host.  Who asks too early finds it alive, and does not start it again
 gone() { at "$1" true; _j=0; while [ -n "$PID" ] && kari_alive "$PID" && [ $_j -lt 300 ]; do sleep 0.1; _j=$((_j + 1)); done; [ -z "$PID" ] || ! kari_alive "$PID" || fail "round $r: $1 has not ended, 30 s after its Backend"; }

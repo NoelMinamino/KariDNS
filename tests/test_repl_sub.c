@@ -665,6 +665,14 @@ static void one_zone(void) {
     UNTIL(served("a.test.", 2) && logged("without a greater serial: the secondaries of this server do not see that: 1, for example a.test. (view '" VIEW "'), serial 2 after 6") == 1);
 }
 
+static bool many_are(bool half) {                /* all 600 zones are served; half: the odd ones alone, and m3 has another version */
+    char n[40];
+    for (int i = 0; i < 600; i++) {
+        snprintf(n, sizeof(n), "m%d.many.test.", i);
+        if (half ? zone_is(VIEW, n).in != (i % 2 == 1) || (i % 2 == 1 && !served(n, i == 3 ? 9 : 1)) : !served(n, 1)) return false;
+    }
+    return true;
+}
 static void many(void) {
     csub_t *const s = sub_named("one");
     char n[40];
@@ -675,12 +683,8 @@ static void many(void) {
     manifest(&U[0]);
     root(s);
     UNTIL(in_force(s));
-    UNTIL(served("m599.many.test.", 1) && served("m0.many.test.", 1));
+    UNTIL(many_are(false));                      /* (they come one after the other, in any order) */
     go(100);
-    for (int i = 0; i < 600; i++) {
-        snprintf(n, sizeof(n), "m%d.many.test.", i);
-        CHECK(served(n, 1));
-    }
     /* half of them go, some change, all in one manifest: nothing that is listed is touched */
     const uint64_t keep = zone_is(VIEW, "m1.many.test.").id;
     const unsigned needs = D.zone_needs;
@@ -691,12 +695,9 @@ static void many(void) {
     has(&U[0], "m3.many.test.", 9, 1, NULL);
     manifest(&U[0]);
     root(s);
-    UNTIL(in_force(s) && served("m3.many.test.", 9));
+    UNTIL(in_force(s) && many_are(true) && logged("are not served any more: 300, for example") != 0);
     go(100);
-    for (int i = 0; i < 600; i++) {
-        snprintf(n, sizeof(n), "m%d.many.test.", i);
-        CHECK(zone_is(VIEW, n).in == (i % 2 == 1) && (i % 2 == 0 || i == 3 || served(n, 1)));
-    }
+    CHECK(many_are(true));
     CHECK(zone_is(VIEW, "m1.many.test.").id == keep && D.zone_needs == needs + 1 && served("a.test.", 2) && logged("are not served any more: 300, for example") == 1);
     for (int i = 1; i < 600; i += 2) {
         snprintf(n, sizeof(n), "m%d.many.test.", i);
@@ -3391,7 +3392,7 @@ static void life_held(void) {                    /* a zone { } goes, and a feed 
     U[0].z[0].there = false;                     /* (the place had another zone) */
     manifest(&U[0]);
     root(s);
-    UNTIL(in_force(s) && zone_feed_is("h.test.", "two"));
+    UNTIL(in_force(s) && zone_feed_is("h.test.", "two") && records('r') == 0);      /* (the copies of the life before go once the checkpoint of the start is over) */
     go(700);
     CHECK(served("h.test.", 77) && !asks("h.test.", "198.51.100.5") && records('r') == 0);
 }
@@ -3469,7 +3470,53 @@ static void life_known(void) {
     has(&U[0], "x.test.", 1, 1, NULL);
     manifest(&U[0]);
     root(s);
-    UNTIL(served("x.test.", 1));
+    UNTIL(served("x.test.", 1) && (stored("x.test.", 1, false) || stored("x.test.", 1, true)));
+}
+/* A copy that is no use at all, found while the checkpoint of the start runs: the store cannot be told yet, and the copy is not read again and again until it is */
+static _Atomic bool t_start_hold;
+static void t_start_held(store_t *s, int step) {
+    (void)s;
+    for (int i = 0; step == 1 && atomic_load(&t_start_hold) && i < 60000; i++) usleep(1000);
+}
+static void life_bad_copy(void) {
+    life(RS "replicate \"two\" { " UP " };\n");
+    for (int i = 0; i < 6000 && store_start_pending(db_store_handle()); i++) usleep(10000);
+    UNTIL(served("x.test.", 1) && (stored("x.test.", 1, false) || stored("x.test.", 1, true)));
+    store_t *const st = db_store_handle();
+    char key[XFR_KEY_MAX + 1];
+    const int kl = xfr_key_make(VIEW, XFR_K_REPLICA, "x.test.", key, sizeof(key));
+    store_zone_t z;
+    store_read_lock();
+    const uint32_t zid = store_find(st, (uint16_t)xfr_store_vid(), key, (size_t)kl);
+    CHECK(zid != STORE_NONE && store_zone_get(st, zid, &z) == 0);
+    store_read_unlock();
+    /* (an octet of the image, in its segment: a record that says something else is put right by the pass of the feeds, which runs beside this) */
+    char p[400];
+    snprintf(p, sizeof(p), "%s/seg.%llu", t_dir, (unsigned long long)(z.loc >> 36));
+    const int fd = open(p, O_RDWR);
+    const off_t at = (off_t)((z.loc & ((1ull << 36) - 1)) * 64) + 64 + (((off_t)z.klen + 15) & ~(off_t)15) + 40;
+    uint8_t b = 0;
+    CHECK(fd >= 0 && pread(fd, &b, 1, at) == 1);
+    b ^= 0x5A;
+    CHECK(pwrite(fd, &b, 1, at) == 1);
+    close(fd);
+}
+static void life_bad_copy_held(void) {
+    atomic_store(&t_start_hold, true);
+    atomic_store(&store_test_start_hook, t_start_held);
+    life(RS "replicate \"two\" { " UP " };\n");
+    UNTIL(zone_is(VIEW, "x.test.").in && logged("store.damaged") != 0 && xfr_store_test_late() != 0);
+    go(700);                                     /* (and from then on not once more) */
+    const is_t x = zone_is(VIEW, "x.test.");
+    const bool pending = store_start_pending(db_store_handle());
+    const unsigned said = logged("store.damaged");
+    const size_t late = xfr_store_test_late();
+    if (!pending || !x.in || x.data || said != 1 || late != 1) printf("    pending %d; x.test: there %d, data %d, serial %u; store.damaged %u times, %zu waiting\n", pending, x.in, x.data, x.serial, said, late);
+    CHECK(pending && x.in && !x.data);
+    CHECK(said == 1 && late == 1);
+    atomic_store(&t_start_hold, false);
+    xfr_repl_copy_t c;
+    UNTIL(!store_start_pending(db_store_handle()) && copy_of("x.test.", &c) && !c.image);
 }
 /* A copy that a start cannot use, because the limits are others now, stays on the disk.  What is said of it has to be true all the same: it is not the version of the feed any more when the feed has said so, and a start
  * that can use it again takes it with the time that it had.  A version that comes takes its place, and with its feed it goes */
@@ -3692,6 +3739,7 @@ static void life_step(void) {
 static void life_ends(void) {
     atomic_store(&t_no_mark, true);              /* (the list comes before the first pass over the copies has ended: their time is in the record only) */
     life(RS ONE);
+    for (int i = 0; i < 6000 && store_start_pending(db_store_handle()); i++) usleep(10000);      /* (before that no record is written, and the next start does not know of the list, as in "ahead of its record") */
     csub_t *const s = upstream();
     U[0].n = 0;
     has(&U[0], "n1.test.", 2, 1, NULL);
@@ -3746,7 +3794,7 @@ static void life_none(void) {                    /* no feed is taken any more: n
 }
 static void stores(void) {
     static const struct { const char *name; void (*fn)(void); } LIFE[] = { { "first", life_first }, { "second", life_second }, { "third", life_third }, { "local", life_local }, { "damaged", life_damaged },
-                                                                              { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
+                                                                              { "known", life_known }, { "a bad copy", life_bad_copy }, { "a bad copy, held", life_bad_copy_held }, { "held", life_held }, { "not held", life_not_held },
                                                                               { "none", life_none }, { "listed", life_listed }, { "listed, after that", life_listed_after }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
                                                                               { "after that", life_replaced_after }, { "useless and gone", life_useless_goes }, { "none", life_none }, { "ahead of its record", life_ahead }, { "after that", life_ahead_never }, { "ahead of an older one", life_ahead }, { "after that", life_ahead_older },
                                                                               { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step }, { "ends after a list", life_ends }, { "had that list", life_had }, { "a record of before", life_before }, { "not known", life_not_known } };
@@ -3867,46 +3915,47 @@ static void crashes(void) {
     for (int u = 0; u < 2; u++) for (int i = 0; i < U[u].n; i++) U[u].z[i].in = false;
 }
 
+#define PART(f) do { wd_next(#f); RUN(f); } while (0)
 int main(void) {
     printf("test_repl_sub\n");
     signal(SIGPIPE, SIG_IGN);
     wd_start("test_repl_sub", 280);
-    RUN(stores);
-    RUN(crashes);
+    PART(stores);
+    PART(crashes);
     atomic_store(&g_privilege_drop_complete, true);
     repl_sub_prepare();
     CHECK(g_times >= 1 && g_times <= 8);
     g_times = 8;                                 /* (as with one CPU; only while queries come) */
     pthread_t relay_reads;
     CHECK(pthread_create(&relay_reads, NULL, relay_thread, NULL) == 0);
-    RUN(one_zone);
-    RUN(many);
-    RUN(rests);
-    RUN(failures);
-    RUN(rules);
-    RUN(bad_zone);
-    RUN(long_name);
-    RUN(changes);
-    RUN(differences);
-    RUN(clock_set);
-    RUN(times);
-    RUN(ages);
-    RUN(never_younger);
-    RUN(two_lists);
-    RUN(lists_at_random);
-    RUN(soa_times);
-    RUN(steps);
-    RUN(exact);
-    RUN(relay);
-    RUN(status);
-    RUN(names);
-    RUN(restarts);
-    RUN(hostile);
-    RUN(memory);
-    RUN(databases);
-    RUN(held_over);
-    RUN(no_room);
-    RUN(random_reloads);
+    PART(one_zone);
+    PART(many);
+    PART(rests);
+    PART(failures);
+    PART(rules);
+    PART(bad_zone);
+    PART(long_name);
+    PART(changes);
+    PART(differences);
+    PART(clock_set);
+    PART(times);
+    PART(ages);
+    PART(never_younger);
+    PART(two_lists);
+    PART(lists_at_random);
+    PART(soa_times);
+    PART(steps);
+    PART(exact);
+    PART(relay);
+    PART(status);
+    PART(names);
+    PART(restarts);
+    PART(hostile);
+    PART(memory);
+    PART(databases);
+    PART(held_over);
+    PART(no_room);
+    PART(random_reloads);
     atomic_store(&g_relay_stop, true);
     CHECK(pthread_join(relay_reads, NULL) == 0);
     atomic_store(&g_test_threads_stop, true);

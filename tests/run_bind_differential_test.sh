@@ -4,7 +4,9 @@
 #
 # Serves tests/matrix/zones/wildcard.zone from KariDNS and from BIND (named)
 # and compares the RCODE and the answer RRset of a few wildcard queries
-# (RFC 4592). SKIP when named is not installed.
+# (RFC 4592), and of queries that lead into a zone whose file could not be
+# loaded: asked directly, and through a CNAME, a DNAME and a wildcard CNAME of
+# another zone, with RD=0 and RD=1. SKIP when named is not installed.
 # ==============================================================================
 set -eu
 
@@ -38,6 +40,30 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
+# a zone that both refuse (a CNAME beside an A), and one with names that lead into it
+cat > "${TMP_DIR}/broken.zone" <<EOF
+\$TTL 300
+@ SOA ns1.broken.test. h.broken.test. 1 3600 600 86400 300
+@ NS ns1
+ns1 A 192.0.2.1
+w A 192.0.2.2
+w CNAME ns1
+EOF
+cat > "${TMP_DIR}/into.zone" <<EOF
+\$TTL 300
+@ SOA ns1.into.test. h.into.test. 1 3600 600 86400 300
+@ NS ns1
+ns1 A 192.0.2.1
+c CNAME w.broken.test.
+cc CNAME c
+d DNAME broken.test.
+*.x CNAME w.broken.test.
+m MX 10 ns1.broken.test.
+EOF
+
+# a good zone below the broken one: who asks for its DS gets its answer
+sed 's/broken\.test/ch.broken.test/g; /^w /d' "${TMP_DIR}/broken.zone" > "${TMP_DIR}/child.zone"
+
 # Start KariDNS (user/group: karidns refuses to run as root without them)
 cat > "${TMP_DIR}/karidns.conf" <<EOF
 options {
@@ -53,6 +79,9 @@ zone "wildcard.test" {
     type master;
     file "${ROOT_DIR}/tests/matrix/zones/wildcard.zone";
 };
+zone "broken.test" { type master; file "${TMP_DIR}/broken.zone"; };
+zone "into.test" { type master; file "${TMP_DIR}/into.zone"; };
+zone "ch.broken.test" { type master; file "${TMP_DIR}/child.zone"; };
 EOF
 
 ./karidns -f "${TMP_DIR}/karidns.conf" > "${TMP_DIR}/karidns.log" 2>&1 &
@@ -72,6 +101,9 @@ zone "wildcard.test" {
     type primary;
     file "${ROOT_DIR}/tests/matrix/zones/wildcard.zone";
 };
+zone "broken.test" { type master; file "${TMP_DIR}/broken.zone"; };
+zone "into.test" { type master; file "${TMP_DIR}/into.zone"; };
+zone "ch.broken.test" { type master; file "${TMP_DIR}/child.zone"; };
 EOF
 
 named -c "${TMP_DIR}/named.conf" -g > "${TMP_DIR}/named.log" 2>&1 &
@@ -107,6 +139,9 @@ if [ "$BIND_UP" != 1 ]; then
     exit 1
 fi
 
+# (named answers from the first zone before the last one is read)
+kari_wait_log "${TMP_DIR}/named.log" "all zones loaded" 30 || { echo "FAIL: named has not loaded its zones"; cat "${TMP_DIR}/named.log"; exit 1; }
+
 echo "[+] Both KariDNS (port ${KARI_PORT}) and BIND (port ${BIND_PORT}) are online. Running differential queries..."
 
 # "<status>|<sorted answer RDATA>" for one query
@@ -135,6 +170,33 @@ for q in "foo.wildcard.test A" "foo.sub.wildcard.test AAAA" "exact.wildcard.test
     else
         echo "[+] $1 $2: ${KARI_OUT}"
     fi
+done
+
+# a zone without data: the RCODE, the flags AA and RD, and the answer section
+nodata() { # nodata PORT NAME TYPE [OPTION]...
+    _p=$1; shift
+    ./dag @127.0.0.1 -p "${_p}" "$@" +noauthority +noadditional +nohexdump +timeout=10 +tries=1 2>/dev/null |
+        awk '/status:/ { sub(/.*status: /, ""); sub(/,.*/, ""); s = $0 }
+             /flags: qr/ { aa = / aa/ ? " aa" : ""; rd = / rd/ ? " rd" : "" }
+             /^[^;].*[ \t]IN[ \t]/ { a = a "|" $1 " " $4 " " $5 }
+             END { print s aa rd a }'
+}
+for q in "ns1.broken.test A" "broken.test SOA" "c.into.test A" "cc.into.test A" "n.d.into.test A" "n.x.into.test A" \
+         "c.into.test CNAME" "m.into.test MX" "ch.broken.test DS" "ns1.ch.broken.test A"; do
+    for o in "+norec" "+rec" "+norec +tcp" "+rec +tcp"; do
+        KARI_OUT=$(nodata "${KARI_PORT}" $q $o)
+        BIND_OUT=$(nodata "${BIND_PORT}" $q $o)
+        case "${BIND_OUT}" in
+            NOERROR*|SERVFAIL*) ;;
+            *) echo "FAIL: no answer from named for $q $o: ${BIND_OUT}"; exit 1 ;;
+        esac
+        if [ "${KARI_OUT}" != "${BIND_OUT}" ]; then
+            echo "[-] Differential mismatch for $q $o: Kari=[${KARI_OUT}] vs BIND=[${BIND_OUT}]"
+            DIFF_COUNT=$((DIFF_COUNT + 1))
+        else
+            echo "[+] $q $o: ${KARI_OUT}"
+        fi
+    done
 done
 
 if [ "${DIFF_COUNT}" -gt 0 ]; then

@@ -287,7 +287,7 @@ void catalog_process_membership_of(zone_db_entry_t *catalog_entry, zone_version_
 }
 
 static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, zone_version_t *next, const zone_config_t *catalog_cfg, const char *view_name, uint64_t order) {
-    if (catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return CATALOG_NOTHING;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
+    if (catalog_entry->source == ZONE_SRC_DB && dbreg_config_hides(view_name, catalog_entry->domain)) return CATALOG_NOTHING;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
 
     /* 制御スレッドと受信転送スレッドから呼ばれる。arena の走査中に UPDATE などの
      * writer がこの arena を standby として再利用しないよう、読み取り区間に入れる。
@@ -534,7 +534,7 @@ static catalog_rc_t catalog_members_make(zone_db_entry_t *catalog_entry, zone_ve
     rcu_aux_read_unlock();
     /* the list (and the group strings in it) belongs to rebuild_zone_db_snapshot() from here: the entry keeps it on success and the rebuild frees it on a NULL return */
     zone_db_snapshot_t *new_snap = rebuild_catalog_members(view_name, catalog_entry, catalog_cfg, new_desired, new_desired_count, order);
-    if (!new_snap && catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return CATALOG_NOTHING;      /* (it was hidden meanwhile) */
+    if (!new_snap && catalog_entry->source == ZONE_SRC_DB && dbreg_config_hides(view_name, catalog_entry->domain)) return CATALOG_NOTHING;      /* (it was hidden meanwhile) */
     if (!new_snap) {
         syslog(LOG_ERR, "[Catalog] Failed to rebuild zone DB snapshot; catalog membership update skipped for '%s'", catalog_entry->domain);
         return CATALOG_NO_MEMORY;

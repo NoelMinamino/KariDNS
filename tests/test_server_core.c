@@ -31,6 +31,7 @@
 #include <sys/param.h>
 #include <sys/procctl.h>
 #include <sys/cpuset.h>
+#include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -5271,6 +5272,58 @@ static int wait_event(int kq) {
     return kevent(kq, NULL, 0, &ev, 1, &ts);
 }
 
+/* The datagrams the IPv4 loopback's netisr input queue dropped, host-wide.  The queue (net.inet.ip.intr_queue_maxlen = 256) is the host's, tests that run beside
+ * this one fill it too, and sendto() returns success for a dropped datagram (test_park_worker.c: kernel_udp_drops()). */
+static uint32_t lo_queue_drops(void) {
+    uint32_t q = 0;
+    size_t ql = sizeof(q);
+    assert(sysctlbyname("net.inet.ip.intr_queue_drops", &q, &ql, NULL, 0) == 0);
+    return q;
+}
+
+/* n datagrams of one octet, all of them in rx's buffer (FIONREAD; nobody reads rx meanwhile) when it returns.  When the loopback's queue dropped, what is not
+ * there is sent again; a loss that the kernel did not count fails, and so does one that stays for 60 s. */
+static void send_queued(int rx, int tx, bool is_udp, const struct sockaddr_in *to, int n) {
+    int have = 0;
+    const time_t end = time(NULL) + 60;
+    for (;;) {
+        const uint32_t d0 = is_udp ? lo_queue_drops() : 0;
+        for (int k = have; k < n; k++) {
+            ssize_t s;
+            while ((s = is_udp ? sendto(tx, "x", 1, 0, (const struct sockaddr *)to, sizeof(*to)) : send(tx, "x", 1, 0)) < 0 && errno == ENOBUFS && time(NULL) < end)
+                usleep(100);
+            assert(s == 1);
+        }
+        for (int t = 0; t < 200; t++) {
+            assert(ioctl(rx, FIONREAD, &have) == 0);
+            if (have >= n) break;
+            usleep(1000);
+        }
+        if (have == n) return;
+        if (have > n || !is_udp || lo_queue_drops() == d0 || time(NULL) >= end) break;
+    }
+    printf("  [state] %s: %d of %d datagrams queued (loopback queue drops %u)\n", is_udp ? "UDP" : "AF_UNIX", have, n, is_udp ? lo_queue_drops() : 0);
+    fflush(stdout);
+    assert(have == n);
+}
+
+/* the n datagrams that are queued raise one event, and the router's loop takes them all: a short last batch needs no read after it; a queue that held a
+ * multiple of 16 needs the one that finds it empty */
+static void drain_queued(int kq, int rx, bool is_udp, int n) {
+    const int want_reads = n % UDP_BATCH_SIZE == 0 ? n / UDP_BATCH_SIZE + 1 : (n + UDP_BATCH_SIZE - 1) / UDP_BATCH_SIZE;
+    const int events = wait_event(kq);
+    int reads = 0;
+    const int got = drain_loop_like_router(rx, &reads);
+    if (events != 1 || got != n || reads != want_reads) {
+        int left = -1;
+        (void)ioctl(rx, FIONREAD, &left);
+        printf("  [state] %s, %d datagrams queued: kevent %d (1), read %d in %d reads (%d in %d), %d octets left\n", is_udp ? "UDP" : "AF_UNIX", n, events,
+               got, reads, n, want_reads, left);
+        fflush(stdout);
+    }
+    assert(events == 1 && got == n && reads == want_reads);
+}
+
 static void batch_drain_check(int rx, int tx, bool is_udp, const struct sockaddr_in *to) {
     int kq = kqueue();
     assert(kq >= 0);
@@ -5279,29 +5332,17 @@ static void batch_drain_check(int rx, int tx, bool is_udp, const struct sockaddr
     assert(kevent(kq, &ev, 1, NULL, 0, NULL) == 0);
     static const int sizes[] = { 1, 5, 15, 16, 17, 32, 33, 40 };
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        for (int k = 0; k < sizes[i]; k++)
-            assert((is_udp ? sendto(tx, "x", 1, 0, (const struct sockaddr *)to, sizeof(*to)) : send(tx, "x", 1, 0)) == 1);
-        usleep(5000);   /* (the loopback delivers in the call; a netisr that does not is waited for) */
-        assert(wait_event(kq) == 1);
-        int reads = 0;
-        assert(drain_loop_like_router(rx, &reads) == sizes[i]);
-        // a short last batch needs no read after it; a queue that held a multiple of 16 needs the one that finds it empty
-        assert(reads == (sizes[i] % UDP_BATCH_SIZE == 0 ? sizes[i] / UDP_BATCH_SIZE + 1 : (sizes[i] + UDP_BATCH_SIZE - 1) / UDP_BATCH_SIZE));
+        send_queued(rx, tx, is_udp, to, sizes[i]);
+        drain_queued(kq, rx, is_udp, sizes[i]);
         struct timespec none = { 0, 0 };
         assert(kevent(kq, NULL, 0, &ev, 1, &none) == 0);   // (nothing is left, the event is cleared)
     }
     // a datagram that arrives after the short read, while the batch is being handled: the event comes again, nothing waits for the next one
     for (int round = 0; round < 20; round++) {
-        for (int k = 0; k < 5; k++)
-            assert((is_udp ? sendto(tx, "x", 1, 0, (const struct sockaddr *)to, sizeof(*to)) : send(tx, "x", 1, 0)) == 1);
-        usleep(5000);
-        assert(wait_event(kq) == 1);
-        int reads = 0;
-        assert(drain_loop_like_router(rx, &reads) == 5 && reads == 1);
-        assert((is_udp ? sendto(tx, "y", 1, 0, (const struct sockaddr *)to, sizeof(*to)) : send(tx, "y", 1, 0)) == 1);   // (after the read, before the next kevent)
-        assert(wait_event(kq) == 1);
-        reads = 0;
-        assert(drain_loop_like_router(rx, &reads) == 1 && reads == 1);
+        send_queued(rx, tx, is_udp, to, 5);
+        drain_queued(kq, rx, is_udp, 5);
+        send_queued(rx, tx, is_udp, to, 1);   // (after the read, before the next kevent)
+        drain_queued(kq, rx, is_udp, 1);
     }
     close(kq);
 }
@@ -5329,7 +5370,8 @@ static void test_udp_batch_drained(void) {
     }   /* LCOV_EXCL_STOP */
     {
         char drain[8];
-        usleep(5000);
+        struct pollfd p = { rx, POLLIN, 0 };
+        (void)poll(&p, 1, 1000);                              /* (it may be dropped, see lo_queue_drops(): then there is nothing to take) */
         (void)recv(rx, drain, sizeof(drain), MSG_DONTWAIT);   /* (the probe datagram is not part of the test) */
     }
     int big = 1 << 20;
@@ -5656,6 +5698,19 @@ static void test_be_udp_capsicum(void) {
     printf("  -> the UDP descriptor rights passed.\n");
 }
 
+/* one datagram to a socket of a reuseport group: true once one of fds is readable.  Sent again, 5 times at most, when none is after 1 s (the loopback's queue
+ * drops when it is full, see lo_queue_drops()) */
+static bool send_until_readable(int c, const char *msg, const void *to, socklen_t tolen, const int *fds, int nfds) {
+    struct pollfd p[3];
+    assert(nfds <= 3);
+    for (int i = 0; i < nfds; i++) p[i] = (struct pollfd){ fds[i], POLLIN, 0 };
+    for (int round = 0; round < 5; round++) {
+        if (sendto(c, msg, strlen(msg), 0, to, tolen) != (ssize_t)strlen(msg)) return false;
+        if (poll(p, (nfds_t)nfds, 1000) > 0) return true;
+    }
+    return false;
+}
+
 /* open_backend_udp_sockets(): workers x addresses sockets in one SO_REUSEPORT_LB group per address, the options of a listener, the kernel's destination
  * cmsg on a wildcard socket; the clients are shared out over the workers; a failed bind refuses the start and leaves no socket open */
 static void test_open_backend_udp_sockets(void) {
@@ -5704,15 +5759,25 @@ static void test_open_backend_udp_sockets(void) {
     int cl[64];
     for (int k = 0; k < 64; k++) {
         cl[k] = socket(AF_INET, SOCK_DGRAM, 0);
-        assert(cl[k] >= 0 && sendto(cl[k], "spread-test-0", 13, 0, (struct sockaddr *)&to, sizeof(to)) == 13);
+        assert(cl[k] >= 0);
     }
     int per[3] = { 0, 0, 0 }, total = 0;
-    for (int round = 0; round < 200 && total < 64; round++) {          /* (bounded: 2 s) */
-        for (int w = 0; w < 3; w++) {
-            char b[64];
-            while (recv(g_be_udp_fds[w][0], b, sizeof(b), MSG_DONTWAIT) == 13) { per[w]++; total++; }
+    bool there[64] = { false };
+    for (int sent = 0; sent < 20 && total < 64; sent++) {              /* (again only for what the loopback's queue dropped) */
+        const uint32_t d0 = lo_queue_drops();
+        for (int k = 0; k < 64; k++) {
+            char m[] = "spread-test-0";
+            m[12] = (char)k;                                           /* (which client) */
+            if (!there[k]) assert(sendto(cl[k], m, 13, 0, (struct sockaddr *)&to, sizeof(to)) == 13);
         }
-        if (total < 64) usleep(10000);
+        for (int round = 0; round < 100 && total < 64; round++) {      /* (bounded: 1 s) */
+            for (int w = 0; w < 3; w++) {
+                char b[64];
+                while (recv(g_be_udp_fds[w][0], b, sizeof(b), MSG_DONTWAIT) == 13) { per[w]++; total++; there[b[12] & 63] = true; }
+            }
+            if (total < 64) usleep(10000);
+        }
+        if (lo_queue_drops() == d0) break;
     }
     if (total != 64 || per[0] == 0 || per[1] == 0 || per[2] == 0) printf("  [state] received %d of 64: %d / %d / %d\n", total, per[0], per[1], per[2]);
     assert(total == 64 && per[0] > 0 && per[1] > 0 && per[2] > 0);
@@ -5731,7 +5796,7 @@ static void test_open_backend_udp_sockets(void) {
     to.sin_port = htons(p1);
     uint8_t q[sizeof(udp_ipc_t) + 64];
     memset(q, 0, sizeof(q));
-    assert(sendto(c, "wildcard-query-01", 17, 0, (struct sockaddr *)&to, sizeof(to)) == 17);
+    assert(send_until_readable(c, "wildcard-query-01", &to, sizeof(to), (int[]){ g_be_udp_fds[0][1], g_be_udp_fds[1][1], g_be_udp_fds[2][1] }, 3));
     int got_w = -1;
     for (int round = 0; round < 200 && got_w < 0; round++) {
         for (int w = 0; w < 3 && got_w < 0; w++) {
@@ -5799,7 +5864,7 @@ static void test_open_backend_udp_sockets(void) {
         int c6 = socket(AF_INET6, SOCK_DGRAM, 0);
         assert(c6 >= 0);
         l6.sin6_port = htons(p4);
-        assert(sendto(c6, "v6-wildcard-query", 17, 0, (struct sockaddr *)&l6, sizeof(l6)) == 17);
+        assert(send_until_readable(c6, "v6-wildcard-query", &l6, sizeof(l6), (int[]){ g_be_udp_fds[0][0], g_be_udp_fds[1][0] }, 2));
         bool seen = false;
         for (int round = 0; round < 200 && !seen; round++) {
             for (int w = 0; w < 2 && !seen; w++) {

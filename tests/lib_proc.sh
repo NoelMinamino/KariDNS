@@ -394,6 +394,8 @@ fi
 # kari_wait_log LOG PATTERN SECONDS [COUNT] : wait until LOG has COUNT (default 1) lines matching PATTERN (grep basic regex), at
 # most SECONDS.  A LOG that does not exist yet has no line: grep -c prints nothing for it, so the count is taken as 0 (an empty
 # operand of [ -ge ] is "[: : bad number").
+# A LOG that an earlier start wrote is emptied (: > LOG) directly before the next "cmd > LOG ... &": the new process empties
+# it only after the script has gone on, so the wait can find the old line and what is read next is empty.
 kari_wait_log() {
     _kwl_i=0
     while [ "$_kwl_i" -lt $(($3 * 10)) ]; do
@@ -466,6 +468,7 @@ kari_unserved() { case "$1" in none|"NOERROR "[0-9]*) return 1 ;; *) return 0 ;;
 # answers NAME SOA, at most SECONDS (default 15).  For a test that starts karidns
 # and queries it at once: a fixed sleep is too short when the host is busy (tests
 # run in parallel under tests/run_all_suite.sh).
+# named: wait for "all zones loaded" in its log first; until it has its views it answers REFUSED, which is an answer.
 kari_wait_answer() {
     _kw_i=0
     while kari_poll _kw_i $(( ${4:-15} * 5 )) $((${4:-15} + 60)); do

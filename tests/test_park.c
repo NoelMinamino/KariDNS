@@ -50,6 +50,16 @@ static udp_ipc_t mk_ipc(int tag) {
   return i;
 }
 
+extern _Atomic int64_t park_test_refused_ms;
+size_t park_test_refused_slot(const char *view, const char *zone);
+/* does a query for the refused zone have it read now? */
+static bool ref_asks(const char *zone) {
+  park_fetch_req_t q;
+  int n = 0;
+  park_refused_fetch("v1", zone);
+  while (park_fetch_next(&q)) n += strcmp(q.zone, zone) == 0 && q.refused && q.prio == KDB_FETCH_PRIO_BACKGROUND;
+  return n == 1;
+}
 static void test_table(void) {
   printf("[park table]\n");
   park_table_t t;
@@ -453,6 +463,61 @@ static void test_any(void) {
   }
   CHECK(bg_n == 15 + 1 && bg_got == 1);
   CHECK(!park_fetch_next(&q));
+  /* park_refused_fetch(): one request for a zone in the interval (here 400 ms), of background priority; one that found no slot is made by the next call; however many zones are asked for, not more than there are places in its table */
+  {
+    atomic_store(&park_test_refused_ms, 400);
+    for (int i = 0; i < 16; i++) {
+      snprintf(zn, sizeof(zn), "f%d.test.", i);
+      CHECK(park_fetch_request_any("v1", zn, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+    }
+    park_refused_fetch("v1", "ref.test.");
+    int n = 0;
+    while (park_fetch_next(&q)) n += strcmp(q.zone, "ref.test.") == 0;
+    CHECK(n == 0);
+    for (int round = 0; round < 2; round++) {
+      n = 0;
+      const int64_t t0 = dns_mono_ms();
+      for (int i = 0; i < 1000; i++) park_refused_fetch("v1", "ref.test.");
+      const int64_t dt = dns_mono_ms() - t0;
+      while (park_fetch_next(&q)) n += strcmp(q.zone, "ref.test.") == 0 && strcmp(q.view, "v1") == 0 && q.prio == KDB_FETCH_PRIO_BACKGROUND && q.mode == KDB_FETCH_FULL;
+      CHECK(n == 1 || dt >= 400);
+      usleep(450000);
+    }
+    /* two zones that share a place take turns, however often one of them is asked for; one that the ingest thread did not read may be asked for again after a second */
+    char two[2][32];
+    int found = 0;
+    for (int i = 0; found < 2 && i < 1000000; i++) {
+      snprintf(zn, sizeof(zn), "t%d.test.", i);
+      if (park_test_refused_slot("v1", zn) == 77) snprintf(two[found++], sizeof(two[0]), "%s", zn);
+    }
+    CHECK(found == 2 && ref_asks(two[0]) && !ref_asks(two[1]));
+    for (int round = 0; round < 4; round++) {
+      usleep(450000);
+      const char *const last = two[round % 2], *const other = two[1 - round % 2];
+      const int64_t t0 = dns_mono_ms();
+      int hot = 0;
+      for (int i = 0; i < 200; i++) hot += ref_asks(last);
+      const bool mine = ref_asks(other);
+      if (dns_mono_ms() - t0 < 300) CHECK(hot == 0 && mine);
+      CHECK(!ref_asks(last) || dns_mono_ms() - t0 >= 400);
+    }
+    usleep(900000);                                          /* (the other one was not asked for in all that time: no turn is kept for it for ever) */
+    CHECK(ref_asks(two[0]) || ref_asks(two[1]));
+    atomic_store(&park_test_refused_ms, 600000);
+    CHECK(ref_asks("again.test.") && !ref_asks("again.test."));
+    park_refused_again("v1", "again.test.");
+    CHECK(!ref_asks("again.test."));
+    usleep(1100000);
+    CHECK(ref_asks("again.test."));
+    n = 0;
+    for (int i = 0; i < 20000; i++) {
+      snprintf(zn, sizeof(zn), "r%d.test.", i);
+      park_refused_fetch("v1", zn);
+      while (park_fetch_next(&q)) n++;
+    }
+    CHECK(n > 1000 && n <= 4096);
+    atomic_store(&park_test_refused_ms, 0);
+  }
   /* four producers, one consumer: every request arrives once, whole */
   pthread_t th[AW], cons;
   pthread_create(&cons, NULL, any_consumer, NULL);

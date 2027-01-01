@@ -109,6 +109,7 @@ key "k.test" { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2
 zone "example.test" { type primary; file "$W/zone"; };
 EOC
     "$NAMED" -g -c "$W/n.conf" > "$W/n.log" 2>&1 < /dev/null & SRV=$!
+    kari_wait_log "$W/n.log" "all zones loaded" 15              # (before it, named answers REFUSED)
     st=$(kari_soa_status ./dag "$PORT" example.test 30)
     case "$st" in "NOERROR "*) ask "$W/n.log" named ;; *) fail "named did not start ($st): $(tail -3 "$W/n.log")" ;; esac
     kill "$SRV"; wait "$SRV" 2>/dev/null; SRV=""

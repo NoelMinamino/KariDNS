@@ -893,6 +893,7 @@ static void add_store(list_t *l, const store_t *s, const store_attach_stats_t *a
   U("store.checkpoint.count", st->checkpoints);
   U("store.checkpoint.last_unix", st->last_checkpoint_unix);
   U("store.checkpoint.last_us", st->last_checkpoint_us);
+  U("store.checkpoint.start_running_ms", st->start_running_ms);
   U("store.checkpoint.max_us", st->checkpoint_max_us);
   U("store.checkpoint.cancelled", st->checkpoints_cancelled);
   U("store.checkpoint.table_bytes", st->checkpoint_table_bytes);

@@ -170,7 +170,7 @@ EOF
     n() { "$DAG" @127.0.0.1 -p "$Q" "$@" +nohexdump +time=5 +tries=1 2>&1; }
     nconf "allow-query { none; };" > "$W/named.conf"
     "$NAMED" -g -c "$W/named.conf" > "$W/named.log" 2>&1 & N=$!; PIDS="$PIDS $N"
-    if kari_wait_answer "$DAG" "$Q" v.test 30; then
+    if kari_wait_log "$W/named.log" "all zones loaded" 15 && kari_wait_answer "$DAG" "$Q" v.test 30; then
         is "named: match-clients" "$(n www.v.test TXT +short)" '"the second view"'
         is "named: version.bind" "$(n version.bind TXT CH | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)" "REFUSED"
         hold "$Q" v.test nb

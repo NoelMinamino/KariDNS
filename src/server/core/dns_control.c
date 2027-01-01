@@ -1110,9 +1110,10 @@ static void control_park_timeouts(time_t now) {
   while (c) {
     ctrl_client_t *next = c->next;
     if (c->state == CTRL_STATE_PARKED && now >= c->park_deadline) {
-      static const char msg[] = "ERROR timeout: the database loader did not answer within db-reload-timeout; "
-                                "the reload may still be applied (see 'karictl dbstatus')\n";
-      (void)ctl_send_all(c->fd, msg, sizeof(msg) - 1);
+      char msg[400], why[200];
+      if (!db_store_no_changes(why, sizeof(why))) snprintf(why, sizeof(why), "the database loader did not answer within db-reload-timeout");
+      snprintf(msg, sizeof(msg), "ERROR timeout: %s; the reload may still be applied (see 'karictl dbstatus')\n", why);
+      (void)ctl_send_all(c->fd, msg, strlen(msg));
       syslog(LOG_WARNING, "[Control] reload of a database zone timed out (request %llu)", (unsigned long long)c->req_id);
       free_ctrl_client(c->fd); /* cancels the request */
     }

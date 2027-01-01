@@ -22,7 +22,7 @@ static int prescan_compare(zone_db_entry_t *entry, const update_policy_t *pol, c
     const bool prereq = m[6] || m[7], q_policy = q == 5 && rq.why == UPD_WHY_POLICY;
     bool good = p ? q != 0 : !q_policy;                                          /* nothing that is refused would have been done, and the policy has nothing left to refuse */
     if (!prereq && p) good = good && q == p && rq.why == rp.why && strcmp(rq.deny_name, rp.deny_name) == 0;      /* the same answer, for the same RR */
-    if (!prereq && !p) good = good && q != 5 && q != 10;                         /* (1 and 2: RDATA, which the prescan leaves to the other) */
+    if (!prereq && !p) good = good && (q != 5 || rq.why == UPD_WHY_DELEG) && q != 10;      /* (1 and 2: RDATA, which the prescan leaves to the other.  A Delegation Type without a zone cut: seen when every RR is applied) */
     if (!good) {
         fprintf(stderr, "prescan %d (why %d, %s), applied %d (why %d, %s), prerequisites %d:", p, rp.why, rp.deny_name, q, rq.why, rq.deny_name, prereq);
         for (size_t i = 0; i < len; i++) fprintf(stderr, " %02x", m[i]);

@@ -253,12 +253,14 @@ int fetch_gate(const char *view, const zdir_elem_t *pel);
 /* Set in the prio a worker passes to park_fetch_request(): the worker has marked the zone as claimed for this request (park_claim_mark()).  The ingest thread clears the mark
  * on every path that does not leave it to a queued request (see "the claims" in dns_park.c).  park_fetch_next() strips the bit and reports it as park_fetch_req_t.claimed. */
 #define PARK_PRIO_CLAIMED 0x80
+#define PARK_PRIO_REFUSED 0x40       /* 0.8: the read behind the answer for a refused zone (park_refused_fetch()): park_fetch_req_t.refused */
 
 typedef struct {
   uint8_t prio;                      /* KDB_FETCH_PRIO_* (park_fetch_push() stores what it is given; park_fetch_next() hands out the plain value) */
   uint8_t mode;                      /* KDB_FETCH_FULL / KDB_FETCH_SUMMARY */
   uint8_t vlen, zlen;
   bool claimed;                      /* park_fetch_next() only: the request holds the claim mark of its zone */
+  bool refused;                      /* park_fetch_next() only: PARK_PRIO_REFUSED */
   int16_t worker;                    /* park_fetch_next() only: the ring (worker) it came from, -1 for a thread that is not a worker */
   char view[PARK_VIEW_MAX + 1];
   char zone[PARK_ZONE_MAX + 1];
@@ -363,6 +365,9 @@ bool park_fetch_pending(void);
 bool park_fetch_request_any(const char *view, const char *zone, uint8_t prio, uint8_t mode);
 /* D1a step 8: the query path asks for a zone in the background (g_query_bg_fetch of dns_query_engine.h): one request for a zone in 5 s, priority background. */
 void park_bg_fetch(const char *view, const char *zone);
+/* 0.8: the same for a refused zone without a version (g_query_refused): one request for a zone in 60 s */
+void park_refused_fetch(const char *view, const char *zone);
+void park_refused_again(const char *view, const char *zone);      /* the ingest thread did not make that read: a query may ask for it again, after a second */
 /* ingest side: the next request from any worker or from park_fetch_request_any() (round robin), false when there is none */
 bool park_fetch_next(park_fetch_req_t *out);
 

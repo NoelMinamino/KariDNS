@@ -252,7 +252,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
      * then the transfer thread's hold (xfr_entry_hold(), R11); the element stays valid with the snapshot this thread holds, which the transfer
      * thread retains until it has the entry.  The exact name: a transfer is of the zone whose apex is the QNAME (RFC 5936 §2.1.1, RFC 1995 §3),
      * never of a zone that encloses it. */
-    (void)zref_find_exact(xfr_view, qname, &xfr_zr);
+    if (!zref_find_exact(xfr_view, qname, &xfr_zr)) (void)zref_find_refused(xfr_view, qname, &xfr_zr);
     xfr_entry = xfr_zr.entry;
 #ifdef KARIDNS_TEST_EVICT
     xfr_test_delay();                /* TEST ONLY: the window between the reading and the decisions (run_db_park_test.sh) */
@@ -381,7 +381,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         .peer = peer, .client_port = client_port, .qname = qname, .qclass = qclass, .qtype = qtype, .has_edns = has_edns, .dnssec_ok = dnssec_ok, .send_ede = out_send_ede,
         .msg = msg, .msg_len = msg_len, .key = matched_key, .req_mac = tsig_mac, .req_mac_len = tsig_mac_len,
         .entry = entry, .elem = entry ? NULL : xfr_el, .await = db_ingest_xfr_await, .store_zone = of_store ? zref_name(&xfr_zr) : NULL, .await_zone = db_ingest_xfr_await_zone,
-        .view_name = entry ? NULL : xfr_zr.hview ? xfr_zr.hview : xfr_view->name, .acl_view = xfr_view->name, .recheck_acl = !entry && xfr_recheck,
+        .view_name = entry ? NULL : xfr_zr.hview ? xfr_zr.hview : xfr_view->name, .acl_view = xfr_view->name, .recheck_acl = !entry && xfr_recheck, .refused = !entry && xfr_zr.refused,
         .cert = is_tls ? env->cert : (xfr_cert_t){ 0 },
         .limit = out_limit, .idle_out_secs = out_eff.xfer_idle_out, .time_out_secs = out_eff.xfer_time_out, .snap = snap, .rules_gen = cfg ? cfg->rules_gen : 0,
         .zone_rules = entry && (entry->source == ZONE_SRC_DB || entry->is_secondary) ? zone_transfer_rules(cfg, zcfg, entry->domain, zone_vname(entry)) : 0,

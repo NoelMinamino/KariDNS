@@ -14,9 +14,9 @@ From 0.6.2: first the part "Upgrading from 0.6.2 to 0.7" at the end of this page
 1. **0.8 refuses some data that 0.7.2 took.** What happens to such a zone:
    - a zone file of a primary: SERVFAIL after the restart (at a reload the old data stays);
    - a zone of the database with a CNAME beside other data (the most likely case): the version in the zone store is not used either. **Queries for the zone get
-     no answer at all** (the client times out; SERVFAIL with `not-ready-answer servfail;`), and the start logs `store.damaged` and `db.zone.rejected`;
+     SERVFAIL**, as for a zone file, and the start logs `store.damaged` and `db.zone.rejected`;
    - a zone of the database with other refused data, with the zone store (the default): the version in the store goes on being served, **no later change of the
-     zone is served**, and the start logs nothing about it. With `store none;` no refused zone of the database is served (REFUSED);
+     zone is served**, and the start logs nothing about it. With `store none;` no refused zone of the database is served (SERVFAIL; 0.7: REFUSED);
    - a secondary: its stored copy is not served (it stays on disk), the same data from the primary is rejected, and the zone is not answered.
 2. **Some configurations that 0.7.2 started with do not start** (see "What 0.8 refuses"), **and a zone of the database takes no `allow-transfer` or
    `allow-update` from `options` and `view` any more** (see "Do this before").
@@ -196,9 +196,10 @@ Data that 0.7.2 took and 0.8 refuses from **every** source (zone file, database,
   or signature; a KEY that says "no key" and has one; an RKEY with flags.
 - A CERT of 5 octets, a URI of 4, an IPSECKEY without a key or with a gateway type above 3, short ATMA, SINK or DOA data, an ATMA of format 1 that is not
   digits, empty NSAP, EID, NIMLOC, DHCID, OPENPGPKEY, HHIT or BRID data, WKS, LOC or NXT values out of range, a NAPTR regexp that BIND refuses.
+- A SHA-384 or SHA-512 ZONEMD digest of another size, of a scheme other than 1 (0.7.2 refused it for scheme 1 already).
 
 The same for data that 0.7.2 refused as text already and took only in another form (`\#`, tinydns `:`, a transfer, an UPDATE): an RRSIG signer with more labels
-than its Labels field, an X25 that is not 4 digits or more, a SHA-384 or SHA-512 ZONEMD digest of another size (in text: only of a scheme other than 1).
+than its Labels field, an X25 that is not 4 digits or more.
 A6 address bits inside the prefix are refused in these forms; written as text they are cut off, as before.
 
 A primary zone only: apex CDS or CDNSKEY with an algorithm that no apex DNSKEY has, or a delete signal (RFC 8078) beside other records.
@@ -302,6 +303,9 @@ SELECT name FROM domains WHERE id NOT IN (SELECT domain_id FROM domainmetadata W
   Example: `[Zone] secondary-expired:` does not match `[Zone] (zone.expired) secondary-expired:`; match `secondary-expired:` alone. The codes are in
   [errors.md](errors.md); which of them should wake somebody, with ready rules, is in [monitoring.md](monitoring.md).
 - A failed authentication on the control channel is logged as an error now. A killed or crashed Backend is `proc.died`.
+- The server answers before the checkpoint that begins the session of the zone store is on disk. When that checkpoint fails with an I/O error the server keeps the
+  store: it answers with what the store has and takes no change of the database until a restart (`(store.write) store: the checkpoint of the start failed`, once a
+  minute). 0.7 ran without the store then and followed the database. See to the disk, or start with `store none;` or with another directory.
 - A new zone store that secondaries or a named store directory rely on is a WARNING (`store.new`), and so are more BIND options that do nothing here
   (`managed-keys`, `trusted-keys`, `auth-nxdomain yes`, ...).
 - A transfer over `transfers-out` is answered SERVFAIL (0.7: REFUSED). A rule that counts REFUSED for this has to follow.
