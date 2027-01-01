@@ -89,7 +89,21 @@ static void kid_note(const char *dir, const char *who, const char *fmt, ...) {
 
 /* What the manager says of the upstreams: the address, and the socket, on which a word goes out */
 static void upstreams(const char *dir) {
-  static int sock[64];
+  static struct { int fd, family; unsigned port; } sock[64];
+  /* the manager's test did not get the word of a socket (up_hears()): it is said again on the newest one to that server */
+  char again[300];
+  snprintf(again, sizeof(again), "%s/again-up", dir);
+  FILE *const f = fopen(again, "r");
+  if (f) {
+    int family;
+    unsigned port;
+    if (fscanf(f, "%d %u", &family, &port) == 2) {
+      unlink(again);
+      for (int i = 63; i >= 0; i--)
+        if (sock[i].family == family && sock[i].port == port) { (void)!send(sock[i].fd, "hello", 5, 0); break; }
+    }
+    fclose(f);
+  }
   uint8_t b[100];
   struct iovec v = { b, sizeof(b) };
   union { struct cmsghdr h; char c[CMSG_SPACE(2 * sizeof(int))]; } u;
@@ -114,7 +128,7 @@ static void upstreams(const char *dir) {
   cap_rights_init(&want, CAP_RECV, CAP_SEND, CAP_EVENT);
   const bool same = cap_rights_get(fd, &r) == 0 && cap_rights_contains(&r, &want) && cap_rights_contains(&want, &r);
   kid_note(dir, "serve", "up %s %u %s %s\n", a, m.to.port, same ? "limited" : "other rights", send(fd, "hello", 5, 0) == 5 ? "sent" : strerror(errno));
-  for (int i = 0; i < 64; i++) if (!sock[i]) { sock[i] = fd; break; }
+  for (int i = 0; i < 64; i++) if (!sock[i].family) { sock[i].fd = fd; sock[i].family = m.to.family; sock[i].port = m.to.port; break; }
 }
 
 /* Both: their arguments and descriptors, then every set that comes.  A file DIR/exit-WHO with a number ends the program with it */
@@ -314,6 +328,13 @@ static bool up_heard(int i) {
   const ssize_t n = recv(g_up[i], b, sizeof(b), MSG_DONTWAIT), more = recv(g_up[i], b, sizeof(b), MSG_DONTWAIT);
   return n == 5 && more == -1;
 }
+/* the same for a word that has been sent: the loopback's input queue is the host's and drops when it is full, so the program says it again while none
+ * comes (every 200 ms, 100 times at most) */
+static bool up_hears(int i) {
+  struct pollfd p = { g_up[i], POLLIN, 0 };
+  for (int round = 0; round < 100 && poll(&p, 1, 200) != 1; round++) kid_note(g_top, "again-up", "%d %u\n", i ? 6 : 4, (unsigned)g_up_port[i]);
+  return up_heard(i);
+}
 static const char *up_note(int i, const char *what) {
   static char t[2][100];
   static int k;
@@ -408,7 +429,7 @@ static void the_pipes(void) {
 static void the_upstreams(void) {
   printf("[TEST] the sockets to the servers whose feeds are taken: at the start, after a reload, when the host's own address has changed\n");
   char both[200];
-  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_heard(0) && count(notes("serve"), "up ") == 1);
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_hears(0) && count(notes("serve"), "up ") == 1);
   /* another one comes with a reload, and the program goes on; nothing is said of the one that stays */
   const pid_t p = S.g.p[0].pid;
   const int was = S.up[0].fd;
@@ -417,7 +438,7 @@ static void the_upstreams(void) {
   snprintf(g_tail, sizeof(g_tail), "%s", both);
   conf("");
   ctrl_reload_say();
-  CHECK(turns(3000, "serve", up_note(1, "limited sent")) && up_heard(1) && !turns(300, "serve", up_note(0, "")) && S.up[0].fd == was && S.nup == 2 && S.g.p[0].pid == p);
+  CHECK(turns(3000, "serve", up_note(1, "limited sent")) && up_hears(1) && !turns(300, "serve", up_note(0, "")) && S.up[0].fd == was && S.nup == 2 && S.g.p[0].pid == p);
   /* nothing changes: no socket is made, and nothing is said */
   forget("serve");
   S.up_look_ms = 0;
@@ -425,7 +446,7 @@ static void the_upstreams(void) {
   /* this host sends from another address now */
   S.up[0].from[3] ^= 1;
   S.up_look_ms = 0;
-  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_heard(0) && !strstr(notes("serve"), "::1"));
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_hears(0) && !strstr(notes("serve"), "::1"));
   /* one goes; then there is no way to the one that comes, until there is one */
   forget("serve");
   snprintf(g_tail, sizeof(g_tail), "replicate g { upstreams { b ::1 port %d; }; };\n", g_up_port[1]);
@@ -440,12 +461,12 @@ static void the_upstreams(void) {
   CHECK(!turns(1500, "serve", up_note(0, "limited sent")) && S.nup == 2 && S.up[1].fd == -1 && !up_heard(0));
   g_no_way = false;
   S.up_look_ms = 0;
-  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_heard(0) && !up_heard(1));
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_hears(0) && !up_heard(1));
   /* the socket cannot be limited: it is not handed over before it can */
   forget("serve");
   S.up[1].due = true;
   g_up_limit_fails = 1;
-  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && g_up_limit_fails == 0 && up_heard(0) && count(notes("serve"), "up ") == 1);
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && g_up_limit_fails == 0 && up_hears(0) && count(notes("serve"), "up ") == 1);
   /* reloads that change all of them while the program does not listen: the table does not overflow, and the last word counts */
   const server_config_t keep = g_cfg;
   server_config_t c[4];
@@ -546,7 +567,7 @@ static void ends(void) {
     char c;                                /* the old pipes have ended with the program, and new ones are there */
     CHECK(read(g_ask, &c, 1) == 0 && write(g_answer, "x", 1) == -1 && take_pipes() && !take_pipes() && g_start == S.g.starts && read(g_ask, &c, 1) == -1 && write(g_answer, "x", 1) == 1);
     CHECK(count(notes("serve"), "start ") == 1 && count(notes("tx"), "start ") == 1 && strstr(notes("serve"), "set 1 10000000 20000 1 1 "));
-    CHECK(turns(2000, "serve", up_note(0, "limited sent")) && turns(500, "serve", up_note(1, "limited sent")) && up_heard(0) && up_heard(1));      /* (the new one gets the same sockets) */
+    CHECK(turns(2000, "serve", up_note(0, "limited sent")) && turns(500, "serve", up_note(1, "limited sent")) && up_hears(0) && up_hears(1));      /* (the new one gets the same sockets) */
   }
   printf("[TEST] a socket that was connected, or lost its address, is replaced\n");
   const struct sockaddr none = { .sa_family = AF_UNSPEC };
@@ -567,9 +588,9 @@ static void ends(void) {
     to6.sin6_port = htons((uint16_t)g_port[1]);
     struct pollfd p = { S.udp[k], POLLIN, 0 };
     bool there = false;
-    for (int round = 0; round < 5 && !there; round++) {   /* (again: the loopback's input queue is the host's and drops when it is full) */
+    for (int round = 0; round < 100 && !there; round++) {   /* (again: the loopback's input queue is the host's and drops when it is full) */
       CHECK(sendto(c, "hello", 5, 0, k ? (struct sockaddr *)&to6 : (struct sockaddr *)&to, k ? sizeof(to6) : sizeof(to)) == 5);
-      there = poll(&p, 1, 1000) == 1;
+      there = poll(&p, 1, 200) == 1;
     }
     CHECK(there && recv(S.udp[k], b, sizeof(b), MSG_DONTWAIT) == 5);
     to.sin_port = htons(9);

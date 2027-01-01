@@ -40,6 +40,8 @@
 #include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include <sys/param.h>
+#include <sys/user.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
@@ -114,11 +116,13 @@ static uint64_t kernel_udp_drops(void) {
 }
 
 /* One datagram from uc to `to`, queued on the socket rs that nobody reads meanwhile: true once rs holds len more bytes (FIONREAD).  A datagram the
- * kernel dropped on the way (kernel_udp_drops() grew) is sent again, up to 5 times; each wait is bounded (2 s).  A loss the kernel did not count fails */
+ * kernel dropped on the way (kernel_udp_drops() grew) is sent again, after 200 ms, for 60 s at most; each wait is bounded (2 s).  A loss the kernel did not
+ * count fails */
 static bool udp_send_queued(int uc, const struct sockaddr_in *to, int rs, const void *pkt, size_t len) {
     int nr0 = 0;
     if (ioctl(rs, FIONREAD, &nr0) != 0) return false;
-    for (int round = 0; round < 5; round++) {
+    const time_t end = time(NULL) + 60;
+    for (;;) {
         const uint64_t d0 = kernel_udp_drops();
         ssize_t s;
         for (int t = 0; (s = sendto(uc, pkt, len, 0, (const struct sockaddr *)to, sizeof(*to))) < 0 && errno == ENOBUFS && t < 10000; t++) usleep(100);
@@ -126,15 +130,58 @@ static bool udp_send_queued(int uc, const struct sockaddr_in *to, int rs, const 
         int nr = 0;
         for (int t = 0; t < 2000; t++) {
             if (ioctl(rs, FIONREAD, &nr) == 0 && nr >= nr0 + (int)len) return true;
+            if (t >= 200 && kernel_udp_drops() != d0) break;
             usleep(1000);
         }
-        if (kernel_udp_drops() == d0) {
-            printf("    a datagram of %zu bytes was not queued (%d bytes held, %d before) and the kernel counted no drop\n", len, nr, nr0);
+        if (kernel_udp_drops() == d0 || time(NULL) >= end) {
+            printf("    a datagram of %zu bytes was not queued (%d bytes held, %d before; kernel drops +%llu)\n", len, nr, nr0,
+                   (unsigned long long)(kernel_udp_drops() - d0));
             return false;
         }
-        printf("    a datagram of %zu bytes dropped by the kernel: sent again\n", len);
     }
-    return false;
+}
+
+/* The bytes in the receive queue of the socket fd, one sockaddr_in a datagram included (kinfo_file's kf_sock_recvq): FIONREAD gives the data alone, which is
+ * nothing for datagrams of 0 octets */
+static long udp_queue_bytes(int fd) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, getpid() };
+    static char b[1 << 18];
+    size_t len = sizeof(b);
+    if (sysctl(mib, 4, b, &len, NULL, 0) != 0) return -1;
+    for (const char *p = b; p < b + len;) {
+        const struct kinfo_file *const kf = (const struct kinfo_file *)(const void *)p;
+        if (kf->kf_structsize <= 0) break;
+        if (kf->kf_fd == fd && kf->kf_type == KF_TYPE_SOCKET) return (long)kf->kf_un.kf_sock.kf_sock_recvq;
+        p += kf->kf_structsize;
+    }
+    return -1;
+}
+
+/* n datagrams of 0 octets from uc to `to`, all of them queued on rs, which nobody reads meanwhile.  What the kernel dropped on the way is sent again, as in
+ * udp_send_queued(); a loss it did not count fails */
+static bool udp_send_queued_empty(int uc, const struct sockaddr_in *to, int rs, int n) {
+    const long each = (long)sizeof(struct sockaddr_in), r0 = udp_queue_bytes(rs);
+    if (r0 < 0) return false;
+    long have = 0;
+    const time_t end = time(NULL) + 60;
+    for (;;) {
+        const uint64_t d0 = kernel_udp_drops();
+        for (long k = have; k < n; k++) {
+            ssize_t s;
+            for (int t = 0; (s = sendto(uc, "", 0, 0, (const struct sockaddr *)to, sizeof(*to))) < 0 && errno == ENOBUFS && t < 10000; t++) usleep(100);
+            if (s != 0) return false;
+        }
+        for (int t = 0; t < 2000; t++) {
+            have = (udp_queue_bytes(rs) - r0) / each;
+            if (have >= n || (t >= 200 && kernel_udp_drops() != d0)) break;
+            usleep(1000);
+        }
+        if (have == n) return true;
+        if (have > n || kernel_udp_drops() == d0 || time(NULL) >= end) {
+            printf("    %ld of %d datagrams of 0 bytes queued (kernel drops +%llu)\n", have, n, (unsigned long long)(kernel_udp_drops() - d0));
+            return false;
+        }
+    }
 }
 
 /* a query for www.late.test. A (no zone of the test has it): the lookup path */
@@ -438,7 +485,7 @@ static void *st_thief(void *arg) {
     return NULL;
 }
 
-#define ST_ROUNDS 5
+#define ST_SECONDS 60
 /* At most ST_LEAD ahead of the readers.  A datagram the kernel dropped is never read, so the kernel's drops since st_drops_start count as read here: without
  * that, 200 drops would make every later send wait out its bound (3 s). */
 static uint64_t st_drops_start;
@@ -508,14 +555,16 @@ static void test_steal_concurrent(void) {
      * by default), which drops what does not fit: 4000 ahead lost about 400 of 20000 in 2 of 6 runs (a FreeBSD VM, 2026-11-27).  That queue is the host's, so
      * other loopback traffic fills it too: 200 ahead still lost 21 in CI, where other tests run beside this one (PR #295, 2026-11-28).
      * A datagram that reached the socket cannot be lost by the protocol here: the owner polls it every 10 ms until the end (level-triggered) and reads
-     * until a short batch.  So a missing number is checked against the kernel's drop counters (kernel_udp_drops()) and sent again, up to ST_ROUNDS
-     * times: the run fails if more are missing than the kernel dropped, or if a number sent again is never read. */
+     * until a short batch.  So a missing number is checked against the kernel's drop counters (kernel_udp_drops()) and sent again, for ST_SECONDS
+     * at most (not a number of rounds: under a flood on lo0 five were not enough): the run fails if
+     * more are missing than the kernel dropped, or if a number sent again is never read. */
     uint64_t drops0 = kernel_udp_drops();
     st_drops_start = drops0;
     for (uint32_t v = 0; v < ST_N; v++) st_send(sc, &a, v);
     int sent = ST_N, missing = st_wait_read(), resent = 0;
     uint64_t dropped = 0;
-    for (int round = 0; missing > 0 && round < ST_ROUNDS; round++) {
+    const time_t end = time(NULL) + ST_SECONDS;
+    for (int round = 0; missing > 0 && time(NULL) < end; round++) {
         const uint64_t d = kernel_udp_drops() - drops0;
         printf("  round %d: %d missing, the kernel dropped %llu meanwhile (host-wide: the IP input queue + full UDP socket buffers)\n", round, missing,
                (unsigned long long)d);
@@ -910,7 +959,7 @@ int main(void) {
             g_be_udp_wild[2] = wild != 0;
             const uint64_t s1 = ipcd_total(IPCD_WURX_SHORT), t1 = ipcd_total(IPCD_WURX_TRUNC);
             uint8_t sink[16];
-            for (int i = 0; i < 2 * UDP_BATCH_SIZE + 4; i++) CHECK(sendto(uc, "", 0, 0, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+            CHECK(udp_send_queued_empty(uc, &ua, us, 2 * UDP_BATCH_SIZE + 4));
             UDP_IN(0x6110 + wild);
             CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1);
             RAW_ANSWER(rh, rid);
@@ -918,9 +967,9 @@ int main(void) {
             CHECK(ipcd_total(IPCD_WURX_SHORT) == s1 + 2 * UDP_BATCH_SIZE + 4);
             CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);       /* (read to the end) */
             CHECK(!read_answer_ms(sk[1], 0).got);
-            /* exactly UDP_BATCH_SIZE short datagrams, nothing behind: 15 zero-byte + 1 one-byte via udp_send_queued() so lo0 netisr has
-             * delivered all 16 to `us` before the single worker_udp_rx() call (0-byte datagrams leave FIONREAD at 0) */
-            for (int i = 0; i < UDP_BATCH_SIZE - 1; i++) CHECK(sendto(uc, "", 0, 0, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+            /* exactly UDP_BATCH_SIZE short datagrams, nothing behind: 15 zero-byte + 1 one-byte, all 16 queued on `us` before the single
+             * worker_udp_rx() call */
+            CHECK(udp_send_queued_empty(uc, &ua, us, UDP_BATCH_SIZE - 1));
             CHECK(udp_send_queued(uc, &ua, us, "x", 1));
             CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0 && ipcd_total(IPCD_WURX_SHORT) == s1 + 3 * UDP_BATCH_SIZE + 4);
             CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);
