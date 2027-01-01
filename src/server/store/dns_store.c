@@ -847,6 +847,7 @@ _Atomic long store_test_fail_commit = 0;
 _Atomic long store_test_fail_ckwrite = 0;
 _Atomic long store_test_fail_map = 0;      /* the n-th reservation of address space of a table fails with ENOMEM (a limit of address space, ulimit -v) */
 _Atomic long store_test_fail_release = 0;  /* the n-th run that a checkpoint maps from its file again fails, and leaves the run unmapped (ck_release()) */
+_Atomic long store_test_fail_open = 0;     /* the n-th file that the first checkpoint opens to sync it (replay_sync()) cannot be opened: EMFILE */
 _Atomic bool store_test_zc_grow_fail = false;   /* a growth of zc fails with ENOSPC (zt's, made first, works: a disk that fills up between the two) */
 _Atomic bool store_test_cl_nomem = false;      /* the cleaner (COPY mode) has no memory for the buffer of a victim's record */
 /* a writer function of the store (its name: "put", "set_known", "delete", "set_flags", "set_stamp", "set_cursor") fails before it changes anything with the errno this returns (0: no failure) */
@@ -881,6 +882,7 @@ const char *_Atomic store_test_rename_fail = NULL;       /* the quarantine canno
 #define FAIL_CKWRITE() st_fail_nth(&store_test_fail_ckwrite)
 #define FAIL_MAP() st_fail_nth(&store_test_fail_map)
 #define FAIL_REL() st_fail_nth(&store_test_fail_release)
+#define FAIL_OPEN() st_fail_nth(&store_test_fail_open)
 #else
 #define FAIL_RENAME(n) false
 #define CRASH_POINT() ((void)0)
@@ -888,6 +890,7 @@ const char *_Atomic store_test_rename_fail = NULL;       /* the quarantine canno
 #define FAIL_CKWRITE() false
 #define FAIL_MAP() false
 #define FAIL_REL() false
+#define FAIL_OPEN() false
 #define AHEAD_HOOK(s, site) ((void)0)
 #define JWAIT_HOOK(s) ((void)0)
 #define ST_FAULT(op, zid) ((void)0)
@@ -4774,12 +4777,14 @@ static int unclean_now_locked(store_t *s) {
  * first table page, in the order of a commit: the segments that the records name, the directory, the journal files.  And first the superblock copy that the open took: its writer may have ended between the write and the
  * sync, and the next one goes over the other copy.  Each checkpoint of the session that may be its first goes through here (the start, the clean one of a stop or a close); what failed is owed to the next */
 static int sync_once(int fd) { return fsync(fd) == 0 || errno == EINVAL || errno == ENOTSUP ? 0 : -errno; }
+static int replay_open(const store_t *s, const char *name) { return FAIL_OPEN() ? -EMFILE : st_openat(s, name, O_RDWR); }
 static int replay_sync(store_t *s) {
   if (!s->rep_owed) return 0;
   int r = s->rep_sb >= 0 ? sync_once(s->sb_fd[s->rep_sb]) : 0;
   CRASH_POINT();
   /* the texts of settings.dat (dns_db_store.c) that the owner reads now: a record of this session may name one that was never synced */
-  const int sfd = r == 0 ? st_openat(s, "settings.dat", O_RDWR) : -1;
+  const int sfd = r == 0 ? replay_open(s, "settings.dat") : -ENOENT;
+  if (sfd < 0 && sfd != -ENOENT) r = sfd;
   if (sfd >= 0) {
     struct stat st;
     if (fstat(sfd, &st) != 0) r = -errno;
@@ -4787,16 +4792,22 @@ static int replay_sync(store_t *s) {
     close(sfd);
   }
   for (uint32_t n = 1; n <= ST_MAXSEG && r == 0 && s->rep_last; n++) {
-    seg_t *const g = s->rep_seg[n] && VG(s, V_SEG(n, 0)) != 0 ? seg_get(s, n) : NULL;      /* (one that is gone since, or cannot be opened: its records are of no use) */
-    if (g) r = sync_once(g->fd);
-    if (start_left(s)) return -ECANCELED;
+    if (!s->rep_seg[n] || VG(s, V_SEG(n, 0)) == 0) continue;
+    char name[32];
+    snprintf(name, sizeof(name), "seg.%u", n);
+    const int fd = replay_open(s, name);
+    if (fd == -ENOENT) continue;                       /* (gone since: its records are of no use.  Any other error is not "gone": no table page may name what is not synced) */
+    if (fd < 0) { r = fd; break; }
+    r = sync_once(fd);
+    close(fd);
+    if (r == 0 && start_left(s)) return -ECANCELED;
   }
   CRASH_POINT();
   if (r == 0 && s->rep_last) r = sync_once(s->dirfd);
   for (uint32_t gen = s->rep_first; r == 0 && s->rep_last && gen <= s->rep_last; gen++) {
     char name[32];
     st_name_ix(name, sizeof(name), "jrn", gen);
-    const int fd = st_openat(s, name, O_RDWR);
+    const int fd = replay_open(s, name);
     if (fd < 0) { r = fd; break; }
     r = sync_once(fd);
     close(fd);
