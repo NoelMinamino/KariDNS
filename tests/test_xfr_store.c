@@ -3279,6 +3279,10 @@ static void held_hook(store_t *s, int step) {
   (void)s;
   for (int i = 0; step == 1 && atomic_load(&g_h_hold) && i < 60000; i++) usleep(1000);
 }
+static pthread_mutex_t *h_lock(const char *zone, int kind) {
+  char k[XFR_KEY_MAX + 1];
+  return xfr_store_test_copy_lock(k, (size_t)xfr_key_make("v1", kind, zone, k, sizeof(k)));
+}
 static bool feed_rec(void) {
   char k[XFR_KEY_MAX + 1];
   const int n = xfr_key_make("v1", XFR_K_REPL_SUB, "feed", k, sizeof(k));
@@ -3294,15 +3298,17 @@ static int lifeh1(void) {
   if (life_start(g_store, true) != 0) return 1;
   xfr_store_wait_start(5000);
   wait_pass();
-  const struct { const char *z; uint32_t serial; } c[] = { { "a.test.", 10 }, { "d.test.", 7 }, { "i.test.", 4 }, { "k.test.", 12 } };
-  for (int i = 0; i < 4; i++) {
+  const struct { const char *z; uint32_t serial; } c[] = { { "a.test.", 10 }, { "d.test.", 7 }, { "i.test.", 4 }, { "k.test.", 12 }, { "l.test.", 20 } };
+  for (int i = 0; i < 5; i++) {
     install(ent(c[i].z), c[i].serial, XFR_ORIGIN_XFR, now, 0);
     refresh_end(ent(c[i].z), XFR_OUT_TRANSFERRED, now);
   }
   put_raw("c.test.", 5, 5, 12345, now);                                  /* (another identity) */
   damage("d.test.");
   damage("i.test.");
+  damage("l.test.");
   put_raw_member("x.test.", "ux", 1);
+  put_raw_member("y.test.", "uy", 1);
   CHECK_EQ(xfr_store_replica_sub("v1", "feed", now, NULL), 0);
   db_store_stop();
   return g_failed;
@@ -3320,7 +3326,7 @@ static int lifeh2(void) {
   store_zone_t z;
   xfr_state_t s;
   CHECK(store_start_pending(db_store_handle()));
-  CHECK_EQ(ctr().restore_bad, 2);
+  CHECK_EQ(ctr().restore_bad, 3);
   CHECK_EQ(ctr().restore_identity, 1);
   CHECK(atomic_load(&ent("a.test.")->serial) == 10 && atomic_load(&ent("k.test.")->serial) == 12);       /* (the good ones answer meanwhile) */
   CHECK(atomic_load(&ent("c.test.")->serial) == 0 && atomic_load(&ent("d.test.")->serial) == 0 && atomic_load(&ent("i.test.")->serial) == 0);
@@ -3337,10 +3343,18 @@ static int lifeh2(void) {
   /* a member leaves its catalog: the view has a catalog whose members are not known (cat.test), so the GC keeps the copies of all members */
   const xfr_store_ops_t *const o = atomic_load(&g_xfr_ops);
   const char *const lv[] = { "x.test." };
-  void *const lh = o->leave_begin("v1", lv, 1);
-  CHECK(lh != NULL);
-  if (lh) o->leave_end(lh, true);
-  CHECK(rec("x.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 1);
+  const size_t nl = xfr_store_test_late();
+  for (int i = 0; i < 3; i++) {                                           /* (it is back and leaves again: one delete waits) */
+    void *const lh = o->leave_begin("v1", lv, 1);
+    CHECK(lh != NULL);
+    if (lh) o->leave_end(lh, true);
+  }
+  CHECK(rec("x.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 3);
+  CHECK_EQ(xfr_store_test_late(), nl + 1);
+  /* y.test leaves too, and that is not published before the pass has been */
+  const char *const ly[] = { "y.test." };
+  void *const yh = o->leave_begin("v1", ly, 1);
+  CHECK(yh != NULL && xfr_store_test_late() == nl + 2);
   /* the thread of the feeds does not wait for the checkpoint */
   const int64_t sw = dns_mono_ms();
   xfr_store_replicas_sweep();
@@ -3348,20 +3362,37 @@ static int lifeh2(void) {
   CHECK_EQ(ctr().puts + ctr().state_writes, 0);
   CHECK(xfr_store_test_put_off());
   CHECK(!xfr_store_replica_room());
+  /* two refreshes end after the checkpoint and before the pass has come to their copies (it begins with what came last, y.test, whose lock is held here): l.test is up to date, with the serial of its damaged copy:
+   * the whole image is stored, and stays.  d.test fails: its state is written, and the copy is KNOWN all the same */
+  pthread_mutex_t *const yl = h_lock("y.test.", XFR_K_MEMBER);
+  CHECK(yl != h_lock("l.test.", XFR_K_CONFIG) && yl != h_lock("d.test.", XFR_K_CONFIG));
+  pthread_mutex_lock(yl);
   atomic_store(&g_h_hold, false);
   g_start_held = false;
   CHECK(start_over());
+  const uint64_t sw0 = ctr().state_writes;
+  install(ent("l.test."), 20, XFR_ORIGIN_FILE, now, 0);
+  refresh_end(ent("l.test."), XFR_OUT_UPTODATE, now);
+  refresh_end(ent("d.test."), XFR_OUT_FAILED, now);
+  CHECK(ctr().puts_uptodate == 1 && ctr().state_writes == sw0 + 1);
+  pthread_mutex_unlock(yl);
   wait_pass();
+  /* (the mark of y.test is there until the change is published: its entry writes its copy once more) */
+  CHECK(!rec("y.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 1);
+  put_raw_member("y.test.", "uy", 2);
+  if (yh) o->leave_end(yh, true);
+  CHECK(!rec("y.test.", XFR_K_MEMBER, &z));
+  CHECK(rec("l.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 20);
   CHECK(!xfr_store_test_put_off());
   CHECK(xfr_store_replica_room());                                        /* (the thread of the feeds makes its pass now, not at the end of its minute) */
   CHECK(!feed_rec());                                                       /* (no `replicate` has it) */
-  CHECK(!rec("x.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 0 && ctr().gc_deleted == 1);
+  CHECK(!rec("x.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 0 && ctr().gc_deleted == 3);      /* (x.test, y.test twice) */
   CHECK(!rec("c.test.", XFR_K_CONFIG, &z));
   CHECK(rec("d.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_KNOWN && z.serial == 7);
   CHECK(rec("a.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 11);
   CHECK(rec("i.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 4);
-  CHECK_EQ(ctr().puts, 2);
-  CHECK_EQ(ctr().puts_uptodate, 1);                                       /* (i.test: the whole image, not the state beside the bad one) */
+  CHECK_EQ(ctr().puts, 3);
+  CHECK_EQ(ctr().puts_uptodate, 2);                                       /* (i.test: the whole image, not the state beside the bad one) */
   CHECK(rec_state("k.test.", XFR_K_CONFIG, &s, NULL) && s.last_ok == (uint32_t)(now + 5));
   /* a refresh that ends after the checkpoint and before the pass makes the write that waits, and the pass does not make it again */
   {
@@ -3386,6 +3417,7 @@ static int lifeh3(void) {
   wait_pass();
   CHECK(ctr().restore_bad == 0 && ctr().restore_identity == 0);
   CHECK(atomic_load(&ent("a.test.")->serial) == 11 && atomic_load(&ent("i.test.")->serial) == 4 && atomic_load(&ent("d.test.")->serial) == 0);
+  CHECK(atomic_load(&ent("l.test.")->serial) == 20);
   db_store_stop();
   return g_failed;
 }

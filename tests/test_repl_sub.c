@@ -3471,6 +3471,46 @@ static void life_known(void) {
     root(s);
     UNTIL(served("x.test.", 1));
 }
+/* A copy that is no use at all, found while the checkpoint of the start runs: the store cannot be told yet, and the copy is not read again and again until it is */
+static _Atomic bool t_start_hold;
+static void t_start_held(store_t *s, int step) {
+    (void)s;
+    for (int i = 0; step == 1 && atomic_load(&t_start_hold) && i < 60000; i++) usleep(1000);
+}
+static void life_bad_copy(void) {
+    life(RS "replicate \"two\" { " UP " };\n");
+    for (int i = 0; i < 6000 && store_start_pending(db_store_handle()); i++) usleep(10000);
+    UNTIL(served("x.test.", 1) && (stored("x.test.", 1, false) || stored("x.test.", 1, true)));
+    store_t *const st = db_store_handle();
+    char key[XFR_KEY_MAX + 1];
+    const int kl = xfr_key_make(VIEW, XFR_K_REPLICA, "x.test.", key, sizeof(key));
+    store_zone_t z;
+    store_img_t img;
+    store_read_lock();
+    const uint32_t zid = store_find(st, (uint16_t)xfr_store_vid(), key, (size_t)kl);
+    CHECK(zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && store_image_read(st, zid, &img) == 0);
+    store_read_unlock();
+    const size_t n = img.len;
+    void *const c = aligned_alloc(64, (n + 63) & ~(size_t)63);
+    CHECK(c != NULL);
+    memcpy(c, img.data, n);
+    store_img_release(st, &img);
+    store_meta_t m = { .flags = z.flags, .serial = 99, .stamp_time = z.stamp_time };      /* (not the serial of the image) */
+    memcpy(m.digest, z.digest, sizeof(m.digest));
+    CHECK(store_put_ex(st, (uint16_t)xfr_store_vid(), key, (size_t)kl, &m, c, n, STORE_PUT_NO_DEGRADE, NULL) == 0);
+    free(c);
+}
+static void life_bad_copy_held(void) {
+    atomic_store(&t_start_hold, true);
+    atomic_store(&store_test_start_hook, t_start_held);
+    life(RS "replicate \"two\" { " UP " };\n");
+    go(700);
+    CHECK(store_start_pending(db_store_handle()) && zone_is(VIEW, "x.test.").in && !zone_is(VIEW, "x.test.").data);
+    CHECK(logged("store.damaged") == 1 && xfr_store_test_late() == 1);
+    atomic_store(&t_start_hold, false);
+    xfr_repl_copy_t c;
+    UNTIL(!store_start_pending(db_store_handle()) && copy_of("x.test.", &c) && !c.image);
+}
 /* A copy that a start cannot use, because the limits are others now, stays on the disk.  What is said of it has to be true all the same: it is not the version of the feed any more when the feed has said so, and a start
  * that can use it again takes it with the time that it had.  A version that comes takes its place, and with its feed it goes */
 #define LIMIT "options { max-records %d; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; zone-store \"%s\"; };\n"
@@ -3747,7 +3787,7 @@ static void life_none(void) {                    /* no feed is taken any more: n
 }
 static void stores(void) {
     static const struct { const char *name; void (*fn)(void); } LIFE[] = { { "first", life_first }, { "second", life_second }, { "third", life_third }, { "local", life_local }, { "damaged", life_damaged },
-                                                                              { "known", life_known }, { "held", life_held }, { "not held", life_not_held },
+                                                                              { "known", life_known }, { "a bad copy", life_bad_copy }, { "a bad copy, held", life_bad_copy_held }, { "held", life_held }, { "not held", life_not_held },
                                                                               { "none", life_none }, { "listed", life_listed }, { "listed, after that", life_listed_after }, { "useful", life_useful }, { "useless", life_useless }, { "useful again", life_useful_again }, { "replaced", life_replaced },
                                                                               { "after that", life_replaced_after }, { "useless and gone", life_useless_goes }, { "none", life_none }, { "ahead of its record", life_ahead }, { "after that", life_ahead_never }, { "ahead of an older one", life_ahead }, { "after that", life_ahead_older },
                                                                               { "none", life_none }, { "gone", life_gone }, { "none", life_none }, { "a step", life_step }, { "ends after a list", life_ends }, { "had that list", life_had }, { "a record of before", life_before }, { "not known", life_not_known } };

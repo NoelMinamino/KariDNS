@@ -90,6 +90,7 @@ static struct {
   _Atomic uint32_t del_fails;                         /* ... the passes in a row that were asked for so (0 again after a pass in which none failed) */
   _Atomic bool del_failed;                            /* ... one failed since the last pass began */
   late_t *late;                                       /* 0.8: (mu) what the restore decided about copies while nothing could be written, late_add() */
+  zbits_t late_ids;                                   /* ... (mu) what waits there: zid * 2, + 1: it is deleted */
   /* the start's figures */
   _Atomic uint64_t s_restored, s_expired, s_file, s_none;
   /* counters */
@@ -534,12 +535,13 @@ static void gone_unlink_locked(gone_t *g) {
       return;
     }
 }
-/* the copy of before is deleted, or the entry `id` of the row `sid` has written another one (UINT64_MAX: deleted).  The lock of the key is held */
-static void gone_clear(uint64_t h, uint64_t id, int64_t sid) {
+/* the copy of before is deleted, or the entry `id` of the row `sid` has written another one (UINT64_MAX: deleted).  The lock of the key is held.  end: the list of a leave_end() */
+static void gone_clear(uint64_t h, uint64_t id, int64_t sid, const gone_t *end) {
   if (atomic_load_explicit(&GN.n, memory_order_acquire) == 0) return;
   pthread_mutex_lock(&GN.mu);
   for (gone_t *g = GN.first, *nx; g; g = nx) {
     nx = g->next;
+    if (g->busy && id == UINT64_MAX && g != end) continue;      /* (the change is not published: the entry that leaves can write its copy again until then, and leave_end() looks once more) */
     const size_t i = g->cut < id || gone_other(g, sid) ? gone_at(g, h) : g->n;
     if (i == g->n) continue;
     g->k[i].dead = true;
@@ -628,7 +630,7 @@ static void leave_end(void *h, bool published) {
     if (kl <= 0) continue;
     const uint64_t kh = key_hash(k, (size_t)kl);
     pthread_mutex_t *const cl = copy_lock(k, (size_t)kl);
-    if (gone_has(kh, 0) && left_copy_delete(st, (uint16_t)vid, k, (size_t)kl)) gone_clear(kh, UINT64_MAX, 0);
+    if (gone_has(kh, 0) && left_copy_delete(st, (uint16_t)vid, k, (size_t)kl)) gone_clear(kh, UINT64_MAX, 0, g);
     pthread_mutex_unlock(cl);
   }
   pthread_mutex_lock(&GN.mu);
@@ -712,7 +714,7 @@ static void gone_sweep(store_t *st, uint16_t vid) {
     const int r = zid == STORE_NONE ? -ENOENT : store_zone_get(st, zid, &z);
     store_read_unlock();
     const bool other = r == 0 && v[i].sid != 0 && xfr_key_parse(v[i].key, kl, &tag, &kc, zone, sizeof(zone)) == 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && !db_identity(&s, v[i].view, zone, v[i].sid);
-    if (r == -ENOENT || other) gone_clear(h, UINT64_MAX, 0);
+    if (r == -ENOENT || other) gone_clear(h, UINT64_MAX, 0, NULL);
     pthread_mutex_unlock(cl);
   }
   free(v);
@@ -869,7 +871,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
       atomic_fetch_add(&X.putting, 1);
       r = replaced ? -ESTALE : store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
       if (r == 0 && xi->kind != XFR_K_REPLICA) zs_add(zid);      /* (the GC does not look at those) */
-      if (r == 0) gone_clear(key_hash(xi->key, (size_t)xi->klen), e->id, xi->sid);
+      if (r == 0) gone_clear(key_hash(xi->key, (size_t)xi->klen), e->id, xi->sid, NULL);
       atomic_fetch_sub(&X.putting, 1);
       pthread_mutex_unlock(cl);
     }
@@ -1098,6 +1100,23 @@ static void make_known(store_t *st, uint16_t vid, const char *key, size_t klen, 
 /* 0.8: the restore reads the copies while the checkpoint of the start runs, and nothing can be written: what it decided about one that cannot be used (KNOWN; of another zone: deleted) is made by the first pass after
  * it, before the writes of the refreshes.  It was lost before, and the copy was there for the next start, or taken for a good one by a refresh that found the zone up to date.  false: no memory */
 struct late { late_t *next; bool del; store_zone_t z; /* (z.name as long as it is) */ };
+/* (mu held) the same waits already: a member can leave again and again, and with a full disk the checkpoint is not over for as long as that.  It is noted if not (no memory for that: it waits twice) */
+static bool late_there(uint32_t zid, bool del) {
+  const uint64_t i = (uint64_t)zid * 2 + del, bit = 1ull << (i % 64);
+  const size_t w = (size_t)(i / 64);
+  if (w >= X.late_ids.nw) {
+    size_t nw = X.late_ids.nw ? X.late_ids.nw : 16;
+    while (nw <= w) nw *= 2;
+    uint64_t *const n = realloc(X.late_ids.w, nw * sizeof(*n));
+    if (!n) return false;
+    memset(n + X.late_ids.nw, 0, (nw - X.late_ids.nw) * sizeof(*n));
+    X.late_ids.w = n;
+    X.late_ids.nw = nw;
+  }
+  const bool there = X.late_ids.w[w] & bit;
+  X.late_ids.w[w] |= bit;
+  return there;
+}
 static bool late_add(store_t *st, const store_zone_t *z, bool del) {
   const size_t n = offsetof(store_zone_t, name) + strlen(z->name) + 1;
   late_t *const l = malloc(offsetof(late_t, z) + n);     /* (thousands of members can leave at once) */
@@ -1105,9 +1124,13 @@ static bool late_add(store_t *st, const store_zone_t *z, bool del) {
     memcpy(&l->z, z, n);
     l->del = del;
     pthread_mutex_lock(&X.mu);
-    l->next = X.late;
-    X.late = l;
+    const bool there = late_there(z->zid, del);
+    if (!there) {
+      l->next = X.late;
+      X.late = l;
+    }
     pthread_mutex_unlock(&X.mu);
+    if (there) free(l);
   }
   (void)xs_unbulk(st);
   retry_ask();                                        /* (also when the checkpoint ended just now) */
@@ -1117,10 +1140,12 @@ static late_t *late_take(void) {
   pthread_mutex_lock(&X.mu);
   late_t *const l = X.late;
   X.late = NULL;
+  free(X.late_ids.w);
+  X.late_ids = (zbits_t){ 0 };
   pthread_mutex_unlock(&X.mu);
   return l;
 }
-/* (the restore thread)  Only while the copy is the one that was looked at.  A refresh may have written its state since (KNOWN all the same: the image is the one that is bad); a put has another time */
+/* (the restore thread)  Only while the copy is the one that was looked at.  A refresh may have written its state since (KNOWN all the same: the image is the one that is bad); a put has another place */
 static void late_run(store_t *st, uint16_t vid) {
   if (writes_off(st)) return;
   for (late_t *l = late_take(), *nx; l; l = nx) {
@@ -1135,9 +1160,9 @@ static void late_run(store_t *st, uint16_t vid) {
       const uint64_t h = key_hash(l->z.name, kl);
       if (rec_delete(st, vid, l->z.name, kl, now.zid) && gone_has(h, 0)) {      /* (leaving_copy_delete()) */
         atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
-        gone_clear(h, UINT64_MAX, 0);
+        gone_clear(h, UINT64_MAX, 0, NULL);
       }
-    } else if (have && !l->del && now.state == STORE_STATE_STORED && now.serial == l->z.serial && now.stamp_time == l->z.stamp_time && now.img_len == l->z.img_len) make_known(st, vid, l->z.name, kl, &now);
+    } else if (have && !l->del && now.state == STORE_STATE_STORED && now.loc == l->z.loc) make_known(st, vid, l->z.name, kl, &now);
     pthread_mutex_unlock(cl);
     free(l);
     progress_stamp();
@@ -1158,8 +1183,9 @@ static void log_expired(zone_db_entry_t *e, time_t deadline, time_t last_ok, boo
 static void make_known_cas(zone_db_entry_t *e, store_t *st, uint16_t vid, const xinfo_t *xi, const store_zone_t *z) {
   bool idle = false;
   if (writes_off(st)) {
-    zone_x_t *const x = late_add(st, z, false) ? NULL : zone_x_need(e);
-    if (x) atomic_store_explicit(&x->xfr_copy_unread, true, memory_order_relaxed);
+    (void)late_add(st, z, false);
+    zone_x_t *const x = zone_x_need(e);
+    if (x) atomic_store_explicit(&x->xfr_copy_unread, true, memory_order_relaxed);      /* (until then, too: a refresh that finds the zone up to date puts the image, and a copy of a feed is not read again and again) */
     return;
   }
   if (!atomic_compare_exchange_strong_explicit(&e->is_transferring, &idle, true, memory_order_acq_rel, memory_order_relaxed)) return;
@@ -1186,7 +1212,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   const uint64_t kh = key_hash(xi.key, (size_t)xi.klen);
   if (gone_has(kh, xi.sid)) {                                      /* (the zone was taken out for good and is back, and its copy of before is still there) */
     pthread_mutex_t *const gl = copy_lock(xi.key, (size_t)xi.klen);
-    if (gone_has(kh, xi.sid) && left_copy_delete(st, vid, xi.key, (size_t)xi.klen)) gone_clear(kh, UINT64_MAX, 0);
+    if (gone_has(kh, xi.sid) && left_copy_delete(st, vid, xi.key, (size_t)xi.klen)) gone_clear(kh, UINT64_MAX, 0, NULL);
     pthread_mutex_unlock(gl);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
     return RS_NONE;
@@ -1624,7 +1650,7 @@ static bool gc_delete(store_t *st, uint16_t vid, const char *key, size_t klen, u
   const bool same = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;
   if (same && rec_delete(st, vid, key, klen, zid)) {
     (*deleted)++;
-    gone_clear(key_hash(key, klen), UINT64_MAX, 0);
+    gone_clear(key_hash(key, klen), UINT64_MAX, 0, NULL);
   }
   pthread_mutex_unlock(cl);
   progress_stamp();
@@ -1675,7 +1701,7 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
         const bool drop = ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && !db_copy_current(dv, tag, zone, &s);
         const bool same = !drop || atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;      /* (dv is what the pass began with: a view may be back, as in gc_delete(); a copy that is kept needs no look) */
         const bool gone = drop && same && rec_delete(st, vid, z.name, kl, zid);
-        if (gone) gone_clear(key_hash(z.name, kl), UINT64_MAX, 0);
+        if (gone) gone_clear(key_hash(z.name, kl), UINT64_MAX, 0, NULL);
         pthread_mutex_unlock(cl);
         if (gone) deleted++;
         progress_stamp();
@@ -2586,6 +2612,13 @@ bool xfr_store_secondaries_tried(void) {
   return r;
 }
 #ifdef KARIDNS_UNIT_TEST
+size_t xfr_store_test_late(void) {
+  size_t n = 0;
+  pthread_mutex_lock(&X.mu);
+  for (const late_t *l = X.late; l; l = l->next) n++;
+  pthread_mutex_unlock(&X.mu);
+  return n;
+}
 /* a write was put off, and the pass that makes it is not over (false: also when it waits for a transfer that runs) */
 bool xfr_store_test_put_off(void) {
   pthread_mutex_lock(&X.mu);
