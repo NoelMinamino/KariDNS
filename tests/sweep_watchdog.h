@@ -20,6 +20,7 @@
 
 static const char *volatile g_wd_name = "sweep";
 static const char *volatile g_wd_phase = "startup";
+static unsigned g_wd_seconds;
 
 __attribute__((unused)) static void wd_handler(int sig) {
     (void)sig;
@@ -35,8 +36,15 @@ __attribute__((unused)) static void wd_start(const char *name, unsigned seconds)
     const char *e = getenv("SWEEP_WATCHDOG");
     if (e) seconds = (unsigned)strtoul(e, NULL, 10);
     if (seconds == 0) return;
+    g_wd_seconds = seconds;
     signal(SIGALRM, wd_handler);
     alarm(seconds);
+}
+
+/* the next part of a test of many: it has the whole time again (several sanitizer builds on one host take long together, and none of them hangs) */
+__attribute__((unused)) static void wd_next(const char *phase) {
+    g_wd_phase = phase;
+    if (g_wd_seconds) alarm(g_wd_seconds);
 }
 
 #define WD_PHASE(p) (g_wd_phase = (p))

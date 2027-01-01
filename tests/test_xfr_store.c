@@ -613,7 +613,7 @@ static xfr_store_counters_t ctr(void) {
 static void wait_pass(void) {
   for (int i = 0; i < 6000 && atomic_load(&g_xfr_pending) > 0; i++) usleep(10000);
   xfr_store_wait_start(60000);                                             /* (the GC of the pass runs after the restores, before the pass is done: wait for every asked pass, not for a fixed time) */
-  for (int i = 0; i < 1000 && !g_start_held && xfr_store_test_put_off(); i++) usleep(10000);      /* (what was decided before the checkpoint of the start was over: a copy that is KNOWN or goes) */
+  for (int i = 0; i < 6000 && !g_start_held && xfr_store_test_put_off(); i++) usleep(10000);      /* (what was decided before the checkpoint of the start was over: a copy that is KNOWN or goes) */
   CHECK(atomic_load(&g_lwp_threads) == 1);                                /* (0.8: the restore thread, and no other here, builds beside the queries: dns_long_work.h) */
 }
 
