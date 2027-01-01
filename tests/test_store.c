@@ -12661,6 +12661,51 @@ static void test_start_fails(bool clean) {
   tdir_free(&d);
 }
 
+/* A file that the first checkpoint must sync cannot be opened (EMFILE, once): it is not taken for one that is gone.  The checkpoint fails and writes nothing; the next start has all of it.  nth: 1: settings.dat, 2: the
+ * segment, 3: the journal file */
+static void test_start_no_fd(long nth, bool behind) {
+  printf("[file %ld of the first sync cannot be opened, %s]\n", nth, behind ? "behind the answers" : "inside the open");
+  tdir_t d;
+  tdir_new(&d, "sbfd");
+  sb_make(d.path, false);
+  store_opts_t o;
+  sb_opts(&o);
+  o.start_behind = behind;
+  store_t *s = NULL;
+  atomic_store(&g_sb_step, 0);
+  atomic_store(&g_sb_hold, true);
+  atomic_store(&store_test_start_hook, sb_hook);
+  uint64_t sum = dir_sum(d.path);
+  if (!behind) atomic_store(&store_test_fail_open, nth);
+  CHECK_EQ(store_open(d.fd, &o, &s), behind ? 0 : -EMFILE);
+  if (behind && s) {
+    for (int i = 0; i < 2000 && atomic_load(&g_sb_step) == 0; i++) usleep(1000);
+    CHECK_EQ(atomic_load(&g_sb_step), 1);
+    sum = dir_sum(d.path);
+    atomic_store(&store_test_fail_open, nth);
+    atomic_store(&g_sb_hold, false);
+    CHECK_EQ(put_i(s, 0, 8, 5, NULL), -EIO);
+    store_stats_t st;
+    store_stats(s, &st);
+    CHECK(st.journal_state == STORE_JOURNAL_FAILED && sb_whole(s, 0));
+  }
+  CHECK_EQ(atomic_load(&store_test_fail_open), 0);
+  CHECK(dir_sum(d.path) == sum);                             /* (no table page, no superblock) */
+  if (s) (void)store_close(s);
+  atomic_store(&store_test_fail_open, 0);
+  atomic_store(&g_sb_hold, false);
+  s = NULL;
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s) {
+    CHECK(sb_whole(s, 0));
+    CHECK_EQ(put_i(s, 0, 8, 5, NULL), 0);
+    check_consistent(s, "after a file of the first sync could not be opened");
+    CHECK_EQ(store_close(s), 0);
+  }
+  atomic_store(&store_test_start_hook, NULL);
+  tdir_free(&d);
+}
+
 /* The disk is full at the start: the store is read, a change gets -ENOSPC at once, also the one that waited; the checkpoint is tried again, and when there is room every change is taken.  m: bit 0: after a clean stop;
  * bit 1: the store stops while the disk is full */
 static void test_start_full(int m) {
@@ -13313,6 +13358,7 @@ int main(void) {
   if (WANT("start")) {
     test_start_behind(true); test_start_behind(false);
     test_start_fails(true); test_start_fails(false);
+    for (long n = 1; n <= 3; n++) { test_start_no_fd(n, true); test_start_no_fd(n, false); }
     for (int m = 0; m < 4; m++) test_start_full(m);
     test_start_stop();
     test_start_told();

@@ -822,6 +822,8 @@ extern _Atomic long store_test_fail_ckwrite;
 extern _Atomic long store_test_fail_map;
 /* the n-th mapping of a run of written table pages from its file again (ck_release()) fails with ENOMEM and leaves the run unmapped, the worst a failed MAP_FIXED can do (0 = off) */
 extern _Atomic long store_test_fail_release;
+/* the n-th file that the first checkpoint opens to sync what a killed server left (settings.dat, the segments, the journal files) fails with EMFILE (0 = off) */
+extern _Atomic long store_test_fail_open;
 /* a growth of the table zc fails with ENOSPC (the growth of zt before it works: a disk that fills up between the two) */
 extern _Atomic bool store_test_zc_grow_fail;
 extern _Atomic bool store_test_cl_nomem;     /* the cleaner (COPY mode) has no memory for the buffer of a record of its victim */
