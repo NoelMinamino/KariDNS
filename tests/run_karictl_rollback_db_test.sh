@@ -81,7 +81,7 @@ check() {   # check DESCRIPTION WWW SERIAL
 echo "== startup"
 "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
 SRV=$!
-kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 20 && pass "the startup batch is complete" || { fail "no initial load"; tail -10 "$T/srv.log"; }
+kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 90 && pass "the startup batch is complete" || { fail "no initial load"; tail -10 "$T/srv.log"; }
 check "the database zone" 192.0.2.10 10
 OUT=$($KCTL rollback db1.test 2>&1); RC=$?
 [ $RC -eq 3 ] && printf '%s\n' "$OUT" | grep -q '^ERROR no previous version' && pass "the first load kept nothing: $OUT" || fail "rollback before a change: rc $RC '$OUT'"
@@ -159,7 +159,7 @@ if [ "$STORE" = on ]; then
         : > "$T/srv.log"
         "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
         SRV=$!
-        kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 20 && pass "the server started again on its store (start $round)" || { fail "no initial load after the restart"; tail -10 "$T/srv.log"; }
+        kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 90 && pass "the server started again on its store (start $round)" || { fail "no initial load after the restart"; tail -10 "$T/srv.log"; }
         j=0; while kari_poll j 300 && ! $KCTL -t 5 dbstatus 2>/dev/null | grep -q 'bodies: 0 without one now.* 0 in flight'; do sleep 0.1; j=$((j + 1)); done
     done
     OUT=$($KCTL zonestatus db1.test 2>&1)

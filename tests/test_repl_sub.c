@@ -3391,7 +3391,7 @@ static void life_held(void) {                    /* a zone { } goes, and a feed 
     U[0].z[0].there = false;                     /* (the place had another zone) */
     manifest(&U[0]);
     root(s);
-    UNTIL(in_force(s) && zone_feed_is("h.test.", "two"));
+    UNTIL(in_force(s) && zone_feed_is("h.test.", "two") && records('r') == 0);      /* (the copies of the life before go once the checkpoint of the start is over) */
     go(700);
     CHECK(served("h.test.", 77) && !asks("h.test.", "198.51.100.5") && records('r') == 0);
 }
@@ -3692,6 +3692,7 @@ static void life_step(void) {
 static void life_ends(void) {
     atomic_store(&t_no_mark, true);              /* (the list comes before the first pass over the copies has ended: their time is in the record only) */
     life(RS ONE);
+    for (int i = 0; i < 6000 && store_start_pending(db_store_handle()); i++) usleep(10000);      /* (before that no record is written, and the next start does not know of the list, as in "ahead of its record") */
     csub_t *const s = upstream();
     U[0].n = 0;
     has(&U[0], "n1.test.", 2, 1, NULL);

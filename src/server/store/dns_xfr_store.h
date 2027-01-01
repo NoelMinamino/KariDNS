@@ -151,6 +151,7 @@ extern void (*_Atomic xfr_store_test_restore_hook)(struct zone_db_entry_s *e);
 extern const char *_Atomic xfr_store_test_read_enomem;
 /* tests: the time the item in work may take beyond the safety net's 30 s (what the restore thread sets from the size of the image it reads) */
 void xfr_store_test_item_allow(int64_t ms);
+bool xfr_store_test_put_off(void);                                   /* a write waits for the end of the checkpoint of the start, or of a fill, or the pass that makes it is not over */
 void xfr_store_test_zs_add(uint32_t zid);                             /* a copy that a test wrote itself is one the GC knows */
 size_t xfr_store_test_gone(void);                                    /* how many lists of zones that left are kept */
 pthread_mutex_t *xfr_store_test_copy_lock(const char *key, size_t klen);      /* the lock of a copy, not taken */
