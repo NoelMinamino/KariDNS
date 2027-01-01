@@ -278,11 +278,9 @@ S=$(date +%s)
 D bad.test AXFR +nohexdump > "$T/bad.out"
 E=$(( $(date +%s) - S ))
 grep -qi "SERVFAIL\|Transfer failed\|failed" "$T/bad.out" && pass "the AXFR of a zone the loader cannot read fails ($(grep -i -m1 'fail' "$T/bad.out"))" || fail "bad.test AXFR: $(head -5 "$T/bad.out")"
-if [ "$STORE" = on ]; then
-    # the body was refused (max-zone-records) when it was fetched: the record is flagged refused and nothing will come, so the transfer does not wait for transfer-fetch-timeout
-    [ "$E" -le 8 ] && pass "... at once, nothing to wait for (the version was refused): $E s" || fail "the failure came after $E s"
-else
-    [ "$E" -ge 2 ] && [ "$E" -le 8 ] && pass "... after transfer-fetch-timeout (3 s): $E s" || fail "the failure came after $E s"
+# the body was refused (max-zone-records) when it was fetched: the zone is known to be refused, with a store and without one, and nothing will come, so the transfer does not wait for transfer-fetch-timeout
+[ "$E" -le 8 ] && pass "... at once, nothing to wait for (the version was refused): $E s" || fail "the failure came after $E s"
+if [ "$STORE" != on ]; then
     [ "$(xstat failed)" = "$((F0 + 1))" ] && pass "counted as failed" || fail "failed=$(xstat failed) (was $F0)"
     lg "transfer of 'bad.test/IN': AXFR request failed: the zone data could not be read in time (SERVFAIL, Not Ready)" && pass "log: the failed AXFR of bad.test (warning)" || fail "log: no 'could not be read in time' line"
 fi
