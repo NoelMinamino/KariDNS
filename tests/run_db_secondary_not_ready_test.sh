@@ -77,7 +77,7 @@ start_s() {   # the log of this run is s.log (the one before is appended to s.al
     [ -f "$T/s.log" ] && cat "$T/s.log" >> "$T/s.all"
     "$KARIDNS" -c "$T/s.conf" -f > "$T/s.log" 2>&1 &
     SRV=$!
-    s_end=$(($(date +%s) + 20))
+    s_end=$(($(date +%s) + 90))      # (a store that is made: ten and more fsync()s before the first answer)
     while ! $KCTL -t 5 status > /dev/null 2>&1; do
         if [ "$(date +%s)" -ge "$s_end" ] || ! kill -0 "$SRV" 2>/dev/null; then fail "S did not start"; tail -n 20 "$T/s.log" | sed 's/^/         s: /'; exit 1; fi
         sleep 0.1

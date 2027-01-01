@@ -7749,28 +7749,29 @@ not while the disk is slow. \fBThe start (0.8).\fR The zones of a store that was
 used before are answered as soon as its journal is replayed. The checkpoint that
 begins the session is made behind the first answers by a thread of its own;
 until it is on disk nothing is written to the store: what the loader sends
-waits, and the copies of secondaries are stored after it. It has an
-\fBfsync()\fR for each file that it writes and for each one that the server
-before it may have left unsynced (after a kill: its journal files, the segments
-they name), 8 to 12 in a small store: with a disk that takes 8 s for one that is
-1 to 2 minutes. A slow disk so delays the changes, not the answers (up to 0.7
-nobody was answered before that checkpoint was over). After 10 s a WARNING says
-so (\fBstore: the checkpoint of the start has been running for N s\fR), again
-every minute, and \fBkarictl store\fR, \fBdbstatus\fR and \fBreload\fR do. Not
-every start answers at once: one with a view that the store does not have yet,
-or whose database is another one than before, writes that to the store first and
-waits for the checkpoint, also with the zones of files. A store that is made,
-one whose tables are made again (after a power loss or a crash of the host) and
-one whose first fill goes on are made ready before the first answer, as
-before. When there is no room for the checkpoint the journal is \fBnospace\fR:
-the zones of the store are answered, and the checkpoint is tried again until
-there is room. When it fails otherwise (EIO) the journal is \fBfailed\fR until a
-restart: every zone goes on being answered with what the store has, and takes no
-change of the database (\fBkarictl reload\fR and \fBdbstatus <zone>\fR say
-so). See to the disk, or start the server with \fBstore none;\fR or with another
-directory. This differs from a store that cannot be opened at all: the server
-then runs without it and reads every zone from the database (up to 0.7 also when
-that checkpoint failed).
+waits, and the copies of secondaries are stored after it (a server that stops
+before it is over does not keep what was transferred since its start: the next
+one starts from the copy of before). It has an \fBfsync()\fR for each file that
+it writes and for each one that the server before it may have left unsynced
+(after a kill: its journal files, the segments they name), 8 to 12 in a small
+store: with a disk that takes 8 s for one that is 1 to 2 minutes. A slow disk so
+delays the changes, not the answers (up to 0.7 nobody was answered before that
+checkpoint was over). After 10 s a WARNING says so (\fBstore: the checkpoint of
+the start has been running for N s\fR), again every minute, and \fBkarictl
+store\fR, \fBdbstatus\fR and \fBreload\fR do. Not every start answers at once:
+one with a view that the store does not have yet, or whose database is another
+one than before, writes that to the store first and waits for the checkpoint,
+also with the zones of files. A store that is made, one whose tables are made
+again (after a power loss or a crash of the host) and one whose first fill goes
+on are made ready before the first answer, as before. When there is no room for
+the checkpoint the journal is \fBnospace\fR: the zones of the store are
+answered, and the checkpoint is tried again until there is room. When it fails
+otherwise (EIO) the journal is \fBfailed\fR until a restart: every zone goes on
+being answered with what the store has, and takes no change of the database
+(\fBkarictl reload\fR and \fBdbstatus <zone>\fR say so). See to the disk, or
+start the server with \fBstore none;\fR or with another directory. This differs
+from a store that cannot be opened at all: the server then runs without it and
+reads every zone from the database (up to 0.7 also when that checkpoint failed).
 .PP
 \fBThe tables in memory.\fR The tables of the store (\fBzt.1\fR, \fBzc.1\fR,
 \fBnx.1\fR, \fBix.N\fR, \fBsx.N\fR: the record of every zone, the long names and

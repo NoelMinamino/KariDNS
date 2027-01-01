@@ -153,7 +153,8 @@ grep -E 'ctrl.feed.(wrong|room|refused)' "$RW/s.log" && fail "R complains" || tr
 echo "== E: the last replicate goes"
 at R rconf ""; kc reload > /dev/null
 [ -z "$(www z1.test)" ] && pass "the zones go with it" || fail "z1.test answers: $(www z1.test)"
-sleep 2; stop R; at R rconf "$TAKES"; stop U; start R || fail "R does not start"
+_i=0; while [ $_i -lt 60 ] && ! { at R kc store -k; } | grep -q '^store.checkpoint.start_running_ms=0$'; do sleep 1; _i=$((_i + 1)); done      # (R has started in the last round: until then no copy is deleted)
+sleep 4; stop R; at R rconf "$TAKES"; stop U; start R || fail "R does not start"
 [ -z "$(www z1.test)" ] && pass "... and so have the copies" || fail "z1.test is back: $(www z1.test)"
 
 echo "== F: a feed that is larger than the memory of R"

@@ -460,6 +460,14 @@ static zone_db_entry_t *ent(const char *zone) {
   return e;
 }
 
+/* The checkpoint of a start runs behind the answers (store_start_pending()): a write that comes before its end is made by a pass after it, and one that a stop overtakes is not made.  The lives look at a copy right
+ * after its write, so they begin when it is over, however long an fsync() takes; life H is about the time before */
+static bool g_start_held;
+static bool start_over(void) {
+  for (int i = 0; i < 12000 && !g_start_held && store_start_pending(db_store_handle()); i++) usleep(10000);
+  return true;
+}
+
 static int life_start(const char *store_stmt, bool want) {
   char conf[8192];
   conf_text(conf, sizeof(conf), store_stmt);
@@ -473,6 +481,7 @@ static int life_start(const char *store_stmt, bool want) {
   if (!db_store_frontend_open_cfg(&g_cfg, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl)) { printf("  frontend: %s\n", msg); return -1; }
   if (msg[0]) printf("  frontend: %s\n", msg);
   if (!db_store_start(&g_cfg)) return -1;
+  (void)start_over();
   return 0;
 }
 
@@ -602,8 +611,9 @@ static xfr_store_counters_t ctr(void) {
 }
 
 static void wait_pass(void) {
-  for (int i = 0; i < 500 && atomic_load(&g_xfr_pending) > 0; i++) usleep(10000);
-  xfr_store_wait_start(5000);                                             /* (the GC of the pass runs after the restores, before the pass is done: wait for every asked pass, not for a fixed time) */
+  for (int i = 0; i < 6000 && atomic_load(&g_xfr_pending) > 0; i++) usleep(10000);
+  xfr_store_wait_start(60000);                                             /* (the GC of the pass runs after the restores, before the pass is done: wait for every asked pass, not for a fixed time) */
+  for (int i = 0; i < 1000 && !g_start_held && xfr_store_test_put_off(); i++) usleep(10000);      /* (what was decided before the checkpoint of the start was over: a copy that is KNOWN or goes) */
   CHECK(atomic_load(&g_lwp_threads) == 1);                                /* (0.8: the restore thread, and no other here, builds beside the queries: dns_long_work.h) */
 }
 
@@ -992,7 +1002,7 @@ static int life2b(void) {
   char msg[1024];
   int lvl;
   CHECK(db_store_frontend_open_cfg(&g_cfg, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl));
-  CHECK(db_store_start(&g_cfg));
+  CHECK(db_store_start(&g_cfg) && start_over());
   xfr_store_wait_start(5000);
   wait_pass();
   zone_db_entry_t *p = ent("p.test.");
@@ -1123,7 +1133,9 @@ static int life5(void) {
   printf("[life 5: the restore makes progress, or it stalls]\n");
   rcu_aux_thread_pin();
   atomic_store(&xfr_store_test_restore_hook, slow_hook);
+  g_start_held = true;                                                     /* (the restore is what is looked at, and it does not wait for that checkpoint) */
   if (life_start(g_store, true) != 0) return 1;
+  g_start_held = false;
   /* a slow restore that keeps going: the progress moves, nothing is given up */
   int64_t p0 = atomic_load(&g_xfr_restore_progress_ms), moved = 0;
   for (int i = 0; i < 200 && atomic_load(&g_xfr_pending) > 0; i++) {
@@ -1132,6 +1144,7 @@ static int life5(void) {
     CHECK(!xfr_restore_stuck());
   }
   CHECK(moved > 0);
+  CHECK(start_over());
   wait_pass();
   CHECK_EQ(atomic_load(&g_xfr_pending), 0);
   /* a stall: the thread is held, pending entries wait, no progress for 30 s (the clock of the progress is set back here): the tick clears them all, one ERROR, the counter */
@@ -1266,7 +1279,7 @@ static int life7(void) {
   char msg[1024];
   int lvl = 0;
   CHECK(db_store_frontend_open_cfg(&g_cfg, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl));
-  CHECK(db_store_start(&g_cfg));
+  CHECK(db_store_start(&g_cfg) && start_over());
   xfr_store_wait_start(5000);
   wait_pass();
   CHECK(xfr_store_active());
@@ -1374,13 +1387,16 @@ static int life6(void) {
   printf("[life 6: the restore against a transfer and the tick on one entry; the hooks from several threads]\n");
   rcu_aux_thread_pin();
   atomic_store(&xfr_store_test_restore_hook, race_hook);
+  g_start_held = true;                                                     /* (as in life 5) */
   if (life_start(g_store, true) != 0) return 1;
+  g_start_held = false;
   zone_db_entry_t *a = ent("a.test.");
   pthread_t t, h[3];
   pthread_create(&t, NULL, race_tick, a);
   for (int i = 0; i < 3; i++) pthread_create(&h[i], NULL, race_hooks, NULL);
   for (int i = 0; i < 3; i++) pthread_join(h[i], NULL);
   pthread_join(t, NULL);
+  CHECK(start_over());
   wait_pass();
   CHECK(atomic_load(&g_race_done));
   CHECK_EQ(atomic_load(&g_race_early), 0);
@@ -1452,7 +1468,7 @@ static int life10_start(bool n, bool cat) {
   rebuild_zone_db_from_config(c, false);
   char msg[1024];
   int lvl = 0;
-  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c)) { printf("  [FAIL] the store: %s\n", msg); return -1; }
+  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c) || !start_over()) { printf("  [FAIL] the store: %s\n", msg); return -1; }
   xfr_store_wait_start(5000);
   wait_pass();
   return 0;
@@ -1877,7 +1893,7 @@ static int start18(bool cat2) {
   rebuild_zone_db_from_config(c, false);
   char msg[1024];
   int lvl = 0;
-  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c)) { printf("  [FAIL] the store: %s\n", msg); return -1; }
+  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c) || !start_over()) { printf("  [FAIL] the store: %s\n", msg); return -1; }
   xfr_store_wait_start(5000);
   wait_pass();
   return 0;
@@ -2256,7 +2272,7 @@ static int db_life_start(bool with_v9) {
   char msg[1024];
   int lvl = 0;
   if (!db_store_frontend_open_cfg(&g_dcfg, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl)) { printf("  frontend: %s\n", msg); return -1; }
-  if (!db_store_start(&g_dcfg)) return -1;
+  if (!db_store_start(&g_dcfg) || !start_over()) return -1;
   int a[2], f[2], cs[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, f) != 0 || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, cs) != 0) return -1;
   int ends[3] = { a[1], f[1], cs[1] };
@@ -2276,8 +2292,8 @@ static void db_hello(void) {
   kdb_enc_u32(&g_denc, 6, ZONE_IMAGE_VERSION);
   kdb_enc_end(&g_denc);
   dsend();
-  CHECK(dch_next(&g_dmain, &m, 5000) && m.type == KDB_T_CONFIG);
-  CHECK(dch_next(&g_dmain, &m, 5000) && m.type == KDB_T_DEBUG);
+  CHECK(dch_next(&g_dmain, &m, 60000) && m.type == KDB_T_CONFIG);
+  CHECK(dch_next(&g_dmain, &m, 60000) && m.type == KDB_T_DEBUG);
 }
 typedef struct { uint16_t view; const char *zone; int64_t sid; uint8_t kind; } dz_t;
 static uint8_t g_dbatch_kind = KDB_BATCH_DIFF;                            /* of the batches of db_batch() */
@@ -2306,7 +2322,7 @@ static void db_batch(uint64_t id, const dz_t *z, int n) {
   kdb_enc_end(&g_denc);
   dsend();
   bool got = false;
-  while (dch_next(&g_dmain, &m, 5000)) {
+  while (dch_next(&g_dmain, &m, 60000)) {
     if (m.type == KDB_T_BATCH_RESULT) { got = true; break; }
   }
   CHECK(got);
@@ -2320,13 +2336,13 @@ static void db_delete(uint64_t id, uint16_t view, const char *zone, int64_t sid)
   kdb_enc_u16(&g_denc, 1, view); kdb_enc_name(&g_denc, 2, zone); kdb_enc_i64(&g_denc, 3, sid);
   kdb_enc_end(&g_denc);
   dsend();
-  CHECK(dch_next(&g_dmain, &m, 5000) && m.type == KDB_T_ZONE_RESULT && m.u.zone_result.status == KDB_ST_DELETED);
+  CHECK(dch_next(&g_dmain, &m, 60000) && m.type == KDB_T_ZONE_RESULT && m.u.zone_result.status == KDB_ST_DELETED);
   kdb_enc_begin(&g_denc, KDB_T_BATCH_END);
   kdb_enc_u64(&g_denc, 1, id); kdb_enc_u32(&g_denc, 2, 0); kdb_enc_u32(&g_denc, 3, 0); kdb_enc_u32(&g_denc, 4, 1);
   kdb_enc_end(&g_denc);
   dsend();
   bool got = false;
-  while (dch_next(&g_dmain, &m, 5000)) {
+  while (dch_next(&g_dmain, &m, 60000)) {
     if (m.type == KDB_T_BATCH_RESULT) { got = true; break; }
   }
   CHECK(got);
@@ -2453,7 +2469,7 @@ static int lifed1(void) {
   db_batch(1, g_dz1, NDZ1);
   zone_db_entry_t *e[NDZ1];
   for (int i = 0; i < NDZ1; i++) {
-    e[i] = dent(dvn(g_dz1[i].view), g_dz1[i].zone, 2000);
+    e[i] = dent(dvn(g_dz1[i].view), g_dz1[i].zone, 60000);
     CHECK(e[i] != NULL);
     if (!e[i]) return 1;
     CHECK_EQ(atomic_load(&zone_x(e[i])->xfr_db_sid), g_dz1[i].sid);
@@ -2553,13 +2569,13 @@ static int lifed1(void) {
   /* the delete hook: a row deleted (ZONE_DELETE) takes its copy with it at the next pass */
   CHECK(drec("v1", XFR_K_DB_SLAVE, "gone.test.", &z, NULL));
   db_delete(2, 0, "gone.test.", 509);
-  CHECK(drec_gone("v1", "gone.test.", 5000));
+  CHECK(drec_gone("v1", "gone.test.", 60000));
   /* a kind change at run time: the CONSUMER entry replaces the SLAVE one, the SLAVE's copy (another identity) goes */
   const dz_t flip = { 0, "flip.test.", 510, KDB_ZK_CATALOG };
   db_batch(3, &flip, 1);
   zone_db_entry_t *fe = dent("v1", "flip.test.", 0);
   CHECK(fe && fe != e[10]);
-  CHECK(drec_gone("v1", "flip.test.", 5000));
+  CHECK(drec_gone("v1", "flip.test.", 60000));
   /* zonestatus has the `Store:` line for a database secondary too */
   char zs[1024];
   rcu_aux_read_lock();
@@ -2578,7 +2594,7 @@ static int lifed1(void) {
   {
     const dz_t ho = { 0, "ho.test.", 512, KDB_ZK_SECONDARY };
     db_batch(5, &ho, 1);
-    zone_db_entry_t *he = dent("v1", "ho.test.", 2000);
+    zone_db_entry_t *he = dent("v1", "ho.test.", 60000);
     CHECK(he != NULL);
     if (he) {
       install(he, 2026010110u, XFR_ORIGIN_NONE, now, 0);
@@ -2640,7 +2656,7 @@ static int lifed2(void) {
   rcu_aux_thread_pin();
   if (db_life_start(false) != 0) return 1;
   xfr_store_wait_start(5000);
-  zone_db_entry_t *s1 = dent("v1", "s1.test.", 5000), *s2 = dent("v2", "s1.test.", 5000);
+  zone_db_entry_t *s1 = dent("v1", "s1.test.", 60000), *s2 = dent("v2", "s1.test.", 60000);
   CHECK(s1 && s2 && s1 != s2);
   if (!s1 || !s2) return 1;
   CHECK_EQ(served_serial(s1), 10);
@@ -2649,15 +2665,16 @@ static int lifed2(void) {
   CHECK_EQ(atomic_load(&zone_x(s1)->xfr_db_sid), 501);
   CHECK(!atomic_load(&s1->restore_pending) && s1->source == ZONE_SRC_DB && s1->is_secondary);
   CHECK(atomic_load(&s1->last_successful_transfer) > 0);
-  zone_db_entry_t *ke = dent("v1", "kind.test.", 2000), *ce = dent("v1", "c5.test.", 2000);
+  zone_db_entry_t *ke = dent("v1", "kind.test.", 60000), *ce = dent("v1", "c5.test.", 60000);
   CHECK(ke && served_serial(ke) == 15);
   const zone_config_t *cc = ce ? atomic_load(&ce->dbcfg) : NULL;
   CHECK(ce && cc && cc->is_catalog && served_serial(ce) == 18);
+  wait_pass();
   /* the jobs that do not make an entry: del.test (no record of the reconcile: the row went while stopped), sid.test (another domains.id: a new row of that name), noset.test (the settings
    * are not in settings.dat: it waits for the loader), bad.test (a bad checksum: made KNOWN), v9z.test (its view takes no database zones any more: deleted by the scan) */
-  CHECK(drec_gone("v1", "del.test.", 5000));
-  CHECK(drec_gone("v1", "sid.test.", 5000));
-  CHECK(drec_gone("v9", "v9z.test.", 1000));
+  CHECK(drec_gone("v1", "del.test.", 60000));
+  CHECK(drec_gone("v1", "sid.test.", 60000));
+  CHECK(drec_gone("v9", "v9z.test.", 60000));
   CHECK(!dent("v1", "del.test.", 0) && !dent("v1", "sid.test.", 0) && !dent("v1", "noset.test.", 0) && !dent("v1", "bad.test.", 0));
   store_zone_t z;
   CHECK(drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL) && z.state == STORE_STATE_STORED);
@@ -2681,11 +2698,11 @@ static int lifed2(void) {
     CHECK(drec("v1", XFR_K_DB_SLAVE, "bad.test.", &z, NULL) && z.state == STORE_STATE_STORED && z.serial == 17);
   }
   CHECK(dent("v1", "kind.test.", 0) != ke);
-  CHECK(drec_gone("v1", "kind.test.", 5000));
+  CHECK(drec_gone("v1", "kind.test.", 60000));
   /* round 3 (P1-B): the copy of the primary's data is restored (no transfer came before the restart) and its first refresh is still an AXFR taken whatever its serial; that transfer
    * clears the flag, in memory and in the stored state */
   {
-    zone_db_entry_t *he = dent("v1", "ho.test.", 5000);
+    zone_db_entry_t *he = dent("v1", "ho.test.", 60000);
     const zone_x_t *hx = he ? zone_x(he) : NULL;
     CHECK(he && served_serial(he) == 2026010110u && hx && atomic_load(&hx->xfr_take_any_serial) && atomic_load(&hx->xfr_axfr_once));
     if (he && hx) {
@@ -2757,7 +2774,7 @@ static int lifed4(void) {
   g_dv1 = "database none;";
   if (db_life_start(false) != 0) return 1;
   xfr_store_wait_start(5000);
-  CHECK(dent("v2", "s1.test.", 5000) != NULL);
+  CHECK(dent("v2", "s1.test.", 60000) != NULL);
   const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
   if (o) o->rebuilt();
   xfr_store_wait_start(5000);
@@ -2775,7 +2792,7 @@ static int lifed6(void) {
   g_dv1 = "database none;";
   if (db_life_start(false) != 0) return 1;
   xfr_store_wait_start(5000);
-  CHECK(dent("v2", "s1.test.", 5000) != NULL && !dent("v1", "s1.test.", 0));
+  CHECK(dent("v2", "s1.test.", 60000) != NULL && !dent("v1", "s1.test.", 0));
   static server_config_t c2;
   char conf[2048];
   db_life_conf(conf, sizeof(conf), "", false);
@@ -2828,7 +2845,7 @@ static int lifed14(void) {
   g_dv1 = "";
   if (db_life_start(false) != 0) return 1;
   xfr_store_wait_start(5000);
-  CHECK(dent("v1", "s1.test.", 5000) != NULL);
+  CHECK(dent("v1", "s1.test.", 60000) != NULL);
   store_zone_t z;
   CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL));
   gc_hold_arm();
@@ -2860,7 +2877,7 @@ static int lifed15(void) {
   g_dv1 = "database none;";
   if (db_life_start(false) != 0) return 1;
   xfr_store_wait_start(5000);
-  CHECK(dent("v2", "s1.test.", 5000) != NULL);
+  CHECK(dent("v2", "s1.test.", 60000) != NULL);
   static server_config_t c2;
   char conf[2048];
   db_life_conf(conf, sizeof(conf), g_dv1, false);
@@ -2932,7 +2949,7 @@ static int lifed7(void) {
   g_dv1 = "";
   if (db_life_start(false) != 0) return 1;
   xfr_store_wait_start(5000);
-  CHECK(dent("v1", "s1.test.", 5000) != NULL);
+  CHECK(dent("v1", "s1.test.", 60000) != NULL);
   to_own_source(false);
   db_store_stop();
   return g_failed;
@@ -2960,7 +2977,7 @@ static int source_start(const char *dv1) {
   rcu_aux_thread_pin();
   g_dv1 = dv1;
   if (db_life_start(false) != 0) return 1;
-  zone_db_entry_t *e = dent("v1", "s1.test.", 5000);
+  zone_db_entry_t *e = dent("v1", "s1.test.", 60000);
   CHECK(e != NULL && served_serial(e) != 0);
   return 0;
 }
@@ -3014,7 +3031,7 @@ static int lifed5(void) {
   printf("[life D5: ... and are restored when the line is gone]\n");
   rcu_aux_thread_pin();
   if (db_life_start(false) != 0) return 1;
-  zone_db_entry_t *e = dent("v1", "s1.test.", 5000);
+  zone_db_entry_t *e = dent("v1", "s1.test.", 60000);
   CHECK(e != NULL && atomic_load(&e->serial) != 0);
   db_store_stop();
   return g_failed;
@@ -3030,7 +3047,7 @@ static int lifed16(void) {
   db_hello();
   const dz_t b[] = { { 0, "back.test.", 601, KDB_ZK_SECONDARY } };
   db_batch(1, b, 1);
-  zone_db_entry_t *e = dent("v1", "back.test.", 5000);
+  zone_db_entry_t *e = dent("v1", "back.test.", 60000);
   CHECK(e != NULL);
   if (!e) return 1;
   install(e, 30, XFR_ORIGIN_XFR, time(NULL), 0);
@@ -3041,7 +3058,7 @@ static int lifed16(void) {
   db_delete(2, 0, "back.test.", 601);
   const bool left = drec("v1", XFR_K_DB_SLAVE, "back.test.", &z, NULL);
   db_batch(3, b, 1);
-  e = dent("v1", "back.test.", 5000);
+  e = dent("v1", "back.test.", 60000);
   const unsigned served = e ? (unsigned)served_serial(e) : 99;
   pass_hold_end();
   printf("  when the row is gone the copy is %s; the zone with the same id serves serial %u (0: none)\n", left ? "THERE" : "gone", served);
@@ -3074,7 +3091,7 @@ static int lifed17(void) {
   xfr_store_wait_start(5000);
   db_hello();
   db_batch(1, (const dz_t[]){ { 0, "other.test.", 610, KDB_ZK_SECONDARY }, { 0, "two.test.", 612, KDB_ZK_SECONDARY } }, 2);
-  zone_db_entry_t *a = dent("v1", "other.test.", 5000), *e = dent("v1", "two.test.", 5000);
+  zone_db_entry_t *a = dent("v1", "other.test.", 60000), *e = dent("v1", "two.test.", 60000);
   const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
   CHECK(a && e && o);
   if (!a || !e || !o) return 1;
@@ -3112,7 +3129,7 @@ static int lifed17(void) {
   pthread_mutex_lock(l);
   db_delete(2, 0, "other.test.", 610);
   pthread_mutex_unlock(l);
-  CHECK(drec_gone("v1", "other.test.", 5000));
+  CHECK(drec_gone("v1", "other.test.", 60000));
   for (int i = 0; i < 500 && (n = xfr_store_test_gone()) != 0; i++) usleep(10000);
   CHECK(n == 0);
   CHECK(drec("v1", XFR_K_DB_SLAVE, "two.test.", &z, NULL) && z.serial == 7);
@@ -3164,7 +3181,7 @@ static bool dmem18_gone(int ms) {
 }
 static void dcat18(uint32_t serial, int versions, const char *members) {   /* a transfer of the consumer that has come */
   char text[1024];
-  zone_db_entry_t *e = dent("v1", "c8.test.", 5000);
+  zone_db_entry_t *e = dent("v1", "c8.test.", 60000);
   CHECK(e != NULL);
   if (!e) return;
   cat18_text(text, sizeof(text), "c8.test.", serial, versions, members);
@@ -3189,13 +3206,13 @@ static int lifed18(void) {
   g_dbatch_kind = KDB_BATCH_STARTUP;
   db_batch(1, &c8, 1);
   g_dbatch_kind = KDB_BATCH_DIFF;
-  CHECK(dent("v1", "c8.test.", 5000) != NULL);
+  CHECK(dent("v1", "c8.test.", 60000) != NULL);
   wait_pass();
   CHECK(dmem18());
   dcat18(2, 0, "a");
   CHECK(dmem18() && dserves18() == 0);
   db_delete(2, 0, "c8.test.", 801);
-  const bool gone = dmem18_gone(5000);
+  const bool gone = dmem18_gone(60000);
   printf("  the row of the consumer, broken since the start, is deleted: the copy is %s\n", gone ? "gone" : "THERE");
   CHECK(gone);
   static const char *const hide[] = { "zone \"c8.test\" { type forward; forwarders { 192.0.2.9; }; };", "database none;" };
@@ -3215,7 +3232,7 @@ static int lifed18(void) {
     printf("  shown again: ma serves %u\n", dserves18());
     CHECK(dserves18() == 4 && dmem18());
     db_delete(11 + (uint64_t)i * 10, 0, "c8.test.", 801);
-    CHECK(dmem18_gone(5000));
+    CHECK(dmem18_gone(60000));
   }
   db_store_stop();
   return g_failed;
@@ -3251,6 +3268,124 @@ static int life19(void) {
   pthread_join(t, NULL);
   printf("  %d changes of the members\n", n);
   CHECK(n > 0);
+  db_store_stop();
+  return g_failed;
+}
+
+/* life H (0.8): what the restore and the refreshes decide while the checkpoint of the start runs is written once it is over: a copy that cannot be used is made KNOWN, one of another zone is deleted, and a version that was
+ * transferred is stored also when the next refresh failed before that */
+static _Atomic bool g_h_hold;
+static void held_hook(store_t *s, int step) {
+  (void)s;
+  for (int i = 0; step == 1 && atomic_load(&g_h_hold) && i < 60000; i++) usleep(1000);
+}
+static bool feed_rec(void) {
+  char k[XFR_KEY_MAX + 1];
+  const int n = xfr_key_make("v1", XFR_K_REPL_SUB, "feed", k, sizeof(k));
+  store_read_lock();
+  const bool have = n > 0 && store_find(db_store_handle(), (uint16_t)xfr_store_vid(), k, (size_t)n) != STORE_NONE;
+  store_read_unlock();
+  return have;
+}
+static int lifeh1(void) {
+  printf("[life H1: copies for a start whose checkpoint is held]\n");
+  rcu_aux_thread_pin();
+  const time_t now = time(NULL);
+  if (life_start(g_store, true) != 0) return 1;
+  xfr_store_wait_start(5000);
+  wait_pass();
+  const struct { const char *z; uint32_t serial; } c[] = { { "a.test.", 10 }, { "d.test.", 7 }, { "i.test.", 4 }, { "k.test.", 12 } };
+  for (int i = 0; i < 4; i++) {
+    install(ent(c[i].z), c[i].serial, XFR_ORIGIN_XFR, now, 0);
+    refresh_end(ent(c[i].z), XFR_OUT_TRANSFERRED, now);
+  }
+  put_raw("c.test.", 5, 5, 12345, now);                                  /* (another identity) */
+  damage("d.test.");
+  damage("i.test.");
+  put_raw_member("x.test.", "ux", 1);
+  CHECK_EQ(xfr_store_replica_sub("v1", "feed", now, NULL), 0);
+  db_store_stop();
+  return g_failed;
+}
+static int lifeh2(void) {
+  printf("[life H2: the checkpoint of the start is held]\n");
+  rcu_aux_thread_pin();
+  const time_t now = time(NULL);
+  g_start_held = true;
+  atomic_store(&g_h_hold, true);
+  atomic_store(&store_test_start_hook, held_hook);
+  if (life_start(g_store, true) != 0) return 1;
+  xfr_store_wait_start(5000);
+  wait_pass();
+  store_zone_t z;
+  xfr_state_t s;
+  CHECK(store_start_pending(db_store_handle()));
+  CHECK_EQ(ctr().restore_bad, 2);
+  CHECK_EQ(ctr().restore_identity, 1);
+  CHECK(atomic_load(&ent("a.test.")->serial) == 10 && atomic_load(&ent("k.test.")->serial) == 12);       /* (the good ones answer meanwhile) */
+  CHECK(atomic_load(&ent("c.test.")->serial) == 0 && atomic_load(&ent("d.test.")->serial) == 0 && atomic_load(&ent("i.test.")->serial) == 0);
+  CHECK(rec("c.test.", XFR_K_CONFIG, &z) && rec("d.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED);      /* (nothing is written yet) */
+  /* a.test: transferred, and the refresh after it failed; i.test: the zone is at the serial of its damaged copy (from its file), and up to date; k.test: up to date, then a failure */
+  install(ent("a.test."), 11, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(ent("a.test."), XFR_OUT_TRANSFERRED, now);
+  refresh_end(ent("a.test."), XFR_OUT_FAILED, now + 1);
+  install(ent("i.test."), 4, XFR_ORIGIN_FILE, now, 0);
+  refresh_end(ent("i.test."), XFR_OUT_UPTODATE, now);
+  atomic_store(&ent("k.test.")->last_successful_transfer, now + 5);
+  refresh_end(ent("k.test."), XFR_OUT_UPTODATE, now + 5);
+  refresh_end(ent("k.test."), XFR_OUT_FAILED, now + 6);
+  /* a member leaves its catalog: the view has a catalog whose members are not known (cat.test), so the GC keeps the copies of all members */
+  const xfr_store_ops_t *const o = atomic_load(&g_xfr_ops);
+  const char *const lv[] = { "x.test." };
+  void *const lh = o->leave_begin("v1", lv, 1);
+  CHECK(lh != NULL);
+  if (lh) o->leave_end(lh, true);
+  CHECK(rec("x.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 1);
+  /* the thread of the feeds does not wait for the checkpoint */
+  const int64_t sw = dns_mono_ms();
+  xfr_store_replicas_sweep();
+  CHECK(dns_mono_ms() - sw < 20000 && feed_rec());
+  CHECK_EQ(ctr().puts + ctr().state_writes, 0);
+  CHECK(xfr_store_test_put_off());
+  CHECK(!xfr_store_replica_room());
+  atomic_store(&g_h_hold, false);
+  g_start_held = false;
+  CHECK(start_over());
+  wait_pass();
+  CHECK(!xfr_store_test_put_off());
+  CHECK(xfr_store_replica_room());                                        /* (the thread of the feeds makes its pass now, not at the end of its minute) */
+  CHECK(!feed_rec());                                                       /* (no `replicate` has it) */
+  CHECK(!rec("x.test.", XFR_K_MEMBER, &z) && xfr_store_test_gone() == 0 && ctr().gc_deleted == 1);
+  CHECK(!rec("c.test.", XFR_K_CONFIG, &z));
+  CHECK(rec("d.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_KNOWN && z.serial == 7);
+  CHECK(rec("a.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 11);
+  CHECK(rec("i.test.", XFR_K_CONFIG, &z) && z.state == STORE_STATE_STORED && z.serial == 4);
+  CHECK_EQ(ctr().puts, 2);
+  CHECK_EQ(ctr().puts_uptodate, 1);                                       /* (i.test: the whole image, not the state beside the bad one) */
+  CHECK(rec_state("k.test.", XFR_K_CONFIG, &s, NULL) && s.last_ok == (uint32_t)(now + 5));
+  /* a refresh that ends after the checkpoint and before the pass makes the write that waits, and the pass does not make it again */
+  {
+    zone_x_t *const kx = zone_x(ent("k.test."));
+    const uint64_t p0 = ctr().puts;
+    atomic_store(&ent("k.test.")->is_transferring, true);                 /* (as the refresh has it: no pass takes the write) */
+    install(ent("k.test."), 13, XFR_ORIGIN_XFR, now, 0);
+    atomic_store(&kx->xfr_store_retry, XFR_OUT_TRANSFERRED);
+    refresh_end(ent("k.test."), XFR_OUT_FAILED, now + 7);
+    CHECK(rec("k.test.", XFR_K_CONFIG, &z) && z.serial == 13 && ctr().puts == p0 + 1 && atomic_load(&kx->xfr_store_retry) == 0);
+    atomic_store(&ent("k.test.")->is_transferring, false);
+  }
+  atomic_store(&store_test_start_hook, NULL);
+  db_store_stop();
+  return g_failed;
+}
+static int lifeh3(void) {
+  printf("[life H3: the start after it finds no bad copy]\n");
+  rcu_aux_thread_pin();
+  if (life_start(g_store, true) != 0) return 1;
+  xfr_store_wait_start(5000);
+  wait_pass();
+  CHECK(ctr().restore_bad == 0 && ctr().restore_identity == 0);
+  CHECK(atomic_load(&ent("a.test.")->serial) == 11 && atomic_load(&ent("i.test.")->serial) == 4 && atomic_load(&ent("d.test.")->serial) == 0);
   db_store_stop();
   return g_failed;
 }
@@ -3338,6 +3473,11 @@ int main(int argc, char **argv) {
   }
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/store19\";", g_dir);
   run_child(life19);
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/storeh\";", g_dir);
+  snprintf(g_sdir, sizeof(g_sdir), "%s/storeh", g_dir);
+  run_child(lifeh1);
+  run_child(lifeh2);
+  run_child(lifeh3);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);

@@ -218,7 +218,7 @@ failed() { said "$1" "ailed" || sctl zonestatus "$1.test" 2>/dev/null | grep -q 
 sstart() {
     "$KARIDNS" -f -c "$W/s.conf" >> "$W/s.log" 2>&1 &
     SPID=$!
-    wait_for 15 "$DAG" @127.0.0.1 -p "$S" any.test SOA +short +nohexdump +time=1 +tries=1 || { fail "the secondary did not start: $(tail -5 "$W/s.log")"; exit 1; }
+    wait_for 90 "$DAG" @127.0.0.1 -p "$S" any.test SOA +short +nohexdump +time=1 +tries=1 || { fail "the secondary did not start: $(tail -5 "$W/s.log")"; exit 1; }
 }
 sstop() { kill "$SPID"; wait "$SPID" 2>/dev/null; SPID=""; }
 tls_pid() { pgrep -P "$SPID" karidns-tls 2>/dev/null; }
@@ -381,6 +381,8 @@ OLD=$SER; bump
 needs() { grep -q "restart" "$W/s.log" "$W/ctl.out" && grep -qi "first tls of primaries" "$W/s.log" "$W/ctl.out"; }
 wait_for 10 needs && [ "$(serial_at "$S" el-good)" = "$OLD" ] && pass "the first tls of a primary: said to need a restart, and nothing goes out in clear text" ||
     fail "the first tls: serial '$(serial_at "$S" el-good)', $(cat "$W/ctl.out"); $(tail -3 "$W/s.log")"
+stored() { sctl zonestatus el-good.test 2>/dev/null | grep -q "^Store: copy serial $OLD,"; }
+wait_for 60 stored || fail "the copy of el-good.test, serial $OLD, is not stored: $(sctl zonestatus el-good.test 2>&1 | grep '^Store')"      # (it is after the checkpoint of the start, seconds on a slow disk)
 sstop; : > "$W/p/xo.log"
 sstart
 wait_for 15 has el-good $SER && grep -q "'el-good.test/IN'.*IXFR ended" "$W/p/xo.log" && pass "restarted: the stored copy is refreshed at once, as an IXFR over TLS" || fail "after the restart: serial '$(serial_at "$S" el-good)', not $SER: $(why el-good); $(tail -2 "$W/p/xo.log")"

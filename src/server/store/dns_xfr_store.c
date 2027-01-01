@@ -46,6 +46,7 @@ typedef struct { uint64_t *w; size_t nw; } zbits_t;
  * its write.  64 locks, by the hash of the key: a write waits for the journal, and the other secondaries must not wait with it.  A thread holds one of them at most;
  * inside it: the registry's lock, the store's, mu. */
 #define COPY_LOCKS 64
+typedef struct late late_t;
 
 static struct {
   _Atomic(store_t *) st;
@@ -59,6 +60,7 @@ static struct {
   bool stop, first_done, quarantined;
   bool repl_known;                                    /* 0.8 B3: the copies of the zones of the feeds have their entries, or there are none */
   _Atomic bool repl_any;                              /* ... zs_build() has seen records of them */
+  _Atomic bool sweep_want;                            /* ... repl_sweep() waits for the checkpoint of the start: the pass after it */
   _Atomic bool repl_room;                             /* ... xfr_store_replica_room() */
   _Atomic uint64_t repl_gen;                          /* ... the configuration that the copies of the start were read for */
   xfr_repl_sub_t *repl_sub;                           /* ... the records of the feeds, xfr_store_replica_subs() */
@@ -83,9 +85,11 @@ static struct {
   _Atomic bool retry_want;                            /* ... a write was put off: the restore thread makes a pass once the end is on disk */
   _Atomic bool retry_pace;                            /* ... a put off write found a transfer running (is_transferring): the next pass waits a second (pass_run()) */
   _Atomic uint64_t put_off;                           /* the writes put off so */
+  _Atomic bool off_said;                              /* 0.8: ... since the thread of the feeds was told last that there is a pass to make (xfr_store_replica_room()): it would be up to a minute later */
   _Atomic int64_t del_at_ms;                          /* a delete of a copy failed: the next pass because of it (0: none) */
   _Atomic uint32_t del_fails;                         /* ... the passes in a row that were asked for so (0 again after a pass in which none failed) */
   _Atomic bool del_failed;                            /* ... one failed since the last pass began */
+  late_t *late;                                       /* 0.8: (mu) what the restore decided about copies while nothing could be written, late_add() */
   /* the start's figures */
   _Atomic uint64_t s_restored, s_expired, s_file, s_none;
   /* counters */
@@ -430,16 +434,20 @@ static int rec_get(store_t *st, uint16_t vid, const xinfo_t *xi, store_zone_t *z
  * is served all the while; only its copy waits.  One line a minute at most. */
 /* 0.8: the same until the checkpoint of the start is over (store_start_pending()): the restore thread and the transfers do not wait for it */
 static bool writes_off(const store_t *st) { return store_start_pending(st) || store_bulk_pending(st); }
-static int xs_unbulk(store_t *st) {
-  const bool start = store_start_pending(st);
-  if (!start && !store_bulk_pending(st)) return 0;
-  if (!start) (void)store_bulk_end(st, 0);
-  atomic_fetch_add_explicit(&X.put_off, 1, memory_order_relaxed);
+static void retry_ask(void) {
   if (!atomic_exchange_explicit(&X.retry_want, true, memory_order_acq_rel)) {       /* (the restore thread looks at it every second from now; X.mu is never held around a store write) */
     pthread_mutex_lock(&X.mu);
     pthread_cond_broadcast(&X.cv);
     pthread_mutex_unlock(&X.mu);
   }
+}
+static int xs_unbulk(store_t *st) {
+  const bool start = store_start_pending(st);
+  if (!start && !store_bulk_pending(st)) return 0;
+  if (!start) (void)store_bulk_end(st, 0);
+  atomic_fetch_add_explicit(&X.put_off, 1, memory_order_relaxed);
+  atomic_store_explicit(&X.off_said, true, memory_order_release);
+  retry_ask();
   if (!start && dns_said_once_per(&X.unbulk_logged_ms, dns_mono_ms(), 60000))
     syslog(LOG_NOTICE, "[Store] the copies of secondary zones are stored once the end of the unlogged fill of the store is on disk (%" PRIu64 " write(s) put off so far); the zones are served meanwhile",
            atomic_load_explicit(&X.put_off, memory_order_relaxed));
@@ -549,6 +557,19 @@ static bool left_copy_delete(store_t *st, uint16_t vid, const char *key, size_t 
   atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
   return true;
 }
+static bool late_add(store_t *st, const store_zone_t *z, bool del);
+/* (leave_begin(), db_leave())  Nothing can be written yet: the first pass after the checkpoint of the start deletes it.  The GC would not when a catalog of the view is broken: it keeps the copies of all members */
+static bool leaving_copy_delete(store_t *st, uint16_t vid, const char *key, size_t klen) {
+  const bool off = writes_off(st);                         /* (looked at first: it can end meanwhile) */
+  if (left_copy_delete(st, vid, key, klen)) return true;
+  store_zone_t z;
+  store_read_lock();
+  const uint32_t zid = off ? store_find(st, vid, key, klen) : STORE_NONE;
+  const bool have = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0;
+  store_read_unlock();
+  if (have) (void)late_add(st, &z, true);
+  return false;
+}
 /* The zones `zone` of the view leave: their copies are deleted (the journal has it when this returns), and what comes back from now on takes none.  Called before the change is published, with no lock held.  The
  * handle for leave_end(), NULL: nothing to do there */
 static void *leave_begin(const char *view, const char *const *zone, size_t n) {
@@ -586,7 +607,7 @@ static void *leave_begin(const char *view, const char *const *zone, size_t n) {
     const int kl = xfr_key_make(view, XFR_K_MEMBER, zone[i], k, sizeof(k));
     if (kl <= 0) continue;
     pthread_mutex_t *const cl = copy_lock(k, (size_t)kl);
-    (void)left_copy_delete(st, (uint16_t)vid, k, (size_t)kl);
+    (void)leaving_copy_delete(st, (uint16_t)vid, k, (size_t)kl);
     pthread_mutex_unlock(cl);
   }
   if (defer) {
@@ -644,7 +665,7 @@ static void db_leave(const char *view, const char *zone, int64_t sid) {
   /* (the copy of another row of this name stays: its secondary is here already) */
   const bool other = r == 0 && sid != 0 && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && !db_identity(&s, view, zone, sid);
   /* (the lock is held elsewhere and there is no copy: it may be this zone's first one that is written.  The pass forgets the mark if it is not) */
-  const bool ok = other || (mine && left_copy_delete(st, (uint16_t)vid, k, (size_t)kl));
+  const bool ok = other || (mine && leaving_copy_delete(st, (uint16_t)vid, k, (size_t)kl));
   if (mine) pthread_mutex_unlock(cl);
   if (ok) return;
   gone_t *g = calloc(1, sizeof(*g) + sizeof(g->k[0]));
@@ -929,14 +950,21 @@ static void after_refresh(zone_db_entry_t *e, int outcome, time_t attempt_at) {
   }
 }
 
-/* the write of this outcome is made by a pass of the restore thread */
+/* the write of this outcome is made by a pass of the restore thread.  One that waits already goes only when this one writes as much: a version that was transferred is stored also when the refresh after it failed, or
+ * found it up to date, before the pass came (a failure writes its time into the state of the copy, no image) */
+static void retry_note(zone_x_t *x, int outcome) {
+  int was = atomic_load_explicit(&x->xfr_store_retry, memory_order_relaxed);
+  while ((was == 0 || outcome < was) && !atomic_compare_exchange_weak_explicit(&x->xfr_store_retry, &was, outcome, memory_order_acq_rel, memory_order_relaxed)) {}
+}
+_Static_assert(XFR_OUT_TRANSFERRED < XFR_OUT_UPTODATE && XFR_OUT_UPTODATE < XFR_OUT_FAILED, "retry_note(): the one that writes more is the smaller number");
 static void put_off(store_t *st, zone_db_entry_t *e, int outcome, time_t attempt_at) {
   zone_x_t *const x = zone_x_need(e);                                    /* (a secondary has its extension from the start; no memory: the write waits for the next refresh) */
   if (x) {
     atomic_store_explicit(&x->xfr_store_retry_at, attempt_at, memory_order_relaxed);
-    atomic_store_explicit(&x->xfr_store_retry, outcome, memory_order_release);
+    retry_note(x, outcome);
   }
   (void)xs_unbulk(st);
+  retry_ask();                                        /* (also when the checkpoint ended just now) */
 }
 
 static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e, int outcome, time_t attempt_at) {
@@ -957,6 +985,9 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
     put_off(st, e, outcome, attempt_at);
     return;
   }
+  zone_x_t *const wx = outcome != XFR_OUT_NONE ? zone_x(e) : NULL;      /* (one that waits for a pass is made here with this one, not once more by the pass: the image was written twice) */
+  const int waits = wx && atomic_load_explicit(&wx->xfr_store_retry, memory_order_relaxed) != 0 ? atomic_exchange_explicit(&wx->xfr_store_retry, 0, memory_order_acq_rel) : 0;
+  if (waits != 0 && waits < outcome) outcome = waits;
   store_zone_t z;
   const bool have = rec_get(st, (uint16_t)vid, &xi, &z) == 0 && !gone_has(key_hash(xi.key, (size_t)xi.klen), xi.sid);      /* (the copy of a zone that was taken out is none of this one's) */
   bool wrote = false;
@@ -1052,8 +1083,7 @@ static bool same_copy(const store_zone_t *a, const store_zone_t *b) {
   return a->zid == b->zid && a->state == b->state && a->serial == b->serial && a->stamp_time == b->stamp_time && a->img_len == b->img_len && memcmp(a->digest, b->digest, STORE_DIGEST_LEN) == 0;
 }
 
-static void make_known(store_t *st, uint16_t vid, const xinfo_t *xi, const store_zone_t *z) {
-  if (xs_unbulk(st) < 0) return;
+static void make_known(store_t *st, uint16_t vid, const char *key, size_t klen, const store_zone_t *z) {
   store_meta_t m;
   memset(&m, 0, sizeof(m));
   m.flags = z->flags;
@@ -1062,7 +1092,56 @@ static void make_known(store_t *st, uint16_t vid, const xinfo_t *xi, const store
   m.stamp_gen = z->stamp_gen;
   m.stamp_time = z->stamp_time;
   memcpy(m.digest, z->digest, STORE_DIGEST_LEN);
-  (void)store_set_known(st, vid, xi->key, (size_t)xi->klen, &m, NULL);
+  (void)store_set_known(st, vid, key, klen, &m, NULL);
+}
+
+/* 0.8: the restore reads the copies while the checkpoint of the start runs, and nothing can be written: what it decided about one that cannot be used (KNOWN; of another zone: deleted) is made by the first pass after
+ * it, before the writes of the refreshes.  It was lost before, and the copy was there for the next start, or taken for a good one by a refresh that found the zone up to date.  false: no memory */
+struct late { late_t *next; bool del; store_zone_t z; /* (z.name as long as it is) */ };
+static bool late_add(store_t *st, const store_zone_t *z, bool del) {
+  const size_t n = offsetof(store_zone_t, name) + strlen(z->name) + 1;
+  late_t *const l = malloc(offsetof(late_t, z) + n);     /* (thousands of members can leave at once) */
+  if (l) {
+    memcpy(&l->z, z, n);
+    l->del = del;
+    pthread_mutex_lock(&X.mu);
+    l->next = X.late;
+    X.late = l;
+    pthread_mutex_unlock(&X.mu);
+  }
+  (void)xs_unbulk(st);
+  retry_ask();                                        /* (also when the checkpoint ended just now) */
+  return l != NULL;
+}
+static late_t *late_take(void) {
+  pthread_mutex_lock(&X.mu);
+  late_t *const l = X.late;
+  X.late = NULL;
+  pthread_mutex_unlock(&X.mu);
+  return l;
+}
+/* (the restore thread)  Only while the copy is the one that was looked at.  A refresh may have written its state since (KNOWN all the same: the image is the one that is bad); a put has another time */
+static void late_run(store_t *st, uint16_t vid) {
+  if (writes_off(st)) return;
+  for (late_t *l = late_take(), *nx; l; l = nx) {
+    nx = l->next;
+    const size_t kl = strlen(l->z.name);
+    store_zone_t now;
+    pthread_mutex_t *const cl = copy_lock(l->z.name, kl);
+    store_read_lock();
+    const bool have = store_zone_get(st, l->z.zid, &now) == 0 && now.view == vid && strcmp(now.name, l->z.name) == 0;
+    store_read_unlock();
+    if (have && l->del && same_copy(&now, &l->z)) {
+      const uint64_t h = key_hash(l->z.name, kl);
+      if (rec_delete(st, vid, l->z.name, kl, now.zid) && gone_has(h, 0)) {      /* (leaving_copy_delete()) */
+        atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
+        gone_clear(h, UINT64_MAX, 0);
+      }
+    } else if (have && !l->del && now.state == STORE_STATE_STORED && now.serial == l->z.serial && now.stamp_time == l->z.stamp_time && now.img_len == l->z.img_len) make_known(st, vid, l->z.name, kl, &now);
+    pthread_mutex_unlock(cl);
+    free(l);
+    progress_stamp();
+  }
 }
 
 static void log_expired(zone_db_entry_t *e, time_t deadline, time_t last_ok, bool serving, bool restart) {
@@ -1078,10 +1157,15 @@ static void log_expired(zone_db_entry_t *e, time_t deadline, time_t last_ok, boo
  * refresh writes the record, and the scrub of the store finds a damaged image that is still there.  Deletes need no CAS (a delete wins, 2.5). */
 static void make_known_cas(zone_db_entry_t *e, store_t *st, uint16_t vid, const xinfo_t *xi, const store_zone_t *z) {
   bool idle = false;
+  if (writes_off(st)) {
+    zone_x_t *const x = late_add(st, z, false) ? NULL : zone_x_need(e);
+    if (x) atomic_store_explicit(&x->xfr_copy_unread, true, memory_order_relaxed);
+    return;
+  }
   if (!atomic_compare_exchange_strong_explicit(&e->is_transferring, &idle, true, memory_order_acq_rel, memory_order_relaxed)) return;
   store_zone_t now;
   pthread_mutex_t *const cl = copy_lock(xi->key, (size_t)xi->klen);
-  if (rec_get(st, vid, xi, &now) == 0 && same_copy(&now, z)) make_known(st, vid, xi, z);       /* (another entry of the zone may have written a good one since) */
+  if (rec_get(st, vid, xi, &now) == 0 && same_copy(&now, z)) make_known(st, vid, xi->key, (size_t)xi->klen, z);       /* (another entry of the zone may have written a good one since) */
   pthread_mutex_unlock(cl);
   atomic_store_explicit(&e->is_transferring, false, memory_order_release);
 }
@@ -1114,7 +1198,8 @@ static int restore_do(zone_db_entry_t *e, bool own) {
   if (!feed && (xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 || s.kind != xi.kind || s.identity != xi.identity)) {
     store_zone_t now;
     pthread_mutex_t *const cl = copy_lock(xi.key, (size_t)xi.klen);
-    if (rec_get(st, vid, &xi, &now) == 0 && same_copy(&now, &z)) (void)rec_delete(st, vid, xi.key, (size_t)xi.klen, z.zid);
+    if (writes_off(st)) (void)late_add(st, &z, true);
+    else if (rec_get(st, vid, &xi, &now) == 0 && same_copy(&now, &z)) (void)rec_delete(st, vid, xi.key, (size_t)xi.klen, z.zid);
     pthread_mutex_unlock(cl);
     atomic_fetch_add_explicit(&X.restore_identity, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
@@ -1734,24 +1819,19 @@ static uint64_t pass_run(bool *snap_deferred) {
     if (atomic_load_explicit(&X.st, memory_order_acquire) == NULL) break;
   }
   free(pend);
+  late_run(st, (uint16_t)vid);
   for (size_t i = 0; i < nr; i++) {                   /* (the writes put off for the end of an unlogged fill: made now, as at the end of their refresh; one that is put off again is flagged again) */
     zone_db_entry_t *e = retry[i];
     zone_x_t *const x = zone_x(e);
     const int outcome = x ? atomic_exchange_explicit(&x->xfr_store_retry, 0, memory_order_acq_rel) : 0;
     if (outcome == 0) continue;
     /* (review L6) as the one writer of the entry, like the end of a refresh (is_transferring): a transfer that runs would install a newer version and write it while this one pins the version
-     * it had before it, and this write would land after it and put the older copy (and XFR_SF_ANY_SERIAL) back.  A transfer that runs: the write is put back (unless a newer one was
-     * put off since), and the next pass is a second later, not at once (the transfer takes as long as it takes) */
+     * it had before it, and this write would land after it and put the older copy (and XFR_SF_ANY_SERIAL) back.  A transfer that runs: the write is put back (retry_note()), and the next pass is a second later, not at once (the transfer takes as long as it takes) */
     bool idle = false;
     if (!atomic_compare_exchange_strong_explicit(&e->is_transferring, &idle, true, memory_order_acq_rel, memory_order_relaxed)) {
-      int none = 0;
-      (void)atomic_compare_exchange_strong_explicit(&x->xfr_store_retry, &none, outcome, memory_order_acq_rel, memory_order_relaxed);
+      retry_note(x, outcome);
       atomic_store_explicit(&X.retry_pace, true, memory_order_relaxed);
-      if (!atomic_exchange_explicit(&X.retry_want, true, memory_order_acq_rel)) {
-        pthread_mutex_lock(&X.mu);
-        pthread_cond_broadcast(&X.cv);
-        pthread_mutex_unlock(&X.mu);
-      }
+      retry_ask();
       continue;
     }
     after_refresh_pinned(st, (uint16_t)vid, e, outcome, atomic_load_explicit(&x->xfr_store_retry_at, memory_order_relaxed));
@@ -1808,6 +1888,7 @@ unsigned xfr_gc_defer_wait_ms(bool deferred, unsigned *cnt) {
 
 static void db_start_scan(store_t *st, uint16_t vid, bool first);
 static void repl_sweep(store_t *st, uint16_t vid);
+static void repl_sweep_soon(store_t *st, uint16_t vid);
 static void *restore_thread(void *arg) {
   dns_thread_name("kd-xfrrestore");
   long_work_thread();                    /* 0.8: a big copy is checked beside the queries (dns_long_work.h) */
@@ -1821,9 +1902,7 @@ static void *restore_thread(void *arg) {
   while (!X.repl_known && !X.stop) pthread_cond_wait(&X.cv, &X.mu);
   const bool sweep = !X.stop && atomic_load_explicit(&X.repl_any, memory_order_relaxed);
   pthread_mutex_unlock(&X.mu);
-  bool sweep_later = st && vid >= 0 && sweep && store_start_pending(st);       /* (0.8: deletes: after the checkpoint of the start, before the first pass that writes) */
-  if (sweep_later) (void)xs_unbulk(st);
-  if (st && vid >= 0 && sweep && !sweep_later) repl_sweep(st, (uint16_t)vid);
+  if (sweep && st && vid >= 0) repl_sweep_soon(st, (uint16_t)vid);
 #ifdef KARIDNS_TEST_EVICT
   /* (the thread is stalled with entries pending, and makes no progress: the tick's skip of pending entries and the 30 s safety net are tested with it) */
   for (unsigned waited = 0; X.hold_ms && waited < X.hold_ms && !X.stop; waited += 50) usleep(50000);
@@ -1841,6 +1920,7 @@ static void *restore_thread(void *arg) {
       /* (0.7: writes were put off for the end of an unlogged fill: a pass once it is on disk, looked at every second) */
       if (st && !writes_off(st) && !atomic_exchange_explicit(&X.retry_pace, false, memory_order_acq_rel)) {      /* (a write that found a transfer running waits one second: the loop below) */
         atomic_store_explicit(&X.retry_want, false, memory_order_relaxed);
+        if (atomic_exchange_explicit(&X.off_said, false, memory_order_acq_rel)) xfr_store_room_again();
         X.req_gen++;
         continue;
       }
@@ -1866,8 +1946,8 @@ static void *restore_thread(void *arg) {
     progress_stamp();
     bool snap_deferred = false;
     atomic_store_explicit(&X.del_failed, false, memory_order_relaxed);
-    if (sweep_later && !writes_off(st)) {
-      sweep_later = false;
+    if (st && vid >= 0 && atomic_load_explicit(&X.sweep_want, memory_order_acquire) && !writes_off(st)) {
+      atomic_store_explicit(&X.sweep_want, false, memory_order_release);
       repl_sweep(st, (uint16_t)vid);
     }
     if (X.n_held && st && vid >= 0) db_start_scan(st, (uint16_t)vid, false);
@@ -2277,7 +2357,16 @@ uint64_t xfr_store_replicas_gen(void) { return atomic_load_explicit(&X.repl_gen,
 void xfr_store_replicas_sweep(void) {
   store_t *st;
   uint16_t vid;
-  if (repl_store(&st, &vid)) repl_sweep(st, vid);
+  if (repl_store(&st, &vid)) repl_sweep_soon(st, vid);
+}
+static void repl_sweep_soon(store_t *st, uint16_t vid) {
+  if (!writes_off(st)) {
+    repl_sweep(st, vid);
+    return;
+  }
+  atomic_store_explicit(&X.sweep_want, true, memory_order_release);      /* (the deletes: after the checkpoint of the start, before the first pass that writes) */
+  (void)xs_unbulk(st);
+  retry_ask();
 }
 
 /* One copy, or one record of a feed, as the walk of the start finds it */
@@ -2464,6 +2553,7 @@ bool xfr_store_core_start(store_t *st, bool quarantined) {
     rcu_aux_read_unlock();
   }
   atomic_store_explicit(&X.repl_any, false, memory_order_relaxed);
+  atomic_store_explicit(&X.sweep_want, false, memory_order_relaxed);
   X.req_gen = 1;                                      /* (the start pass) */
   X.done_gen = 0;
   progress_stamp();                                   /* R2': the time the open took is not counted */
@@ -2495,6 +2585,15 @@ bool xfr_store_secondaries_tried(void) {
   pthread_mutex_unlock(&X.mu);
   return r;
 }
+#ifdef KARIDNS_UNIT_TEST
+/* a write was put off, and the pass that makes it is not over (false: also when it waits for a transfer that runs) */
+bool xfr_store_test_put_off(void) {
+  pthread_mutex_lock(&X.mu);
+  const bool r = X.thr_started && (X.late || X.req_gen != X.done_gen || (atomic_load(&X.retry_want) && !atomic_load(&X.retry_pace)));
+  pthread_mutex_unlock(&X.mu);
+  return r;
+}
+#endif
 void xfr_store_wait_start(unsigned budget_ms) {
   if (!X.thr_started) return;
   struct timespec ts;
@@ -2523,6 +2622,10 @@ void xfr_store_stop(void) {
   pthread_cond_broadcast(&X.cv);
   pthread_mutex_unlock(&X.mu);
   pthread_join(X.thr, NULL);
+  for (late_t *l = late_take(), *nx; l; l = nx) {     /* (the next start finds these copies as this one did) */
+    nx = l->next;
+    free(l);
+  }
   free(X.held);
   X.held = NULL;
   X.n_held = 0;
