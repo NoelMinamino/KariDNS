@@ -963,22 +963,30 @@ static void test_ends(void) {
 }
 
 /* Is there still a connection in the kernel, on the side of karidns-tls, with the client of port `from`?  (netstat: also one that no process has any more.)  In that state, if one is named; *sendq: the octets
- * that its client has not taken */
+ * that its client has not taken.  The kernel can refuse the list while connections of other tests come ("net.inet.tcp.pcblist: Cannot allocate memory"): netstat says nothing on its output then, which is no answer, and it
+ * is asked again.  (A list has its title: our listener at least is in it.) */
 static bool in_kernel_as(const rig_t *r, unsigned from, const char *state, long *sendq) {
   char line[300], here[40], there[40];
   bool yes = false;
   snprintf(here, sizeof(here), "127.0.0.1.%u ", (unsigned)r->port);
   snprintf(there, sizeof(there), "127.0.0.1.%u ", from);
-  FILE *const f = popen("/usr/bin/netstat -an -p tcp", "r");
-  if (!f) abort();
-  while (fgets(line, sizeof(line), f)) {
-    const char *const a = strstr(line, here), *const b = strstr(line, there);
-    if (!a || !b || a > b || (state && !strstr(b, state))) continue;
-    yes = true;
-    if (sendq) (void)sscanf(line, "%*s %*s %ld", sendq);
+  for (int i = 0; i < 200; i++) {
+    bool list = false;
+    FILE *const f = popen("/usr/bin/netstat -an -p tcp", "r");
+    if (!f) abort();
+    while (fgets(line, sizeof(line), f)) {
+      if (strncmp(line, "Active Internet", 15) == 0) list = true;
+      const char *const a = strstr(line, here), *const b = strstr(line, there);
+      if (!a || !b || a > b || (state && !strstr(b, state))) continue;
+      yes = true;
+      if (sendq) (void)sscanf(line, "%*s %*s %ld", sendq);
+    }
+    pclose(f);
+    if (list) return yes;
+    usleep(20000);
   }
-  pclose(f);
-  return yes;
+  printf("  netstat has no list of the connections\n");
+  abort();
 }
 static bool in_kernel(const rig_t *r, unsigned from) { return in_kernel_as(r, from, NULL, NULL); }
 /* karidns-tls has sent what it can, and its client takes no more of it */
@@ -1786,7 +1794,8 @@ static void test_transfer_end(void) {
     (void)recv(SSL_get_fd(s), b, sizeof(b), MSG_DONTWAIT);
     usleep(10000);
   }
-  CHECK(!in_kernel(r, from) && us_now() - close_at < 15000000 && channels_free(r, ++n) && WAIT_FOR(atomic_load(&why[TLS_WHY_ASKED]) == 1, 5000));
+  n++;
+  CHECK(!in_kernel(r, from) && us_now() - close_at < 15000000 && channels_free(r, n) && WAIT_FOR(atomic_load(&why[TLS_WHY_ASKED]) == 1, 5000));
   hangup(s);
   /* 4,000 small ones on one connection, 16 open at a time, with a client that is slow to look: no more channels are in use than he has transfers open (backend_xfer() ends the test without one) */
   s = tls_dial(r, NULL, NULL, NULL);
