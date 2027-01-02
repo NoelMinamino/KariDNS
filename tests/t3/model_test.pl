@@ -415,5 +415,15 @@ for my $f (sort keys %fault) {
     }
     ok($found > 0 && $found >= $could * 0.6, "$f: found in $found of $could histories in which it was there" . ($other ? "; another name for it: $other" : ""));
 }
+# the two judges of t3_run.pl: each has every method that it calls (set-up "two" takes T3Groups.pm, all the others T3Model.pm)
+require T3Groups;
+{
+    open my $f, "<", dirname(__FILE__) . "/t3_run.pl" or die "t3_run.pl: $!\n";
+    my %calls = map { $_ => 1 } map { /\$m->(\w+)/g } <$f>;
+    for my $judge (qw(T3Model T3Groups)) {
+        my @none = grep { !$judge->can($_) } sort keys %calls;
+        ok(keys %calls > 20 && !@none, "$judge has every method that t3_run.pl calls" . (@none ? ", but for @none" : ""));
+    }
+}
 print $checks - $fails, " of $checks checks passed\n";
 exit($fails ? 1 : 0);
