@@ -3874,7 +3874,7 @@ static void test_axfr_background_thread_error_cleanup(void) {
     printf("  -> axfr bg thread error cleanup passed.\n");
 }
 
-/* 0.8: the threads of incoming transfers allocate in two arenas that no other thread has, however many they are (before: each in the one that jemalloc gave it, of four for each CPU) */
+/* 0.8: the threads of incoming transfers allocate in one arena that no other thread has, however many they are (before: each in the one that jemalloc gave it, of four for each CPU) */
 static void test_axfr_background_thread_arenas(void) {
     printf("[TEST] AXFR/IXFR: the malloc arenas of the threads of incoming transfers...\n");
     unsigned mine, made;
@@ -3900,27 +3900,21 @@ static void test_axfr_background_thread_arenas(void) {
     atomic_store(&g_conn_arenas, false);
     assert(atomic_load(&g_conn_arena_n) == ARENA_THREADS);
     /* (jemalloc gives a thread one of its own arenas, and those have the lowest numbers: one that was made by dns_arena_make() is none of them) */
-    unsigned ncpu_arenas = 0, two[2] = { UINT32_MAX, UINT32_MAX };
+    unsigned ncpu_arenas = 0;
     size_t n = sizeof(ncpu_arenas);
 #if defined(__FreeBSD__)
     assert(mallctl("opt.narenas", &ncpu_arenas, &n, NULL, 0) == 0);
 #endif
     (void)n;
-    int count[2] = { 0, 0 };
     for (int i = 0; i < ARENA_THREADS; i++) {
-        int k = 0;
-        while (k < 2 && two[k] != UINT32_MAX && two[k] != g_conn_arena[i]) k++;
-        if (k == 2 || g_conn_arena[i] < ncpu_arenas || g_conn_arena[i] == mine || g_conn_arena[i] == made) {
+        if (g_conn_arena[i] != g_conn_arena[0] || g_conn_arena[i] < ncpu_arenas || g_conn_arena[i] == mine || g_conn_arena[i] == made) {
             printf("  thread %d of %d allocates in arena %u (jemalloc has %u of its own)\n", i, ARENA_THREADS, g_conn_arena[i], ncpu_arenas);
-            assert(!"a transfer thread in an arena that is not one of the two");
+            assert(!"a transfer thread in an arena that is not theirs");
         }
-        two[k] = g_conn_arena[i];
-        count[k]++;
     }
-    assert(count[0] == ARENA_THREADS / 2 && count[1] == ARENA_THREADS / 2);
     unsigned now;
     assert(dns_arena_mine(&now) && now == mine);
-    printf("  -> %d threads in the arenas %u and %u passed.\n", ARENA_THREADS, two[0], two[1]);
+    printf("  -> %d threads in arena %u passed.\n", ARENA_THREADS, g_conn_arena[0]);
 }
 
 static void test_axfr_session_reset_and_lifecycle(void) {
