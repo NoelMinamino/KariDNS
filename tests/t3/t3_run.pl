@@ -7,8 +7,8 @@
 # Environment: T3_SEED, T3_SECONDS (of faults, 40), T3_ROUND (so many of them between two times of rest, 60), T3_FAULTS (what is left out: "clock,full,expire,moves"), T3_VERBOSE=1, T3_STOP=1 (the first round with a failure is the last one)
 #              T3_ZONES=N: no faults, but the acceptance of the design (section 11): N zones that come, change in each way and go, and how long each takes with default limits
 #              T3_PLAN="..."  nothing at random, but these steps, for the shortest way to something that a random run has found:
-#                data ZONE,... | gone ZONE,... | broken ZONE | kill SERVER SECONDS | hold SERVER (kill -9, and it stays away) | release SERVER | cut WAY SECONDS | wait SECONDS | rest     with ";" between
 #                catalog (it is broken) | full SERVER store,SECONDS | disk SERVER SECONDS (a new one, and the database stays away for 35 s more) | loader SERVER (kill -9) | end SERVER SECONDS (kill -9, if a fault at random could do it now)
+#                data ZONE,... | gone ZONE,... | broken ZONE | kill SERVER SECONDS | hold SERVER (kill -9, and it stays away) | release SERVER | clock SERVER SECONDS (0: right again) | cut WAY SECONDS | wait SECONDS | rest     with ";" between
 #
 # One loop does everything: it asks every server for every zone all the time (T3Model.pm judges the answers), writes the edits to the origins, and starts and ends the faults.  What happens comes
 # from the seed alone, and the seed is said at the start and after a failure; when exactly it happens is up to the host.
@@ -1015,6 +1015,7 @@ sub plan {
         elsif ($do eq 'disk' && $s) { new_disk($s, $n, 1) or die "T3_PLAN: '$_' is not possible\n" }
         elsif ($do eq 'loader' && $s) { kill_part($s, 'karidns-dbloader') or die "T3_PLAN: '$_' is not possible\n" }
         elsif ($do eq 'end' && $s) { said(can_end($s) && kill9($s, 'all', $n, 0) ? "$what ends" : "$what may not end now: its catalog zone, or the copy of it, is the broken one") }
+        elsif ($do eq 'clock' && $s && $clock) { set_clock($s, $n); $m->clock($s->{name}, now(), $n) }
         else { die "T3_PLAN: what is '$_'?\n" }
     }
 }

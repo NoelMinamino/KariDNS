@@ -16,7 +16,8 @@
 #     - A server that ends without warning has its copies from the disk again, and those are written once a minute: it may go back to what it had `copy` seconds before, until it has heard of an
 #       upstream again.  While its disk is full no copy is written.
 #       The age of these copies is a time of the clock of the wall.  When that is later at the start than it was when they were written, they are older by the difference, or expired, until the server
-#       has heard of an upstream: a start needs the right time (docs/karidns.md, "A wrong clock").
+#       has heard of an upstream: a start needs the right time (docs/karidns.md, "A wrong clock").  When it is earlier, they are younger by the difference, at most confirmed just now: so the last
+#       word of the origins is later too, for this server and for those behind it.
 #     - Of two origins the one that is used next can be behind: it may go back to what that one had when the last version was seen, less `lag` seconds.
 package T3Model;
 use strict;
@@ -86,9 +87,12 @@ sub alive {
     @$x{qw(alive since start heard)} = (1, $t, $t, undef);
     $m->note($t, "$s starts");
     return unless $x->{clock} && defined $x->{from};
-    my ($is, $least) = ($x->{clock}[-1][1]) x 2;      # from the last one that was set before the copies were written
-    for (reverse @{ $x->{clock} }) { $least = $_->[1] if $_->[1] < $least; last if $_->[0] <= $x->{from} }
+    my ($is, $least, $most) = ($x->{clock}[-1][1]) x 3;      # from the last one that was set before the copies were written
+    for (reverse @{ $x->{clock} }) { $least = $_->[1] if $_->[1] < $least; $most = $_->[1] if $_->[1] > $most; last if $_->[0] <= $x->{from} }
     $x->{ahead} = $is - $least;
+    my $young = $x->{conf} + $most - $is;
+    $young = $t if $young > $t;
+    $x->{conf} = $young if $x->{conf} < $young;
 }
 # the clock of the wall of $s is wrong by $by seconds from now on
 sub clock {

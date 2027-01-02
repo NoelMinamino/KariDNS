@@ -98,6 +98,36 @@ for ([ 'the clock was 4 hours behind until just before the start', 'right', sub 
     run_to($m, 211, 400);
     is_kind($m->see('L', 'x', 400, 400.1, 'expired'), 'early', "... and when it has heard of the origin again");
 }
+# ... and with a clock that is behind at the start they are younger: by so much, and not younger than the start; for the servers behind this one too, and not for the others
+for ([ 'the clock is 4 hours behind at the start', 258, sub { }, sub { $_[0]->clock('L', 208, -14400) } ],
+     [ 'the clock is 4 hours behind at the start, and right 10 s later', 258, sub { }, sub { $_[0]->clock('L', 208, -14400) }, sub { $_[0]->clock('L', 220, 0) } ],
+     [ 'the clock was 4 hours ahead until just before the start', 258, sub { $_[0]->clock('L', 150, 14400) }, sub { $_[0]->clock('L', 208, 0) } ],
+     [ 'the clock is behind by 20 s at the start', 230, sub { }, sub { $_[0]->clock('L', 208, -20) } ],
+     [ 'the clock is right at the start', 210, sub { $_[0]->clock('L', 20, 14400); $_[0]->clock('L', 40, 0) }, sub { } ],
+     [ 'the clock is ahead at the start', 210, sub { }, sub { $_[0]->clock('L', 208, 14400) } ],
+     [ 'the clock is set back after the start', 210, sub { }, sub { }, sub { $_[0]->clock('L', 212, -14400) } ]) {
+    my ($text, $until, $before, $at, $after) = @$_;        # (the origin ends at 165: 165 + 45, and what the clock makes of it: at most the start at 213 + 45)
+    my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ], [ 'K', 'L' ], [ 'N', 'O' ] ]);
+    $m->alive($_, 0) for qw(O L K N);
+    my $a = put($m, 'x', 'data', 1, 45);
+    run_to($m, 0, 140);
+    $m->see($_, 'x', 139, 139.1, 'data', $a) for qw(L K N);
+    $before->($m);
+    run_to($m, 140, 165);
+    $m->ended('O', 165, 'kill -9');
+    run_to($m, 165, 205);
+    $m->ended('L', 205, 'kill -9');
+    $at->($m);
+    run_to($m, 205, 213);
+    $m->alive('L', 213);
+    $after->($m) if $after;
+    run_to($m, 213, $until + 11);
+    for my $s (qw(L K)) {
+        is_kind($m->see($s, 'x', $until + 11, $until + 11.1, 'data', $a), 'right', "$text: $s answers until " . ($until + 11));
+        is_kind($m->see($s, 'x', $until + 13, $until + 13.1, 'data', $a), 'late', "... and not until " . ($until + 13));
+    }
+    is_kind($m->see('N', 'x', 223, 223.1, 'data', $a), 'late', "... and N, which has the zone from the origin, not until 223");
+}
 # the clock is set back: for 2 s a zone may be answered that had expired before that, at this server, and nothing else
 {
     my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ], [ 'K', 'O' ] ]);
