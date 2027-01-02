@@ -7,7 +7,9 @@
 #      the packaging scripts take the file when no number is given;
 #   4. tools/set_version.sh rewrites every copy (on a scratch copy of the files) and refuses a number that is not x.y.z;
 #   5. the programs that are built in the tree report the number (they are optional: a check of an unbuilt program is a SKIP line).
-#   6. the row numbers of section 3 of tests/TEST_MATRIX.md are unique.
+#   6. the row numbers of section 3 of tests/TEST_MATRIX.md are unique;
+#   7. no program that is built has an object of more than 64 KiB among its initialized data: one member with an initial value puts a whole table
+#      into the file, and into the resident size of every process (0.8).  Large arrays have a variable of their own.
 # Needs sh, grep, sed, perl.  Run from anywhere; the release workflow runs it before it builds.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -76,6 +78,13 @@ for b in "karidns -v:KariDNS $V" "dag -v:KariDNS dag v$V" "karicheck --version:k
     if [ ! -x "./$prog" ]; then echo "  [SKIP] ./$prog is not built"; continue; fi
     got=$(./$cmd 2>&1 | head -1)
     case "$got" in "$want"*) ok "./$cmd: $got" ;; *) bad "./$cmd says '$got', expected '$want'" ;; esac
+done
+
+# nm -S: address, size (16 hex digits), type, name
+for prog in karidns karidns-ctrl karidns-ctrl-tx karidns-tls karidns-dbloader karidns-zone karidns-signzone karidns-tapstat karicheck karictl dag dnsqps dnsswarm; do
+    [ -x "./$prog" ] || continue
+    L=$(nm -S "./$prog" 2>/dev/null | awk 'NF == 4 && $3 ~ /^[dD]$/ && length($2) == 16 && $2 > "0000000000010000" { print $4 }' | tr '\n' ' ')
+    [ -z "$L" ] && ok "./$prog has no large object in .data" || bad "./$prog: more than 64 KiB in .data: $L(an array of its own, without an initial value, is in .bss)"
 done
 
 if [ $FAIL -ne 0 ]; then echo "=== run_version_test: FAILED ==="; exit 1; fi
