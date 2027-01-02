@@ -481,13 +481,39 @@ static bool zones_have(const uint8_t *z, size_t len, const uint8_t *name, size_t
     return false;
 }
 
-/* A zone leaves the feed: what has it is given out for this feed no more, also not to a peer that knows its id */
+/* the entry of a plan at p: its length; 0: it is none */
+static size_t entry_len(const uint8_t *p, size_t avail, size_t *name_len) {
+    size_t n = 0;
+    while (n < avail && n < 255 && p[n] && p[n] <= 63) n += 1u + p[n];
+    if (n >= avail || n >= 255 || p[n]) return 0;
+    *name_len = n + 1;
+    return avail - *name_len >= ENTRY_FIX ? *name_len + ENTRY_FIX : 0;
+}
+
+/* The plan is looked up from its beginning */
+static void plan_again(job_t *j) {
+    j->at = j->len = 0;
+    j->octets = 0;
+    j->more = false;
+    j->reading = true;
+}
+
+/* A zone leaves the feed: what has it is given out for this feed no more, also not to a peer that knows its id.  A plan that is still looked up begins again: a batch for another feed can have all that was
+ * found in the manifest before.  One that waits for its batch keeps its place, and the zone gets zeros for an id: it is not asked for any more (build_go_on()), and when the server is at it, the batch goes */
 static void zone_left(void *arg, uint32_t feed, const uint8_t *name, size_t name_len) {
     ctrl_repl_t *const r = arg;
     const uint32_t h = name_hash(name, name_len);
     unsigned i = 0;
     while (i < r->nfeeds && r->feed[i].number != feed) i++;
     if (r->b.j && r->b.j->born == feed && r->b.zones && zones_have(r->b.zones, r->b.zones_len, name, name_len)) r->b.left = true;
+    for (job_t *j = r->job; j < r->job + REPL_JOBS; j++) {
+        size_t at = 0, n = 0, l = 0;
+        if (!j->order || j->born != feed) continue;
+        while (at < j->len && !((l = entry_len(j->zone + at, j->len - at, &n)) && n == name_len && memcmp(j->zone + at, name, n) == 0)) at += l;
+        if (at == j->len) continue;
+        if (j->reading) plan_again(j);
+        else memset(j->zone + at + n, 0, CTL_HASH_LEN);
+    }
     for (batch_t *b = r->batch; b < r->batch + REPL_BATCHES; b++) {
         if (!(b->feeds >> i & 1) || !bsearch(&h, b->hash, b->nhash, sizeof(h), hash_cmp) || !zones_have(b->zones, b->zones_len, name, name_len)) continue;
         b->feeds &= (uint16_t)~(1u << i);
@@ -588,13 +614,14 @@ static void build_start(ctrl_repl_t *r, job_t *j) {
     build_write(r, h, sizeof(h));
 }
 
-/* the entry of a plan at p: its length; 0: it is none */
-static size_t entry_len(const uint8_t *p, size_t avail, size_t *name_len) {
-    size_t n = 0;
-    while (n < avail && n < 255 && p[n] && p[n] <= 63) n += 1u + p[n];
-    if (n >= avail || n >= 255 || p[n]) return 0;
-    *name_len = n + 1;
-    return avail - *name_len >= ENTRY_FIX ? *name_len + ENTRY_FIX : 0;
+/* Those that have left the feed are not asked for */
+static void build_skip(ctrl_repl_t *r) {
+    const job_t *const j = r->b.j;
+    size_t n, l;
+    while (r->b.at < j->len && (l = entry_len(j->zone + r->b.at, j->len - r->b.at, &n)) && ctl_is_zero(j->zone + r->b.at + n, CTL_HASH_LEN)) {
+        r->b.at += l;
+        r->b.exact = false;
+    }
 }
 
 static void build_want(ctrl_repl_t *r) {
@@ -629,6 +656,7 @@ static void build_frame(ctrl_repl_t *r, const ctl_kcr_t *f, uint64_t mono) {
     r->b.asked = false;
     if (!ok || memcmp(f->id, r->b.name + r->b.name_len, CTL_HASH_LEN) != 0) r->b.exact = false;
     if (!r->b.begun) return;
+    if (ctl_is_zero(r->b.name + r->b.name_len, CTL_HASH_LEN)) r->b.left = true;      /* (it has left the feed since it was asked for) */
     t[4] = !ok;                                  /* 0 (4), state (1), reserved (3), size (8), content id (48) */
     if (ok && r->b.zones) {
         ctl_put64(t + 8, f->size);
@@ -742,10 +770,7 @@ static void plan_rest(job_t *j) {
         to += l;
     }
     j->plan = to;
-    j->at = j->len = 0;
-    j->octets = 0;
-    j->more = false;
-    j->reading = true;
+    plan_again(j);
 }
 
 /* Everybody who waits for the batch hears what has become of it.  An answer without a batch says that nothing of the plan is there: so not before every zone of it was asked for */
@@ -781,6 +806,7 @@ static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
         build_start(r, j);
     }
     const job_t *const j = r->b.j;
+    if (!r->b.asked) build_skip(r);
     if (!job_feed(r, j)) build_fail(r, CTL_ST_NOT_FOUND);                /* the feed is gone */
     if (!waited_for(r, j)) build_fail(r, CTL_ST_TIMEOUT);                /* nobody will hear of it */
     if (r->b.asked) {
@@ -945,7 +971,7 @@ static bool plan_ok(const uint8_t *p, size_t len) {
  * from.  So two plans with the same names, and the same ones of them as differences, are the same one, and nobody has a batch made again and again by saying something else there.
  *
  * Between two pieces another manifest can come into force.  That does no harm: every zone was looked up in a whole one, a batch says of each zone which version it has, and the peer takes no
- * deletion from a plan or a batch, only from a manifest */
+ * deletion from a plan or a batch, only from a manifest.  When a zone that was found has left the feed with it, the plan begins again (zone_left()) */
 static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
     ctrl_feed_t *const f = &r->feed[j->feed];
     size_t name_len, read = 0;
