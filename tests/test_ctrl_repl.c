@@ -1002,6 +1002,33 @@ static void left_between(void) {
     CHECK(fetch(&x, 1, REPL_OBJ_BATCH, got(1, CTL_T_BATCH, NULL), CHUNK) == CTL_OK);
     fetch_end(&x);
     stop();
+    /* a zone leaves before the server is asked for it, and the batch is made without it.  The same plan for a feed that still has the zone: that batch is not the whole one, and another is made */
+    start();
+    feed(0, "one", 0, 1);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    for (unsigned i = 0; i < 4; i++) zone(0, i, 1, 100), zone(1, i, 1, 100);
+    complete(0);
+    complete(1);
+    g_plan_len = 0;
+    for (unsigned i = 1; i < 4; i++) want(i, 1);
+    plan_call(0, 0, "one");
+    CHECK(asked() == CTL_KCR_WANT && W.feed == 0 && W.zone[5] == '1');
+    gone(0, 2);
+    complete(0);
+    serve(1, 1, 100);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '3');
+    serve(3, 1, 100);
+    size_t len;
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &len) && len == 2 * (nm(1).n + 52u));
+    memcpy(a, got(0, CTL_T_BATCH, NULL), 48);
+    plan_call(1, 1, "two");
+    for (unsigned i = 1; i < 4; i++) {
+        CHECK(asked() == CTL_KCR_WANT && W.feed == 1 && W.zone[5] == '0' + i);
+        serve(i, 1, 100);
+    }
+    CHECK(asked() == 0 && status(1) == CTL_ST_OK && got(1, CTL_T_ZONES, &len) && len == 3 * (nm(1).n + 52u) && memcmp(got(1, CTL_T_BATCH, NULL), a, 48) != 0 && got_batch(1, a) == CTL_ERR_NOT_FOUND);
+    stop();
 }
 
 static void plans(void) {
