@@ -2404,8 +2404,22 @@ static int xfr_try_primary(void *arg, int idx) {
 
 #define XFR_LATER_S 10        /* a primary that was put off is asked again after this at the earliest, when others have failed (each of these tries asks them too) */
 
+/* 0.8: every refresh and every incoming transfer has a thread of its own, up to transfers-in of them at once, and with many zones some are always at work: they share one arena that nobody else has
+ * (dns_arena_use()).  Measured with 253 zones on 6 CPUs (24 arenas) after 6,200 transfers: 101 MB in memory, and 198 when each thread had the arena that jemalloc gave it.  With two of them it is 112, and
+ * 100 transfers at once of zones with 20,000 records are no faster (2.11 s and 2.13 s for 200 zones).  Where it cannot be made it is as it was.  The workers of the queries neither allocate nor free
+ * anything of this arena */
+static unsigned g_xfr_arena;
+static bool g_xfr_arena_made;
+static void xfr_arena_make(void) { g_xfr_arena_made = dns_arena_make(&g_xfr_arena); }
+static void xfr_arena_share(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, xfr_arena_make);
+  if (g_xfr_arena_made) (void)dns_arena_use(g_xfr_arena);
+}
+
 void *axfr_bg_thread_func(void *arg) {
   dns_thread_name("kd-axfrbg");
+  xfr_arena_share();                     /* (before its first allocation) */
   long_work_thread();                    /* 0.8: what is received is built beside the queries (dns_long_work.h) */
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
   axfr_bg_ctx_t *ctx = (axfr_bg_ctx_t *)arg;

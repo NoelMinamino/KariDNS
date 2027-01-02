@@ -23,10 +23,11 @@ sub begun { my ($g, $s, $z, @r) = @_; return $g->of($z)->begun($s, $z, @r) }
 sub ill { my ($g, $s, $z) = @_; return $g->of($z)->ill($s, $z) }
 sub see { my ($g, $s, $z, @r) = @_; return $g->of($z)->see($s, $z, @r) }
 sub coming { my ($g, $s, $z, @r) = @_; return $g->of($z)->coming($s, $z, @r) }
+sub unread { my ($g, $s, $z, @r) = @_; return $g->of($z)->unread($s, $z, @r) }
 sub explain { my ($g, $s, $z, @r) = @_; return $g->of($z)->explain($s, $z, @r) }
 sub obs { my ($g, $s, $z) = @_; return $g->of($z)->obs($s, $z) }
 
-for my $f (qw(alive ended copied full full_end disturb empty clock)) { no strict 'refs'; *$f = sub { my ($g, $s, @r) = @_; $_->$f($s, @r) for $g->with($s) } }
+for my $f (qw(alive ended copied full full_end disturb empty clock wiped loading)) { no strict 'refs'; *$f = sub { my ($g, $s, @r) = @_; $_->$f($s, @r) for $g->with($s) } }
 sub is_empty { my ($g, $s) = @_; return scalar grep { $_->is_empty($s) } $g->with($s) }
 sub way { my ($g, $s, $u, @r) = @_; $_->way($s, $u, @r) for grep { $_->{S}{$s} && $_->{S}{$s}{way}{$u} } $g->all }
 for my $f (qw(note tick all_equal)) { no strict 'refs'; *$f = sub { my ($g, @r) = @_; $_->$f(@r) for $g->all } }

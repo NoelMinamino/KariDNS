@@ -7,7 +7,8 @@
 # Environment: T3_SEED, T3_SECONDS (of faults, 40), T3_ROUND (so many of them between two times of rest, 60), T3_FAULTS (what is left out: "clock,full,expire,moves"), T3_VERBOSE=1, T3_STOP=1 (the first round with a failure is the last one)
 #              T3_ZONES=N: no faults, but the acceptance of the design (section 11): N zones that come, change in each way and go, and how long each takes with default limits
 #              T3_PLAN="..."  nothing at random, but these steps, for the shortest way to something that a random run has found:
-#                data ZONE,... | gone ZONE,... | broken ZONE | kill SERVER SECONDS | hold SERVER (kill -9, and it stays away) | release SERVER | cut WAY SECONDS | wait SECONDS | rest     with ";" between
+#                catalog (it is broken) | full SERVER store,SECONDS | disk SERVER SECONDS (a new one, and the database stays away for 35 s more) | loader SERVER (kill -9) | end SERVER SECONDS (kill -9, if a fault at random could do it now)
+#                data ZONE,... | gone ZONE,... | broken ZONE | kill SERVER SECONDS | hold SERVER (kill -9, and it stays away) | release SERVER | clock SERVER SECONDS (0: right again) | cut WAY SECONDS | wait SECONDS | rest     with ";" between
 #
 # One loop does everything: it asks every server for every zone all the time (T3Model.pm judges the answers), writes the edits to the origins, and starts and ends the faults.  What happens comes
 # from the seed alone, and the seed is said at the start and after a failure; when exactly it happens is up to the host.
@@ -325,6 +326,7 @@ sub read_log {
         last unless $l =~ /\n\z/;
         $s->{logpos} += length $l;
         $s->{ready} = 1 if $s->{alive} && $s->{rc} && $l =~ /ready: remote control on/;
+        $m->loading($s->{name}, $1 eq ':', now()) if $l =~ /\[DB\] starting(:| ended)/;
         for (@bad_log) { if ($l =~ $_ && !$s->{said}{$_}++) { chomp $l; fail("$s->{name} says: " . substr($l, 0, 300)) } }
     }
 }
@@ -427,6 +429,7 @@ sub silent {
             next if $now - $t < 4;
             delete $s->{asked}{$id};
             next if $t < $s->{first} + 1;
+            if ($m->unread($s->{name}, $z, $t)) { $count{"silent while the database had not been read, $s->{name}"}++; next }
             if ($m->coming($s->{name}, $z, $t, $now)) { $count{"silent while a zone came, $s->{name}"}++; $s->{quiet}{$z} //= $t; next }
             my ($before) = grep { $_->[0] <= $t } reverse @drops;
             if (!$before || drops() != $before->[1]) { $count{'questions lost by the host'}++; next }
@@ -453,7 +456,7 @@ sub turn {
     if (my @do = grep { $_->[0] <= $now } @later) { @later = grep { $_->[0] > $now } @later; $_->[1]->() for sort { $a->[0] <=> $b->[0] } @do }
     for my $s (@S{@names}) {
         work_queue($s, $now) unless @{ $s->{up} };
-        if ($s->{wipe} && !$s->{pid}) { $s->{wipe} = 0; for my $f (glob "$s->{dir}/store/*") { system('rm', '-rf', $f) } $m->note($now, "$s->{name}: its store is empty") }
+        if ($s->{wipe} && !$s->{pid}) { $s->{wipe} = 0; read_log($s); $m->wiped($s->{name}); for my $f (glob "$s->{dir}/store/*") { system('rm', '-rf', $f) } $m->note($now, "$s->{name}: its store is empty") }
         if ($s->{ending} && !$s->{pid}) { $s->{ending} = undef; $s->{restart} = $now + $s->{pause} }
         if ($s->{ending} && $now > $s->{ending}) { fail("$s->{name} is still there 20 s after its end"); $s->{ending} = $now + 1e6; kill_all($s) }
         start($s) if defined $s->{restart} && $now >= $s->{restart} && !$s->{pid} && !$s->{hold};
@@ -579,12 +582,17 @@ sub change {
     }
 }
 # A secondary that starts with a copy of a catalog zone that it cannot use does not know its members, and has none of them until it has got a good one.  That is so without any feed, and no fault that this
-# test looks for: such a server is not ended.
+# test looks for: such a server is not ended.  The copy in its store is what it starts with: with a full disk that is the broken one still, when the good one is served already.
 sub can_end {
     my ($s) = @_;
     return 1 if $s->{kind} ne 'secondary';
     my ($n) = `$bin{DAG} \@127.0.0.1 -p $s->{port} @{[ cat_of($s->{name}) ]} SOA +short +time=1 +tries=1 2>/dev/null` =~ /^\S+ \S+ (\d+) /m;
-    return defined $n && $cat_good{$n};
+    return defined $n && $cat_good{$n} && good_copy($s);
+}
+sub good_copy {
+    my ($s) = @_;
+    my ($copy) = `$bin{KARICTL} -c $s->{dir}/ctl.conf zonestatus @{[ cat_of($s->{name}) ]} 2>/dev/null` =~ /^Store: copy serial (\d+),/m;
+    return defined $copy && $cat_good{$copy};
 }
 sub fault {
     my ($what, @r) = @_;
@@ -658,6 +666,15 @@ sub rest {
     pass(sprintf('%s: all are equal after %.1f s', $why, $took));
     $m->all_equal(now());
     delete $_->{said}{silent} for values %S;
+    # the copy of the catalog zone in the store of a secondary follows: its disk has room, and it asks its primary every 5 s (can_end() leaves a server alone for as long as it is not so)
+    for my $s (grep { $_->{kind} eq 'secondary' } @S{@names}) {
+        my ($since, $next) = (now(), 0);
+        turns(40, sub { return 0 if now() < $next; $next = now() + 0.5; return good_copy($s) })
+            or fail("$s->{name}: 40 s after all are equal the copy of @{[ cat_of($s->{name}) ]} in its store is still none that can be used, and its disk has room: " .
+                join(' ', grep { /^Store/ } split /\n/, `$bin{KARICTL} -c $s->{dir}/ctl.conf zonestatus @{[ cat_of($s->{name}) ]} 2>&1`));
+        my $x = now() - $since;
+        $count{'longest wait for the copy of a catalog zone'} = sprintf '%.1f', $x if $x > ($count{'longest wait for the copy of a catalog zone'} // 0);
+    }
     return 1;
 }
 # one change while nothing else happens
@@ -1003,6 +1020,12 @@ sub plan {
         elsif ($do eq 'kill' && $s) { kill9($s, 'all', $n, 0) }
         elsif ($do eq 'hold' && $s) { $s->{hold} = 1; kill9($s, 'all', 0, 0) }
         elsif ($do eq 'release' && $s) { $s->{hold} = 0 }
+        elsif ($do eq 'catalog') { break_catalog() }
+        elsif ($do eq 'full' && $s && $n =~ /^(store|state),(\d+)$/) { fill($s, $1, $2) or die "T3_PLAN: '$_' is not possible\n" }
+        elsif ($do eq 'disk' && $s) { new_disk($s, $n, 1) or die "T3_PLAN: '$_' is not possible\n" }
+        elsif ($do eq 'loader' && $s) { kill_part($s, 'karidns-dbloader') or die "T3_PLAN: '$_' is not possible\n" }
+        elsif ($do eq 'end' && $s) { said(can_end($s) && kill9($s, 'all', $n, 0) ? "$what ends" : "$what may not end now: its catalog zone, or the copy of it, is the broken one") }
+        elsif ($do eq 'clock' && $s && $clock) { set_clock($s, $n); $m->clock($s->{name}, now(), $n) }
         else { die "T3_PLAN: what is '$_'?\n" }
     }
 }
@@ -1021,6 +1044,7 @@ for (@S{@names}) {
 }
 edit('the first one', 0, map { [ $_, 'data' ] } (map { "s$_.test" } 0 .. 7), @busy, @short, @frail, @guests[ 0 .. 2 ], 'big0.test');
 turns(60, sub { !grep { $_->{busy} || @{ $_->{queue} } } @S{@origins} });
+$m->wiped($_) for grep { $S{$_}{kind} eq 'db' } @names;
 start($_) for @S{@names};
 exit 1 unless rest(150, 'the start');
 contents();

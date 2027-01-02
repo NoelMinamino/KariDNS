@@ -2102,6 +2102,37 @@ static void steps_one(const steps_t *t, int how, int event) {
     CHECK(x->deleted == 0 && x->broke == 0 && (!how || x->when[7] < w_ms() - 3600000) && x->when[8] > w_ms() - (how ? 300000 : 40000));
     world_end();
 }
+/* A step that comes into force after a minute, when the present manifest has been asked for, and the next one before that has its answer: one question is under way then, and in the end none is left */
+static void step_late(void) {
+    bsub_t *const x = simple(1, 1900, 100);
+    g_changes = true;
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC));
+    run(5 * CTL_SEC);
+    const sub_t *const y = R->sub[0];
+    U[0].cut = true;
+    for (unsigned i = 0; i < 1900; i++) {        /* ten manifests: more than one answer holds */
+        u_set(&U[0], 0, i, 2, 100);
+        if (i % 190 < 189) continue;
+        u_told(&U[0]);
+        run(CTL_SEC);
+    }
+    U[0].cut = false;
+    x->turn = UINT64_MAX;
+    UNTIL(x->pending && y->behind && y->taken, 60);
+    run(5 * CTL_SEC);
+    CHECK(x->pending && y->behind && !y->head.at);
+    g_delay = 300000;
+    UNTIL(y->head.at, 120);
+    CHECK(x->pending && y->behind);
+    x->turn = 0;
+    UNTIL(y->changes.at, 1);
+    run(2 * CTL_SEC);
+    g_delay = 1000;
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC));
+    run(20 * CTL_SEC);
+    CHECK(!y->changes.at && !y->goal.at && !y->expire.at && R->peer[0].others == 0);
+    world_end();
+}
 /* More changes than come over the line: it says so, and how many; and when they get less it is in step again */
 static void steps_behind(void) {
     static const unsigned RATE[] = { 50, 45, 55, 40, 60 };                /* (the line gets faster with what goes over it: one of these is too much for some time, and not for the log) */
@@ -2127,6 +2158,7 @@ static void steps_behind(void) {
 static void steps(void) {
     static const steps_t T[] = { { 1, 100000, 50000, 0, 5, 5 }, { 30, 100000, 150000, 0, 5, 5 }, { 1, 1000000, 300000, 0, 8, 8 }, { 100, 1000000, 150000, 30, 10, 10 }, { 900, 1000000, 150000, 0, 12, 10 } };
     static const steps_t A = { 30, 1000000, 300000, 0, 10, 100 }, B1 = { 30, 300000, 150000, 0, 10, 100 };
+    step_late();
     steps_behind();
     steps_gone();
     for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) steps_one(&T[i], i != 2, 0);

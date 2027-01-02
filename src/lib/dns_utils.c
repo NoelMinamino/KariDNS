@@ -599,6 +599,26 @@ size_t dns_alloc_size(const void *p, size_t asked) {
     return (asked + 15) & ~(size_t)15;
 }
 
+/* 0.8: jemalloc (FreeBSD; 5.3.0 in 15.1) gives a new thread the arena that the fewest threads use: there are four for each CPU, and one when there is a single CPU.  When the last thread leaves an arena,
+ * what is free in it is purged.  That is madvise(MADV_FREE): the arena keeps the addresses, and the pages count in the resident size until the kernel takes them.  What other threads free there
+ * later is not purged by that.  Only a thread of this arena allocates from either again.  So threads that come and go, each for one piece of work, can leave the most that one of them needed in every
+ * arena; those that share one leave it there only.  To be called before the first allocation of the thread */
+#if defined(__FreeBSD__)
+bool dns_arena_mine(unsigned *arena) {
+    size_t n = sizeof(*arena);
+    return mallctl("thread.arena", arena, &n, NULL, 0) == 0;
+}
+bool dns_arena_use(unsigned arena) { return mallctl("thread.arena", NULL, NULL, &arena, sizeof(arena)) == 0; }
+bool dns_arena_make(unsigned *arena) {
+    size_t n = sizeof(*arena);
+    return mallctl("arenas.create", arena, &n, NULL, 0) == 0;
+}
+#else
+bool dns_arena_mine(unsigned *arena) { (void)arena; return false; }
+bool dns_arena_use(unsigned arena) { (void)arena; return false; }
+bool dns_arena_make(unsigned *arena) { (void)arena; return false; }
+#endif
+
 /* ThreadSanitizer builds only: built-in suppressions (used without any TSAN_OPTIONS).  The system libcrypto is not built
  * with TSan, so the synchronization inside it (OpenSSL's run-once initialization and its atomics) is invisible, and an
  * interceptor it calls (bcmp, memcpy, ...) may be reported as a race; one such report came from two loader workers that

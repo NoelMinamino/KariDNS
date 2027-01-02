@@ -821,6 +821,27 @@ static void whose_batch(void) {
     complete(0);
     serve(6, 1, 1006);
     CHECK(asked() == 0 && status(1) == CTL_ST_BUSY && files() == 1);
+    /* ... while the server is at it, which has read the zone before it left: also then.  And one that it is not at yet is not asked for any more, and the others come */
+    plan_of(1, 1, "one", 8, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    gone(0, 8);
+    complete(0);
+    serve(8, 1, 1008);
+    CHECK(asked() == 0 && status(1) == CTL_ST_BUSY && files() == 1);
+    g_plan_len = 0;
+    for (unsigned i = 9; i < 12; i++) want(i, 1);
+    plan_call(1, 1, "one");
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '9');
+    gone(0, 10);
+    complete(0);
+    serve(9, 1, 1009);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[4] == '1' && W.zone[5] == '1');
+    serve(11, 1, 1011);
+    size_t n;
+    CHECK(asked() == 0 && status(1) == CTL_ST_OK && got(1, CTL_T_ZONES, &n) && n == nm(9).n + nm(11).n + 2u * 52 && files() == 2);
+    gone(0, 9);
+    complete(0);
+    CHECK(files() == 1);
     /* a peer that is new gets a batch of the time before it only after its own plan has found it: 7 has another version by now, 4 has not */
     plan_of(1, 1, "one", 7, 1);
     CHECK(asked() == CTL_KCR_WANT);
@@ -932,6 +953,81 @@ static void vectors(void) {
     m = vector(f, "object", x, sizeof(x), NULL);
     CHECK(object(REPL_OBJ_BUCKET, v, b, sizeof(b)) == m && memcmp(b, x, m) == 0);
     fclose(f);
+    stop();
+}
+
+/* A plan of many buckets is looked up in pieces, and between two of them a zone that was found leaves the feed.  There is a batch with just this plan, for another feed and another peer: this one does not
+ * get it, but a batch without the zone */
+static void left_between(void) {
+    uint8_t a[48];
+    static bool seen[KRM_BUCKETS];
+    unsigned in[500], n = 0;
+    obj_t x;
+    memset(seen, 0, sizeof(seen));
+    start();
+    feed(0, "one", 0, 1);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    for (unsigned i = 0; i < 6000; i++) zone(0, i, 1, 100), zone(1, i, 1, 100);
+    complete(0);
+    complete(1);
+    for (unsigned i = 0; i < 6000 && n < 500; i++) {
+        const nm_t z = nm(i);
+        uint8_t w[CTL_KCR_NAME_MAX];
+        memcpy(w, z.w, z.n);
+        const int k = krm_bucket_of(w, z.n);
+        if (k >= 0 && !seen[k]) seen[k] = true, in[n++] = i;
+    }
+    CHECK(n == 500);
+    g_plan_len = 0;
+    for (unsigned i = 0; i < n; i++) want(in[i], 1);
+    plan_call(0, 0, "one");
+    for (unsigned i = 0; i < n; i++) {
+        CHECK(asked() == CTL_KCR_WANT);
+        serve(in[i], 1, 100);
+    }
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK);
+    memcpy(a, got(0, CTL_T_BATCH, NULL), 48);
+    CHECK(got_batch(0, a) == CTL_OK && got_batch(1, a) == CTL_ERR_NOT_FOUND);
+    plan_call(1, 1, "two");
+    CHECK(R->job[0].order && R->job[0].reading && R->job[0].len > 0 && R->job[0].at < R->job[0].plan && !A[1].done);
+    gone(1, in[0]);
+    complete(1);
+    CHECK(!there(1, in[0]) && there(0, in[0]) && got_batch(1, a) == CTL_ERR_NOT_FOUND);
+    for (unsigned i = 1; i < n; i++) {
+        CHECK(asked() == CTL_KCR_WANT && W.feed == 1 && memcmp(W.zone, nm(in[i]).w, nm(in[i]).n) == 0);
+        serve(in[i], 1, 100);
+    }
+    CHECK(asked() == 0 && status(1) == CTL_ST_OK && memcmp(got(1, CTL_T_BATCH, NULL), a, 48) != 0 && got_batch(1, a) == CTL_ERR_NOT_FOUND && got_batch(0, a) == CTL_OK);
+    CHECK(fetch(&x, 1, REPL_OBJ_BATCH, got(1, CTL_T_BATCH, NULL), CHUNK) == CTL_OK);
+    fetch_end(&x);
+    stop();
+    /* a zone leaves before the server is asked for it, and the batch is made without it.  The same plan for a feed that still has the zone: that batch is not the whole one, and another is made */
+    start();
+    feed(0, "one", 0, 1);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    for (unsigned i = 0; i < 4; i++) zone(0, i, 1, 100), zone(1, i, 1, 100);
+    complete(0);
+    complete(1);
+    g_plan_len = 0;
+    for (unsigned i = 1; i < 4; i++) want(i, 1);
+    plan_call(0, 0, "one");
+    CHECK(asked() == CTL_KCR_WANT && W.feed == 0 && W.zone[5] == '1');
+    gone(0, 2);
+    complete(0);
+    serve(1, 1, 100);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '3');
+    serve(3, 1, 100);
+    size_t len;
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &len) && len == 2 * (nm(1).n + 52u));
+    memcpy(a, got(0, CTL_T_BATCH, NULL), 48);
+    plan_call(1, 1, "two");
+    for (unsigned i = 1; i < 4; i++) {
+        CHECK(asked() == CTL_KCR_WANT && W.feed == 1 && W.zone[5] == '0' + i);
+        serve(i, 1, 100);
+    }
+    CHECK(asked() == 0 && status(1) == CTL_ST_OK && got(1, CTL_T_ZONES, &len) && len == 3 * (nm(1).n + 52u) && memcmp(got(1, CTL_T_BATCH, NULL), a, 48) != 0 && got_batch(1, a) == CTL_ERR_NOT_FOUND);
     stop();
 }
 
@@ -2302,6 +2398,7 @@ int main(void) {
     RUN(batches);
     RUN(others);
     RUN(whose_batch);
+    RUN(left_between);
     RUN(vectors);
     RUN(plans);
     RUN(spool);

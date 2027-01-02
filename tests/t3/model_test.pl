@@ -22,6 +22,34 @@ sub ok { my ($ok, $what) = @_; $checks++; $fails++ unless $ok; print $ok ? "PASS
 sub is_kind { my ($is, $kind, $what) = @_; my $k = defined $is ? (split /:/, $is)[0] : 'right'; ok($k eq $kind, "$what: $k" . ($k eq $kind ? "" : ", not $kind (" . ($is // '') . ")")) }
 
 # ---- 1. written cases.  O gives, L takes
+{   # an origin with a database: what it may leave without an answer until its first load is over
+    my $m = T3Model->new(servers => [ ['O'] ]);
+    $m->wiped('O');
+    $m->alive('O', 0);
+    ok(!$m->unread('O', 'z', 1), "an empty store, and the server has not said that it loads: a silence is a fault");
+    $m->loading('O', 1, 2);
+    my $a = put($m, 'z', 'data', 3);
+    ok($m->unread('O', 'z', 4), "an empty store, and it loads: a zone that it has not given may be left without an answer");
+    is_kind($m->see('O', 'z', 5, 5.1, 'data', $a), 'right', "... then it gives it");
+    ok($m->unread('O', 'z', 5), "... the questions from before that are as they were");
+    ok(!$m->unread('O', 'z', 6), "... and falls silent, while it still loads: that is a fault");
+    is_kind($m->see('O', 'y', 6, 6.1, 'gone'), 'right', "a name that it has looked up and does not know");
+    ok($m->unread('O', 'y', 7), "... can be left without an answer later: it is looked up each time");
+    $m->loading('O', 0, 10);
+    ok($m->unread('O', 'y', 9) && !$m->unread('O', 'y', 11), "the load is over: a question of before, and one of after that");
+    $m->ended('O', 20, 'kill -9');
+    $m->alive('O', 21);
+    $m->loading('O', 1, 22);
+    ok(!$m->unread('O', 'y', 23), "a start with a complete store that says that it loads: a silence is a fault, however long it says so");
+    $m->ended('O', 30, 'kill -9');
+    $m->wiped('O');
+    $m->alive('O', 31);
+    $m->loading('O', 1, 32);
+    $m->ended('O', 33, 'kill -9');
+    $m->alive('O', 34);
+    $m->loading('O', 1, 35);
+    ok($m->unread('O', 'z', 36), "a load that was not over at the end goes on with the next start, and nothing that was given before it counts");
+}
 sub two { my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ] ]); $m->alive('O', 0); $m->alive('L', 0); return $m }
 sub put { my ($m, $z, $what, $t, $e, @o) = @_; my $n = $m->edit($z, $what, $e // 86400); $m->begun($_, $z, $n, $t) for @o ? @o : 'O'; return $n }
 sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5) { $m->tick($t) } }
@@ -97,6 +125,36 @@ for ([ 'the clock was 4 hours behind until just before the start', 'right', sub 
     is_kind($m->see('L', 'x', 211, 211.1, 'expired'), $kind, "expired (EXPIRE 170), and $text");
     run_to($m, 211, 400);
     is_kind($m->see('L', 'x', 400, 400.1, 'expired'), 'early', "... and when it has heard of the origin again");
+}
+# ... and with a clock that is behind at the start they are younger: by so much, and not younger than the start; for the servers behind this one too, and not for the others
+for ([ 'the clock is 4 hours behind at the start', 258, sub { }, sub { $_[0]->clock('L', 208, -14400) } ],
+     [ 'the clock is 4 hours behind at the start, and right 10 s later', 258, sub { }, sub { $_[0]->clock('L', 208, -14400) }, sub { $_[0]->clock('L', 220, 0) } ],
+     [ 'the clock was 4 hours ahead until just before the start', 258, sub { $_[0]->clock('L', 150, 14400) }, sub { $_[0]->clock('L', 208, 0) } ],
+     [ 'the clock is behind by 20 s at the start', 230, sub { }, sub { $_[0]->clock('L', 208, -20) } ],
+     [ 'the clock is right at the start', 210, sub { $_[0]->clock('L', 20, 14400); $_[0]->clock('L', 40, 0) }, sub { } ],
+     [ 'the clock is ahead at the start', 210, sub { }, sub { $_[0]->clock('L', 208, 14400) } ],
+     [ 'the clock is set back after the start', 210, sub { }, sub { }, sub { $_[0]->clock('L', 212, -14400) } ]) {
+    my ($text, $until, $before, $at, $after) = @$_;        # (the origin ends at 165: 165 + 45, and what the clock makes of it: at most the start at 213 + 45)
+    my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ], [ 'K', 'L' ], [ 'N', 'O' ] ]);
+    $m->alive($_, 0) for qw(O L K N);
+    my $a = put($m, 'x', 'data', 1, 45);
+    run_to($m, 0, 140);
+    $m->see($_, 'x', 139, 139.1, 'data', $a) for qw(L K N);
+    $before->($m);
+    run_to($m, 140, 165);
+    $m->ended('O', 165, 'kill -9');
+    run_to($m, 165, 205);
+    $m->ended('L', 205, 'kill -9');
+    $at->($m);
+    run_to($m, 205, 213);
+    $m->alive('L', 213);
+    $after->($m) if $after;
+    run_to($m, 213, $until + 11);
+    for my $s (qw(L K)) {
+        is_kind($m->see($s, 'x', $until + 11, $until + 11.1, 'data', $a), 'right', "$text: $s answers until " . ($until + 11));
+        is_kind($m->see($s, 'x', $until + 13, $until + 13.1, 'data', $a), 'late', "... and not until " . ($until + 13));
+    }
+    is_kind($m->see('N', 'x', 223, 223.1, 'data', $a), 'late', "... and N, which has the zone from the origin, not until 223");
 }
 # the clock is set back: for 2 s a zone may be answered that had expired before that, at this server, and nothing else
 {
@@ -356,6 +414,16 @@ for my $f (sort keys %fault) {
         $other = "$name: $bad->[0]" if @$bad && !@right;
     }
     ok($found > 0 && $found >= $could * 0.6, "$f: found in $found of $could histories in which it was there" . ($other ? "; another name for it: $other" : ""));
+}
+# the two judges of t3_run.pl: each has every method that it calls (set-up "two" takes T3Groups.pm, all the others T3Model.pm)
+require T3Groups;
+{
+    open my $f, "<", dirname(__FILE__) . "/t3_run.pl" or die "t3_run.pl: $!\n";
+    my %calls = map { $_ => 1 } map { /\$m->(\w+)/g } <$f>;
+    for my $judge (qw(T3Model T3Groups)) {
+        my @none = grep { !$judge->can($_) } sort keys %calls;
+        ok(keys %calls > 20 && !@none, "$judge has every method that t3_run.pl calls" . (@none ? ", but for @none" : ""));
+    }
 }
 print $checks - $fails, " of $checks checks passed\n";
 exit($fails ? 1 : 0);

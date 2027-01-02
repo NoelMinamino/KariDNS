@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2027-01-01" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2027-01-02" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2492,12 +2492,15 @@ set back, a zone that has expired already can be answered once more for up to
 about a second, until the server has made its times anew.) Only a start needs
 the right time, because the age of the stored copies is the time of the host
 when they were last confirmed. A host that starts with a clock that is behind
-takes them for younger than they are, at most for just confirmed; with one that
-is ahead they are older, or expired, until the upstream answers, as a rule
-within seconds. All of this is about zones of feeds; one that came by AXFR
-expires by the clock of the host, as in every release. So let the time be set
-before \fBkaridns\fR starts (\fBntpd \-g\fR, or \fBntpd_sync_on_start=YES\fR on
-FreeBSD).
+takes them for younger than they are, at most for just confirmed: until an
+upstream answers, a zone that should have expired can then be answered for up to
+its whole SOA EXPIRE after that start, also when the clock is set right
+meanwhile, and so can the zones of the servers that take the feed from this
+one. With one that is ahead they are older, or expired, until the upstream
+answers, as a rule within seconds. All of this is about zones of feeds; one that
+came by AXFR expires by the clock of the host, as in every release. So let the
+time be set before \fBkaridns\fR starts (\fBntpd \-g\fR, or
+\fBntpd_sync_on_start=YES\fR on FreeBSD).
 .PP
 \fBA \fBzone\fB block that goes, and a \fBreplicate\fB that goes,\fR while the
 view still takes a feed: the zones are \fBheld over\fR. They answer as before,

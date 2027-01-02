@@ -887,7 +887,7 @@ typedef struct {
   _Atomic int cat;                          /* of the last line dropped (the report is made in that category) */
   _Atomic uint32_t limit;                   /* the limit the last line dropped was counted against (the report says it) */
 } klog_site_t;
-static klog_site_t g_klog_sites[KLOG_SITES + 1] = { [KLOG_SITES] = { .key = KLOG_SITE_BUSY, .label = "(lines of several sites)" } };
+static klog_site_t g_klog_sites[KLOG_SITES + 1];      /* (without initial values, which would put all of it into the file) */
 static _Atomic int64_t g_klog_sites_flushed;   /* the second klog_sites_flush() last ran in */
 /* a thread drains the sinks' rings now (the query logger thread: klog_set_sink_drainer()); without one a line of the query path is written at once,
  * as before M-3, so that no line waits in a ring that nobody empties */
@@ -955,7 +955,7 @@ static bool klog_site_admit(klog_site_t *s, int cat, int level, int64_t now, uin
 /* the report of a site: through this thread's sink when it has one (the query path never writes), else to the channels at once */
 static void klog_site_report(klog_site_t *s, uint32_t n, int level, bool query_path) {
   const uintptr_t k = atomic_load_explicit(&s->key, memory_order_acquire);
-  const char *label = (k > KLOG_SITE_BUSY || s == &g_klog_sites[KLOG_SITES]) ? s->label : "?";
+  const char *label = s == &g_klog_sites[KLOG_SITES] ? "(lines of several sites)" : k > KLOG_SITE_BUSY ? s->label : "?";
   int cat = atomic_load_explicit(&s->cat, memory_order_relaxed);
   if (cat < 0 || cat >= LOGC_COUNT) cat = LOGC_GENERAL;
   char text[KLOG_MSG_MAX];
