@@ -599,9 +599,10 @@ size_t dns_alloc_size(const void *p, size_t asked) {
     return (asked + 15) & ~(size_t)15;
 }
 
-/* 0.8: jemalloc (FreeBSD) gives a new thread the arena that the fewest threads use, of four for each CPU.  What a thread has freed there when it ends is not allocated from again until another one comes to
- * that arena: a part stays dirty, because nobody is there to let it decay, and the rest counts in the resident size until the kernel wants it.  So threads that come and go, each for one piece of work,
- * keep the most that one of them needed in every arena; those that share a few keep it there only.  To be called before the first allocation of the thread */
+/* 0.8: jemalloc (FreeBSD; 5.3.0 in 15.1) gives a new thread the arena that the fewest threads use: there are four for each CPU, and one when there is a single CPU.  When the last thread leaves an arena,
+ * what is free in it is purged.  That is madvise(MADV_FREE): the arena keeps the addresses, and the pages count in the resident size until the kernel takes them.  What other threads free there
+ * later is not purged by that.  Only a thread of this arena allocates from either again.  So threads that come and go, each for one piece of work, can leave the most that one of them needed in every
+ * arena; those that share one leave it there only.  To be called before the first allocation of the thread */
 #if defined(__FreeBSD__)
 bool dns_arena_mine(unsigned *arena) {
     size_t n = sizeof(*arena);

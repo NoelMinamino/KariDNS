@@ -2404,20 +2404,17 @@ static int xfr_try_primary(void *arg, int idx) {
 
 #define XFR_LATER_S 10        /* a primary that was put off is asked again after this at the earliest, when others have failed (each of these tries asks them too) */
 
-/* 0.8: every refresh and every incoming transfer has a thread of its own, up to transfers-in of them at once, and with many zones some are always at work: they share XFR_ARENAS arenas that nobody else
- * has (dns_arena_use()).  Measured with 253 zones on 8 CPUs (32 arenas) after 6,200 transfers: 111 to 115 MB in memory, and 201 when each thread had the arena that jemalloc gave it.  Where they cannot
- * be made it is as it was.  The workers of the queries neither allocate nor free anything of these arenas */
-#define XFR_ARENAS 2
-static unsigned g_xfr_arena[XFR_ARENAS];
-static int g_xfr_arenas;
-static void xfr_arenas_make(void) {
-  while (g_xfr_arenas < XFR_ARENAS && dns_arena_make(&g_xfr_arena[g_xfr_arenas])) g_xfr_arenas++;
-}
+/* 0.8: every refresh and every incoming transfer has a thread of its own, up to transfers-in of them at once, and with many zones some are always at work: they share one arena that nobody else has
+ * (dns_arena_use()).  Measured with 253 zones on 6 CPUs (24 arenas) after 6,200 transfers: 101 MB in memory, and 198 when each thread had the arena that jemalloc gave it.  With two of them it is 112, and
+ * 100 transfers at once of zones with 20,000 records are no faster (2.11 s and 2.13 s for 200 zones).  Where it cannot be made it is as it was.  The workers of the queries neither allocate nor free
+ * anything of this arena */
+static unsigned g_xfr_arena;
+static bool g_xfr_arena_made;
+static void xfr_arena_make(void) { g_xfr_arena_made = dns_arena_make(&g_xfr_arena); }
 static void xfr_arena_share(void) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
-  static _Atomic unsigned next;
-  pthread_once(&once, xfr_arenas_make);
-  if (g_xfr_arenas) (void)dns_arena_use(g_xfr_arena[atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % (unsigned)g_xfr_arenas]);
+  pthread_once(&once, xfr_arena_make);
+  if (g_xfr_arena_made) (void)dns_arena_use(g_xfr_arena);
 }
 
 void *axfr_bg_thread_func(void *arg) {
