@@ -357,7 +357,8 @@ jobs:
   # ThreadSanitizer (15.1): the RCU and lock-free tests the coverage suite leaves out (Makefile: COV_SUITE_EXCLUDE): tests/run_rcu_tsan_units_test.sh (the
   # unit tests of the lock-free parts, the -tsan binaries of make tsan-test-bins) and tests/run_rcu_tsan_test.sh (karidns-tsan under queries, reloads,
   # UPDATE, AXFR / IXFR, the DB cache, transfers of zones out of memory, the loader's fetch workers with karidns-dbloader-tsan, stalled transfers; root and
-  # SQLite3 for parts 4 to 7).  Any ThreadSanitizer report fails the test.  A job of its own: about 10 minutes next to the other test jobs.
+  # SQLite3 for parts 4 to 7).  Any ThreadSanitizer report fails the test.  A job of its own: 24 to 28 minutes (2027-01),
+  # and as long as the slowest runner needs: the unit half took 1100, 1400 and 1460 s, and was cut off in its last part by a limit of 1500 s.
   # ---------------------------------------------------------------------------
   tsan:
     # a fixed name, as the browser job has: a job skipped by its "if" shows its name unevaluated ("${{ inputs.release }}") in the 14.4 list
@@ -365,7 +366,7 @@ jobs:
     if: inputs.release == '15.1'
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -416,7 +417,7 @@ jobs:
             echo "::group::🧵 [TSan] run_rcu_tsan_units_test (the lock-free units and the signing threads of karidns-signzone), run_rcu_tsan_test (one after the other: the server half has time bounds)"
             # --skip-allow: a part that SKIPs (not root, no SQLite3, a missing -tsan build) fails the job; tests/ci_skip_allow.txt names the two parts that cannot run here
             sh .github/scripts/ci_loopback_queue.sh
-            sh ./tests/run_all_suite.sh -j 1 --test-timeout 1500 --full-log --skip-allow tests/ci_skip_allow.txt --tests run_rcu_tsan_units_test,run_rcu_tsan_test < /dev/null
+            sh ./tests/run_all_suite.sh -j 1 --test-timeout 2700 --full-log --skip-allow tests/ci_skip_allow.txt --tests run_rcu_tsan_units_test,run_rcu_tsan_test < /dev/null
             # the log of a passing test is not printed: the parts that ran
             grep -h -E '^--- part|^PASS: no ThreadSanitizer report|^karidns-signzone: signed' tests/.test_logs/test_*.log || true
             echo "::endgroup::"
