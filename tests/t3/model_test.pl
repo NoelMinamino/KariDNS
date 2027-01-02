@@ -22,6 +22,34 @@ sub ok { my ($ok, $what) = @_; $checks++; $fails++ unless $ok; print $ok ? "PASS
 sub is_kind { my ($is, $kind, $what) = @_; my $k = defined $is ? (split /:/, $is)[0] : 'right'; ok($k eq $kind, "$what: $k" . ($k eq $kind ? "" : ", not $kind (" . ($is // '') . ")")) }
 
 # ---- 1. written cases.  O gives, L takes
+{   # an origin with a database: what it may leave without an answer until its first load is over
+    my $m = T3Model->new(servers => [ ['O'] ]);
+    $m->wiped('O');
+    $m->alive('O', 0);
+    ok(!$m->unread('O', 'z', 1), "an empty store, and the server has not said that it loads: a silence is a fault");
+    $m->loading('O', 1, 2);
+    my $a = put($m, 'z', 'data', 3);
+    ok($m->unread('O', 'z', 4), "an empty store, and it loads: a zone that it has not given may be left without an answer");
+    is_kind($m->see('O', 'z', 5, 5.1, 'data', $a), 'right', "... then it gives it");
+    ok($m->unread('O', 'z', 5), "... the questions from before that are as they were");
+    ok(!$m->unread('O', 'z', 6), "... and falls silent, while it still loads: that is a fault");
+    is_kind($m->see('O', 'y', 6, 6.1, 'gone'), 'right', "a name that it has looked up and does not know");
+    ok($m->unread('O', 'y', 7), "... can be left without an answer later: it is looked up each time");
+    $m->loading('O', 0, 10);
+    ok($m->unread('O', 'y', 9) && !$m->unread('O', 'y', 11), "the load is over: a question of before, and one of after that");
+    $m->ended('O', 20, 'kill -9');
+    $m->alive('O', 21);
+    $m->loading('O', 1, 22);
+    ok(!$m->unread('O', 'y', 23), "a start with a complete store that says that it loads: a silence is a fault, however long it says so");
+    $m->ended('O', 30, 'kill -9');
+    $m->wiped('O');
+    $m->alive('O', 31);
+    $m->loading('O', 1, 32);
+    $m->ended('O', 33, 'kill -9');
+    $m->alive('O', 34);
+    $m->loading('O', 1, 35);
+    ok($m->unread('O', 'z', 36), "a load that was not over at the end goes on with the next start, and nothing that was given before it counts");
+}
 sub two { my $m = T3Model->new(servers => [ ['O'], [ 'L', 'O' ] ]); $m->alive('O', 0); $m->alive('L', 0); return $m }
 sub put { my ($m, $z, $what, $t, $e, @o) = @_; my $n = $m->edit($z, $what, $e // 86400); $m->begun($_, $z, $n, $t) for @o ? @o : 'O'; return $n }
 sub run_to { my ($m, $from, $to) = @_; for (my $t = $from; $t <= $to; $t += 0.5) { $m->tick($t) } }

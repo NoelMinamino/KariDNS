@@ -85,6 +85,7 @@ sub alive {
     my ($m, $s, $t) = @_;
     my $x = $m->{S}{$s};
     @$x{qw(alive since start heard)} = (1, $t, $t, undef);
+    @$x{qw(loading loaded gave)} = (0, undef, {});
     $m->note($t, "$s starts");
     return unless $x->{clock} && defined $x->{from};
     my ($is, $least, $most) = ($x->{clock}[-1][1]) x 3;      # from the last one that was set before the copies were written
@@ -154,6 +155,23 @@ sub ill { my ($m, $s, $z) = @_; $m->{S}{$s}{ill}{$z} = $#{ $m->{H}{$z}{v} } }
 # an origin that starts with an empty store has its zones when it has read them; is: until then
 sub empty { my ($m, $s, $is) = @_; $m->{S}{$s}{empty} = $is }
 sub is_empty { my ($m, $s) = @_; return $m->{S}{$s}{empty} }
+# ... and until its first load is over it looks up a name that it does not know in the database, and says nothing of it while there is no database, or no loader (docs/karidns.md, "The state of the start" and
+# "A database that cannot be read").  wiped: its store is empty now; loading: the server says that the load begins (1), or is over (0).  With a store that is complete there is no such time, whatever it says
+sub wiped { my ($m, $s) = @_; $m->{S}{$s}{unread} = 1 }
+sub loading {
+    my ($m, $s, $is, $t) = @_;
+    my $x = $m->{S}{$s};
+    if ($is) { $x->{loading} = $x->{unread} ? 1 : 0; return }
+    $x->{loaded} = $t if $x->{loading};
+    @$x{qw(loading unread)} = (0, 0);
+}
+# may $s say nothing for that reason to a question for $z of the time $t?  Not when it has given the zone since its start
+sub unread {
+    my ($m, $s, $z, $t) = @_;
+    my $x = $m->{S}{$s};
+    return 0 unless $x->{loading} || (defined $x->{loaded} && $t <= $x->{loaded});
+    return !(defined $x->{gave}{$z} && $x->{gave}{$z} < $t);
+}
 
 # To be called often: moves the last word of the origins on over all ways that are open
 sub tick {
@@ -251,6 +269,7 @@ sub see {
     my $o = $x->{obs}{$z} ||= [];
     my $is = $what eq 'data' ? "n$n" : $what eq 'bad' ? "bad: $n" : $what;
     if (@$o && $o->[-1][2] eq $is) { @{ $o->[-1] }[1, 3] = ($t1, $t0) } else { push @$o, [ $t1, $t1, $is, $t0 ]; shift @$o if @$o > 40 }
+    if ($what eq 'gone') { delete $x->{gave}{$z} } else { $x->{gave}{$z} //= $t1 }
     return "bad: $n" if $what eq 'bad';
     my $h = $m->{H}{$z} or return $what eq 'gone' ? undef : "future: nobody ever had this zone";
     my $v = $h->{v};

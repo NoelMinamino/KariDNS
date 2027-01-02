@@ -302,7 +302,7 @@ sub conf {
 sub start {
     my ($s) = @_;
     my $t = now();
-    @$s{qw(alive ready answers since loading restart starting)} = (1, 0, 0, $t, 0, undef, undef);
+    @$s{qw(alive ready answers since loading restart)} = (1, 0, 0, $t, 0, undef);
     $m->alive($s->{name}, $t);
     my @cmd = $s->{kind} eq 'named' ? ($ENV{NAMED}, '-g', '-c', "$s->{dir}/s.conf") : ($bin{KARIDNS}, '-f', '-c', "$s->{dir}/s.conf");
     $s->{pid} = spawn(\@cmd, sub { down($s, "it ended itself, status $_[0]") if $s->{alive}; $s->{pid} = undef }, out => $s->{log}, append => 1, clock => clock_of($s));
@@ -326,10 +326,7 @@ sub read_log {
         last unless $l =~ /\n\z/;
         $s->{logpos} += length $l;
         $s->{ready} = 1 if $s->{alive} && $s->{rc} && $l =~ /ready: remote control on/;
-        # (an empty store and a database that it has not read yet: a name that it does not know is looked up there, and without a loader, or a database, nothing is said of it: docs/karidns.md "The state of the start",
-        # "A database that cannot be read")
-        $s->{starting} = now() if $l =~ /\[DB\] starting(?: ended)?\b/;
-        $s->{starting} = 'yet' if $l =~ /\[DB\] starting: /;
+        $m->loading($s->{name}, $1 eq ':', now()) if $l =~ /\[DB\] starting(:| ended)/;
         for (@bad_log) { if ($l =~ $_ && !$s->{said}{$_}++) { chomp $l; fail("$s->{name} says: " . substr($l, 0, 300)) } }
     }
 }
@@ -432,7 +429,7 @@ sub silent {
             next if $now - $t < 4;
             delete $s->{asked}{$id};
             next if $t < $s->{first} + 1;
-            if (($s->{starting} // 0) eq 'yet' || $t <= ($s->{starting} // 0)) { $count{"silent while the database had not been read, $s->{name}"}++; next }
+            if ($m->unread($s->{name}, $z, $t)) { $count{"silent while the database had not been read, $s->{name}"}++; next }
             if ($m->coming($s->{name}, $z, $t, $now)) { $count{"silent while a zone came, $s->{name}"}++; $s->{quiet}{$z} //= $t; next }
             my ($before) = grep { $_->[0] <= $t } reverse @drops;
             if (!$before || drops() != $before->[1]) { $count{'questions lost by the host'}++; next }
@@ -459,7 +456,7 @@ sub turn {
     if (my @do = grep { $_->[0] <= $now } @later) { @later = grep { $_->[0] > $now } @later; $_->[1]->() for sort { $a->[0] <=> $b->[0] } @do }
     for my $s (@S{@names}) {
         work_queue($s, $now) unless @{ $s->{up} };
-        if ($s->{wipe} && !$s->{pid}) { $s->{wipe} = 0; for my $f (glob "$s->{dir}/store/*") { system('rm', '-rf', $f) } $m->note($now, "$s->{name}: its store is empty") }
+        if ($s->{wipe} && !$s->{pid}) { $s->{wipe} = 0; read_log($s); $m->wiped($s->{name}); for my $f (glob "$s->{dir}/store/*") { system('rm', '-rf', $f) } $m->note($now, "$s->{name}: its store is empty") }
         if ($s->{ending} && !$s->{pid}) { $s->{ending} = undef; $s->{restart} = $now + $s->{pause} }
         if ($s->{ending} && $now > $s->{ending}) { fail("$s->{name} is still there 20 s after its end"); $s->{ending} = $now + 1e6; kill_all($s) }
         start($s) if defined $s->{restart} && $now >= $s->{restart} && !$s->{pid} && !$s->{hold};
@@ -590,8 +587,12 @@ sub can_end {
     my ($s) = @_;
     return 1 if $s->{kind} ne 'secondary';
     my ($n) = `$bin{DAG} \@127.0.0.1 -p $s->{port} @{[ cat_of($s->{name}) ]} SOA +short +time=1 +tries=1 2>/dev/null` =~ /^\S+ \S+ (\d+) /m;
+    return defined $n && $cat_good{$n} && good_copy($s);
+}
+sub good_copy {
+    my ($s) = @_;
     my ($copy) = `$bin{KARICTL} -c $s->{dir}/ctl.conf zonestatus @{[ cat_of($s->{name}) ]} 2>/dev/null` =~ /^Store: copy serial (\d+),/m;
-    return defined $n && $cat_good{$n} && defined $copy && $cat_good{$copy};
+    return defined $copy && $cat_good{$copy};
 }
 sub fault {
     my ($what, @r) = @_;
@@ -665,6 +666,15 @@ sub rest {
     pass(sprintf('%s: all are equal after %.1f s', $why, $took));
     $m->all_equal(now());
     delete $_->{said}{silent} for values %S;
+    # the copy of the catalog zone in the store of a secondary follows: its disk has room, and it asks its primary every 5 s (can_end() leaves a server alone for as long as it is not so)
+    for my $s (grep { $_->{kind} eq 'secondary' } @S{@names}) {
+        my ($since, $next) = (now(), 0);
+        turns(40, sub { return 0 if now() < $next; $next = now() + 0.5; return good_copy($s) })
+            or fail("$s->{name}: 40 s after all are equal the copy of @{[ cat_of($s->{name}) ]} in its store is still none that can be used, and its disk has room: " .
+                join(' ', grep { /^Store/ } split /\n/, `$bin{KARICTL} -c $s->{dir}/ctl.conf zonestatus @{[ cat_of($s->{name}) ]} 2>&1`));
+        my $x = now() - $since;
+        $count{'longest wait for the copy of a catalog zone'} = sprintf '%.1f', $x if $x > ($count{'longest wait for the copy of a catalog zone'} // 0);
+    }
     return 1;
 }
 # one change while nothing else happens
@@ -1034,6 +1044,7 @@ for (@S{@names}) {
 }
 edit('the first one', 0, map { [ $_, 'data' ] } (map { "s$_.test" } 0 .. 7), @busy, @short, @frail, @guests[ 0 .. 2 ], 'big0.test');
 turns(60, sub { !grep { $_->{busy} || @{ $_->{queue} } } @S{@origins} });
+$m->wiped($_) for grep { $S{$_}{kind} eq 'db' } @names;
 start($_) for @S{@names};
 exit 1 unless rest(150, 'the start');
 contents();
