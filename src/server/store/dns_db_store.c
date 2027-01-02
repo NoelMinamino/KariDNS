@@ -18,7 +18,6 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #if defined(__FreeBSD__)
-#include <malloc_np.h>
 #include <sys/capsicum.h>
 #include <sys/event.h>
 #endif
@@ -3286,8 +3285,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
 static void *attach_thread(void *arg) {
   dns_thread_started("kd-attach");
   unsigned ar = 0;
-  size_t arl = sizeof(ar);
-  if (mallctl("thread.arena", &ar, &arl, NULL, 0) == 0) atomic_store_explicit(&G.att_arena[(uintptr_t)arg], ar + 1, memory_order_release);
+  if (dns_arena_mine(&ar)) atomic_store_explicit(&G.att_arena[(uintptr_t)arg], ar + 1, memory_order_release);
   rcu_aux_thread_pin();
   att_job_t jobs[ATT_BATCH];
   dbreg_att_item_t ri[ATT_BATCH];
@@ -3447,17 +3445,12 @@ static void hot_defer(void) {
  * that leave from there is never allocated from again, a part of it stays dirty for good, because no thread is there to let it decay, and the rest counts in the resident size until the kernel wants it (measured
  * with 220,000 zones and queries for others: 240 MB more than after a start without a list).  Where this does not work the thread keeps the arena it has. */
 static void arena_share(unsigned k) {
-#if defined(__FreeBSD__)
   for (int i = 0; i < G.nathr; i++) {
     unsigned ar = atomic_load_explicit(&G.att_arena[(k + (unsigned)i) % (unsigned)G.nathr], memory_order_acquire);
     if (ar == 0) continue;
-    ar--;
-    (void)mallctl("thread.arena", NULL, NULL, &ar, sizeof(ar));
+    (void)dns_arena_use(ar - 1);
     return;
   }
-#else
-  (void)k;
-#endif
 }
 #ifdef KARIDNS_UNIT_TEST
 /* is `arena` one of an attach thread? */

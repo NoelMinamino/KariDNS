@@ -17,6 +17,9 @@
 #include <signal.h>
 #include <fcntl.h>
 
+#if defined(__FreeBSD__)
+#include <malloc_np.h>
+#endif
 #include "dns_wire.h"
 #include "dns_edns_resp.h"
 #include "dns_config_parser.h"
@@ -88,7 +91,7 @@ void syslog(int priority, const char *format, ...) {
     }
 }
 
-static int g_cfg_reads;                    /* how often the configuration was asked for */
+static _Atomic int g_cfg_reads;                    /* how often the configuration was asked for */
 server_config_t *acquire_config_snapshot(void) {
     g_cfg_reads++;
     return atomic_load_explicit(&g_config_db.active, memory_order_acquire);
@@ -102,8 +105,21 @@ static int g_mock_broker_qn = 0, g_mock_broker_qi = 0;
 static struct { char ip[64]; int port; int has_src; uint8_t src[16]; } g_conn_log[8];
 static int g_conn_n = 0;
 static server_config_t *g_conn_reload;     /* a reload during this connection */
+/* the malloc arenas of the threads that connect, while somebody asks */
+#define ARENA_THREADS 24
+static _Atomic bool g_conn_arenas;
+static _Atomic int g_conn_arena_n;
+static unsigned g_conn_arena[ARENA_THREADS];
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) {
     (void)type; (void)addr_len;
+    if (atomic_load(&g_conn_arenas)) {
+        unsigned ar = UINT32_MAX;
+        (void)dns_arena_mine(&ar);
+        const int i = atomic_fetch_add(&g_conn_arena_n, 1);
+        if (i < ARENA_THREADS) g_conn_arena[i] = ar;
+        for (int w = 0; w < 10000 && atomic_load(&g_conn_arena_n) < ARENA_THREADS; w++) usleep(1000);      /* (until all are here: so many live at once) */
+        return -1;
+    }
     if (g_conn_reload) atomic_store_explicit(&g_config_db.active, g_conn_reload, memory_order_release);
     if (g_conn_n < 8) {
         if (family == AF_INET) {
@@ -3856,6 +3872,55 @@ static void test_axfr_background_thread_error_cleanup(void) {
         assert(atomic_load(&zone_x(&entry)->xfr_ok_ms) == 7 && atomic_load(&zone_x(&entry)->xfr_failed) == (old != 1));
     }
     printf("  -> axfr bg thread error cleanup passed.\n");
+}
+
+/* 0.8: the threads of incoming transfers allocate in two arenas that no other thread has, however many they are (before: each in the one that jemalloc gave it, of four for each CPU) */
+static void test_axfr_background_thread_arenas(void) {
+    printf("[TEST] AXFR/IXFR: the malloc arenas of the threads of incoming transfers...\n");
+    unsigned mine, made;
+    if (!dns_arena_mine(&mine) || !dns_arena_make(&made)) {
+        unsigned a = 7;
+        assert(!dns_arena_use(0) && !dns_arena_make(&a) && a == 7);
+        printf("  -> skipped: no arenas in this C library.\n");
+        return;
+    }
+    atomic_store(&g_conn_arena_n, 0);
+    atomic_store(&g_conn_arenas, true);
+    pthread_t th[ARENA_THREADS];
+    for (int i = 0; i < ARENA_THREADS; i++) {
+        axfr_bg_ctx_t *ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+        ctx->nprim = 1;
+        strlcpy(ctx->prim[0].ip, "192.0.2.254", sizeof(ctx->prim[0].ip));
+        ctx->prim[0].port = 5353;
+        ctx->prim[0].via.way = PEER_PLAIN;
+        strlcpy(ctx->domain, "arena.example.", sizeof(ctx->domain));
+        assert(pthread_create(&th[i], NULL, axfr_bg_thread_func, ctx) == 0);
+    }
+    for (int i = 0; i < ARENA_THREADS; i++) pthread_join(th[i], NULL);
+    atomic_store(&g_conn_arenas, false);
+    assert(atomic_load(&g_conn_arena_n) == ARENA_THREADS);
+    /* (jemalloc gives a thread one of its own arenas, and those have the lowest numbers: one that was made by dns_arena_make() is none of them) */
+    unsigned ncpu_arenas = 0, two[2] = { UINT32_MAX, UINT32_MAX };
+    size_t n = sizeof(ncpu_arenas);
+#if defined(__FreeBSD__)
+    assert(mallctl("opt.narenas", &ncpu_arenas, &n, NULL, 0) == 0);
+#endif
+    (void)n;
+    int count[2] = { 0, 0 };
+    for (int i = 0; i < ARENA_THREADS; i++) {
+        int k = 0;
+        while (k < 2 && two[k] != UINT32_MAX && two[k] != g_conn_arena[i]) k++;
+        if (k == 2 || g_conn_arena[i] < ncpu_arenas || g_conn_arena[i] == mine || g_conn_arena[i] == made) {
+            printf("  thread %d of %d allocates in arena %u (jemalloc has %u of its own)\n", i, ARENA_THREADS, g_conn_arena[i], ncpu_arenas);
+            assert(!"a transfer thread in an arena that is not one of the two");
+        }
+        two[k] = g_conn_arena[i];
+        count[k]++;
+    }
+    assert(count[0] == ARENA_THREADS / 2 && count[1] == ARENA_THREADS / 2);
+    unsigned now;
+    assert(dns_arena_mine(&now) && now == mine);
+    printf("  -> %d threads in the arenas %u and %u passed.\n", ARENA_THREADS, two[0], two[1]);
 }
 
 static void test_axfr_session_reset_and_lifecycle(void) {
@@ -11118,6 +11183,7 @@ int main(void) {
     test_compute_ixfr_diff_rdata_order_insensitive();
     test_compute_ixfr_diff_ttl_changes_only();
     test_axfr_background_thread_error_cleanup();
+    test_axfr_background_thread_arenas();
     test_axfr_session_reset_and_lifecycle();
     test_compute_ixfr_diff_soa_serial_equal_or_less();
     test_compute_ixfr_diff_excessive_delta_count();
@@ -11345,7 +11411,7 @@ int main(void) {
 int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len,
                         const tcp_sockopts_t *tcp_opts) {
     int fd = broker_connect(family, type, addr, addr_len);
-    if (g_conn_n > 0 && g_conn_n <= 8 && tcp_opts) {
+    if (!atomic_load(&g_conn_arenas) && g_conn_n > 0 && g_conn_n <= 8 && tcp_opts) {
         g_conn_log[g_conn_n - 1].has_src = tcp_opts->has_src;
         memcpy(g_conn_log[g_conn_n - 1].src, tcp_opts->src, 16);
     }
