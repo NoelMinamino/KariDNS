@@ -36,9 +36,9 @@ static struct {
   int threads;
   bool running;
   uint8_t *res;                            /* UPDATE_RES_SIZE octets for each thread */
-  update_place_t place[UPDATE_PLACES];
   pthread_t tid[UPDATE_THREADS_MAX];
 } g_uq = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .end = &g_uq.wait};
+static update_place_t g_uq_place[UPDATE_PLACES];      /* (4.5 MB: in g_uq, which has initial values, they would be in the file and in the memory of every process) */
 
 update_place_t *update_place(const char *qname, const char *client_ip, int client_port) {
   const uint32_t quota = xfr_cfg_limit(acquire_config_snapshot(), XL_UPDATE_QUOTA);
@@ -48,7 +48,7 @@ update_place_t *update_place(const char *qname, const char *client_ip, int clien
     g_uq.used++;
     p = g_uq.free;
     if (p) g_uq.free = p->next;
-    else p = &g_uq.place[g_uq.fresh++];
+    else p = &g_uq_place[g_uq.fresh++];
   } else {
     g_uq.dropped++;
   }

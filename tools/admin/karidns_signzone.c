@@ -2140,7 +2140,6 @@ static struct {
     char final[2][NAME_FILE_MAX + 8];
     int dirfd;
     bool pending[2];
-    uint8_t keys[ZS_MAX_KEYS * 4][DNSSEC_DNSKEY_RDATA_MAX];
     size_t klen[ZS_MAX_KEYS * 4];
     size_t nk;
     const uint8_t *owner;
@@ -2148,7 +2147,8 @@ static struct {
     const char *zone;
     uint32_t keyset_ttl;
     bool keyset_full;
-} g_ds = { { -1, -1 }, { NULL, NULL }, { "", "" }, { "", "" }, -1, { false, false }, { { 0 } }, { 0 }, 0, NULL, 0, NULL, 0, false };
+} g_ds = { { -1, -1 }, { NULL, NULL }, { "", "" }, { "", "" }, -1, { false, false }, { 0 }, 0, NULL, 0, NULL, 0, false };
+static uint8_t g_dskeys[ZS_MAX_KEYS * 4][DNSSEC_DNSKEY_RDATA_MAX];      /* (not in g_ds, which has initial values: they would be in the file) */
 
 static void sign_cleanup(void) {
     if (g_out.pending) {
@@ -2187,7 +2187,7 @@ static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
     g_ds.keyset_ttl = ttl;
     if (rd) {
         if (g_ds.nk >= sizeof(g_ds.klen) / sizeof(g_ds.klen[0]) || len < 5 || len > DNSSEC_DNSKEY_RDATA_MAX) return -1;
-        memcpy(g_ds.keys[g_ds.nk], rd, len);
+        memcpy(g_dskeys[g_ds.nk], rd, len);
         g_ds.klen[g_ds.nk++] = len;
         return 0;
     }
@@ -2206,9 +2206,9 @@ static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
             if (f == 0) {
                 uint8_t dg[DNSSEC_DS_DIGEST_MAX];
                 size_t dl = 0;
-                if (dns_dnssec_ds_digest(g_ds.owner, g_ds.ol, g_ds.keys[i], g_ds.klen[i], 2, dg, sizeof(dg), &dl) != 0) { free(rec); free(rlen); fclose(o); return -1; }
-                unsigned tag = dns_dnssec_key_tag(g_ds.keys[i], g_ds.klen[i]);
-                rec[i][0] = (uint8_t)(tag >> 8); rec[i][1] = (uint8_t)tag; rec[i][2] = g_ds.keys[i][3]; rec[i][3] = 2;
+                if (dns_dnssec_ds_digest(g_ds.owner, g_ds.ol, g_dskeys[i], g_ds.klen[i], 2, dg, sizeof(dg), &dl) != 0) { free(rec); free(rlen); fclose(o); return -1; }
+                unsigned tag = dns_dnssec_key_tag(g_dskeys[i], g_ds.klen[i]);
+                rec[i][0] = (uint8_t)(tag >> 8); rec[i][1] = (uint8_t)tag; rec[i][2] = g_dskeys[i][3]; rec[i][3] = 2;
                 memcpy(rec[i] + 4, dg, dl);
                 rlen[i] = 4 + dl;
             } else {
@@ -2217,7 +2217,7 @@ static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
         }
         for (size_t i = 1; i < g_ds.nk; i++)                     /* a few keys: insertion sort by the RDATA (canonical order of an RRset, RFC 4034 section 6.3) */
             for (size_t j = i; j > 0; j--) {
-                const uint8_t *a = f == 0 ? rec[order[j - 1]] : g_ds.keys[order[j - 1]], *b = f == 0 ? rec[order[j]] : g_ds.keys[order[j]];
+                const uint8_t *a = f == 0 ? rec[order[j - 1]] : g_dskeys[order[j - 1]], *b = f == 0 ? rec[order[j]] : g_dskeys[order[j]];
                 size_t la = f == 0 ? rlen[order[j - 1]] : g_ds.klen[order[j - 1]], lb = f == 0 ? rlen[order[j]] : g_ds.klen[order[j]];
                 int c = memcmp(a, b, la < lb ? la : lb);
                 if (c < 0 || (c == 0 && la <= lb)) break;
@@ -2241,10 +2241,10 @@ static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
                 fputc('\n', o);
             } else {
                 char b64[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
-                zd_b64_encode(g_ds.keys[i] + 4, g_ds.klen[i] - 4, b64);
+                zd_b64_encode(g_dskeys[i] + 4, g_ds.klen[i] - 4, b64);
                 col = (unsigned)fprintf(o, "%s", name);
                 indent_to(o, &col, 24);
-                fprintf(o, "%u IN DNSKEY\t%u 3 %u ", g_ds.keyset_ttl, (unsigned)((g_ds.keys[i][0] << 8) | g_ds.keys[i][1]), g_ds.keys[i][3]);
+                fprintf(o, "%u IN DNSKEY\t%u 3 %u ", g_ds.keyset_ttl, (unsigned)((g_dskeys[i][0] << 8) | g_dskeys[i][1]), g_dskeys[i][3]);
                 for (size_t k = 0; b64[k]; k++) {
                     if (k > 0 && k % 56 == 0) fputc(' ', o);
                     fputc(b64[k], o);

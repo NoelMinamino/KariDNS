@@ -330,10 +330,10 @@ static struct {
   int in, out;                             /* -1: no connection */
   bool over, greeted;
   bool say;                                /* SUB and SUBS have to be said */
-  uint8_t ib[CTL_KCA_MAX * 2], ob[OUT_ROOM];
   size_t ilen, olen;
   int64_t empty;                           /* the last moment when there was nothing to read: what is read after that was said after it.  An age that has waited in the pipe counts from here */
 } L = { .in = -1, .out = -1 };
+static uint8_t g_ib[CTL_KCA_MAX * 2], g_ob[OUT_ROOM];      /* (not in L, which has initial values: they would be in the file) */
 
 static int64_t g_worked;                   /* the thread works since then, without the time that it has waited */
 
@@ -622,10 +622,10 @@ static void link_over(const char *why) {
 }
 
 static void out_put(size_t n) { L.olen += n; }
-static uint8_t *out_tail(void) { return L.ob + L.olen; }
+static uint8_t *out_tail(void) { return g_ob + L.olen; }
 
 static void done_put(uint64_t token, uint8_t result) {
-  if (L.olen + DONE_LEN > sizeof(L.ob)) return link_over("sends objects without a look at the answers");
+  if (L.olen + DONE_LEN > sizeof(g_ob)) return link_over("sends objects without a look at the answers");
   out_put(ctl_kca_put_done(out_tail(), token, result));
 }
 
@@ -1528,32 +1528,32 @@ static void link_frame(const ctl_kca_t *f) {
 
 static void link_read(void) {
   const int64_t t0 = dns_mono_ms();
-  const size_t room = sizeof(L.ib) - L.ilen;
-  const ssize_t n = read(L.in, L.ib + L.ilen, room);      /* (there is always room: a whole frame does not stay) */
+  const size_t room = sizeof(g_ib) - L.ilen;
+  const ssize_t n = read(L.in, g_ib + L.ilen, room);      /* (there is always room: a whole frame does not stay) */
   if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
   if (n <= 0) return link_over(NULL);      /* it has ended, and the manager says so */
   size_t used = 0;
   L.ilen += (size_t)n;
   while (!L.over) {
     ctl_kca_t f;
-    const int k = ctl_kca_next(L.ib + used, L.ilen - used, CTL_KCA_DAEMON, !L.greeted, &f);
+    const int k = ctl_kca_next(g_ib + used, L.ilen - used, CTL_KCA_DAEMON, !L.greeted, &f);
     if (k < 0) return link_over("has sent what is no frame of KCA1");
     if (k == 0) break;
     link_frame(&f);
     used += (size_t)k;
   }
-  memmove(L.ib, L.ib + used, L.ilen - used);
+  memmove(g_ib, g_ib + used, L.ilen - used);
   L.ilen -= used;
   if (L.ilen == 0 && (size_t)n < room) L.empty = t0;      /* (all that there was) */
 }
 
 static void link_write(void) {
   while (L.olen && !L.over) {
-    const ssize_t n = write(L.out, L.ob, L.olen);
+    const ssize_t n = write(L.out, g_ob, L.olen);
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && errno == EAGAIN) return;
     if (n <= 0) return link_over(NULL);
-    memmove(L.ob, L.ob + n, L.olen - (size_t)n);
+    memmove(g_ob, g_ob + n, L.olen - (size_t)n);
     L.olen -= (size_t)n;
   }
 }
@@ -2108,7 +2108,7 @@ static void say(int64_t now) {
   size_t n = CTL_KCA_HDR + 4;
   if (!T.ready) return;                    /* (how old the copies are is not known yet, and a STATE without that would let any list in) */
   for (unsigned i = 0; i < T.n; i++) n += S[T.order[i]].nsay;
-  if (L.say && L.olen + n + 2 * CTL_KCA_SUBS * STATE_LEN <= sizeof(L.ob)) {      /* (what is left is for the STATEs and DONEs) */
+  if (L.say && L.olen + n + 2 * CTL_KCA_SUBS * STATE_LEN <= sizeof(g_ob)) {      /* (what is left is for the STATEs and DONEs) */
     for (unsigned i = 0; i < T.n; i++) {
       const sub_t *const s = &S[T.order[i]];
       memcpy(out_tail(), s->say, s->nsay);
@@ -2123,7 +2123,7 @@ static void say(int64_t now) {
       s->state = true;
       s->state_at = 0;
     }
-    if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(L.ob)) {
+    if (s->state && L.olen + STATE_LEN + CTL_KCA_SUBS * DONE_LEN <= sizeof(g_ob)) {
       const ctl_when_t when = sub_newest(s);
       const int64_t ms = dns_mono_ms();
       const uint32_t age = ctl_age(ms, when);
