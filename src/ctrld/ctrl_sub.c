@@ -1533,8 +1533,12 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
 static void root_go_on(ctrl_subs_t *s, sub_t *x) {
     goal_go_on(s, x);
     changes_go_on(s, x);
-    /* the next step, as soon as the last one is in force */
-    if (x->behind && x->root_is == R_NONE && x->takes && conn_of(x->up[x->cur]) && memcmp(x->base, x->in_force, CTL_KCA_ID) == 0 && !answer_open(x) && !changes_ask(s, x, NULL)) x->behind = 0;
+    /* the next step, as soon as the last one is in force.  When that has taken so long that the present manifest was asked for (parts_come()), this question ends: an answer with news would bring the
+     * changes once more beside those that are under way, and nobody would take these */
+    if (x->behind && x->root_is == R_NONE && x->takes && conn_of(x->up[x->cur]) && memcmp(x->base, x->in_force, CTL_KCA_ID) == 0 && !answer_open(x)) {
+        ask_drop(&x->head);
+        if (!changes_ask(s, x, NULL)) x->behind = 0;
+    }
     if (x->root_is == R_COMING) {
         const int r = small_go_on(s, &x->root);
         if (r > 0) {
